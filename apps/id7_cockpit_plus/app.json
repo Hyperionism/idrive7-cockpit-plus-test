@@ -1826,6 +1826,12 @@
           "Off"
         ]
       ]
+    },
+    {
+      "key": "hideInSportCluster",
+      "label": "Hide overlays in Sport / Sport Plus instrument",
+      "type": "bool",
+      "default": true
     }
   ],
   "config": {

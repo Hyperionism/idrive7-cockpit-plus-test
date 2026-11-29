@@ -942,9 +942,33 @@ class OverlayRenderer {
         return entry;
     }
 
+    /* Sport / Sport Plus: drop every panel layer and release the hosted map so
+     * KOMBI4's bracket layout draws alone (HUD layers keep running). */
+    _suspendPanel() {
+        if (this._panelSuspended) return;
+        this._panelSuspended = true;
+        const names = Object.keys(this.layers);
+        for (let i = 0; i < names.length; i++) {
+            if (this.layers[names[i]].target !== 'hud') this._setVisible(names[i], false);
+        }
+        if (this.cr && typeof this.cr.unhost === 'function') this.cr.unhost('map');
+        this.hostConfigKey = '';
+    }
+
+    _resumePanel() {
+        if (!this._panelSuspended) return;
+        this._panelSuspended = false;
+        const names = Object.keys(this.layers);
+        for (let i = 0; i < names.length; i++) {
+            if (this.layers[names[i]].target !== 'hud') this.layers[names[i]].prevBuf = null;
+        }
+        this.hostConfigKey = '';
+    }
+
     _setVisible(name, vis) {
         const l = this.layers[name];
         if (!l) return;
+        if (this._panelSuspended && l.target !== 'hud') vis = false;
         if (l.visible !== vis) {
             l.visible = vis;
             if (this.cr) this.cr.set(l.ref, { visible: vis });
@@ -1054,7 +1078,13 @@ class OverlayRenderer {
         const enabled = s.enabled !== false;
         const targetPref = s.displayTarget || 'both';
         const wantHud = enabled && (targetPref === 'both' || targetPref === 'hud');
-        const wantCluster = enabled && (targetPref === 'both' || targetPref === 'cluster');
+        // Sport and Sport Plus switch KOMBI4 to its bracket layout. Drawing our
+        // panel layers over that layout makes the cluster flicker, so stop
+        // drawing on the panel until the driver leaves those modes. HUD stays.
+        const driveMode = (model && model.telemetry && model.telemetry.driveMode) ||
+            (model && model.driveMode) || 'comfort';
+        const sportCluster = driveMode === 'sport' && s.hideInSportCluster !== false;
+        const wantCluster = enabled && (targetPref === 'both' || targetPref === 'cluster') && !sportCluster;
         const wazeOn = this._readWazeStatus(now);
 
         const units = model.units;
@@ -1111,6 +1141,8 @@ class OverlayRenderer {
             panelAllowed = canPanel && !nativePanelReleased;
             showMapOverlay = !canPanel && s.fallbackMapBar !== false && wazeOn;
         }
+        if (sportCluster) this._suspendPanel();
+        else this._resumePanel();
         const wantHostMode = (panelAllowed && !isOuterOnlyMode) ? rawMapMode : 'native';
         this._syncMapHost(wantHostMode, s.mapBezelFeather || 'standard', false, panelAllowed && !isOuterOnlyMode, s.mapBezelFeatherCustomPx);
 
