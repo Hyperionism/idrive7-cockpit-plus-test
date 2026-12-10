@@ -1024,6 +1024,27 @@ function inBox(x, y, box) {
             });
         });
 
+        // Verify ConsumptionHistory3 declares BMW's real field name "resetOption" and new v0.9.27 signal subscriptions match app.json
+        const ch3Spec = sigs['de.bmw.infotainment.ConsumptionHistory3'] || {};
+        assert.strictEqual(ch3Spec.resetOption, 'rs', 'ConsumptionHistory3 must declare resetOption (not preferredResetOption)');
+        assert.strictEqual('preferredResetOption' in ch3Spec, false, 'ConsumptionHistory3 must not declare nonexistent preferredResetOption field');
+        const EXPECTED_SUB_FIELDS = {
+            'de.bmw.infrastructure.VehicleCondition': ['VehicleCondition', 'vehicleConditionNoCrc'],
+            'de.bmw.infotainment.resetlogic.ResetLogic3': ['bcDataAll'],
+            'de.bmw.infotainment.resetlogic.ResetLogic': ['bcDataAll', 'averageConsumption'],
+            'de.bmw.infotainment.ConsumptionHistory3': ['resetOption'],
+            'de.bmw.infotainment.KombiIF': ['statusConsumptionAverageElectricVehicle'],
+            'de.bmw.infotainment.hmi.hmicontext.HMIContext': ['currentTimeZone', 'currentDisplayLanguage'],
+        };
+        const sigSrc = fs.readFileSync(path.join(APP_DIR, 'signals.js'), 'utf8');
+        Object.keys(EXPECTED_SUB_FIELDS).forEach((iface) => {
+            const spec = sigs[iface] || {};
+            EXPECTED_SUB_FIELDS[iface].forEach((f) => {
+                assert(f in spec, iface + '.' + f + ' must be declared in app.json.signals');
+                assert(sigSrc.indexOf(f) >= 0, 'signals.js must reference subscribed field ' + iface + '.' + f);
+            });
+        });
+
         // When the local G30 master SOME/IP catalog dump is present (gitignored), audit every single
         // interface, instance, attribute (r/w/s), method, and broadcast in app.json against it!
         const g30CatPath = path.join(ROOT, 'design', 'resources', 'g30-someip-interfaces.json');

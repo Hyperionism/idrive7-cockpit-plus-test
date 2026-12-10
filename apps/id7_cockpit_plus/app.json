@@ -186,7 +186,7 @@
     "de.bmw.infotainment.ConsumptionHistory3": {
       "_optional": "active ResetLogic period selection sync for curved Efficiency card",
       "_instances": "1",
-      "preferredResetOption": "rs"
+      "resetOption": "rs"
     },
     "com.harman.infotainment.systeminfrastructure.autotime.autotime.AutoTime": {
       "_optional": "head-unit local clock and timezone offset for charging finish time",
