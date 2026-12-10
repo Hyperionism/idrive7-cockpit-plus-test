@@ -40,6 +40,7 @@ const {
 const { drawArrow } = require('./redline_hud_nav');
 const { metres } = require('./redline_nav');
 const { buildStockBackdrop } = require('./image_decode');
+const { getCarTopSchematic } = require('./car_schematic');
 const { COVER_SIDE, computeTitleMarquee, resolveRightWidgetPage } = require('./media_tracker');
 const { computeIceBatteryCharge } = require('./signals');
 const { LayoutStore, resolveWidgetRect } = require('./layout_config');
@@ -295,6 +296,7 @@ const COL = {
     mediaSub: '#cbd2dc',
     mediaTime: '#d4dbe4',
     amber: '#ffb347',
+    amberOrange: '#ff8c2e',
     orange: '#f97316',
     red: '#ef4444',
     dim: '#9ec5eb',
@@ -672,6 +674,292 @@ function blitCoverArt(cv, ox, oy, cover, radius) {
     cv.strokeRoundRect(ox, oy, side, side, rad, 1, [255, 255, 255, 52]);
 }
 
+function paintEllipticalGlow(cv, cx, cy, rx, ry, rgb, peakAlpha) {
+    if (!rgb || peakAlpha <= 0 || rx <= 0 || ry <= 0) return;
+    const r0 = rgb[0];
+    const g0 = rgb[1];
+    const b0 = rgb[2];
+    const x0 = Math.max(0, Math.floor(cx - rx));
+    const x1 = Math.min(cv.w - 1, Math.ceil(cx + rx));
+    const y0 = Math.max(0, Math.floor(cy - ry));
+    const y1 = Math.min(cv.h - 1, Math.ceil(cy + ry));
+    const invRx = 1 / rx;
+    const invRy = 1 / ry;
+    const d = cv.d;
+    for (let y = y0; y <= y1; y++) {
+        const dy = (y - cy) * invRy;
+        const dy2 = dy * dy;
+        if (dy2 >= 1) continue;
+        const rowOff = y * cv.w;
+        for (let x = x0; x <= x1; x++) {
+            const dx = (x - cx) * invRx;
+            const d2 = dx * dx + dy2;
+            if (d2 >= 1) continue;
+            const fall = 1 - d2;
+            const sa = Math.round(peakAlpha * fall * fall);
+            if (sa <= 0) continue;
+            const doff = (rowOff + x) * 4;
+            const da = d[doff + 3];
+            if (da === 0) {
+                d[doff] = r0;
+                d[doff + 1] = g0;
+                d[doff + 2] = b0;
+                d[doff + 3] = sa;
+            } else {
+                const inv = 255 - sa;
+                const outA = sa + Math.round((da * inv) / 255);
+                if (outA > 0) {
+                    d[doff] = Math.round((r0 * sa + ((d[doff] * da * inv) / 255)) / outA);
+                    d[doff + 1] = Math.round((g0 * sa + ((d[doff + 1] * da * inv) / 255)) / outA);
+                    d[doff + 2] = Math.round((b0 * sa + ((d[doff + 2] * da * inv) / 255)) / outA);
+                    d[doff + 3] = outA;
+                }
+            }
+        }
+    }
+}
+
+function paintWingContrastBackdrop(cv, cx, cy, glowRgb, glowAlpha, opts) {
+    const o = opts || {};
+    const rx = typeof o.rx === 'number' ? o.rx : 204;
+    const ry = typeof o.ry === 'number' ? o.ry : 196;
+    const scrimMax = typeof o.scrimAlpha === 'number' ? o.scrimAlpha : 146;
+    const glowR = typeof o.glowR === 'number' ? o.glowR : 192;
+    const minX = typeof o.minX === 'number' ? o.minX : 6;
+    const maxX = typeof o.maxX === 'number' ? o.maxX : 420;
+    const minY = typeof o.minY === 'number' ? o.minY : 52;
+    const maxY = typeof o.maxY === 'number' ? o.maxY : 454;
+    const r0 = glowRgb && typeof glowRgb[0] === 'number' ? glowRgb[0] : 56;
+    const g0 = glowRgb && typeof glowRgb[1] === 'number' ? glowRgb[1] : 178;
+    const b0 = glowRgb && typeof glowRgb[2] === 'number' ? glowRgb[2] : 246;
+    const x0 = Math.max(minX, Math.floor(Math.min(cx - rx, cx - glowR)));
+    const x1 = Math.min(Math.min(cv.w - 1, maxX), Math.ceil(Math.max(cx + rx, cx + glowR)));
+    const y0 = Math.max(minY, Math.floor(Math.min(cy - ry, cy - glowR)));
+    const y1 = Math.min(Math.min(cv.h - 1, maxY), Math.ceil(Math.max(cy + ry, cy + glowR)));
+    const invRx = 1 / Math.max(1, rx);
+    const invRy = 1 / Math.max(1, ry);
+    const invGr = 1 / Math.max(1, glowR);
+    const d = cv.d;
+    for (let y = y0; y <= y1; y++) {
+        const sy = (y - cy) * invRy;
+        const sy2 = sy * sy;
+        const gy = (y - cy) * invGr;
+        const gy2 = gy * gy;
+        const rowOff = y * cv.w;
+        const botFade = (maxY - y) < 14 ? clamp((maxY - y) / 14, 0, 1) : 1;
+        for (let x = x0; x <= x1; x++) {
+            const sx = (x - cx) * invRx;
+            const s2 = sx * sx + sy2;
+            const da = s2 < 1 ? ((1 - s2) * (1 - s2) * scrimMax * botFade) / 255 : 0;
+            const gx = (x - cx) * invGr;
+            const g2 = gx * gx + gy2;
+            const sa = g2 < 1 ? ((1 - g2) * (1 - g2) * glowAlpha * botFade) / 255 : 0;
+            if (da <= 0.004 && sa <= 0.004) continue;
+            const oa = sa + da * (1 - sa);
+            if (oa <= 0.004) continue;
+            const idx = (rowOff + x) * 4;
+            d[idx] = Math.round((r0 * sa + 6 * da * (1 - sa)) / oa);
+            d[idx + 1] = Math.round((g0 * sa + 11 * da * (1 - sa)) / oa);
+            d[idx + 2] = Math.round((b0 * sa + 19 * da * (1 - sa)) / oa);
+            d[idx + 3] = Math.round(oa * 255);
+        }
+    }
+}
+
+function blitRgbaSprite(cv, ox, oy, sprite) {
+    if (!sprite || !sprite.d || !sprite.w || !sprite.h) return;
+    const sw = sprite.w;
+    const sh = sprite.h;
+    const src = sprite.d;
+    const dst = cv.d;
+    const xStart = Math.max(0, -ox);
+    const xEnd = Math.min(sw, cv.w - ox);
+    const yStart = Math.max(0, -oy);
+    const yEnd = Math.min(sh, cv.h - oy);
+    for (let y = yStart; y < yEnd; y++) {
+        const dstRow = (oy + y) * cv.w;
+        const srcRow = y * sw;
+        for (let x = xStart; x < xEnd; x++) {
+            const so = (srcRow + x) * 4;
+            const sa = src[so + 3];
+            if (sa === 0) continue;
+            const doff = (dstRow + ox + x) * 4;
+            if (sa >= 254) {
+                dst[doff] = src[so];
+                dst[doff + 1] = src[so + 1];
+                dst[doff + 2] = src[so + 2];
+                dst[doff + 3] = 255;
+            } else {
+                const inv = 255 - sa;
+                const da = dst[doff + 3];
+                const outA = sa + Math.round((da * inv) / 255);
+                if (outA > 0) {
+                    dst[doff] = Math.round((src[so] * sa + ((dst[doff] * da * inv) / 255)) / outA);
+                    dst[doff + 1] = Math.round((src[so + 1] * sa + ((dst[doff + 1] * da * inv) / 255)) / outA);
+                    dst[doff + 2] = Math.round((src[so + 2] * sa + ((dst[doff + 2] * da * inv) / 255)) / outA);
+                    dst[doff + 3] = outA;
+                }
+            }
+        }
+    }
+}
+
+function drawValueWithUnitCentered(cv, valStr, unitStr, cx, baselineY, valSize, unitSize, valCol, unitCol) {
+    if (!unitStr) {
+        drawTextOutline(cv, valStr, cx, baselineY, valSize, valCol, { font: 'num', align: 'center' });
+        return;
+    }
+    const gap = 5;
+    const vw = cv.textWidth(valStr, valSize, { font: 'num' });
+    const uw = cv.textWidth(unitStr, unitSize, { font: 'bold' });
+    const x0 = Math.round(cx - (vw + gap + uw) / 2);
+    drawTextOutline(cv, valStr, x0, baselineY, valSize, valCol, { font: 'num', align: 'left' });
+    drawTextOutline(cv, unitStr, x0 + vw + gap, baselineY - 1, unitSize, unitCol, { font: 'bold', align: 'left' });
+}
+
+function resolveTempThresholds(settingsObj) {
+    const s = settingsObj || {};
+    const coldOilC = clamp(Math.round(Number(s.coldOilC !== undefined && s.coldOilC !== '' ? s.coldOilC : 75) || 75), 50, 100);
+    const oilWarnC = clamp(Math.round(Number(s.oilWarnC !== undefined && s.oilWarnC !== '' ? s.oilWarnC : 118) || 118), 90, 150);
+    const coolantWarnC = clamp(Math.round(Number(s.coolantWarnC !== undefined && s.coolantWarnC !== '' ? s.coolantWarnC : 108) || 108), 85, 130);
+    const gearboxWarnC = clamp(Math.round(Number(s.gearboxWarnC !== undefined && s.gearboxWarnC !== '' ? s.gearboxWarnC : 105) || 105), 85, 140);
+    return { coldOilC, oilWarnC, coolantWarnC, gearboxWarnC };
+}
+
+function drawTopDownCarTpms(cv, opts) {
+    const midX = opts.midX;
+    const topCarY = opts.topCarY;
+    const tpMap = opts.tpMap || {};
+    const units = opts.units;
+    const severityFn = opts.severityFn;
+    const isTempOnlyFn = opts.isTempOnlyFn || null;
+    const isBar = Boolean(units && units.pressUnit === 'bar');
+    const unitStr = isBar ? 'bar' : 'psi';
+
+    const schematic = getCarTopSchematic();
+    const carW = schematic ? schematic.w : 108;
+    const carH = schematic ? schematic.h : 216;
+    const carX = midX - Math.round(carW / 2);
+
+    const frontCy = topCarY + (schematic ? schematic.frontAxleY : 47);
+    const rearCy = topCarY + (schematic ? schematic.rearAxleY : 167);
+    const barW = 11;
+    const barH = 34;
+    const leftBarX = carX + 7;
+    const rightBarX = carX + carW - 7 - barW;
+    const leftTickX0 = leftBarX - 18;
+    const rightTickX0 = rightBarX + barW + 4;
+    const leftTextX = leftTickX0 - 7;
+    const rightTextX = rightTickX0 + 14 + 7;
+
+    const corners = [
+        { key: 'FL', side: 'left', wx: leftBarX, cy: frontCy, tickX: leftTickX0, tx: leftTextX, align: 'right' },
+        { key: 'FR', side: 'right', wx: rightBarX, cy: frontCy, tickX: rightTickX0, tx: rightTextX, align: 'left' },
+        { key: 'RL', side: 'left', wx: leftBarX, cy: rearCy, tickX: leftTickX0, tx: leftTextX, align: 'right' },
+        { key: 'RR', side: 'right', wx: rightBarX, cy: rearCy, tickX: rightTickX0, tx: rightTextX, align: 'left' },
+    ];
+
+    const cornerStates = [];
+    let anyLive = false;
+    for (let i = 0; i < corners.length; i++) {
+        const c = corners[i];
+        const it = tpMap[c.key] || null;
+        const sev = severityFn(c.key, it);
+        if (sev !== 'none') anyLive = true;
+        cornerStates.push({ c, it, sev });
+    }
+
+    paintEllipticalGlow(cv, midX, topCarY + Math.round(carH * 0.52), 56, Math.round(carH * 0.54), [2, 5, 10], 145);
+
+    for (let i = 0; i < cornerStates.length; i++) {
+        const st = cornerStates[i];
+        if (st.sev === 'red' || st.sev === 'amber') {
+            const gcx = st.c.wx + Math.round(barW / 2);
+            const gRgb = st.sev === 'red' ? [239, 68, 68] : [255, 179, 71];
+            paintEllipticalGlow(cv, gcx, st.c.cy, 34, 42, gRgb, st.sev === 'red' ? 105 : 88);
+        }
+    }
+
+    for (let i = 0; i < cornerStates.length; i++) {
+        const st = cornerStates[i];
+        const c = st.c;
+        const sev = st.sev;
+        const wy = c.cy - Math.round(barH / 2);
+
+        if (sev === 'red' || sev === 'amber') {
+            const haloCol = sev === 'red' ? [239, 68, 68, 110] : [255, 179, 71, 95];
+            const fillCol = sev === 'red' ? [239, 68, 68, 255] : [255, 179, 71, 255];
+            cv.roundRect(c.wx - 2, wy - 2, barW + 4, barH + 4, 6, haloCol);
+            cv.roundRect(c.wx, wy, barW, barH, 4, fillCol);
+        } else if (sev === 'ok') {
+            cv.roundRect(c.wx, wy, barW, barH, 4, [38, 46, 58, 245]);
+            cv.strokeRoundRect(c.wx, wy, barW, barH, 4, 1.5, [196, 210, 226, 225]);
+        } else {
+            cv.roundRect(c.wx, wy, barW, barH, 4, [16, 22, 32, 165]);
+            cv.strokeRoundRect(c.wx, wy, barW, barH, 4, 1.2, [86, 102, 122, 140]);
+        }
+    }
+
+    if (schematic) {
+        blitRgbaSprite(cv, carX, topCarY, schematic);
+    }
+
+    for (let i = 0; i < cornerStates.length; i++) {
+        const st = cornerStates[i];
+        const c = st.c;
+        const it = st.it;
+        const sev = st.sev;
+
+        const tickCol = sev === 'red' ? [239, 68, 68, 215]
+            : (sev === 'amber' ? [255, 179, 71, 205]
+                : (sev === 'ok' ? [142, 160, 182, 105] : [84, 100, 120, 75]));
+        cv.fillRect(c.tickX, c.cy - 1, 14, 2, tickCol);
+
+        const hasPress = Boolean(it && typeof it.pressureBar === 'number' && isFinite(it.pressureBar) && it.pressureBar > 0.1 && it.pressureBar <= 7);
+        const hasTemp = Boolean(it && typeof it.tempC === 'number' && isFinite(it.tempC) && it.tempC >= -45 && it.tempC <= 160);
+        const isTempOnly = Boolean(isTempOnlyFn && isTempOnlyFn(c.key, it));
+        const pLow = hasPress && (
+            (typeof it.targetBar === 'number' && it.targetBar > 0.5 && (it.targetBar - it.pressureBar) >= 0.28) ||
+            it.pressureBar < 1.72
+        );
+        const pCol = (isTempOnly && !pLow)
+            ? COL.white
+            : (sev === 'red' ? COL.red : (sev === 'amber' ? COL.amber : (hasPress ? COL.white : '#6e849c')));
+        const uCol = (isTempOnly && !pLow)
+            ? '#8aa3be'
+            : (sev === 'red' ? '#f87171' : (sev === 'amber' ? '#f6ba67' : '#8aa3be'));
+        const tCol = isTempOnly
+            ? (sev === 'red' ? COL.red : COL.amber)
+            : ((hasTemp && it.tempC >= 85) ? (it.tempC >= 98 ? COL.red : COL.amber) : '#84a9ce');
+
+        const line1Y = c.cy + 8;
+        const line2Y = c.cy + 32;
+        if (hasPress) {
+            const numStr = isBar ? it.pressureBar.toFixed(1) : String(Math.round(it.pressureBar * 14.5038));
+            const numSz = 38;
+            const unitSz = 16;
+            const gap = 4;
+            if (c.align === 'right') {
+                const uw = cv.textWidth(unitStr, unitSz, { font: 'bold' });
+                drawTextOutline(cv, unitStr, c.tx, line1Y - 1, unitSz, uCol, { font: 'bold', align: 'right' });
+                drawTextOutline(cv, numStr, c.tx - uw - gap, line1Y, numSz, pCol, { font: 'num', align: 'right' });
+            } else {
+                const vw = cv.textWidth(numStr, numSz, { font: 'num' });
+                drawTextOutline(cv, numStr, c.tx, line1Y, numSz, pCol, { font: 'num', align: 'left' });
+                drawTextOutline(cv, unitStr, c.tx + vw + gap, line1Y - 1, unitSz, uCol, { font: 'bold', align: 'left' });
+            }
+        } else {
+            drawTextOutline(cv, '--', c.tx, line1Y - 2, 34, '#6e849c', { font: 'num', align: c.align });
+        }
+
+        if (hasTemp) {
+            drawTextOutline(cv, formatTemp(it.tempC, units).text, c.tx, line2Y, isTempOnly ? 23 : 20, tCol, { font: 'bold', align: c.align });
+        }
+    }
+
+    return { anyLive, carBottomY: topCarY + carH };
+}
+
 function resolveCornerRightMode(settingVal, profile, t, hvSocGaugeOn) {
     const mode = settingVal || 'auto';
     if (mode === 'off') return 'off';
@@ -690,10 +978,11 @@ function resolveCornerRightMode(settingVal, profile, t, hvSocGaugeOn) {
     return 'iat';
 }
 
-function formatCornerRightMetric(t, units, mode) {
+function formatCornerRightMetric(t, units, mode, thresholds) {
     let tag = '12V';
     let valText = '--';
     let col = COL.dim;
+    const gbxWarnC = thresholds && typeof thresholds.gearboxWarnC === 'number' ? thresholds.gearboxWarnC : 105;
 
     if (mode === 'soc12') {
         tag = '12V';
@@ -724,7 +1013,7 @@ function formatCornerRightMetric(t, units, mode) {
     } else if (mode === 'gbx') {
         tag = 'GBX';
         valText = formatTemp(t.gearboxOilC, units).text;
-        col = (typeof t.gearboxOilC === 'number' && t.gearboxOilC >= 105) ? COL.amber : COL.white;
+        col = (typeof t.gearboxOilC === 'number' && t.gearboxOilC >= gbxWarnC) ? COL.red : COL.white;
     } else if (mode === 'v12') {
         tag = '12V';
         valText = (typeof t.v12 === 'number' && isFinite(t.v12)) ? (t.v12.toFixed(1) + 'V') : '--';
@@ -1276,6 +1565,9 @@ class OverlayRenderer {
         const speedScale = scaleFactorOf(s.speedScale);
         const speedFontStyle = (s.speedFontStyle === 'oem' || s.speedFontStyle === 'num') ? 'oem' : 'sport';
         const showMediaBackdrop = s.mediaBackdrop !== false;
+        const showMediaAlbum = s.mediaShowAlbum === true;
+        const tempThresh = resolveTempThresholds(s);
+        const isIceCar = Boolean(profile && profile.vehicleType === 'ice');
         const turnCardScale = scaleFactorOf(s.turnCardScale);
         const turnCardAlign = (s.turnCardAlign === 'center' || s.turnCardAlign === 'left') ? s.turnCardAlign : 'auto_fit';
         const turnCardTextOffsetX = clamp(Math.round(Number(s.turnCardTextOffsetX) || 0), -80, 80);
@@ -1793,7 +2085,7 @@ class OverlayRenderer {
             });
             const lCl = this._ensureOrLocal('corner_left', Object.assign({ target: 'panel', visible: cornerLeftMode !== 'off', z: 12 }, clRect));
             if (cornerLeftMode !== 'off') {
-                this._paintCornerLeft(lCl.cv, t, units, cornerLeftMode, Number(s.coldOilC) || 75, isBevCar);
+                this._paintCornerLeft(lCl.cv, t, units, cornerLeftMode, tempThresh, isBevCar);
                 this._setVisible('corner_left', true);
                 this._upload('corner_left');
             } else {
@@ -1806,7 +2098,7 @@ class OverlayRenderer {
             });
             const lCr = this._ensureOrLocal('corner_right', Object.assign({ target: 'panel', visible: cornerRightMode !== 'off', z: 12 }, crRect));
             if (cornerRightMode !== 'off') {
-                this._paintCornerRight(lCr.cv, t, units, cornerRightMode);
+                this._paintCornerRight(lCr.cv, t, units, cornerRightMode, tempThresh);
                 this._setVisible('corner_right', true);
                 this._upload('corner_right');
             } else {
@@ -1854,22 +2146,23 @@ class OverlayRenderer {
                 } else if (rightWidgetPage === 'media') {
                     const remKey = media && typeof media.remainSec === 'number' ? Math.ceil(media.remainSec) : -1;
                     const totKey = media && typeof media.totalSec === 'number' ? Math.floor(media.totalSec) : -1;
+                    const hasAlbumLine = Boolean(showMediaAlbum && media && media.active && media.title && media.album);
                     const tElapsed = media ? Math.max(0, now - (media.titleSinceMs || media.trackSinceMs || 0)) : 0;
                     const titleInfo = (media && media.active && media.title)
-                        ? computeTitleMarquee(lRw.cv, media.title, 392, [38, 35, 32], 32, tElapsed)
+                        ? computeTitleMarquee(lRw.cv, media.title, hasAlbumLine ? 390 : 392, hasAlbumLine ? [34, 32, 30] : [38, 35, 32], hasAlbumLine ? 30 : 32, tElapsed)
                         : null;
                     this.mediaMarqueeActive = Boolean(titleInfo && titleInfo.scrolling && media.playing !== false);
                     const offKey = titleInfo ? (titleInfo.scrolling ? Math.round(titleInfo.offsetPx / 2) : 0) : 0;
-                    const rwKey = 'M|' + getLanguage() + '|' + rwRect.x + ',' + rwRect.y + '|' + (showMediaBackdrop ? 1 : 0) + '|' + (media
+                    const rwKey = 'M|' + getLanguage() + '|' + rwRect.x + ',' + rwRect.y + '|' + (showMediaBackdrop ? 1 : 0) + '|' + (isIceCar ? 1 : 0) + '|' + (hasAlbumLine ? media.album : '') + '|' + (media
                         ? [media.active ? 1 : 0, media.playing ? 1 : 0, media.title, media.artist, media.coverRev,
                             media.cover && media.cover.id ? media.cover.id : '',
                             offKey, remKey, totKey].join('|')
                         : 'none');
                     if (rwKey !== this.lastRightWidgetKey || !lRw.prevBuf) {
-                        this._paintRightMedia(lRw.cv, media, titleInfo, rwRect.x, rwRect.y, showMediaBackdrop);
+                        this._paintRightMedia(lRw.cv, media, titleInfo, rwRect.x, rwRect.y, showMediaBackdrop, { isIce: isIceCar, showAlbum: hasAlbumLine });
                         this.lastRightWidgetKey = rwKey;
                     }
-                    this._lastMediaCtx = { rwRect, showMediaBackdrop, page: rightWidgetPage, panelAllowed: true };
+                    this._lastMediaCtx = { rwRect, showMediaBackdrop, showMediaAlbum, isIce: isIceCar, page: rightWidgetPage, panelAllowed: true };
                 } else if (rightWidgetPage === 'tpms') {
                     this.mediaMarqueeActive = false;
                     const tp = (rawAlert && rawAlert.previewTpms) || t.tpms || {};
@@ -1880,31 +2173,46 @@ class OverlayRenderer {
                         const tc = typeof it.tempC === 'number' ? Math.round(it.tempC) : -99;
                         return pb + ':' + tc;
                     }).join(',');
-                    const rwKey = 'P|' + getLanguage() + '|' + [
+                    const rwKey = 'P|' + getLanguage() + '|' + (profile ? profile.vehicleType : '') + '|' + [
                         units.pressUnit, units.tempUnit, cKey,
                         rawAlert ? [rawAlert.id, rawAlert.severity, rawAlert.title || rawAlert.label, rawAlert.heroVal || '', rawAlert.detail || ''].join(':') : 'ok',
                         Math.round(t.oilTempC || -99), Math.round(t.coolantTempC || -99),
+                        Math.round(t.gearboxOilC || -99), Math.round(t.battTempC || -99),
+                        typeof t.hvVolts === 'number' ? Math.round(t.hvVolts) : -1,
+                        typeof t.hvSocPct === 'number' ? Math.round(t.hvSocPct) : -1,
                         typeof t.v12 === 'number' ? t.v12.toFixed(1) : '--',
                         typeof t.soc12 === 'number' ? Math.round(t.soc12) : -1,
+                        tempThresh.coldOilC, tempThresh.oilWarnC, tempThresh.gearboxWarnC,
                     ].join('|');
                     if (rwKey !== this.lastRightWidgetKey || !lRw.prevBuf) {
-                        this._paintRightTpmsAlerts(lRw.cv, t, rawAlert, units);
+                        this._paintRightTpmsAlerts(lRw.cv, t, rawAlert, units, { profile, thresholds: tempThresh });
                         this.lastRightWidgetKey = rwKey;
                     }
                 } else {
                     this.mediaMarqueeActive = false;
-                    const tripAvgL100 = (typeof t.bcFuelLPer100km === 'number' && isFinite(t.bcFuelLPer100km) && t.bcFuelLPer100km > 0)
-                        ? t.bcFuelLPer100km
-                        : (eff && typeof eff.tripAvgFuelL100 === 'number' && isFinite(eff.tripAvgFuelL100) && eff.tripAvgFuelL100 > 0
-                            ? eff.tripAvgFuelL100 : -1);
+                    const isEvNow = Boolean(profile && profile.isEv);
+                    const isRegenNow = isEvNow
+                        ? Boolean((profile && profile.mode === 'ev_regen') || (typeof t.hvKw === 'number' && t.hvKw <= -0.5))
+                        : Boolean(eff.isDfco || (typeof t.hvKw === 'number' && t.hvKw <= -1.0));
+                    const tripAvgL100 = (typeof t.avgFuelL100 === 'number' && isFinite(t.avgFuelL100) && t.avgFuelL100 > 0)
+                        ? t.avgFuelL100
+                        : ((typeof t.bcFuelLPer100km === 'number' && isFinite(t.bcFuelLPer100km) && t.bcFuelLPer100km > 0)
+                            ? t.bcFuelLPer100km
+                            : (eff && typeof eff.tripAvgFuelL100 === 'number' && isFinite(eff.tripAvgFuelL100) && eff.tripAvgFuelL100 > 0
+                                ? eff.tripAvgFuelL100 : -1));
                     const rwKey = 'T|' + getLanguage() + '|' + (profile ? profile.vehicleType : '') + '|' + [
-                        units.system, units.tempUnit, units.distUnit, units.fuelEffUnit,
+                        isEvNow ? 'E' : 'F', isRegenNow ? 1 : 0, t.sailing ? 1 : 0, t.iceStartReason || '',
+                        typeof t.regenRecoveryPct === 'number' ? t.regenRecoveryPct : '-',
+                        units.system, units.tempUnit, units.distUnit, units.speedUnit, units.evEffUnit, units.fuelEffUnit,
                         Math.round(t.erangeKm || -1), Math.round(t.frangeKm || -1),
                         Math.round((t.tripDistKm || -1) * 10), t.tripMinutes || -1,
-                        Math.round(t.gearboxOilC || -99), Math.round(t.battTempC || -99),
-                        Math.round(tripAvgL100 * 10), typeof t.v12 === 'number' ? t.v12.toFixed(1) : '--',
-                        typeof t.soc12 === 'number' ? Math.round(t.soc12) : -1,
-                        Math.round(t.hvVolts || -1),
+                        typeof t.bcEdriveKm === 'number' ? t.bcEdriveKm.toFixed(1) : '-',
+                        typeof t.bcCoastingKm === 'number' ? t.bcCoastingKm.toFixed(1) : '-',
+                        typeof t.bcAvgSpeedKmh === 'number' ? Math.round(t.bcAvgSpeedKmh) : '-',
+                        t.bcResetLabel || '',
+                        Math.round(tripAvgL100 * 10),
+                        typeof t.avgEvKmPerKwh === 'number' ? t.avgEvKmPerKwh.toFixed(2) : '-',
+                        isRegenNow && typeof t.hvKw === 'number' ? Math.round(t.hvKw) : 0,
                         hero.value, hero.unit,
                     ].join('|');
                     if (rwKey !== this.lastRightWidgetKey || !lRw.prevBuf) {
@@ -2034,7 +2342,7 @@ class OverlayRenderer {
                 visible: cornerLeftMode !== 'off', z: 20,
             });
             if (cornerLeftMode !== 'off') {
-                this._paintMapLeft(lMapLeft.cv, t, units, cornerLeftMode, Number(s.coldOilC) || 75);
+                this._paintMapLeft(lMapLeft.cv, t, units, cornerLeftMode, tempThresh);
                 this._setVisible('map_left', true);
                 this._upload('map_left');
             } else {
@@ -2310,9 +2618,12 @@ class OverlayRenderer {
         }
     }
 
-    _paintCornerLeft(cv, t, units, mode, coldOilC, isBev) {
+    _paintCornerLeft(cv, t, units, mode, coldOilOrThresh, isBev) {
         cv.clear(COL.clear);
         const maxW = Math.max(40, cv.w - 6);
+        const thresh = (typeof coldOilOrThresh === 'object' && coldOilOrThresh)
+            ? coldOilOrThresh
+            : { coldOilC: Number(coldOilOrThresh) || 75, oilWarnC: 118, coolantWarnC: 108, gearboxWarnC: 105 };
         if (isBev && typeof t.oilTempC !== 'number' && typeof t.coolantTempC !== 'number') {
             const bt = formatTemp(t.battTempC, units);
             const btFit = fitTextLine(cv, tr('BAT') + ' ' + bt.text, maxW, [22, 20, 18, 16], 'bold');
@@ -2325,28 +2636,28 @@ class OverlayRenderer {
             return;
         }
         const oil = formatTemp(t.oilTempC, units);
-        const isColdOil = typeof t.oilTempC === 'number' && t.oilTempC < coldOilC;
-        const isHotOil = typeof t.oilTempC === 'number' && t.oilTempC >= 118;
-        const colOil = isColdOil ? COL.icyBlue : (isHotOil ? COL.amber : COL.white);
+        const isColdOil = typeof t.oilTempC === 'number' && t.oilTempC < thresh.coldOilC;
+        const isHotOil = typeof t.oilTempC === 'number' && t.oilTempC >= thresh.oilWarnC;
+        const colOil = isColdOil ? COL.icyBlue : (isHotOil ? COL.red : COL.white);
         const oilFit = fitTextLine(cv, tr('OIL') + ' ' + oil.text, maxW, [22, 20, 18, 16], 'bold');
         drawTextOutline(cv, oilFit.text, 3, 24, oilFit.size, colOil, { font: 'bold', align: 'left' });
 
         if (mode === 'oil_gbx') {
             const gbx = formatTemp(t.gearboxOilC, units);
-            const colGbx = (typeof t.gearboxOilC === 'number' && t.gearboxOilC >= 105) ? COL.amber : COL.softBlue;
+            const colGbx = (typeof t.gearboxOilC === 'number' && t.gearboxOilC >= thresh.gearboxWarnC) ? COL.red : COL.softBlue;
             const gbxFit = fitTextLine(cv, tr('GBX') + ' ' + gbx.text, maxW, [21, 19, 17, 15], 'bold');
             drawTextOutline(cv, gbxFit.text, 3, 53, gbxFit.size, colGbx, { font: 'bold', align: 'left' });
         } else {
             const cool = formatTemp(t.coolantTempC, units);
-            const colCool = (typeof t.coolantTempC === 'number' && t.coolantTempC >= 108) ? COL.red : COL.softBlue;
+            const colCool = (typeof t.coolantTempC === 'number' && t.coolantTempC >= thresh.coolantWarnC) ? COL.red : COL.softBlue;
             const coolFit = fitTextLine(cv, tr('CL') + ' ' + cool.text, maxW, [22, 20, 18, 16], 'bold');
             drawTextOutline(cv, coolFit.text, 3, 53, coolFit.size, colCool, { font: 'bold', align: 'left' });
         }
     }
 
-    _paintCornerRight(cv, t, units, mode) {
+    _paintCornerRight(cv, t, units, mode, thresholds) {
         cv.clear(COL.clear);
-        const m = formatCornerRightMetric(t, units, mode);
+        const m = formatCornerRightMetric(t, units, mode, thresholds);
         drawTextOutline(cv, m.tag, cv.w - 4, 21, 16, COL.tagGray, { font: 'bold', align: 'right' });
         drawTextOutline(cv, m.valText, cv.w - 4, 55, 28, m.col, { font: 'num', align: 'right' });
     }
@@ -2432,9 +2743,11 @@ class OverlayRenderer {
         }
     }
 
-    _paintRightMedia(cv, media, titleInfoPre, ox, oy, showBackdropOpt) {
+    _paintRightMedia(cv, media, titleInfoPre, ox, oy, showBackdropOpt, opts) {
         cv.clear(COL.clear);
+        const o = opts || {};
         const showBackdrop = showBackdropOpt !== false;
+        const isIce = Boolean(o.isIce);
         const drawMediaTxt = drawTextBoldShadow;
         const coverSide = COVER_SIDE; // 176
         const coverX = 132; // world x = 1244 + 132 = 1376
@@ -2442,6 +2755,7 @@ class OverlayRenderer {
         const fgCx = coverX + Math.round(coverSide / 2); // 220 (world x = 1464)
 
         const hasMedia = Boolean(media && media.active && media.title);
+        const showAlbum = Boolean(o.showAlbum && hasMedia && media.album);
         const cover = hasMedia ? media.cover : null;
 
         if (cover && cover.d && cover.w === coverSide && cover.h === coverSide) {
@@ -2474,15 +2788,16 @@ class OverlayRenderer {
             blitCoverArt(cv, coverX, coverY, cover, 4);
         } else {
             if (showBackdrop) {
-                paintRadialGlow(cv, fgCx, coverY + Math.round(coverSide / 2), 138, [56, 178, 246], hasMedia ? 38 : 24);
+                paintRadialGlow(cv, fgCx, coverY + Math.round(coverSide / 2), 138, isIce ? [255, 130, 38] : [56, 178, 246], hasMedia ? 38 : 24);
             }
+            const noteCol = isIce ? COL.amberOrange : COL.icyBlue;
             cv.roundRect(coverX, coverY, coverSide, coverSide, 4, COL.tileBg);
             cv.strokeRoundRect(coverX, coverY, coverSide, coverSide, 4, 2, COL.tileRim);
-            cv.roundRect(fgCx - 29, coverY + 98, 26, 22, 11, COL.icyBlue);
-            cv.roundRect(fgCx + 7, coverY + 90, 26, 22, 11, COL.icyBlue);
-            cv.fillRect(fgCx - 8, coverY + 52, 5, 56, COL.icyBlue);
-            cv.fillRect(fgCx + 28, coverY + 46, 5, 54, COL.icyBlue);
-            cv.fillRect(fgCx - 8, coverY + 46, 41, 8, COL.icyBlue);
+            cv.roundRect(fgCx - 29, coverY + 98, 26, 22, 11, noteCol);
+            cv.roundRect(fgCx + 7, coverY + 90, 26, 22, 11, noteCol);
+            cv.fillRect(fgCx - 8, coverY + 52, 5, 56, noteCol);
+            cv.fillRect(fgCx + 28, coverY + 46, 5, 54, noteCol);
+            cv.fillRect(fgCx - 8, coverY + 46, 41, 8, noteCol);
         }
 
         if (!hasMedia) {
@@ -2491,15 +2806,23 @@ class OverlayRenderer {
             return;
         }
 
-        const tInfo = titleInfoPre || computeTitleMarquee(cv, media.title, 392, [38, 35, 32], 32, 0);
+        const titleSizes = showAlbum ? [34, 32, 30] : [38, 35, 32];
+        const tInfo = titleInfoPre || computeTitleMarquee(cv, media.title, showAlbum ? 390 : 392, titleSizes, titleSizes[titleSizes.length - 1], 0);
         if (tInfo && tInfo.text) {
-            this._drawMarqueeTitle(cv, tInfo, fgCx, 338, 392);
+            this._drawMarqueeTitle(cv, tInfo, fgCx, showAlbum ? 296 : 338, showAlbum ? 390 : 392);
         }
 
         const subRaw = media.artist || media.source || '';
         if (subRaw) {
-            const aFit = fitTextLine(cv, subRaw, 388, [31, 28, 25], 'label');
-            drawMediaTxt(cv, aFit.text, fgCx, 382, aFit.size, '#dde3ec', { font: 'label', align: 'center' });
+            const aFit = fitTextLine(cv, subRaw, showAlbum ? 384 : 388, showAlbum ? [26, 24, 22] : [31, 28, 25], 'label');
+            drawMediaTxt(cv, aFit.text, fgCx, showAlbum ? 336 : 382, aFit.size, '#dde3ec', { font: 'label', align: 'center' });
+        }
+
+        if (showAlbum) {
+            const alFit = fitTextLine(cv, media.album, 376, [22, 20, 18], 'label');
+            if (alFit.text) {
+                drawMediaTxt(cv, alFit.text, fgCx, 372, alFit.size, '#a6b9cf', { font: 'label', align: 'center' });
+            }
         }
 
         const barW = 356;
@@ -2513,10 +2836,11 @@ class OverlayRenderer {
             const fillW = Math.max(barH + 2, Math.round(barW * frac));
             const rem = typeof media.remainSec === 'number' ? Math.max(0, media.remainSec) : Math.max(0, media.totalSec - media.elapsedSec);
             const remLabel = media.playing === false ? (tr('PAUSED') + '  -' + formatDuration(rem)) : ('-' + formatDuration(rem));
-            drawMediaTxt(cv, remLabel, barX1, 426, 22, media.playing === false ? COL.amber : '#e4eaf2', { font: 'label', align: 'right' });
+            drawMediaTxt(cv, remLabel, barX1, showAlbum ? 424 : 426, showAlbum ? 21 : 22, media.playing === false ? COL.amber : '#e4eaf2', { font: 'label', align: 'right' });
 
+            const playBarRgba = isIce ? [255, 118, 28, 255] : [69, 214, 255, 255];
             fillSlantBar(cv, barX0, barY, barW, barH, barW, COL.progTrack);
-            fillSlantBar(cv, barX0, barY, barW, barH, fillW, media.playing === false ? [255, 179, 71, 255] : [69, 214, 255, 255]);
+            fillSlantBar(cv, barX0, barY, barW, barH, fillW, media.playing === false ? [255, 179, 71, 255] : playBarRgba);
         } else {
             const liveTag = media.playing === false ? tr('PAUSED') : (media.source || tr('LIVE AUDIO'));
             drawMediaTxt(cv, liveTag, barX1, 428, 20, media.playing === false ? COL.amber : COL.mediaTime, { font: 'label', align: 'right' });
@@ -2534,157 +2858,377 @@ class OverlayRenderer {
         const now = typeof nowMs === 'number' && isFinite(nowMs) ? nowMs : Date.now();
         const media = mediaSnap || null;
         const showMediaBackdrop = s.mediaBackdrop !== false;
+        const showMediaAlbum = s.mediaShowAlbum === true;
+        const hasAlbumLine = Boolean(showMediaAlbum && media && media.active && media.title && media.album);
+        const isIce = Boolean(ctx.isIce);
         const remKey = media && typeof media.remainSec === 'number' ? Math.ceil(media.remainSec) : -1;
         const totKey = media && typeof media.totalSec === 'number' ? Math.floor(media.totalSec) : -1;
         const tElapsed = media ? Math.max(0, now - (media.titleSinceMs || media.trackSinceMs || 0)) : 0;
         const titleInfo = (media && media.active && media.title)
-            ? computeTitleMarquee(lRw.cv, media.title, 392, [38, 35, 32], 32, tElapsed)
+            ? computeTitleMarquee(lRw.cv, media.title, hasAlbumLine ? 390 : 392, hasAlbumLine ? [34, 32, 30] : [38, 35, 32], hasAlbumLine ? 30 : 32, tElapsed)
             : null;
         this.mediaMarqueeActive = Boolean(titleInfo && titleInfo.scrolling && media.playing !== false);
         const offKey = titleInfo ? (titleInfo.scrolling ? Math.round(titleInfo.offsetPx / 2) : 0) : 0;
-        const rwKey = 'M|' + getLanguage() + '|' + ctx.rwRect.x + ',' + ctx.rwRect.y + '|' + (showMediaBackdrop ? 1 : 0) + '|' + (media
+        const rwKey = 'M|' + getLanguage() + '|' + ctx.rwRect.x + ',' + ctx.rwRect.y + '|' + (showMediaBackdrop ? 1 : 0) + '|' + (isIce ? 1 : 0) + '|' + (hasAlbumLine ? media.album : '') + '|' + (media
             ? [media.active ? 1 : 0, media.playing ? 1 : 0, media.title, media.artist, media.coverRev,
                 media.cover && media.cover.id ? media.cover.id : '',
                 offKey, remKey, totKey].join('|')
             : 'none');
         if (rwKey === this.lastRightWidgetKey && (!this.cr || lRw.prevBuf)) return false;
-        this._paintRightMedia(lRw.cv, media, titleInfo, ctx.rwRect.x, ctx.rwRect.y, showMediaBackdrop);
+        this._paintRightMedia(lRw.cv, media, titleInfo, ctx.rwRect.x, ctx.rwRect.y, showMediaBackdrop, { isIce, showAlbum: hasAlbumLine });
         this.lastRightWidgetKey = rwKey;
         this._upload('right_widget');
         return true;
     }
 
     /**
-     * Right-Wing Trip & Powertrain Summary Widget (centered identically at world x=1438, BC-cycled):
+     * Right-Wing Curved BMW Boomerang Efficiency Widget (chyiz-aligned + BEV/PHEV/ICE adaptive):
      */
     _paintRightTrip(cv, t, hero, profile, units, eff) {
         cv.clear(COL.clear);
-        const midX = 194;
-        const leftX = 48;
-        const rightX = 340;
-        const isMi = units.distUnit === 'mi';
-        const dUnit = isMi ? ' mi' : ' km';
-        const dScale = isMi ? 0.621371 : 1;
-
-        drawTextBoldShadow(cv, tr('TRIP & POWERTRAIN'), midX, 122, 17, COL.tagGray, { font: 'bold', align: 'center' });
-        cv.fillRect(leftX, 136, rightX - leftX, 2, [0, 2, 6, 125]);
-        cv.fillRect(leftX, 134, rightX - leftX, 2, COL.divider);
-
+        const tel = t || {};
+        const leftX = 26;
+        const botLeft = 30;
+        const botRight = 396;
+        const midX = 212;
+        const botCx = 213;
         const isBev = Boolean(profile && profile.vehicleType === 'bev');
+        const isIce = Boolean(profile && profile.vehicleType === 'ice');
         const isPhev = Boolean(profile && profile.vehicleType === 'phev');
+        const isEv = Boolean(profile && profile.isEv);
+        const evMode = (units && units.evEffUnit) || 'mi_kwh';
+        const fuelMode = (units && units.fuelEffUnit) || 'mpg_us';
+        const isMiDist = units && units.distUnit === 'mi';
+        const dScale = isMiDist ? 0.6213711922 : 1;
+        const dUnit = isMiDist ? ' mi' : ' km';
+        const isDfco = Boolean(!isEv && eff && eff.isDfco);
+        const hvKw = (typeof tel.hvKw === 'number' && isFinite(tel.hvKw)) ? tel.hvKw : null;
+        const isRegen = isEv
+            ? Boolean((profile && profile.mode === 'ev_regen') || (hvKw !== null && hvKw <= -0.5))
+            : Boolean(isDfco || (hvKw !== null && hvKw <= -1.0));
 
-        if (isBev) {
-            drawTextBoldShadow(cv, tr('EFFICIENCY'), leftX, 168, 15, COL.tagBlue, { font: 'bold', align: 'left' });
-            drawTextBoldShadow(cv, hero.value + ' ' + hero.unit, leftX, 202, 24, COL.white, { font: 'bold', align: 'left' });
-
-            const evStr = (typeof t.erangeKm === 'number' && isFinite(t.erangeKm))
-                ? (Math.round(t.erangeKm * dScale) + dUnit) : ('--' + dUnit);
-            drawTextBoldShadow(cv, tr('EV RANGE'), rightX, 168, 15, COL.tagBlue, { font: 'bold', align: 'right' });
-            drawTextBoldShadow(cv, evStr, rightX, 202, 28, COL.cyan, { font: 'num', align: 'right' });
+        // 1. Scale & unit config matching BMW's stock wide instrument-cluster ranges
+        let scale;
+        if (isEv) {
+            if (evMode === 'kwh_100km') scale = { max: 40, mid: '20', top: '40', unit: 'kWh/100km', higherBetter: false };
+            else if (evMode === 'wh_mi') scale = { max: 600, mid: '300', top: '600', unit: 'Wh/mi', higherBetter: false };
+            else scale = { max: 20, mid: '10', top: '20', unit: 'mi/kWh', higherBetter: true };
         } else {
-            if (isPhev) {
-                const evStr = (typeof t.erangeKm === 'number' && isFinite(t.erangeKm))
-                    ? (Math.round(t.erangeKm * dScale) + dUnit) : ('--' + dUnit);
-                drawTextBoldShadow(cv, tr('EV RANGE'), leftX, 168, 15, COL.tagBlue, { font: 'bold', align: 'left' });
-                drawTextBoldShadow(cv, evStr, leftX, 202, 28, COL.cyan, { font: 'num', align: 'left' });
-            } else {
-                drawTextBoldShadow(cv, tr('EFFICIENCY'), leftX, 168, 15, COL.tagBlue, { font: 'bold', align: 'left' });
-                drawTextBoldShadow(cv, hero.value + ' ' + hero.unit, leftX, 202, 24, COL.white, { font: 'bold', align: 'left' });
+            if (fuelMode === 'l_100km') scale = { max: 20, mid: '10', top: '20', unit: 'l/100km', higherBetter: false };
+            else if (fuelMode === 'km_l') scale = { max: 30, mid: '15', top: '30', unit: 'km/L', higherBetter: true };
+            else if (fuelMode === 'mpg_uk') scale = { max: 90, mid: '45', top: '90', unit: 'MPG UK', higherBetter: true };
+            else scale = { max: 90, mid: '45', top: '90', unit: 'MPG', higherBetter: true };
+        }
+
+        // 2. Instantaneous value + formatted display text
+        let instNum = null;
+        let instText = '---';
+        if (isEv) {
+            const ef = formatEvEff(eff && eff.evKmPerKwh, units);
+            instText = ef.value;
+            if (eff && typeof eff.evKmPerKwh === 'number' && isFinite(eff.evKmPerKwh) && eff.evKmPerKwh > 0) {
+                if (evMode === 'kwh_100km') instNum = isRegen ? 0 : (100 / eff.evKmPerKwh);
+                else if (evMode === 'wh_mi') instNum = isRegen ? 0 : (1000 / (eff.evKmPerKwh * 0.6213711922));
+                else instNum = eff.evKmPerKwh * 0.6213711922;
             }
-
-            const fuelStr = (typeof t.frangeKm === 'number' && isFinite(t.frangeKm))
-                ? (Math.round(t.frangeKm * dScale) + dUnit) : ('--' + dUnit);
-            drawTextBoldShadow(cv, tr('FUEL RANGE'), rightX, 168, 15, COL.tagBlue, { font: 'bold', align: 'right' });
-            drawTextBoldShadow(cv, fuelStr, rightX, 202, 28, COL.white, { font: 'num', align: 'right' });
-        }
-
-        let tripStr = '--';
-        if (typeof t.tripDistKm === 'number' && isFinite(t.tripDistKm)) {
-            tripStr = (t.tripDistKm * dScale).toFixed(1) + dUnit;
-        } else if (typeof t.tripMinutes === 'number' && t.tripMinutes >= 0) {
-            tripStr = Math.floor(t.tripMinutes / 60) + 'h ' + (t.tripMinutes % 60) + 'm';
-        }
-        drawTextBoldShadow(cv, tr('TRIP DIST'), leftX, 254, 15, COL.tagBlue, { font: 'bold', align: 'left' });
-        drawTextBoldShadow(cv, tripStr, leftX, 288, 28, COL.white, { font: 'num', align: 'left' });
-
-        if (isBev) {
-            const socStr = (typeof t.hvSocPct === 'number' && isFinite(t.hvSocPct))
-                ? (Math.round(t.hvSocPct) + '%') : '--%';
-            drawTextBoldShadow(cv, tr('HV PACK'), rightX, 254, 15, COL.tagBlue, { font: 'bold', align: 'right' });
-            drawTextBoldShadow(cv, socStr, rightX, 288, 28, COL.cyan, { font: 'num', align: 'right' });
-
-            const btStr = formatTemp(t.battTempC, units).text;
-            drawTextBoldShadow(cv, tr('HV BATT'), leftX, 340, 15, COL.tagBlue, { font: 'bold', align: 'left' });
-            drawTextBoldShadow(cv, btStr, leftX, 374, 28, COL.white, { font: 'num', align: 'left' });
         } else {
-            const gbxStr = formatTemp(t.gearboxOilC, units).text;
-            const gbxCol = (typeof t.gearboxOilC === 'number' && t.gearboxOilC >= 105) ? COL.amber : COL.white;
-            drawTextBoldShadow(cv, tr('GEARBOX'), rightX, 254, 15, COL.tagBlue, { font: 'bold', align: 'right' });
-            drawTextBoldShadow(cv, gbxStr, rightX, 288, 28, gbxCol, { font: 'num', align: 'right' });
-
-            if (isPhev) {
-                const btStr = formatTemp(t.battTempC, units).text;
-                drawTextBoldShadow(cv, tr('HV BATT'), leftX, 340, 15, COL.tagBlue, { font: 'bold', align: 'left' });
-                drawTextBoldShadow(cv, btStr, leftX, 374, 28, COL.white, { font: 'num', align: 'left' });
-            } else {
-                const avgL100 = (typeof t.bcFuelLPer100km === 'number' && isFinite(t.bcFuelLPer100km) && t.bcFuelLPer100km > 0)
-                    ? t.bcFuelLPer100km
-                    : (eff && typeof eff.tripAvgFuelL100 === 'number' && isFinite(eff.tripAvgFuelL100) && eff.tripAvgFuelL100 > 0
-                        ? eff.tripAvgFuelL100 : null);
-                const avgFmt = formatFuelEff(avgL100, false, units);
-                const avgStr = avgFmt.value === '--' ? ('-- ' + avgFmt.unit) : (avgFmt.value + ' ' + avgFmt.unit);
-                const avgFit = fitTextLine(cv, avgStr, 166, [24, 22, 20, 18], 'bold');
-                drawTextBoldShadow(cv, tr('TRIP AVG'), leftX, 340, 15, COL.tagBlue, { font: 'bold', align: 'left' });
-                drawTextBoldShadow(cv, avgFit.text, leftX, 374, avgFit.size, COL.white, { font: 'bold', align: 'left' });
+            const ff = formatFuelEff(eff && eff.fuelLPer100km, isDfco, units);
+            instText = ff.value;
+            if (isDfco) {
+                instNum = scale.higherBetter ? scale.max : 0;
+            } else if (eff && typeof eff.fuelLPer100km === 'number' && isFinite(eff.fuelLPer100km) && eff.fuelLPer100km > 0) {
+                if (fuelMode === 'l_100km') instNum = eff.fuelLPer100km;
+                else if (fuelMode === 'km_l') instNum = 100 / eff.fuelLPer100km;
+                else if (fuelMode === 'mpg_uk') instNum = 282.480936 / eff.fuelLPer100km;
+                else instNum = 235.214583 / eff.fuelLPer100km;
             }
         }
 
-        const hasV12 = typeof t.v12 === 'number' && isFinite(t.v12);
-        const hasSoc12 = typeof t.soc12 === 'number' && isFinite(t.soc12);
-        let v12Str = '--';
-        if (hasV12 && hasSoc12) {
-            v12Str = t.v12.toFixed(1) + 'V ' + Math.round(t.soc12) + '%';
-        } else if (hasSoc12) {
-            v12Str = Math.round(t.soc12) + '%';
-        } else if (hasV12) {
-            v12Str = t.v12.toFixed(1) + 'V';
+        // 3. Trip / Car-Status average value for Ø pointer
+        let avgNum = null;
+        let avgText = '';
+        const rawAvgFuel = (typeof tel.avgFuelL100 === 'number' && isFinite(tel.avgFuelL100) && tel.avgFuelL100 > 0)
+            ? tel.avgFuelL100
+            : ((typeof tel.bcFuelLPer100km === 'number' && isFinite(tel.bcFuelLPer100km) && tel.bcFuelLPer100km > 0)
+                ? tel.bcFuelLPer100km
+                : (eff && typeof eff.tripAvgFuelL100 === 'number' && isFinite(eff.tripAvgFuelL100) && eff.tripAvgFuelL100 > 0
+                    ? eff.tripAvgFuelL100 : null));
+        if (isEv && typeof tel.avgEvKmPerKwh === 'number' && isFinite(tel.avgEvKmPerKwh) && tel.avgEvKmPerKwh > 0) {
+            if (evMode === 'kwh_100km') { avgNum = 100 / tel.avgEvKmPerKwh; avgText = avgNum.toFixed(1); }
+            else if (evMode === 'wh_mi') { avgNum = 1000 / (tel.avgEvKmPerKwh * 0.6213711922); avgText = String(Math.round(avgNum)); }
+            else { avgNum = tel.avgEvKmPerKwh * 0.6213711922; avgText = avgNum.toFixed(1); }
+        } else if (!isEv && rawAvgFuel !== null) {
+            if (fuelMode === 'l_100km') { avgNum = rawAvgFuel; avgText = avgNum.toFixed(1); }
+            else if (fuelMode === 'km_l') { avgNum = 100 / rawAvgFuel; avgText = avgNum.toFixed(1); }
+            else if (fuelMode === 'mpg_uk') { avgNum = 282.480936 / rawAvgFuel; avgText = avgNum.toFixed(1); }
+            else { avgNum = 235.214583 / rawAvgFuel; avgText = avgNum.toFixed(1); }
         }
-        const v12Low = (hasV12 && t.v12 < 12.1) || (hasSoc12 && t.soc12 < 55);
-        const v12Col = (hasSoc12 && t.soc12 < 40) ? COL.red : (v12Low ? COL.amber : COL.white);
-        drawTextBoldShadow(cv, tr('12V AUX'), rightX, 340, 15, COL.tagBlue, { font: 'bold', align: 'right' });
-        drawTextBoldShadow(cv, v12Str, rightX, 374, (hasV12 && hasSoc12) ? 23 : 28, v12Col, { font: (hasV12 && hasSoc12) ? 'bold' : 'num', align: 'right' });
+
+        const glowRgb = isEv ? [56, 199, 255] : (isIce ? [255, 138, 48] : [172, 198, 228]);
+        paintWingContrastBackdrop(cv, 210, 260, glowRgb, isEv ? 28 : 20);
+
+        const rangeLbl = (tel && tel.bcResetLabel) ? String(tel.bcResetLabel).trim() : '';
+        if (rangeLbl) {
+            const rngFit = fitTextLine(cv, tr(rangeLbl), 148, [16, 15, 14], 'bold');
+            drawTextOutline(cv, rngFit.text, leftX, 92, rngFit.size, COL.tagBlue, { font: 'bold', align: 'left' });
+        }
+
+        // 4. Stock-Matched Asymmetric BMW Boomerang Efficiency Gauge
+        const yTop = 98;
+        const yBot = 324;
+        const yMid = Math.round((yTop + yBot) / 2);
+        const yRegTop = 330;
+        const yRegBot = 362;
+        const bandW = 32;
+        const outerXAt = (py) => {
+            const dy = py - 220;
+            const lTop = 342 + 0.84 * dy;
+            const lBot = 342 - 0.58 * dy;
+            const dL = lTop - lBot;
+            return Math.round(0.5 * (lTop + lBot) - 0.5 * Math.sqrt(dL * dL + 1600));
+        };
+
+        const fillFrac = (instNum !== null && isFinite(instNum)) ? clamp(instNum / scale.max, 0, 1) : 0;
+        const yFill = instNum !== null ? Math.round(yBot - fillFrac * (yBot - yTop)) : (yBot + 1);
+        const regenFrac = isRegen
+            ? (hvKw !== null && hvKw < -0.3 ? clamp(Math.abs(hvKw) / 35, 0.35, 1) : 0.74)
+            : 0;
+        const yRegFill = yRegTop + Math.round(regenFrac * (yRegBot - yRegTop));
+
+        const d = cv.d;
+        const setPx = (px, py, r, g, b, a) => {
+            if (px < 0 || px >= cv.w || py < 0 || py >= cv.h) return;
+            const o = (py * cv.w + px) * 4;
+            d[o] = r; d[o + 1] = g; d[o + 2] = b; d[o + 3] = a;
+        };
+
+        for (let py = yTop; py <= yBot; py++) {
+            const ox = outerXAt(py);
+            const ix = ox - bandW;
+            const fRow = (yBot - py) / (yBot - yTop);
+            const isSubTick = (py > yTop + 4 && py < yBot - 4) && (Math.abs((fRow * 4) - Math.round(fRow * 4)) < 0.014);
+            const isLit = instNum !== null && py >= yFill;
+            const isCap = instNum !== null && fillFrac > 0.01 && (py === yFill || py === yFill + 1);
+
+            for (let px = ix; px <= ox; px++) {
+                const edgeOut = px >= ox - 2;
+                const edgeIn = px === ix;
+                if (edgeOut) {
+                    setPx(px, py, isLit ? 246 : 210, isLit ? 252 : 224, 255, isLit ? 252 : 230);
+                } else if (edgeIn) {
+                    setPx(px, py, 86, 108, 134, 145);
+                } else if (isCap) {
+                    setPx(px, py, isEv ? 215 : 252, isEv ? 250 : (isIce ? 228 : 254), isIce ? 196 : 255, 255);
+                } else if (isSubTick && px >= ox - 9) {
+                    setPx(px, py, 232, 240, 252, 235);
+                } else if (isLit) {
+                    const depth = (px - ix) / bandW;
+                    if (isEv) {
+                        setPx(px, py, Math.round(28 + depth * 42), Math.round(162 + depth * 62), Math.round(234 + depth * 21), 238);
+                    } else if (isIce) {
+                        setPx(px, py, Math.round(212 + depth * 43), Math.round(112 + depth * 56), Math.round(28 + depth * 34), 236);
+                    } else {
+                        setPx(px, py, Math.round(162 + depth * 62), Math.round(172 + depth * 60), Math.round(186 + depth * 56), 232);
+                    }
+                } else {
+                    const depth = (px - ix) / bandW;
+                    setPx(px, py, Math.round(18 + depth * 14), Math.round(28 + depth * 18), Math.round(42 + depth * 22), 206);
+                }
+            }
+        }
+        const oxTop = outerXAt(yTop);
+        cv.fillRect(oxTop - bandW - 14, yTop, bandW + 16, 2, [226, 236, 248, 242]);
+        const oxMid = outerXAt(yMid);
+        cv.fillRect(oxMid - 12, yMid - 1, 13, 3, [236, 244, 255, 245]);
+        const oxBot = outerXAt(yBot);
+        cv.fillRect(oxBot - bandW - 14, yBot, bandW + 16, 2, [226, 236, 248, 242]);
+
+        for (let py = yRegTop; py <= yRegBot; py++) {
+            const ox = outerXAt(py);
+            const ix = ox - bandW;
+            const isLit = isRegen && py <= yRegFill;
+            for (let px = ix; px <= ox; px++) {
+                if (px >= ox - 2) {
+                    setPx(px, py, isLit ? 85 : 118, isLit ? 218 : 142, isLit ? 255 : 170, isLit ? 248 : 185);
+                } else if (px === ix) {
+                    setPx(px, py, 72, 96, 126, 145);
+                } else if (isLit) {
+                    const depth = (px - ix) / bandW;
+                    setPx(px, py, Math.round(28 + depth * 40), Math.round(148 + depth * 68), 255, 240);
+                } else {
+                    setPx(px, py, 14, 24, 38, 198);
+                }
+            }
+        }
+        const oxRegBot = outerXAt(yRegBot);
+        cv.fillRect(oxRegBot - bandW, yRegBot, bandW + 1, 1, [118, 142, 170, 185]);
+
+        const batX = oxRegBot + 26;
+        const batY = 338;
+        const batCol = isRegen ? [56, 199, 255, 255] : [86, 124, 162, 195];
+        cv.strokeRoundRect(batX, batY + 4, 26, 15, 2, 1.8, batCol);
+        cv.fillRect(batX + 5, batY, 4, 4, batCol);
+        cv.fillRect(batX + 17, batY, 4, 4, batCol);
+        cv.fillRect(batX + 5, batY + 10, 5, 2, batCol);
+        cv.fillRect(batX + 15, batY + 10, 6, 2, batCol);
+        cv.fillRect(batX + 17, batY + 8, 2, 6, batCol);
+
+        drawTextOutline(cv, scale.top, oxTop - bandW - 19, yTop + 7, 19, '#d0dced', { font: 'bold', align: 'right' });
+        drawTextOutline(cv, scale.mid, oxMid - bandW - 11, yMid + 7, 19, '#b8cae0', { font: 'bold', align: 'right' });
+        drawTextOutline(cv, '0', oxBot - bandW - 19, yBot + 7, 19, '#d0dced', { font: 'bold', align: 'right' });
+
+        if (avgNum !== null && isFinite(avgNum)) {
+            const avgFrac = clamp(avgNum / scale.max, 0, 1);
+            const yAvg = Math.round(yBot - avgFrac * (yBot - yTop));
+            const oxA = outerXAt(yAvg);
+            const ixA = oxA - bandW;
+            cv.fillRect(ixA - 7, yAvg + 2, bandW + 17, 2, [2, 6, 12, 225]);
+            cv.fillRect(ixA - 7, yAvg - 2, bandW + 17, 4, [248, 252, 255, 255]);
+
+            const avgLabelY = clamp(yAvg + 10, yTop + 26, yBot + 4);
+            const phiCx = oxA + 17;
+            const phiCy = avgLabelY - 9;
+            cv.arc(phiCx, phiCy, 5.2, 7.1, 0, 360, [236, 244, 252, 250]);
+            cv.line(phiCx - 6.5, phiCy + 6.5, phiCx + 6.5, phiCy - 6.5, 1.8, [236, 244, 252, 250]);
+            const avgMaxW = Math.max(44, 398 - (phiCx + 11));
+            const avgFit = fitTextLine(cv, avgText, avgMaxW, [30, 26, 22], 'num');
+            drawTextOutline(cv, avgFit.text, phiCx + 11, avgLabelY, avgFit.size, COL.white, { font: 'num', align: 'left' });
+        }
+
+        const heroX = 214;
+        const heroCol = isRegen ? COL.cyan : COL.white;
+        const heroFit = fitTextLine(cv, instText, 188, instText.length >= 4 ? [62, 54, 46] : [72, 62, 52], 'num');
+        drawTextOutline(cv, heroFit.text, heroX, 214, heroFit.size, heroCol, { font: 'num', align: 'right' });
+        const unitFit = fitTextLine(cv, scale.unit, 188, [23, 20, 18], 'bold');
+        drawTextOutline(cv, unitFit.text, heroX, 250, unitFit.size, isEv ? COL.softBlue : '#d6e0ec', { font: 'bold', align: 'right' });
+        const pwrTag = isEv ? (isRegen ? tr('EV REGEN') : tr('EV DRIVE')) : (isDfco ? tr('COASTING') : tr('GAS ENGINE'));
+        const pwrCol = isEv ? COL.cyan : (isDfco ? COL.cyan : (isIce ? '#f6ba67' : '#b6c6d8'));
+        drawTextOutline(cv, pwrTag, heroX, 280, 17, pwrCol, { font: 'bold', align: 'right' });
+
+        const stInfo = formatEfficiencyStatus(tel, eff, profile, units);
+        const stFit = fitTextLine(cv, stInfo.text, 354, [18, 17, 16, 15], 'bold');
+        const stW = cv.textWidth(stFit.text, stFit.size, { font: 'bold' });
+        const dotX = Math.max(leftX + 2, Math.round(midX - (stW + 16) / 2) + 5);
+        cv.circle(dotX, 381, 4.6, stInfo.dotRgb);
+        drawTextOutline(cv, stFit.text, dotX + 12, 387, stFit.size, stInfo.color, { font: 'bold', align: 'left' });
+
+        cv.fillRect(botLeft, 403, botRight - botLeft, 1, COL.divider);
+        const fmtDist = (km) => (typeof km === 'number' && isFinite(km) && km >= 0)
+            ? ((km * dScale).toFixed(1) + dUnit) : '--';
+        const fmtTime = (mins) => {
+            if (typeof mins !== 'number' || !isFinite(mins) || mins < 0) return '--';
+            const m = Math.round(mins);
+            const h = Math.floor(m / 60);
+            return h > 0 ? (h + 'h ' + (m % 60) + 'm') : (m + 'm');
+        };
+        const avgSpdStr = (typeof tel.bcAvgSpeedKmh === 'number' && isFinite(tel.bcAvgSpeedKmh) && tel.bcAvgSpeedKmh > 0.5)
+            ? (formatSpeed(tel.bcAvgSpeedKmh, units).value + ' ' + formatSpeed(tel.bcAvgSpeedKmh, units).unit) : '--';
+        const hasCoast = Boolean(typeof tel.bcCoastingKm === 'number' && isFinite(tel.bcCoastingKm) && tel.bcCoastingKm >= 0);
+        const tripVal = (typeof tel.tripDistKm === 'number' && isFinite(tel.tripDistKm) && tel.tripDistKm >= 0)
+            ? fmtDist(tel.tripDistKm) : fmtTime(tel.tripMinutes);
+
+        let cols;
+        if (isPhev) {
+            cols = [
+                { lbl: tr('eDRIVE'), val: fmtDist(tel.bcEdriveKm), col: COL.cyan },
+                hasCoast
+                    ? { lbl: tr('COAST'), val: fmtDist(tel.bcCoastingKm), col: COL.white }
+                    : { lbl: tr('AVG SPD'), val: avgSpdStr, col: COL.white },
+                { lbl: tr('TRIP'), val: tripVal, col: COL.white },
+            ];
+        } else if (isBev) {
+            const evRStr = (typeof tel.erangeKm === 'number' && isFinite(tel.erangeKm))
+                ? (Math.round(tel.erangeKm * dScale) + dUnit) : ('--' + dUnit);
+            cols = [
+                hasCoast
+                    ? { lbl: tr('COAST'), val: fmtDist(tel.bcCoastingKm), col: COL.cyan }
+                    : { lbl: tr('EV RANGE'), val: evRStr, col: COL.cyan },
+                { lbl: tr('AVG SPD'), val: avgSpdStr, col: COL.white },
+                { lbl: tr('TRIP'), val: tripVal, col: COL.white },
+            ];
+        } else {
+            cols = [
+                hasCoast
+                    ? { lbl: tr('COAST'), val: fmtDist(tel.bcCoastingKm), col: COL.white }
+                    : { lbl: tr('TIME'), val: fmtTime(tel.tripMinutes), col: COL.white },
+                { lbl: tr('AVG SPD'), val: avgSpdStr, col: COL.white },
+                { lbl: tr('TRIP'), val: tripVal, col: COL.white },
+            ];
+        }
+        const xs = [botLeft, botCx, botRight];
+        const aligns = ['left', 'center', 'right'];
+        for (let i = 0; i < 3; i++) {
+            drawTextOutline(cv, cols[i].lbl, xs[i], 421, 14, COL.tagBlue, { font: 'bold', align: aligns[i] });
+            const vFit = fitTextLine(cv, cols[i].val, 118, [24, 22, 20], 'num');
+            drawTextOutline(cv, vFit.text, xs[i], 447, vFit.size, cols[i].col, { font: 'num', align: aligns[i] });
+        }
+    }
+
+    _paintRightAlertBanner(cv, alertObj, opts) {
+        const o = opts || {};
+        const midX = 212;
+        const bannerX0 = 26;
+        const bannerW = 372;
+        const baselineY = typeof o.baselineY === 'number' ? o.baselineY : 242;
+        const isRed = alertObj && alertObj.severity === 'red';
+        const bannerFill = isRed ? [92, 16, 22, 232] : [80, 48, 10, 232];
+        const bannerRim = isRed ? [239, 68, 68, 245] : [255, 179, 71, 245];
+        const triStroke = isRed ? [255, 118, 118, 255] : [255, 206, 98, 255];
+        const triFill = isRed ? [168, 24, 34, 250] : [148, 88, 12, 250];
+        const textCol = isRed ? '#ffd6d6' : '#ffefbf';
+
+        const boxY = baselineY - 31;
+        cv.roundRect(bannerX0, boxY, bannerW, 42, 9, bannerFill);
+        cv.strokeRoundRect(bannerX0, boxY, bannerW, 42, 9, 1.8, bannerRim);
+
+        const rawTitle = String((alertObj && (alertObj.title || alertObj.hudText || alertObj.label)) || 'VEHICLE ALERT')
+            .replace(/^!\s*/, '');
+        const cleanTitle = tr(rawTitle).toUpperCase();
+        const iconW = 26;
+        const iconGap = 10;
+        const bFit = fitTextLine(cv, cleanTitle, bannerW - 24 - iconW - iconGap, [25, 23, 21, 19], 'bold');
+        const tw = cv.textWidth(bFit.text, bFit.size, { font: 'bold' });
+        const totalW = iconW + iconGap + tw;
+        const startX = Math.max(bannerX0 + 12, Math.round(midX - totalW / 2));
+
+        const triCx = startX + Math.round(iconW / 2);
+        const triTop = baselineY - 22;
+        const triBot = baselineY + 2;
+        const triHalf = 12;
+        const triPts = [
+            [triCx, triTop],
+            [triCx + triHalf, triBot],
+            [triCx - triHalf, triBot],
+        ];
+        cv.convex(triPts, triFill);
+        cv.polyline([triPts[0], triPts[1], triPts[2], triPts[0]], 2.1, triStroke);
+        cv.fillRect(triCx - 1, triTop + 7, 2, 9, '#fff5e6');
+        cv.fillRect(triCx - 1, triBot - 5, 2, 2, '#fff5e6');
+
+        drawTextOutline(cv, bFit.text, startX + iconW + iconGap, baselineY - 2, bFit.size, textCol, { font: 'bold', align: 'left' });
     }
 
     /**
-     * Right-Wing Tire Pressure, Temperature & Smart Anomaly Alerts Widget (`'tpms'`):
-     *   - Normal view: 4-wheel top-down chassis diagram + FL / FR / RL / RR tire pressure & temperature only.
-     *   - Alert view (auto-switched on anomaly or preview): prominent Amber/Red alert pill + highlighted
-     *     4-wheel TPMS diagram (for tire alerts) OR large hero metric + explanation + advice (for Gearbox / 12V),
-     *     plus `'Press BC to dismiss'`.
+     * Right-Wing Vehicle Health & Smart Alerts Widget (`'tpms'`):
+     *   - Normal view: studio-lit universal top-down car schematic (`topCarY=104`) with integrated tires +
+     *     3 clean centered vitals columns (`12V / HV|OIL / GBX|SOC`).
+     *   - Alert view (auto-switched on anomaly or preview): illuminated wheel + alert banner (TPMS alerts)
+     *     or large hero metric + warning banner + context vitals (Gearbox / 12V alerts).
      */
-    _paintRightTpmsAlerts(cv, t, alertObj, units) {
+    _paintRightTpmsAlerts(cv, t, alertObj, units, opts) {
         cv.clear(COL.clear);
-        const midX = 198;
-        const leftX = 42;
-        const rightX = 354;
-        const bannerX0 = 48;
-        const bannerW = 300;
-        const isBar = units && units.pressUnit === 'bar';
-        const pUnit = isBar ? ' bar' : ' psi';
-
-        const fmtCornerPress = (bar) => {
-            if (typeof bar !== 'number' || !isFinite(bar) || bar <= 0.1 || bar > 7) return '--' + pUnit;
-            return isBar ? (bar.toFixed(1) + ' bar') : (Math.round(bar * 14.5038) + ' psi');
-        };
-        const fmtCornerTemp = (tc) => {
-            if (typeof tc !== 'number' || !isFinite(tc) || tc < -45 || tc > 160) {
-                return (units && units.tempUnit === 'F') ? '--\u00B0F' : '--\u00B0C';
-            }
-            return formatTemp(tc, units).text;
-        };
+        const o = opts || {};
+        const tel = t || {};
+        const profile = o.profile || null;
+        const thresh = o.thresholds || resolveTempThresholds(null);
+        const isBev = Boolean(profile && profile.vehicleType === 'bev');
+        const isPhev = Boolean(profile && profile.vehicleType === 'phev');
+        const hasHvSignal = isPhev || isBev || typeof tel.hvVolts === 'number' || typeof tel.battTempC === 'number';
+        const midX = 212;
+        const leftX = 26;
 
         const cornerSeverity = (cornerKey, item) => {
-            if (alertObj && (alertObj.id === 'tpms' || alertObj.id === 'tpms_temp') && alertObj.corner === cornerKey) {
+            if (alertObj && (alertObj.id === 'tpms' || alertObj.id === 'tpms_temp' || alertObj.id === 'tpms_leak' || alertObj.id === 'tpms_imbalance') && alertObj.corner === cornerKey) {
                 return alertObj.severity === 'red' ? 'red' : 'amber';
             }
             if (!item) return 'none';
@@ -2702,67 +3246,147 @@ class OverlayRenderer {
             }
             return (typeof p === 'number' && isFinite(p) && p > 0.2) ? 'ok' : 'none';
         };
+        const isTempOnlyFn = (cornerKey) => Boolean(alertObj && alertObj.id === 'tpms_temp' && alertObj.corner === cornerKey);
 
-        const drawTpmsFourWheelBlock = (topCarY, frontRowY, rearRowY, tpMap) => {
-            const carW = 58;
-            const carH = 148;
-            const carX = midX - Math.round(carW / 2);
-
-            // Chassis silhouette + glasshouse + axles
-            cv.roundRect(carX, topCarY, carW, carH, 18, [16, 28, 46, 225]);
-            cv.strokeRoundRect(carX, topCarY, carW, carH, 18, 2, [92, 142, 198, 205]);
-            cv.roundRect(carX + 9, topCarY + 36, carW - 18, 72, 9, [9, 16, 28, 225]);
-            cv.strokeRoundRect(carX + 9, topCarY + 36, carW - 18, 72, 9, 1.5, [76, 122, 174, 160]);
-            cv.fillRect(carX - 8, topCarY + 27, 8, 3, [92, 142, 198, 180]);
-            cv.fillRect(carX + carW, topCarY + 27, 8, 3, [92, 142, 198, 180]);
-            cv.fillRect(carX - 8, topCarY + 115, 8, 3, [92, 142, 198, 180]);
-            cv.fillRect(carX + carW, topCarY + 115, 8, 3, [92, 142, 198, 180]);
-
-            const wheelSpecs = [
-                { key: 'FL', wx: carX - 13, wy: topCarY + 14, tx: leftX, ty: frontRowY, align: 'left' },
-                { key: 'FR', wx: carX + carW + 2, wy: topCarY + 14, tx: rightX, ty: frontRowY, align: 'right' },
-                { key: 'RL', wx: carX - 13, wy: topCarY + 102, tx: leftX, ty: rearRowY, align: 'left' },
-                { key: 'RR', wx: carX + carW + 2, wy: topCarY + 102, tx: rightX, ty: rearRowY, align: 'right' },
-            ];
-
-            let anyLive = false;
-            for (let i = 0; i < wheelSpecs.length; i++) {
-                const ws = wheelSpecs[i];
-                const it = tpMap[ws.key] || null;
-                const sev = cornerSeverity(ws.key, it);
-                if (sev !== 'none') anyLive = true;
-
-                const wCol = sev === 'red' ? [239, 68, 68, 255]
-                    : (sev === 'amber' ? [255, 179, 71, 255]
-                        : (sev === 'ok' ? [56, 199, 255, 240] : [86, 104, 128, 185]));
-                if (sev === 'red' || sev === 'amber') {
-                    cv.roundRect(ws.wx - 3, ws.wy - 3, 17, 34, 5, sev === 'red' ? [239, 68, 68, 95] : [255, 179, 71, 95]);
-                }
-                cv.roundRect(ws.wx, ws.wy, 11, 28, 3, wCol);
-
-                const pCol = sev === 'red' ? COL.red : (sev === 'amber' ? COL.amber : COL.white);
-                const tCol = (sev === 'red' && alertObj && alertObj.id === 'tpms_temp') ? COL.red
-                    : ((sev === 'amber' && alertObj && alertObj.id === 'tpms_temp') ? COL.amber : COL.softBlue);
-                const lblCol = (sev === 'red' || sev === 'amber') ? pCol : COL.tagBlue;
-
-                drawTextBoldShadow(cv, ws.key, ws.tx, ws.ty, 14, lblCol, { font: 'bold', align: ws.align });
-                drawTextBoldShadow(cv, fmtCornerPress(it && it.pressureBar), ws.tx, ws.ty + 31, 30, pCol, { font: 'num', align: ws.align });
-                drawTextBoldShadow(cv, fmtCornerTemp(it && it.tempC), ws.tx, ws.ty + 56, 20, tCol, { font: 'bold', align: ws.align });
-            }
-            return anyLive;
-        };
-
-        // 1. NORMAL 4-WHEEL TPMS VIEW (no active alert)
+        // 1. NORMAL VEHICLE HEALTH VIEW (no active alert)
         if (!alertObj) {
-            paintRadialGlow(cv, midX, 244, 156, [56, 178, 246], 24);
-            drawTextBoldShadow(cv, tr('TIRE PRESSURE & TEMP'), midX, 114, 18, COL.tagGray, { font: 'bold', align: 'center' });
-            cv.fillRect(bannerX0 + 8, 130, bannerW - 16, 2, [0, 2, 6, 195]);
-            cv.fillRect(bannerX0 + 8, 128, bannerW - 16, 2, COL.divider);
+            const tpMap = tel.tpms || {};
+            const hasV12 = typeof tel.v12 === 'number' && isFinite(tel.v12);
+            const hasSoc12 = typeof tel.soc12 === 'number' && isFinite(tel.soc12);
+            const hasHvV = typeof tel.hvVolts === 'number' && isFinite(tel.hvVolts);
+            const v12Crit = (hasV12 && tel.v12 < 11.7) || (hasSoc12 && tel.soc12 < 40);
+            const v12Warn = (hasV12 && tel.v12 < 12.1) || (hasSoc12 && tel.soc12 < 55);
+            const gbxWarn = typeof tel.gearboxOilC === 'number' && tel.gearboxOilC >= thresh.gearboxWarnC;
+            const gbxCrit = typeof tel.gearboxOilC === 'number' && tel.gearboxOilC >= (thresh.gearboxWarnC + 10);
+            const oilWarn = typeof tel.oilTempC === 'number' && tel.oilTempC >= thresh.oilWarnC;
+            const hvHot = hasHvSignal && typeof tel.battTempC === 'number' && tel.battTempC >= 42;
+            let anyTireCrit = false;
+            let anyTireWarn = false;
+            const cKeys = ['FL', 'FR', 'RL', 'RR'];
+            for (let i = 0; i < cKeys.length; i++) {
+                const sv = cornerSeverity(cKeys[i], tpMap[cKeys[i]]);
+                if (sv === 'red') anyTireCrit = true;
+                if (sv === 'amber' || sv === 'red') anyTireWarn = true;
+            }
+            const anyCrit = anyTireCrit || v12Crit || gbxCrit;
+            const anyCheck = anyTireWarn || v12Crit || v12Warn || gbxWarn || oilWarn || hvHot;
 
-            const tpMap = (t && t.tpms) || {};
-            const anyLive = drawTpmsFourWheelBlock(166, 168, 276, tpMap);
-            if (!anyLive) {
-                drawTextBoldShadow(cv, tr('Updates once rolling'), midX, 396, 17, COL.tagGray, { font: 'label', align: 'center' });
+            paintWingContrastBackdrop(
+                cv,
+                midX,
+                260,
+                anyCrit ? [239, 68, 68] : (anyCheck ? [255, 179, 71] : [56, 178, 246]),
+                anyCrit ? 28 : (anyCheck ? 24 : 20)
+            );
+
+            if (anyCheck) {
+                const badgeRgb = anyCrit ? [239, 68, 68, 255] : [255, 179, 71, 255];
+                cv.circle(leftX + 6, 86, 5, badgeRgb);
+                drawTextOutline(cv, tr('CHECK'), leftX + 18, 92, 17, anyCrit ? COL.red : COL.amber, { font: 'bold', align: 'left' });
+            }
+
+            const carRes = drawTopDownCarTpms(cv, {
+                midX,
+                topCarY: 104,
+                tpMap,
+                units,
+                severityFn: cornerSeverity,
+            });
+            if (!carRes.anyLive) {
+                drawTextOutline(cv, tr('Updates when driving'), midX, 328, 14, COL.tagGray, { font: 'label', align: 'center' });
+            }
+
+            cv.fillRect(36, 338, 352, 1, COL.divider);
+            cv.fillRect(152, 354, 1, 84, [68, 102, 142, 75]);
+            cv.fillRect(272, 354, 1, 84, [68, 102, 142, 75]);
+
+            const v12Val = hasV12 ? tel.v12.toFixed(1) : (hasSoc12 ? (Math.round(tel.soc12) + '%') : '--');
+            const v12Unit = hasV12 ? 'V' : '';
+            const v12Sub = hasV12 && hasSoc12
+                ? (Math.round(tel.soc12) + '%' + (v12Crit || v12Warn ? (' ' + tr('LOW')) : ''))
+                : ((v12Crit || v12Warn) ? tr('LOW') : '');
+            const v12Col = v12Crit ? COL.red : (v12Warn ? COL.amber : COL.white);
+            const v12SubCol = v12Crit ? COL.red : (v12Warn ? COL.amber : '#88acc9');
+
+            let midVital;
+            if (hasHvSignal) {
+                const hvVal = hasHvV ? String(Math.round(tel.hvVolts)) : '--';
+                const btOk = typeof tel.battTempC === 'number' && isFinite(tel.battTempC);
+                const hvCold = btOk && tel.battTempC <= 0 && tel.battTempC > -45;
+                const btTxt = btOk ? formatTemp(tel.battTempC, units).text : '';
+                const hvSub = btOk ? (btTxt + (hvHot ? (' ' + tr('HOT')) : (hvCold ? (' ' + tr('COLD')) : ''))) : '';
+                midVital = {
+                    lbl: tr('HV'),
+                    val: hvVal,
+                    unit: hasHvV ? 'V' : '',
+                    sub: hvSub,
+                    col: hvHot ? COL.amber : COL.cyan,
+                    unitCol: hvHot ? '#f6ba67' : '#65b7db',
+                    subCol: hvHot ? COL.amber : (hvCold ? COL.icyBlue : '#88acc9'),
+                };
+            } else {
+                const hasOil = typeof tel.oilTempC === 'number' && isFinite(tel.oilTempC);
+                const oCold = hasOil && tel.oilTempC < thresh.coldOilC;
+                midVital = {
+                    lbl: tr('OIL'),
+                    val: hasOil ? formatTemp(tel.oilTempC, units).text : '--',
+                    unit: '',
+                    sub: hasOil ? (oilWarn ? tr('HOT') : (oCold ? tr('COLD') : '')) : '',
+                    col: oilWarn ? COL.red : (oCold ? COL.icyBlue : COL.white),
+                    unitCol: '#7fa3c7',
+                    subCol: oilWarn ? COL.red : (oCold ? COL.icyBlue : '#88acc9'),
+                };
+            }
+
+            let rightVital;
+            const hasGbx = typeof tel.gearboxOilC === 'number' && isFinite(tel.gearboxOilC);
+            if (isBev && !hasGbx && typeof tel.hvSocPct === 'number' && isFinite(tel.hvSocPct)) {
+                const socPct = clamp(Math.round(tel.hvSocPct), 0, 100);
+                const isMi = units && units.distUnit === 'mi';
+                const rngSub = (typeof tel.erangeKm === 'number' && isFinite(tel.erangeKm))
+                    ? (Math.round(tel.erangeKm * (isMi ? 0.621371 : 1)) + (isMi ? ' mi' : ' km'))
+                    : '';
+                rightVital = {
+                    lbl: tr('SOC'),
+                    val: socPct + '%',
+                    unit: '',
+                    sub: rngSub,
+                    col: socPct <= 10 ? COL.red : (socPct <= 20 ? COL.amber : COL.cyan),
+                    unitCol: '#65b7db',
+                    subCol: '#88acc9',
+                };
+            } else {
+                const gCold = hasGbx && tel.gearboxOilC < 40;
+                rightVital = {
+                    lbl: tr('GBX'),
+                    val: hasGbx ? formatTemp(tel.gearboxOilC, units).text : '--',
+                    unit: '',
+                    sub: hasGbx ? (gbxCrit ? tr('HOT') : (gbxWarn ? tr('WARM') : (gCold ? tr('COLD') : ''))) : '',
+                    col: gbxCrit ? COL.red : (gbxWarn ? COL.red : (gCold ? COL.icyBlue : COL.white)),
+                    unitCol: '#7fa3c7',
+                    subCol: gbxCrit ? COL.red : (gbxWarn ? COL.red : (gCold ? COL.icyBlue : '#88acc9')),
+                };
+            }
+
+            const vitals = [
+                { lbl: tr('12V'), val: v12Val, unit: v12Unit, sub: v12Sub, col: v12Col, unitCol: v12Crit ? '#f87171' : (v12Warn ? '#f6ba67' : '#7fa3c7'), subCol: v12SubCol },
+                midVital,
+                rightVital,
+            ];
+            const colXs = [90, 212, 334];
+            for (let i = 0; i < 3; i++) {
+                const v = vitals[i];
+                drawTextOutline(cv, v.lbl, colXs[i], 362, 15, '#8eb0d4', { font: 'bold', align: 'center' });
+                if (v.unit) {
+                    drawValueWithUnitCentered(cv, v.val, v.unit, colXs[i], 406, 34, 16, v.col, v.unitCol);
+                } else {
+                    const mFit = fitTextLine(cv, v.val, 110, [34, 30, 26], 'num');
+                    drawTextOutline(cv, mFit.text, colXs[i], 406, mFit.size, v.col, { font: 'num', align: 'center' });
+                }
+                if (v.sub) {
+                    const sFit = fitTextLine(cv, v.sub, 110, [19, 17, 15], 'bold');
+                    drawTextOutline(cv, sFit.text, colXs[i], 436, sFit.size, v.subCol, { font: 'bold', align: 'center' });
+                }
             }
             return;
         }
@@ -2770,63 +3394,65 @@ class OverlayRenderer {
         // 2. DETAILED ANOMALY ALERT VIEW (auto-switched on alert or preview)
         const isRed = alertObj.severity === 'red';
         const aCol = isRed ? COL.red : COL.amber;
-        const glowRgb = isRed ? [239, 68, 68] : [255, 179, 71];
-        const bannerFill = isRed ? [88, 16, 22, 232] : [78, 48, 10, 232];
-        const bannerRim = isRed ? [239, 68, 68, 245] : [255, 179, 71, 245];
+        const isTireAlert = alertObj.id === 'tpms' || alertObj.id === 'tpms_temp' ||
+            alertObj.id === 'tpms_leak' || alertObj.id === 'tpms_imbalance';
 
-        paintRadialGlow(cv, midX, 242, 176, glowRgb, 44);
-        cv.roundRect(bannerX0, 92, bannerW, 40, 8, bannerFill);
-        cv.strokeRoundRect(bannerX0, 92, bannerW, 40, 8, 2, bannerRim);
-
-        const rawTitle = String(alertObj.title || alertObj.hudText || alertObj.label || 'VEHICLE ALERT');
-        const bannerTitle = '!  ' + tr(rawTitle).toUpperCase();
-        const bFit = fitTextLine(cv, bannerTitle, bannerW - 20, [20, 18, 16], 'bold');
-        drawTextBoldShadow(cv, bFit.text, midX, 120, bFit.size, isRed ? '#ffd6d6' : '#fff0c7', { font: 'bold', align: 'center' });
-
-        if (alertObj.id === 'tpms' || alertObj.id === 'tpms_temp') {
-            const tpMap = alertObj.previewTpms || (t && t.tpms) || {};
-            drawTpmsFourWheelBlock(154, 156, 260, tpMap);
+        if (isTireAlert) {
+            paintWingContrastBackdrop(cv, midX, 250, isRed ? [239, 68, 68] : [255, 179, 71], 38);
+            const tpMap = alertObj.previewTpms || tel.tpms || {};
+            drawTopDownCarTpms(cv, {
+                midX,
+                topCarY: 104,
+                tpMap,
+                units,
+                severityFn: cornerSeverity,
+                isTempOnlyFn,
+            });
+            this._paintRightAlertBanner(cv, alertObj, { baselineY: 366 });
             if (alertObj.detail) {
-                const dFit = fitTextLine(cv, tr(alertObj.detail), 336, [21, 19, 17], 'bold');
-                drawTextBoldShadow(cv, dFit.text, midX, 366, dFit.size, aCol, { font: 'bold', align: 'center' });
+                const dFit = fitTextLine(cv, tr(alertObj.detail), 372, [22, 20, 18], 'bold');
+                drawTextOutline(cv, dFit.text, midX, 412, dFit.size, COL.white, { font: 'bold', align: 'center' });
             }
-            drawTextBoldShadow(cv, tr('Press BC to dismiss'), midX, 398, 17, COL.tagGray, { font: 'label', align: 'center' });
+            drawTextOutline(cv, tr('Press BC to dismiss'), midX, 447, 17, COL.tagGray, { font: 'label', align: 'center' });
             return;
         }
 
         // Non-TPMS Detailed Alert (Gearbox Oil Hot/Critical, 12V Battery Low/Critical)
+        paintWingContrastBackdrop(cv, midX, 255, isRed ? [239, 68, 68] : [255, 179, 71], 44);
+        this._paintRightAlertBanner(cv, alertObj, { baselineY: 118 });
         const heroTxt = alertObj.heroVal || tr(alertObj.label) || '--';
-        drawTextBoldShadow(cv, heroTxt, midX, 226, 72, aCol, { font: 'num', align: 'center' });
+        const heroFit = fitTextLine(cv, heroTxt, 340, [82, 70, 58], 'num');
+        drawTextOutline(cv, heroFit.text, midX, 224, heroFit.size, aCol, { font: 'num', align: 'center' });
 
         if (alertObj.detail) {
-            const dFit = fitTextLine(cv, tr(alertObj.detail), 336, [22, 20, 18], 'bold');
-            drawTextBoldShadow(cv, dFit.text, midX, 272, dFit.size, COL.white, { font: 'bold', align: 'center' });
+            const dFit = fitTextLine(cv, tr(alertObj.detail), 360, [22, 20, 18], 'bold');
+            drawTextOutline(cv, dFit.text, midX, 272, dFit.size, COL.white, { font: 'bold', align: 'center' });
         }
         if (alertObj.advice) {
-            const advFit = fitTextLine(cv, tr(alertObj.advice), 336, [20, 18, 16], 'label');
-            drawTextBoldShadow(cv, advFit.text, midX, 304, advFit.size, COL.softBlue, { font: 'label', align: 'center' });
+            const advFit = fitTextLine(cv, tr(alertObj.advice), 360, [20, 18, 16], 'label');
+            drawTextOutline(cv, advFit.text, midX, 304, advFit.size, COL.softBlue, { font: 'label', align: 'center' });
         }
 
-        cv.fillRect(leftX + 12, 325, rightX - leftX - 24, 1, [0, 2, 6, 195]);
-        cv.fillRect(leftX + 12, 324, rightX - leftX - 24, 1, COL.divider);
+        cv.fillRect(36, 325, 352, 1, [0, 2, 6, 195]);
+        cv.fillRect(36, 324, 352, 1, COL.divider);
 
         if (alertObj.id === 'gbox') {
-            drawTextBoldShadow(cv, tr('ENGINE OIL'), leftX + 8, 348, 14, COL.tagBlue, { font: 'bold', align: 'left' });
-            drawTextBoldShadow(cv, formatTemp(t && t.oilTempC, units).text, leftX + 8, 378, 25, COL.white, { font: 'num', align: 'left' });
-            drawTextBoldShadow(cv, tr('COOLANT'), rightX - 8, 348, 14, COL.tagBlue, { font: 'bold', align: 'right' });
-            drawTextBoldShadow(cv, formatTemp(t && t.coolantTempC, units).text, rightX - 8, 378, 25, COL.white, { font: 'num', align: 'right' });
+            drawTextOutline(cv, tr('ENGINE OIL'), 46, 350, 15, COL.tagBlue, { font: 'bold', align: 'left' });
+            drawTextOutline(cv, formatTemp(tel.oilTempC, units).text, 46, 382, 26, COL.white, { font: 'num', align: 'left' });
+            drawTextOutline(cv, tr('COOLANT'), 378, 350, 15, COL.tagBlue, { font: 'bold', align: 'right' });
+            drawTextOutline(cv, formatTemp(tel.coolantTempC, units).text, 378, 382, 26, COL.white, { font: 'num', align: 'right' });
         } else {
-            const vTxt = (t && typeof t.v12 === 'number' && isFinite(t.v12)) ? (t.v12.toFixed(1) + ' V')
+            const vTxt = (typeof tel.v12 === 'number' && isFinite(tel.v12)) ? (tel.v12.toFixed(1) + ' V')
                 : (alertObj.id === 'v12' && alertObj.heroVal ? alertObj.heroVal : '-- V');
-            const sTxt = (t && typeof t.soc12 === 'number' && isFinite(t.soc12)) ? (Math.round(t.soc12) + '%')
+            const sTxt = (typeof tel.soc12 === 'number' && isFinite(tel.soc12)) ? (Math.round(tel.soc12) + '%')
                 : (alertObj.id === 'soc12' && alertObj.heroVal ? alertObj.heroVal : '--%');
-            drawTextBoldShadow(cv, tr('12V VOLTS'), leftX + 8, 348, 14, COL.tagBlue, { font: 'bold', align: 'left' });
-            drawTextBoldShadow(cv, vTxt, leftX + 8, 378, 25, COL.white, { font: 'num', align: 'left' });
-            drawTextBoldShadow(cv, tr('12V CHARGE'), rightX - 8, 348, 14, COL.tagBlue, { font: 'bold', align: 'right' });
-            drawTextBoldShadow(cv, sTxt, rightX - 8, 378, 25, COL.white, { font: 'num', align: 'right' });
+            drawTextOutline(cv, tr('12V VOLTS'), 46, 350, 15, COL.tagBlue, { font: 'bold', align: 'left' });
+            drawTextOutline(cv, vTxt, 46, 382, 26, COL.white, { font: 'num', align: 'left' });
+            drawTextOutline(cv, tr('12V CHARGE'), 378, 350, 15, COL.tagBlue, { font: 'bold', align: 'right' });
+            drawTextOutline(cv, sTxt, 378, 382, 26, COL.white, { font: 'num', align: 'right' });
         }
 
-        drawTextBoldShadow(cv, tr('Press BC to dismiss'), midX, 408, 17, COL.tagGray, { font: 'label', align: 'center' });
+        drawTextOutline(cv, tr('Press BC to dismiss'), midX, 424, 17, COL.tagGray, { font: 'label', align: 'center' });
     }
 
     /**
@@ -3079,25 +3705,28 @@ class OverlayRenderer {
         }
     }
 
-    _paintMapLeft(cv, t, units, mode, coldOilC) {
+    _paintMapLeft(cv, t, units, mode, coldOilOrThresh) {
         cv.clear(COL.clear);
+        const thresh = (typeof coldOilOrThresh === 'object' && coldOilOrThresh)
+            ? coldOilOrThresh
+            : { coldOilC: Number(coldOilOrThresh) || 75, oilWarnC: 118, coolantWarnC: 108, gearboxWarnC: 105 };
         const oil = formatTemp(t.oilTempC, units);
-        const isColdOil = typeof t.oilTempC === 'number' && t.oilTempC < coldOilC;
-        const isHotOil = typeof t.oilTempC === 'number' && t.oilTempC >= 118;
-        const colOil = isColdOil ? COL.icyBlue : (isHotOil ? COL.amber : COL.white);
+        const isColdOil = typeof t.oilTempC === 'number' && t.oilTempC < thresh.coldOilC;
+        const isHotOil = typeof t.oilTempC === 'number' && t.oilTempC >= thresh.oilWarnC;
+        const colOil = isColdOil ? COL.icyBlue : (isHotOil ? COL.red : COL.white);
         const oilTag = tr('OIL');
         const oilTagW = drawTextOutline(cv, oilTag, 4, 27, 18, COL.tagBlue, { font: 'bold', align: 'left' });
         drawTextOutline(cv, oil.text, Math.max(50, Math.ceil(4 + oilTagW + 6)), 28, 24, colOil, { font: 'bold', align: 'left' });
 
         if (mode === 'oil_gbx') {
             const gbx = formatTemp(t.gearboxOilC, units);
-            const colGbx = (typeof t.gearboxOilC === 'number' && t.gearboxOilC >= 105) ? COL.amber : COL.white;
+            const colGbx = (typeof t.gearboxOilC === 'number' && t.gearboxOilC >= thresh.gearboxWarnC) ? COL.red : COL.white;
             const gbxTag = tr('GBX');
             const gbxTagW = drawTextOutline(cv, gbxTag, 4, 58, 18, COL.tagBlue, { font: 'bold', align: 'left' });
             drawTextOutline(cv, gbx.text, Math.max(50, Math.ceil(4 + gbxTagW + 6)), 59, 24, colGbx, { font: 'bold', align: 'left' });
         } else {
             const cool = formatTemp(t.coolantTempC, units);
-            const colCool = (typeof t.coolantTempC === 'number' && t.coolantTempC >= 108) ? COL.red : COL.white;
+            const colCool = (typeof t.coolantTempC === 'number' && t.coolantTempC >= thresh.coolantWarnC) ? COL.red : COL.white;
             const clTag = tr('CL');
             const clTagW = drawTextOutline(cv, clTag, 4, 58, 18, COL.tagBlue, { font: 'bold', align: 'left' });
             drawTextOutline(cv, cool.text, Math.max(50, Math.ceil(4 + clTagW + 6)), 59, 24, colCool, { font: 'bold', align: 'left' });
@@ -3559,11 +4188,72 @@ class OverlayRenderer {
     }
 }
 
+function formatEfficiencyStatus(t, eff, profile, units) {
+    const tel = t || {};
+    const isEv = Boolean(profile && profile.isEv);
+    const isPhev = Boolean(profile && profile.vehicleType === 'phev');
+    const isDfco = Boolean(!isEv && eff && eff.isDfco);
+    const hvKw = (typeof tel.hvKw === 'number' && isFinite(tel.hvKw)) ? tel.hvKw : null;
+    const isRegen = isEv
+        ? Boolean((profile && profile.mode === 'ev_regen') || (hvKw !== null && hvKw <= -0.5))
+        : Boolean(isDfco || (hvKw !== null && hvKw <= -1.0));
+
+    if (tel.sailing === true) {
+        return { text: tr('SAILING  -  COASTING FREE'), color: COL.cyan, dotRgb: [56, 199, 255, 255] };
+    }
+    if (isEv) {
+        if (typeof tel.regenRecoveryPct === 'number' && isFinite(tel.regenRecoveryPct)) {
+            return {
+                text: tr('eDRIVE') + '  -  ' + Math.round(tel.regenRecoveryPct) + '% ' + tr('REGEN RECOVERY'),
+                color: COL.cyan,
+                dotRgb: [56, 199, 255, 255],
+            };
+        }
+        return {
+            text: isRegen ? tr('eDRIVE  -  REGEN ACTIVE') : tr('eDRIVE ACTIVE'),
+            color: COL.cyan,
+            dotRgb: [56, 199, 255, 255],
+        };
+    }
+    if (isPhev) {
+        const r = String(tel.iceStartReason || '').toUpperCase();
+        const reasonMap = {
+            LOW_SOC: 'ENGINE ON  -  LOW BATTERY',
+            COLD_ENG: 'ENGINE ON  -  WARM-UP',
+            COLD_HV: 'ENGINE ON  -  COLD BATTERY',
+            HVAC: 'ENGINE ON  -  CLIMATE CONTROL',
+            DRIVER: 'ENGINE ON  -  POWER DEMAND',
+            SYSTEM: 'ENGINE ON  -  SYSTEM REQUEST',
+        };
+        if (reasonMap[r]) {
+            return { text: tr(reasonMap[r]), color: COL.amber, dotRgb: [255, 179, 71, 255] };
+        }
+        if (isDfco) {
+            return { text: tr('COASTING  -  FUEL CUT'), color: COL.cyan, dotRgb: [56, 199, 255, 255] };
+        }
+        if (hvKw !== null && hvKw <= -1.0) {
+            return { text: tr('HYBRID  -  BATTERY CHARGING'), color: COL.cyan, dotRgb: [56, 199, 255, 255] };
+        }
+        return { text: tr('HYBRID DRIVE'), color: '#cbd5e1', dotRgb: [165, 185, 210, 235] };
+    }
+    if (isDfco) {
+        return { text: tr('COASTING  -  FUEL CUT'), color: COL.cyan, dotRgb: [56, 199, 255, 255] };
+    }
+    if (typeof tel.bcAvgSpeedKmh === 'number' && isFinite(tel.bcAvgSpeedKmh) && tel.bcAvgSpeedKmh > 1) {
+        const sp = formatSpeed(tel.bcAvgSpeedKmh, units);
+        return { text: tr('AVG SPEED') + '  ' + sp.value + ' ' + sp.unit, color: '#cbd5e1', dotRgb: [148, 176, 206, 230] };
+    }
+    return { text: tr('FUEL EFFICIENCY'), color: '#cbd5e1', dotRgb: [148, 176, 206, 230] };
+}
+
 module.exports = {
     OverlayRenderer,
     inspectClusterSlotConfig,
     changes,
     resolveCornerRightMode,
+    formatCornerRightMetric,
+    resolveTempThresholds,
+    formatEfficiencyStatus,
     formatLeadHeadwayParts,
     cabinHvacPalette,
     BELOW_SPEED_BASE,

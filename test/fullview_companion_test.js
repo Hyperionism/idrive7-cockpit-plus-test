@@ -19,7 +19,7 @@ const {
   deactivate
 } = require(path.join(ROOT, 'tools', 'cockpit-fullview', 'files', 'cockpit_fullview.js'));
 const { readTarEntries, verifyToolPackage, loadExtraCatalogEntries } = require(path.join(ROOT, 'release', 'build_catalog.js'));
-const { patchIdriveApps, patchMguStore } = require(path.join(ROOT, 'native', 'fullview-patch.js'));
+const { patchIdriveApps } = require(path.join(ROOT, 'native', 'fullview-patch.js'));
 const { EventEmitter } = require('events');
 
 const SAMPLE_ID7_CONF = [
@@ -160,8 +160,8 @@ function testActivateNoOpWhenWazeAbsent() {
 
 function testAppRequiresAndSchema2Catalog() {
   const appJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'apps', 'id7_cockpit_plus', 'app.json'), 'utf8'));
-  assert.strictEqual(appJson.requires['cluster-render'], '2.9.9');
-  assert.strictEqual(appJson.requires['waze-on-cluster'], '2.9.7');
+  assert.strictEqual(appJson.requires['cluster-render'], '2.9.10');
+  assert.strictEqual(appJson.requires['waze-on-cluster'], '2.9.8');
   assert.strictEqual(appJson.requires['cockpit-fullview'], '1.1.0');
 
   const dryRes = childProcess.execFileSync(
@@ -309,12 +309,7 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
   fs.writeFileSync(path.join(wocDir, 'waze-on-cluster.conf'), 'tex_size = 1088x480\nhosted_vpp_scale = 0\nalways_packed = 0\nidle_ms = 60000\nstall_ms = 6000\n', 'utf8');
   fs.writeFileSync(
     path.join(wocDir, 'patch', 'patchd.js'),
-    "function planArgs(panel, mode, unproven) {\n    var args = ['--panel', panel, '--coding', CODING].concat(unproven ? ['--unproven'] : []);\n    return args;\n}\nvar keep = rec && rec.enabled === true && Array.isArray(rec.args) && rec.args.length ? rec.args : null;\n",
-    'utf8'
-  );
-  fs.writeFileSync(
-    path.join(wocDir, 'patch', 'carplay_locate.js'),
-    "var ALT_URL = 'maps:/car/instrumentcluster';\nvar SHOWUI_URL = ALT_URL + '?showETA=yes';\n",
+    "function planArgs(panel, mode) {\n    var args = ['--panel', panel];\n    return args;\n}\nvar keep = rec && rec.enabled === true && Array.isArray(rec.args) && rec.args.length ? rec.args : null;\n",
     'utf8'
   );
   fs.writeFileSync(
@@ -327,8 +322,8 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
       '    return ours;',
       '}',
       'function resFor(panel, res, safe) {',
-      '    var w = 1632, h = 720, dw = 1088, dh = 480, x0 = 0, x1 = 100, y0 = 0, y1 = 100;',
-      '    var g = { w: w, h: h, mmw: RES_DEFAULT.mmw, mmh: RES_DEFAULT.mmh, safew: x1 - x0, safeh: y1 - y0, safex: x0, safey: y0 };',
+      '    var w = 1632, h = 720, d = { safew: 100, safeh: 100, safex: 0, safey: 0 };',
+      '    var g = { w: w, h: h, mmw: RES_DEFAULT.mmw, mmh: RES_DEFAULT.mmh, safew: d.safew, safeh: d.safeh, safex: d.safex, safey: d.safey };',
       '    return g;',
       '}'
     ].join('\n'),
@@ -364,14 +359,14 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
   fs.writeFileSync(path.join(wocAppDir, 'mgu-app.json'), JSON.stringify({ id: 'robertn_waze_cluster', version: '0.6.16' }), 'utf8');
   fs.writeFileSync(
     path.join(wocAppDir, 'src', 'waze_cluster_control.js'),
-    "const SIZE = '1088x480';\nconst SAFE = '504x368+286+72';\nfunction outdated(ps) { return !!((ps.mode && ps.mode !== 'avb') || (ps.panel && ps.panel !== 'high') || (ps.res && ps.res !== SIZE) || (ps.safe && ps.safe !== SAFE) || ps.mapurl === 'no-eta'); }\n",
+    "const SIZE = '1088x480';\nconst SAFE = '504x368+286+72';\nfunction _outdated(ps) { return !!((ps.mode && ps.mode !== 'avb') || (ps.panel && ps.panel !== 'high') || (ps.res && ps.res !== SIZE) || ps.safe || ps.mapurl === 'outdated'); }\n",
     'utf8'
   );
 
   const res = patchIdriveApps(idriveRoot);
-  assert.strictEqual(res.clusterRenderVersion, '2.9.9');
-  assert.strictEqual(res.wazeOnClusterVersion, '2.9.7');
-  assert.strictEqual(res.robertnWazeAppVersion, '0.6.17');
+  assert.strictEqual(res.clusterRenderVersion, '2.9.10');
+  assert.strictEqual(res.wazeOnClusterVersion, '2.9.8');
+  assert.strictEqual(res.robertnWazeAppVersion, '0.7.1');
   assert.strictEqual(fs.readFileSync(path.join(crDir, 'kit', 'yuv_atlas.cpp'), 'utf8'), origAtlas, 'kit/yuv_atlas.cpp must stay untouched for upstream TraceGpu shader hash parity');
   assert.strictEqual(fs.readFileSync(path.join(crDir, 'kit', 'block_pack.cpp'), 'utf8'), origBlock, 'kit/block_pack.cpp must stay untouched for upstream TraceGpu shader hash parity');
   assert.ok(fs.readFileSync(path.join(crDir, 'src', 'video_layer.h'), 'utf8').includes('kMaskAtlasFragmentShader'));
@@ -393,13 +388,13 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
   assert.ok(fs.readFileSync(path.join(crDir, 'src', 'server.cpp'), 'utf8').includes('"host_mask"'));
   assert.strictEqual(JSON.parse(fs.readFileSync(path.join(crDir, 'component.json'), 'utf8')).uninstallable, true);
   assert.strictEqual(JSON.parse(fs.readFileSync(path.join(wocDir, 'component.json'), 'utf8')).uninstallable, true);
-  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(wocAppDir, 'package', 'package.json'), 'utf8')).version, '0.6.17');
-  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(wocAppDir, 'mgu-app.json'), 'utf8')).version, '0.6.17');
+  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(wocAppDir, 'package', 'package.json'), 'utf8')).version, '0.7.1');
+  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(wocAppDir, 'mgu-app.json'), 'utf8')).version, '0.7.1');
   assert.ok(fs.readFileSync(path.join(wocAppDir, 'src', 'waze_cluster_control.js'), 'utf8').includes("ps.res !== '1632x720'"));
   assert.ok(fs.readFileSync(path.join(wocAppDir, 'src', 'waze_cluster_control.js'), 'utf8').includes("ps.safe !== '560x500+536+110'"));
   const patchdOut = fs.readFileSync(path.join(wocDir, 'patch', 'patchd.js'), 'utf8');
   assert.ok(patchdOut.includes("560x500+536+110"));
-  assert.ok(patchdOut.includes("'840x570+396+40'") && patchdOut.includes("'690x490+380+110'") && patchdOut.includes("'504x368+286+72'") && patchdOut.includes("'8x368+534+72'"));
+  assert.ok(patchdOut.includes("'840x570+396+40'") && patchdOut.includes("'690x490+380+110'") && patchdOut.includes("'504x368+286+72'") && patchdOut.includes("'8x368+534+72'") && patchdOut.includes("'12x552+801+108'"));
   assert.ok(fs.readFileSync(path.join(crDir, 'kit', 'map_geometry.h'), 'utf8').includes('kMaxMapTexWidth = 1632'));
   assert.ok(fs.readFileSync(path.join(crDir, 'kit', 'map_geometry.cpp'), 'utf8').includes('tex_h > kMaxMapTexHeight'));
   assert.ok(/^\s*tex_size\s*=\s*1632x720\s*$/m.test(fs.readFileSync(path.join(wocDir, 'waze-on-cluster.conf'), 'utf8')));
@@ -409,13 +404,6 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
   assert.ok(/^\s*always_packed\s*=\s*0\s*$/m.test(fs.readFileSync(path.join(wocDir, 'waze-on-cluster.conf'), 'utf8')));
   assert.ok(fs.readFileSync(path.join(wocDir, 'patch', 'patchd.js'), 'utf8').includes('cockpitFullviewResArgs'));
   assert.ok(fs.readFileSync(path.join(wocDir, 'patch', 'patchd.js'), 'utf8').includes('cockpitMigrateKeepArgs'));
-  assert.ok(fs.readFileSync(path.join(wocDir, 'patch', 'carplay_locate.js'), 'utf8').includes("ALT_URL + '/map'"));
-
-  const mguRoot = path.join(tmp, 'mgu-store');
-  fs.mkdirSync(path.join(mguRoot, 'native', 'mgu-render'), { recursive: true });
-  fs.writeFileSync(path.join(mguRoot, 'native', 'mgu-render', 'component.json'), JSON.stringify({ id: 'mgu-render', kind: 'tool', version: '0.6.26' }), 'utf8');
-  const mguRes = patchMguStore(mguRoot);
-  assert.strictEqual(mguRes.mguRenderVersion, '0.6.26');
 
   // Verify loadExtraCatalogEntries merges upstream-built tool & app artifacts cleanly
   const upDir = path.join(tmp, 'upstream-out');

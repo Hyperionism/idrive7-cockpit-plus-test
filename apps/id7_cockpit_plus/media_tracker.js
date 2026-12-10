@@ -1308,6 +1308,7 @@ class MediaTracker {
             source: 'CarPlay',
             title: 'Midnight City',
             artist: 'M83',
+            album: "Hurry Up, We're Dreaming",
             elapsedSec,
             totalSec,
             remainSec: totalSec - elapsedSec,
@@ -1412,6 +1413,9 @@ class MediaTracker {
         const effectivePlaying = this.playing && !hmiSilentPause;
         const prog = active ? this._computeProgress(now, effectivePlaying) : null;
 
+        const rawAlbum = (m && m.album) || (h && h.album) || '';
+        const album = (rawAlbum && rawAlbum !== title && rawAlbum !== artist) ? rawAlbum : '';
+
         return {
             active,
             everActive: Boolean(this._everActive || active),
@@ -1419,6 +1423,7 @@ class MediaTracker {
             source: activeMp ? activeMp.source : (this.source || (m ? 'CarPlay' : '')),
             title,
             artist,
+            album,
             elapsedSec: prog ? prog.elapsedSec : null,
             totalSec: prog ? prog.totalSec : null,
             remainSec: prog ? prog.remainSec : null,

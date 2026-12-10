@@ -354,6 +354,14 @@ function createBackgroundRuntime(bg) {
         prevEnabled = nowEnabled;
         state.tick(Date.now(), true);
     });
+    if (bg && typeof bg.onSystemLanguageChange === 'function') {
+        bg.onSystemLanguageChange(() => {
+            if ((settings.get('uiLanguage') || 'auto') === 'auto') {
+                setLanguage('auto');
+                state.tick(Date.now(), true);
+            }
+        });
+    }
 
     const timer = setInterval(() => {
         try { state.tick(Date.now(), false); } catch (e) { log.warn('tick: ' + (e.message || e)); }
@@ -526,10 +534,11 @@ mgu.run({
                     : (sum.hudYieldedToNav ? ('  |  ' + tr('HUD yielded') + ' (' + (sum.hudYieldReason || 'mini-map') + ')')
                         : (sum.wocHudOverlay ? ('  |  ' + tr('HUD over Waze'))
                             : (sum.showOwnHudNav ? ('  |  ' + tr('HUD + Nav')) : ''))));
-            const stateTag = !enabled ? tr('Metrics Paused')
+            const verPrefix = (ctx.spec && ctx.spec.version) ? ('v' + ctx.spec.version + '  |  ') : '';
+            const stateTag = verPrefix + (!enabled ? tr('Metrics Paused')
                 : (renderer.ready ? tr('Metrics Active') : tr('Waiting for cluster-render')) +
                   '  |  ' + (t.demo ? tr('Demo') : tr('Live')) + ' ' + model.profile.mode.toUpperCase().replace('_', ' ') +
-                  clusterNote;
+                  clusterNote);
 
             const socPart = (typeof t.soc === 'number' && isFinite(t.soc)) ? ('SOC ' + Math.round(t.soc) + '%')
                 : (tr('OIL') + ' ' + fmtTempAscii(t.oilTempC, units));

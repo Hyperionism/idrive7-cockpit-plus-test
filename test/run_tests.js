@@ -2546,13 +2546,14 @@ function inBox(x, y, box) {
         // Step 2 in ['media', 'trip', 'tpms', 'off'] -> normal 4-wheel 'tpms' view!
         r.render(m, settingsObj, 3000);
         assert.strictEqual(r.lastSummary.rightWidgetPage, 'tpms');
+        // Upgraded Vehicle Health + 4-wheel TPMS widget keeps ry >= 455 (world y >= 543) clear of stock range labels (world y >= 550)!
         let belowSafe = 0;
-        for (let y = 428; y < r.layers.right_widget.cv.h; y++) {
+        for (let y = 455; y < r.layers.right_widget.cv.h; y++) {
             for (let x = 0; x < r.layers.right_widget.cv.w; x++) {
                 if (r.layers.right_widget.cv.d[(y * r.layers.right_widget.cv.w + x) * 4 + 3] > 0) belowSafe++;
             }
         }
-        assert.strictEqual(belowSafe, 0, 'normal 4-wheel TPMS widget must keep ry >= 428 clear');
+        assert.strictEqual(belowSafe, 0, 'Vehicle Health TPMS widget must keep ry >= 455 (world y >= 543) clear of stock labels');
 
         // Driver is on 'trip' (bcStep = 1), then TPMS Low Alert fires -> auto-switches to 'tpms' + shows HUD alert!
         m.telemetry.media.bcStep = 1;
@@ -2775,10 +2776,12 @@ function inBox(x, y, box) {
                 return Promise.resolve({ shutdown() { closed = true; }, get closed() { return closed; } });
             },
         };
-        hub.syncDemand({ enabled: true, vehicle: 'phev', iceChargeBar: true }, {});
+        hub.syncDemand({ enabled: true, vehicle: 'phev', iceChargeBar: true, widgetTrip: false }, {});
         assert.strictEqual(hub.activeWatchers().effReason, true, 'effReason must watch when iceChargeBar is enabled on PHEV');
-        hub.syncDemand({ enabled: true, vehicle: 'phev', iceChargeBar: false }, {});
-        assert.strictEqual(hub.activeWatchers().effReason, false, 'effReason must tear down when iceChargeBar is disabled');
+        hub.syncDemand({ enabled: true, vehicle: 'phev', iceChargeBar: false, widgetTrip: true }, {});
+        assert.strictEqual(hub.activeWatchers().effReason, true, 'effReason must watch when Efficiency widget (widgetTrip) is enabled on PHEV');
+        hub.syncDemand({ enabled: true, vehicle: 'phev', iceChargeBar: false, widgetTrip: false }, {});
+        assert.strictEqual(hub.activeWatchers().effReason, false, 'effReason must tear down when both iceChargeBar and widgetTrip are disabled');
         hub.stop();
 
         // 4. OverlayRenderer Option D visual rendering, layout isolation & 0ms brake priority
@@ -3293,8 +3296,8 @@ function inBox(x, y, box) {
         assert.strictEqual(appSpec.id, 'id7_cockpit_plus');
         assert.strictEqual(appSpec.title, 'Cockpit+');
         assert.strictEqual(appSpec.loggingId, 'OA7C');
-        assert.strictEqual(appSpec.requires && appSpec.requires['cluster-render'], '2.9.9');
-        assert.strictEqual(appSpec.requires && appSpec.requires['waze-on-cluster'], '2.9.7');
+        assert.strictEqual(appSpec.requires && appSpec.requires['cluster-render'], '2.9.10');
+        assert.strictEqual(appSpec.requires && appSpec.requires['waze-on-cluster'], '2.9.8');
         assert.strictEqual(appSpec.requires && appSpec.requires['cockpit-fullview'], '1.1.0');
         assert(!appSpec.npmFiles, 'jpeg_decoder.js must be bundled directly without npmFiles');
         assert(fs.existsSync(path.join(APP_DIR, 'jpeg_decoder.js')));
@@ -4519,6 +4522,226 @@ function inBox(x, y, box) {
         assert.strictEqual(mtUsb.snapshot(5200, false).source, 'USB');
         mtUsb.stop();
         fs.rmSync(tmpCovDir, { recursive: true, force: true });
+    });
+
+    /* 37. v0.9.27 BDC Sleep Guard & ReadOnlyDiag parked protection */
+    await test('v0.9.27 BDC sleep guard & ReadOnlyDiag parked protection (no false silent lockout)', async () => {
+        const cond = require(path.join(KIT_RT, 'condition'));
+        const { ReadOnlyDiag } = require(path.join(KIT_RT, 'readonly-diag'));
+
+        assert.strictEqual(cond.isParked(cond.fromValue({ statusConditionVehicle: 'FAHREN' })), false);
+        assert.strictEqual(cond.isParked(cond.fromValue({ statusConditionVehicle: 'WOHNEN' })), false);
+        assert.strictEqual(cond.isParked(cond.fromValue({ statusConditionVehicle: 'PARKEN_BN_IO' })), true);
+        assert.strictEqual(cond.isParked(cond.fromValue({ statusConditionVehicle: 'PARKEN_BN_NIO' })), true);
+        assert.strictEqual(cond.powerOn('FULL_ON_USER_ON'), true);
+        assert.strictEqual(cond.powerOn('POWERDOWN_MODE_USER_OFF'), false);
+
+        const origNow = Date.now;
+        let fakeNow = 1000000;
+        Date.now = () => fakeNow;
+        try {
+            const watches = {};
+            const mockSignals = {
+                watch(iface, _inst, h) { watches[iface] = h; return Promise.resolve({ shutdown() {} }); },
+                proxy() { return Promise.resolve(null); },
+                on() { return Promise.resolve(); },
+                onAvailable() { return Promise.resolve(); },
+            };
+            const noopLog = { info() {}, warn() {}, error() {}, debug() {} };
+            const rod = new ReadOnlyDiag(mockSignals, noopLog, { silentAfter: 2 });
+            await rod.init();
+            watches[cond.IFACE].VehicleCondition({ statusConditionVehicle: 'PARKEN_BN_IO' });
+            assert.strictEqual(rod.parked, false, 'before 60s grace elapses, parked must be false');
+            fakeNow += 65000;
+            assert.strictEqual(rod.parked, true, 'after 60s grace while PARKEN_BN_IO, parked must be true');
+
+            const r1 = await rod.physical(0x18, 0x22, [0xF1, 0x90]);
+            assert.strictEqual(r1, null, 'parked physical() must resolve null without sending');
+            assert.strictEqual(rod.stats.sent, 0, 'parked physical() must not send on TASU');
+            assert.strictEqual(rod.stats.missed, 0, 'parked physical() must not increment missed');
+            assert.strictEqual(rod.misses[0x18] || 0, 0, 'parked physical() must not increment per-ECU misses');
+            assert.strictEqual(rod.silent(0x18), false, 'parked physical() must not mark ECU silent');
+
+            const disc = await rod.discover();
+            assert.strictEqual(disc.size, 0, 'parked discover() must return empty map');
+            assert.strictEqual(rod.stats.sent, 0);
+
+            watches[cond.IFACE].VehicleCondition({ statusConditionVehicle: 'FAHREN' });
+            assert.strictEqual(rod.parked, false, 'FAHREN must exit parked immediately');
+        } finally {
+            Date.now = origNow;
+        }
+    });
+
+    /* 38. v0.9.27 Language normalization, detection priority & locale catalogs */
+    await test('v0.9.27 i18n language auto-detection, BMW enum mapping & locale coverage', () => {
+        const distKitDir = path.join(ROOT, 'dist', 'id7_cockpit_plus', 'source', 'javascript', 'kit');
+        const i18n = require(path.join(fs.existsSync(path.join(distKitDir, 'locale.json')) ? distKitDir : KIT_RT, 'i18n'));
+        assert.strictEqual(i18n.normalizeLanguage('CHINESISCH_SIMPLE'), 'zh-CN');
+        assert.strictEqual(i18n.normalizeLanguage('KANTONESISCH_SIMPLE'), 'zh-CN');
+        assert.strictEqual(i18n.normalizeLanguage('CHINESISCH_TRADITIONELL'), 'zh-TW');
+        assert.strictEqual(i18n.normalizeLanguage('ENGLISCH_UK'), 'en');
+        assert.strictEqual(i18n.normalizeLanguage({ currentDisplayLanguage: 'CHINESISCH_SIMPLE' }), 'zh-CN');
+        assert.strictEqual(i18n.normalizeLanguage('auto'), null);
+
+        // Ensure mgu.js checks screen _TITLE StringBundle & ignores POSIX LANG=en_US.UTF-8 false-positive
+        const mguSrc = fs.readFileSync(path.join(KIT_RT, 'mgu.js'), 'utf8');
+        assert.ok(mguSrc.includes("'_TITLE'") && mguSrc.includes('SID_APP_LANG_DETECT'), 'mgu.js must probe screen _TITLE StringBundle');
+        assert.ok(mguSrc.includes('_lastDetectedLang') && mguSrc.includes("norm === 'zh-CN' || norm === 'zh-TW'"), 'mgu.js must persist _lastDetectedLang and not let LANG=en overwrite car language');
+
+        const cn = JSON.parse(fs.readFileSync(path.join(KIT_RT, 'locales', 'zh-CN.json'), 'utf8'));
+        const tw = JSON.parse(fs.readFileSync(path.join(KIT_RT, 'locales', 'zh-TW.json'), 'utf8'));
+        ['Oil red warning temp', 'Coolant red warning temp', 'Gearbox red warning temp', 'Media card show album line',
+            'EV REGEN', 'GAS ENGINE', 'SAILING  -  COASTING FREE', 'CHECK', 'Since start'].forEach((k) => {
+            assert.ok(Object.prototype.hasOwnProperty.call(cn, k) && cn[k], 'zh-CN missing key: ' + k);
+            assert.ok(Object.prototype.hasOwnProperty.call(tw, k) && tw[k], 'zh-TW missing key: ' + k);
+        });
+    });
+
+    /* 39. v0.9.27 Right Media progress bar (ICE orange vs EV cyan) & album line */
+    await test('v0.9.27 Right Media bar color adapts to ICE orange vs EV/PHEV cyan + 3-line album', () => {
+        const tmpD = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-media-col-'));
+        const rMed = new OverlayRenderer({
+            allowPanel: true,
+            wazeStatusPath: path.join(tmpD, 'w.json'),
+            nativeZoomPath: path.join(tmpD, 'z'),
+        });
+        const cvIce = new Canvas(536, 520);
+        const cvEv = new Canvas(536, 520);
+        const mediaObj = {
+            active: true, playing: true, title: 'Midnight City', artist: 'M83', album: 'Hurry Up, We\'re Dreaming',
+            totalSec: 240, elapsedSec: 120, remainSec: 120, frac: 0.5, source: 'CarPlay',
+        };
+        rMed._paintRightMedia(cvIce, mediaObj, null, 1244, 88, false, { isIce: true, showAlbum: true });
+        rMed._paintRightMedia(cvEv, mediaObj, null, 1244, 88, false, { isIce: false, showAlbum: false });
+
+        // Sample progress bar filled region (barX0=42..220 at y=444)
+        let iceOrangePx = 0;
+        let evCyanPx = 0;
+        for (let x = 60; x < 180; x++) {
+            const oi = (444 * 536 + x) * 4;
+            if (cvIce.d[oi + 3] > 200 && cvIce.d[oi] > 220 && cvIce.d[oi + 1] >= 90 && cvIce.d[oi + 1] <= 150 && cvIce.d[oi + 2] < 60) iceOrangePx++;
+            if (cvEv.d[oi + 3] > 200 && cvEv.d[oi] < 100 && cvEv.d[oi + 1] > 180 && cvEv.d[oi + 2] > 220) evCyanPx++;
+        }
+        assert(iceOrangePx > 80, 'ICE Media progress bar must render BMW orange pixels, got ' + iceOrangePx);
+        assert(evCyanPx > 80, 'EV/PHEV Media progress bar must render cyan pixels, got ' + evCyanPx);
+        rMed.close();
+        fs.rmSync(tmpD, { recursive: true, force: true });
+    });
+
+    /* 40. v0.9.27 Curved Efficiency widget (BEV / PHEV / ICE) & ResetLogic3 decoding */
+    await test('v0.9.27 Curved Efficiency boomerang widget (BEV/PHEV/ICE) & ResetLogic3', () => {
+        const unitsMod = require(path.join(APP_DIR, 'units'));
+        const { decodeResetLogicData, RegenTracker } = require(path.join(APP_DIR, 'signals'));
+        const { formatEfficiencyStatus } = require(path.join(APP_DIR, 'overlay_renderer'));
+
+        const rl = decodeResetLogicData({
+            activeResetLogic: 4,
+            bcUnits: { averageConsumptionCombustion: 1, averageConsumptionElectric: 1, tachoDigital: 1 },
+            bcData3: [{
+                resetOption: 4,
+                consumptionCombustionAverageDigit: 72,
+                consumptionElectricAverageDigit: 168,
+                counterDistanceEDrive: 245,
+                counterDistanceCoasting: 42,
+                counterDistance: 342,
+                speedAverage: 480,
+            }],
+        }, unitsMod.METRIC_PRESET);
+        assert.strictEqual(rl.resetLabel, 'SINCE START');
+        assert(Math.abs(rl.avgFuelL100 - 7.2) < 0.05);
+        assert(Math.abs(rl.avgEvKmPerKwh - (100 / 16.8)) < 0.05);
+        assert(Math.abs(rl.edriveDistKm - 24.5) < 0.05);
+        assert(Math.abs(rl.coastingDistKm - 4.2) < 0.05);
+
+        const rt = new RegenTracker();
+        rt.update(-18, 6, 60, 'D', 1000);
+        rt.update(-18, 6, 55, 'D', 3000);
+        assert.strictEqual(rt.pct(), 75);
+
+        const tmpD = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-eff-'));
+        const rEff = new OverlayRenderer({
+            allowPanel: true,
+            wazeStatusPath: path.join(tmpD, 'w.json'),
+            nativeZoomPath: path.join(tmpD, 'z'),
+        });
+        const baseTel = {
+            frangeKm: 420, erangeKm: 65, tripDistKm: 34.2, tripMinutes: 42,
+            bcEdriveKm: 18.4, bcCoastingKm: 3.1, bcAvgSpeedKmh: 52, bcResetLabel: 'Since start',
+            avgFuelL100: 7.4, avgEvKmPerKwh: 5.8, hvKw: -12, regenRecoveryPct: 38,
+        };
+        const cvIceEff = new Canvas(536, 520);
+        const cvPhevEff = new Canvas(536, 520);
+        const cvBevEff = new Canvas(536, 520);
+        rEff._paintRightTrip(cvIceEff, Object.assign({}, baseTel, { hvKw: null }), { value: '6.8', unit: 'L/100' }, { vehicleType: 'ice', isEv: false, mode: 'gas_warm' }, unitsMod.METRIC_PRESET, { fuelLPer100km: 6.8, isDfco: false, tripAvgFuelL100: 7.4 });
+        rEff._paintRightTrip(cvPhevEff, baseTel, { value: '6.2', unit: 'km/kWh' }, { vehicleType: 'phev', isEv: true, mode: 'ev_regen' }, unitsMod.METRIC_PRESET, { evKmPerKwh: 6.2, isDfco: false });
+        rEff._paintRightTrip(cvBevEff, baseTel, { value: '6.4', unit: 'km/kWh' }, { vehicleType: 'bev', isEv: true, mode: 'ev_drive' }, unitsMod.METRIC_PRESET, { evKmPerKwh: 6.4, isDfco: false });
+
+        const countNz = (cv) => { let n = 0; for (let i = 3; i < cv.d.length; i += 4) if (cv.d[i] > 0) n++; return n; };
+        assert(countNz(cvIceEff) > 15000 && countNz(cvPhevEff) > 15000 && countNz(cvBevEff) > 15000, 'Curved Efficiency gauge must paint across ICE/PHEV/BEV');
+        assert.ok(formatEfficiencyStatus({ sailing: true }, {}, { vehicleType: 'ice', isEv: false }, unitsMod.METRIC_PRESET).text.length > 0);
+        rEff.close();
+        fs.rmSync(tmpD, { recursive: true, force: true });
+    });
+
+    /* 41. v0.9.27 Vehicle Health schematic & custom red warning temps */
+    await test('v0.9.27 Vehicle Health top-down schematic & custom bottom-left red warning thresholds', () => {
+        const unitsMod = require(path.join(APP_DIR, 'units'));
+        const { getCarTopSchematic } = require(path.join(APP_DIR, 'car_schematic'));
+        const { detectAnomaly } = require(path.join(APP_DIR, 'vehicle_profile'));
+        const { formatCornerRightMetric, resolveTempThresholds } = require(path.join(APP_DIR, 'overlay_renderer'));
+
+        const schem = getCarTopSchematic();
+        assert(schem && schem.w === 108 && schem.h === 216 && schem.d.length === 108 * 216 * 4, 'Car schematic must render 108x216 RGBA sprite');
+
+        const customThresh = resolveTempThresholds({ coldOilC: 70, oilWarnC: 110, coolantWarnC: 100, gearboxWarnC: 95 });
+        assert.strictEqual(customThresh.oilWarnC, 110);
+        assert.strictEqual(customThresh.coolantWarnC, 100);
+        assert.strictEqual(customThresh.gearboxWarnC, 95);
+
+        const gbxRight = formatCornerRightMetric({ gearboxOilC: 96 }, unitsMod.METRIC_PRESET, 'gbx', customThresh);
+        assert.strictEqual(gbxRight.col, '#ef4444', 'GBX corner_right must turn red at custom gearboxWarnC=95');
+        const gbxAlert = detectAnomaly({ gearboxOilC: 96 }, unitsMod.METRIC_PRESET, {}, 5000, { gearboxWarnC: 95 });
+        assert(gbxAlert && gbxAlert.id === 'gbox', 'detectAnomaly must respect custom gearboxWarnC=95');
+
+        const tmpD = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-health-'));
+        const rH = new OverlayRenderer({
+            allowPanel: true,
+            wazeStatusPath: path.join(tmpD, 'w.json'),
+            nativeZoomPath: path.join(tmpD, 'z'),
+        });
+
+        // Bottom-left & map-left red pixel check at custom thresholds
+        const cvCl = new Canvas(132, 68);
+        const cvMl = new Canvas(148, 70);
+        rH._paintCornerLeft(cvCl, { oilTempC: 112, coolantTempC: 102, gearboxOilC: 97 }, unitsMod.METRIC_PRESET, 'oil_cool', customThresh, false);
+        rH._paintMapLeft(cvMl, { oilTempC: 112, coolantTempC: 102, gearboxOilC: 97 }, unitsMod.METRIC_PRESET, 'oil_gbx', customThresh);
+        const countRedPx = (cv) => {
+            let n = 0;
+            for (let i = 0; i < cv.d.length; i += 4) if (cv.d[i + 3] > 180 && cv.d[i] > 210 && cv.d[i + 1] < 100 && cv.d[i + 2] < 100) n++;
+            return n;
+        };
+        assert(countRedPx(cvCl) > 40, 'corner_left must render red digits when oil/coolant exceed custom warn thresholds');
+        assert(countRedPx(cvMl) > 40, 'map_left must render red digits when oil/gbx exceed custom warn thresholds');
+
+        // Vehicle Health normal views (PHEV / ICE / BEV) + TPMS alert view
+        const cvHealthPhev = new Canvas(536, 520);
+        const cvHealthIce = new Canvas(536, 520);
+        const cvHealthBev = new Canvas(536, 520);
+        const tpmsSample = {
+            FL: { pressureBar: 2.5, targetBar: 2.5, tempC: 32 },
+            FR: { pressureBar: 2.5, targetBar: 2.5, tempC: 33 },
+            RL: { pressureBar: 2.7, targetBar: 2.7, tempC: 34 },
+            RR: { pressureBar: 2.7, targetBar: 2.7, tempC: 34 },
+        };
+        rH._paintRightTpmsAlerts(cvHealthPhev, { tpms: tpmsSample, v12: 14.1, soc12: 88, hvVolts: 356, battTempC: 24, gearboxOilC: 68 }, null, unitsMod.METRIC_PRESET, { profile: { vehicleType: 'phev' }, thresholds: customThresh });
+        rH._paintRightTpmsAlerts(cvHealthIce, { tpms: tpmsSample, v12: 14.2, soc12: 91, oilTempC: 98, gearboxOilC: 82 }, null, unitsMod.METRIC_PRESET, { profile: { vehicleType: 'ice' }, thresholds: customThresh });
+        rH._paintRightTpmsAlerts(cvHealthBev, { tpms: tpmsSample, v12: 14.0, soc12: 90, hvVolts: 398, battTempC: 26, hvSocPct: 78, erangeKm: 320 }, null, unitsMod.METRIC_PRESET, { profile: { vehicleType: 'bev' }, thresholds: customThresh });
+        const countNz = (cv) => { let n = 0; for (let i = 3; i < cv.d.length; i += 4) if (cv.d[i] > 0) n++; return n; };
+        assert(countNz(cvHealthPhev) > 15000 && countNz(cvHealthIce) > 15000 && countNz(cvHealthBev) > 15000, 'Vehicle Health must render schematic + vitals cleanly across PHEV/ICE/BEV');
+
+        rH.close();
+        fs.rmSync(tmpD, { recursive: true, force: true });
     });
 
     console.log('\nAll ' + passed + ' tests passed.');

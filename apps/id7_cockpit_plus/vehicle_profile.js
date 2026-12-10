@@ -18,8 +18,11 @@ function coldRevCeilingRpm(oilTempC, coldOilThresholdC) {
     return Math.round((4500 + (oilTempC - 60) / Math.max(1, thresh - 60) * 1000) / 100) * 100;
 }
 
-function detectAnomaly(telemetry, units, state, nowMs) {
+function detectAnomaly(telemetry, units, state, nowMs, settings) {
     const t = telemetry || {};
+    const s = settings || {};
+    const gbxWarnC = clamp(Math.round(Number(s.gearboxWarnC !== undefined && s.gearboxWarnC !== '' ? s.gearboxWarnC : 105) || 105), 85, 140);
+    const gbxCritC = gbxWarnC + 10;
     const fmtTemp = (c) => {
         if (typeof c !== 'number' || !isFinite(c)) return '--';
         return (units && units.tempUnit === 'F') ? (Math.round(c * 9 / 5 + 32) + '\u00B0F') : (Math.round(c) + '\u00B0C');
@@ -86,10 +89,10 @@ function detectAnomaly(telemetry, units, state, nowMs) {
         if (worstTpms) return worstTpms;
     }
 
-    // 2. ZF 8HP Gearbox over-temperature (> 105°C / 221°F)
-    if (typeof t.gearboxOilC === 'number' && isFinite(t.gearboxOilC) && t.gearboxOilC >= 105) {
-        const gCrit = t.gearboxOilC >= 115;
-        const limTxt = (units && units.tempUnit === 'F') ? (gCrit ? '239\u00B0F' : '221\u00B0F') : (gCrit ? '115\u00B0C' : '105\u00B0C');
+    // 2. ZF 8HP Gearbox over-temperature (default >= 105°C amber / >= 115°C red, customizable)
+    if (typeof t.gearboxOilC === 'number' && isFinite(t.gearboxOilC) && t.gearboxOilC >= gbxWarnC) {
+        const gCrit = t.gearboxOilC >= gbxCritC;
+        const limTxt = fmtTemp(gCrit ? gbxCritC : gbxWarnC);
         return {
             id: 'gbox',
             severity: gCrit ? 'red' : 'amber',
@@ -253,7 +256,7 @@ class VehicleProfile {
         const coldCeilingRpm = (mode === 'gas_cold' && oilTempC !== null)
             ? coldRevCeilingRpm(oilTempC, coldOilC) : null;
 
-        const alert = s.smartAlerts !== false ? detectAnomaly(t, units, this._alertState, now) : null;
+        const alert = s.smartAlerts !== false ? detectAnomaly(t, units, this._alertState, now, s) : null;
 
         return {
             vehicleType,
