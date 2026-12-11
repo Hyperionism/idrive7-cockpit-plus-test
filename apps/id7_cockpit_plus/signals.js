@@ -1210,10 +1210,13 @@ function decodeResetLogicData(v, fallbackUnits, opts) {
             avgSpeedKmh = entry.speedAverage * distScale;
         }
         let tripMinutes = null;
-        if (entry.dateTimeTrip && typeof entry.dateTimeTrip === 'object') {
-            const dh = entry.dateTimeTrip.hour !== undefined ? entry.dateTimeTrip.hour : entry.dateTimeTrip.hours;
-            const dm = entry.dateTimeTrip.minute !== undefined ? entry.dateTimeTrip.minute : entry.dateTimeTrip.minutes;
-            if (typeof dh === 'number' && typeof dm === 'number' && isFinite(dh) && isFinite(dm) && dh < 250 && dm < 60) {
+        const durObj = (entry.drivingTime && typeof entry.drivingTime === 'object')
+            ? entry.drivingTime
+            : ((entry.rideDuration && typeof entry.rideDuration === 'object') ? entry.rideDuration : null);
+        if (durObj) {
+            const dh = durObj.hour !== undefined ? durObj.hour : durObj.hours;
+            const dm = durObj.minute !== undefined ? durObj.minute : durObj.minutes;
+            if (typeof dh === 'number' && typeof dm === 'number' && isFinite(dh) && isFinite(dm) && dh < 250 && dm < 60 && (dh > 0 || dm > 0)) {
                 tripMinutes = dh * 60 + dm;
             }
         }
@@ -1913,6 +1916,8 @@ class SignalHub {
         this._bdsGbxFirst = null;
         this._bdsGbxMoved = false;
         this._egsFails = 0;
+        this._sessionDriveSec = 0;
+        this._sessionDriveLastT = 0;
         this.hvacState = createHvacState();
         this.chargingRaw = { _shorePowerSince: 0 };
         this.tpmsRaw = { p: {}, target: {}, temp: {}, psiSeen: false };
@@ -3657,6 +3662,31 @@ class SignalHub {
 
         const regenRecoveryPct = this.regenTracker.update(hvKw, fb.frictionKw, speedKmh, l.stage || null, now);
 
+        const rpmVal = l.rpm !== undefined ? l.rpm : 0;
+        if (this._sessionDriveLastT > 0 && now > this._sessionDriveLastT) {
+            const dtS = (now - this._sessionDriveLastT) / 1000;
+            if (dtS > 0 && dtS <= 5 && ((speedKmh !== null && speedKmh > 0.5) || rpmVal >= 400)) {
+                this._sessionDriveSec += dtS;
+            }
+        }
+        this._sessionDriveLastT = now;
+
+        const tripDistVal = l.bcTripDistKm !== undefined ? l.bcTripDistKm : (l.tripDistKm !== undefined ? l.tripDistKm : null);
+        const avgSpdVal = l.rlAvgSpeedKmh !== undefined ? l.rlAvgSpeedKmh : (l.bcAvgSpeedKmh !== undefined ? l.bcAvgSpeedKmh : null);
+        let tripMinutesVal = null;
+        if (typeof l.rlTripMinutes === 'number' && isFinite(l.rlTripMinutes) && l.rlTripMinutes > 0) {
+            tripMinutesVal = l.rlTripMinutes;
+        } else if (typeof l.tripMinutes === 'number' && isFinite(l.tripMinutes) && l.tripMinutes > 0) {
+            tripMinutesVal = l.tripMinutes;
+        } else if (typeof tripDistVal === 'number' && isFinite(tripDistVal) && tripDistVal > 0.2 &&
+            typeof avgSpdVal === 'number' && isFinite(avgSpdVal) && avgSpdVal > 1) {
+            tripMinutesVal = Math.max(1, Math.round((tripDistVal / avgSpdVal) * 60));
+        } else if (this._sessionDriveSec >= 60) {
+            tripMinutesVal = Math.floor(this._sessionDriveSec / 60);
+        } else if (l.tripMinutes === 0) {
+            tripMinutesVal = 0;
+        }
+
         return {
             speedKmh: l.speedKmh !== undefined ? l.speedKmh : null,
             rpm: l.rpm !== undefined ? l.rpm : 0,
@@ -3723,11 +3753,11 @@ class SignalHub {
             charging,
             localClockOffsetMin,
             carClockSource: l.carClockSource || null,
-            tripDistKm: l.bcTripDistKm !== undefined ? l.bcTripDistKm : (l.tripDistKm !== undefined ? l.tripDistKm : null),
+            tripDistKm: tripDistVal,
             rawWayPassed: l.rawWayPassed !== undefined ? l.rawWayPassed : null,
             odoKm: l.odoKm !== undefined ? l.odoKm : null,
-            tripMinutes: l.rlTripMinutes !== undefined ? l.rlTripMinutes : (l.tripMinutes !== undefined ? l.tripMinutes : null),
-            bcAvgSpeedKmh: l.rlAvgSpeedKmh !== undefined ? l.rlAvgSpeedKmh : (l.bcAvgSpeedKmh !== undefined ? l.bcAvgSpeedKmh : null),
+            tripMinutes: tripMinutesVal,
+            bcAvgSpeedKmh: avgSpdVal,
             probeRemainingSec,
             probeSavedPath: this.probe.savedPath,
             driveMode: l.driveMode || 'comfort',

@@ -11,8 +11,8 @@ const { decodeCoverThumb, MAX_BYTES } = require('./image_decode');
 const { foldAscii } = require('./hud_nav_renderer');
 
 const COVER_SIDE = 176;
-const META_KEYS = { 3: 'TITLE', 5: 'ARTIST', 7: 'ALBUM', 9: 'ALBUM_ARTIST', 17: 'COVER_FILE', 32: 'PERFORMER', 40: 'EPISODE', 47: 'SERIES' };
-const ITEM_TYPES = { 0: 'UNDEFINED', 1: 'ARTIST', 2: 'ALBUM', 3: 'TITLE', ARTIST: 'ARTIST', ALBUM: 'ALBUM', TITLE: 'TITLE', UNDEFINED: 'UNDEFINED' };
+const META_KEYS = { 3: 'TITLE', 5: 'ARTIST', 7: 'ALBUM', 9: 'ALBUM_ARTIST', 16: 'COVER_FILE', 17: 'COVER_FILE', 18: 'COVER_ART', 32: 'PERFORMER', 40: 'EPISODE', 47: 'SERIES' };
+const ITEM_TYPES = { 0: 'UNDEFINED', 1: 'ARTIST', 2: 'ALBUM', 3: 'TITLE', ARTIST: 'ARTIST', ALBUM: 'ALBUM', TITLE: 'TITLE', TRACK: 'TITLE', SONG: 'TITLE', UNDEFINED: 'UNDEFINED' };
 const PAGES = ['media', 'trip', 'tpms', 'off'];
 const BOLD_OPTS = { font: 'bold' };
 
@@ -32,7 +32,7 @@ function normId(v) {
 function sourceLabelForInstance(inst) {
     const s = String(inst || '');
     if (/carplay/i.test(s)) return 'CarPlay';
-    if (/androidauto|aap/i.test(s)) return 'Android Auto';
+    if (/androidauto|android|aap|projected/i.test(s)) return 'Android Auto';
     if (/bt|bluetooth|a2dp/i.test(s)) return 'Bluetooth';
     if (/usb|ipod|mtp/i.test(s)) return 'USB';
     if (/music|internal|hdd/i.test(s)) return 'Music';
@@ -67,7 +67,7 @@ function discoverMediaPlayerInstances(signalsApi) {
         if (/carplay/i.test(x)) return 0;
         if (/bt|bluetooth|a2dp/i.test(x)) return 1;
         if (/usb|ipod|mtp/i.test(x)) return 2;
-        if (/androidauto|aap/i.test(x)) return 3;
+        if (/androidauto|android|aap|projected/i.test(x)) return 3;
         if (/music|internal|hdd/i.test(x)) return 4;
         return 5;
     };
@@ -167,31 +167,47 @@ function extractMetaValue(v, depth) {
     return '';
 }
 
+function isNoSourcePlaceholder(s) {
+    if (!s || typeof s !== 'string') return false;
+    return /^(no active entertainment source|no entertainment source|no media( playing| source)?|no device connected|no source|entertainment|无启动的娱乐源|无可用娱乐源|未连接设备|未播放媒体|無啟動的娛樂源|無可用娛樂源)$/i.test(s.trim());
+}
+
 function parseMediaPlayerMetadata(meta) {
     const list = Array.isArray(meta) ? meta : (isObj(meta) && Array.isArray(meta.metadata) ? meta.metadata : null);
     if (list) {
         const map = {};
+        let coverFile = '';
+        let coverBytes = null;
         for (let i = 0; i < list.length; i++) {
             const e = list[i];
             if (!isObj(e) || e.key === undefined) continue;
             let k = e.key;
             if (isObj(k)) k = k.name !== undefined ? k.name : k.value;
             k = typeof k === 'number' ? META_KEYS[k] : String(k).toUpperCase();
+            if (k && /COVER|ARTWORK|THUMB|IMAGE/i.test(k)) {
+                const rawBytes = toBytesBuffer(e.value) ||
+                    (isObj(e.value) ? toBytesBuffer(e.value.byteBufferValue || e.value.binaryValue || e.value.bytes || e.value.data) : null);
+                if (rawBytes && hasImageMagic(rawBytes) && !coverBytes) coverBytes = rawBytes;
+                const valStr = extractMetaValue(e.value, 0);
+                if (valStr && !coverFile) coverFile = valStr.replace(/\0/g, '').trim();
+                continue;
+            }
             const val = extractMetaValue(e.value, 0);
             if (k && val && !map[k]) map[k] = val;
         }
         const title = cleanMediaText(map.TITLE || map.EPISODE || '', 160);
         const artist = cleanMediaText(map.ARTIST || map.SERIES || map.ALBUM_ARTIST || map.PERFORMER || '', 80);
         const album = cleanMediaText(map.ALBUM || '', 80);
-        const coverFile = typeof map.COVER_FILE === 'string' ? map.COVER_FILE.replace(/\0/g, '').trim() : '';
         if (!title && !artist) return null;
-        return { title: title || artist, artist: title ? artist : album, album, coverFile, explicitTitle: Boolean(title) };
+        if (!artist && isNoSourcePlaceholder(title)) return null;
+        return { title: title || artist, artist: title ? artist : album, album, coverFile, coverBytes, explicitTitle: Boolean(title) };
     }
     if (!isObj(meta)) return null;
     const t = cleanMediaText(meta.title || meta.track || meta.episode || '', 160);
     const a = cleanMediaText(meta.artist || meta.series || meta.performer || '', 80);
     if (!t && !a) return null;
-    return { title: t || a, artist: t ? a : '', album: cleanMediaText(meta.album || '', 80), coverFile: '', explicitTitle: Boolean(t) };
+    if (!a && isNoSourcePlaceholder(t)) return null;
+    return { title: t || a, artist: t ? a : '', album: cleanMediaText(meta.album || '', 80), coverFile: '', coverBytes: null, explicitTitle: Boolean(t) };
 }
 
 function parseHmiPlayerMetadata(v) {
@@ -204,15 +220,28 @@ function parseHmiPlayerMetadata(v) {
     const t2 = ITEM_TYPES[v.secondLineType] || '';
     const uiType = v.uiType;
     const isThreeRow = uiType === 2 || uiType === 'THREE_ROWS_TEXT' || l3Raw.length > 0;
-
-    // Extract any unique track/episode line inside threeRowText (BMW often sends Show in firstLineText,
-    // Date/Album in secondLineText, and Episode/Track in threeRowText).
+    const trackId = typeof v.trackId === 'number' && isFinite(v.trackId) ? v.trackId : null;
     const l3Parts = l3Raw ? l3Raw.split(/\n+/).map((s) => s.trim()).filter(Boolean) : [];
+    const shape = (t1 || String(v.firstLineType !== undefined ? v.firstLineType : '?')) + '/' +
+        (t2 || String(v.secondLineType !== undefined ? v.secondLineType : '?')) +
+        (l3Raw ? ('/3R(' + l3Parts.length + ')') : '');
+
+    if ((!l1 || isNoSourcePlaceholder(l1)) && (!l2 || isNoSourcePlaceholder(l2)) && (!l3Parts.length || l3Parts.every(isNoSourcePlaceholder))) {
+        return { empty: true, trackId, shape };
+    }
+
+    // Extract any unique line inside threeRowText (Podcast sends Show/Date in l1/l2 + Episode in l3;
+    // Android Auto / BT often sends Title/Artist in l1/l2 + Album in l3).
     const l3Unique = [];
     for (let i = 0; i < l3Parts.length; i++) {
         const s = l3Parts[i];
         if (s !== l1 && s !== l2 && l3Unique.indexOf(s) < 0) l3Unique.push(s);
     }
+
+    const l1l2AreMetaOnly = (t1 === 'ARTIST' && t2 === 'ALBUM') ||
+        (t1 === 'ALBUM' && t2 === 'ARTIST') ||
+        (t1 === 'ARTIST' && !l2) ||
+        (t1 === 'ALBUM' && !l2);
 
     let rawTitle = '';
     let explicitTitle = false;
@@ -222,6 +251,12 @@ function parseHmiPlayerMetadata(v) {
     } else if (t2 === 'TITLE' && l2) {
         rawTitle = l2;
         explicitTitle = true;
+    } else if (l1l2AreMetaOnly && l3Unique.length > 0) {
+        rawTitle = l3Unique[0];
+        explicitTitle = true;
+    } else if (l1 && t1 !== 'ARTIST' && t1 !== 'ALBUM') {
+        rawTitle = l1;
+        explicitTitle = Boolean(l3Unique.length > 0);
     } else if (l3Unique.length > 0) {
         rawTitle = l3Unique[0];
         explicitTitle = true;
@@ -242,14 +277,19 @@ function parseHmiPlayerMetadata(v) {
     else if (l1 && l1 !== rawTitle) rawArtist = l1;
     else if (l2 && l2 !== rawTitle) rawArtist = l2;
 
-    const rawAlbum = (t1 === 'ALBUM' && l1) ? l1 : ((t2 === 'ALBUM' && l2) ? l2 : '');
+    let rawAlbum = (t1 === 'ALBUM' && l1) ? l1 : ((t2 === 'ALBUM' && l2) ? l2 : '');
+    if (!rawAlbum && l3Unique.length > 0) {
+        for (let i = 0; i < l3Unique.length; i++) {
+            const cand = l3Unique[i];
+            if (cand && cand !== rawTitle && cand !== rawArtist && !isNoSourcePlaceholder(cand)) {
+                rawAlbum = cand;
+                break;
+            }
+        }
+    }
     const title = cleanMediaText(rawTitle, 160);
     const artist = cleanMediaText(rawArtist, 80);
     const album = cleanMediaText(rawAlbum, 80);
-    const trackId = typeof v.trackId === 'number' && isFinite(v.trackId) ? v.trackId : null;
-    const shape = (t1 || String(v.firstLineType !== undefined ? v.firstLineType : '?')) + '/' +
-        (t2 || String(v.secondLineType !== undefined ? v.secondLineType : '?')) +
-        (l3Raw ? ('/3R(' + l3Parts.length + ')') : '');
 
     if (!title && !artist) return { empty: true, trackId, shape };
     return {
@@ -432,7 +472,23 @@ function toBytesBuffer(raw) {
     if (!raw) return null;
     if (Buffer.isBuffer(raw)) return raw;
     if (raw instanceof Uint8Array) return Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+    if (typeof ArrayBuffer !== 'undefined') {
+        if (ArrayBuffer.isView(raw)) return Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+        if (raw instanceof ArrayBuffer) return Buffer.from(raw);
+    }
     if (Array.isArray(raw) && raw.length > 0) return Buffer.from(raw);
+    if (typeof raw === 'string' && raw.length > 64) {
+        const s = raw.trim();
+        if (/^(?:\/9j\/|iVBOR)/.test(s)) {
+            try { return Buffer.from(s, 'base64'); } catch (e) { return null; }
+        }
+        return null;
+    }
+    if (isObj(raw)) {
+        if (raw.type === 'Buffer' && Array.isArray(raw.data) && raw.data.length > 0) return Buffer.from(raw.data);
+        const nested = raw.data || raw.bytes || raw.byteBufferValue || raw.binaryValue;
+        if (nested && nested !== raw) return toBytesBuffer(nested);
+    }
     return null;
 }
 
@@ -481,7 +537,7 @@ class MediaTracker {
         this._mpSubs = [];
         this._activeMpInst = '';
         this.time = null; // { elapsedSec, totalSec, atMs }
-        this.playing = true;
+        this.playing = false;
         this.source = '';
         this.trackKey = '';
         this.trackSinceMs = 0;
@@ -490,6 +546,7 @@ class MediaTracker {
         this._lastHmiProg = null;
         this._hmiProgAdvAt = 0;
         this._hmiProgAdvCount = 0;
+        this._mpTimeAdvCount = 0;
         this._hmiProgStallSince = 0;
         this.cover = null; // { w, h, d, accent, id }
         this.coverRev = 0;
@@ -500,6 +557,7 @@ class MediaTracker {
         this._lastTrackChangeAt = 0;
         this._lastEmptyCoverAt = 0;
         this._hmiEmptySince = 0;
+        this._hmiEmptyTimer = null;
         this._everActive = false;
         this._chunkState = null; // { id, totalSize, buf, written }
         this._decodeTimer = null;
@@ -707,29 +765,29 @@ class MediaTracker {
         this._coverRefetchTimer = setTimeout(() => {
             this._coverRefetchTimer = null;
             if (this._stopped) return;
-            if (this._coverPending && this._coverUpdatedAt < changedAt - 1200) {
+            if ((this._coverPending || !this.cover) && (!this.cover || this._coverUpdatedAt < changedAt)) {
                 this._queryCoverArtNow();
             }
         }, 450);
         if (this._coverRefetchTimer && typeof this._coverRefetchTimer.unref === 'function') {
             this._coverRefetchTimer.unref();
         }
-        // Second stage for slower Bluetooth AVRCP BIP / USB album-art transfers
+        // Second stage for slower Bluetooth AVRCP BIP / USB / Android Auto album-art transfers
         this._coverRefetchTimer2 = setTimeout(() => {
             this._coverRefetchTimer2 = null;
             if (this._stopped) return;
-            if (this._coverPending && this._coverUpdatedAt < changedAt - 1200) {
+            if ((this._coverPending || !this.cover) && (!this.cover || this._coverUpdatedAt < changedAt)) {
                 this._queryCoverArtNow();
             }
         }, 1800);
         if (this._coverRefetchTimer2 && typeof this._coverRefetchTimer2.unref === 'function') {
             this._coverRefetchTimer2.unref();
         }
-        // Third stage for slow Bluetooth AVRCP BIP cover deliveries (2-3s)
+        // Third stage for slow Bluetooth AVRCP BIP / Android Auto cover deliveries (2-3s)
         this._coverRefetchTimer3 = setTimeout(() => {
             this._coverRefetchTimer3 = null;
             if (this._stopped) return;
-            if (this._coverPending && this._coverUpdatedAt < changedAt - 1200) {
+            if ((this._coverPending || !this.cover) && (!this.cover || this._coverUpdatedAt < changedAt)) {
                 this._queryCoverArtNow();
             }
         }, 3200);
@@ -782,7 +840,7 @@ class MediaTracker {
     }
 
     _loadCoverFile(rawPath, allowRetry) {
-        const filePath = typeof rawPath === 'string' ? rawPath.replace(/^file:\/\//i, '').trim() : '';
+        const filePath = typeof rawPath === 'string' ? rawPath.replace(/^file:\/\/(?:localhost)?/i, '').trim() : '';
         if (!filePath || filePath.length > 360 || filePath.indexOf('..') >= 0) return;
         const fseq = ++this._coverFileSeq;
         if (this._coverFileRetryTimer) {
@@ -802,20 +860,79 @@ class MediaTracker {
                 this._coverFileRetryTimer.unref();
             }
         };
-        fs.stat(filePath, (err, st) => {
-            if (err || !st || !st.isFile() || st.size <= 0 || st.size > MAX_BYTES || fseq !== this._coverFileSeq || this._stopped) {
-                onFail();
-                return;
-            }
-            fs.readFile(filePath, (err2, buf) => {
-                if (err2 || !buf || fseq !== this._coverFileSeq || this._stopped) {
+        const tryReadPath = (candidate, canDecodeFallback) => {
+            fs.stat(candidate, (err, st) => {
+                if (err || !st || !st.isFile() || st.size <= 0 || st.size > MAX_BYTES || fseq !== this._coverFileSeq || this._stopped) {
+                    if (canDecodeFallback && candidate.indexOf('%') >= 0) {
+                        let decoded = '';
+                        try { decoded = decodeURIComponent(candidate); } catch (e) { decoded = ''; }
+                        if (decoded && decoded !== candidate && decoded.indexOf('..') < 0) {
+                            tryReadPath(decoded, false);
+                            return;
+                        }
+                    }
                     onFail();
                     return;
                 }
-                const ok = this._applyCoverBytes('file:' + filePath, buf, true);
-                if (!ok) onFail();
+                fs.readFile(candidate, (err2, buf) => {
+                    if (err2 || !buf || fseq !== this._coverFileSeq || this._stopped) {
+                        onFail();
+                        return;
+                    }
+                    const ok = this._applyCoverBytes('file:' + candidate, buf, true);
+                    if (!ok) onFail();
+                });
             });
-        });
+        };
+        tryReadPath(filePath, true);
+    }
+
+    _clearDisconnectedMedia(now) {
+        if (this._hmiEmptyTimer) {
+            clearTimeout(this._hmiEmptyTimer);
+            this._hmiEmptyTimer = null;
+        }
+        const emptySince = this._hmiEmptySince || now;
+        const keys = Object.keys(this._mpInstances);
+        let anyActiveMp = false;
+        for (let i = 0; i < keys.length; i++) {
+            const slot = this._mpInstances[keys[i]];
+            if (!slot) continue;
+            if (slot.playing === true || (slot.meta && slot.metaAt > emptySince)) {
+                anyActiveMp = true;
+            }
+        }
+        this.hmiMeta = null;
+        this._hmiEmptySince = 0;
+        if (anyActiveMp) return;
+
+        this.hmiMain = null;
+        this.hmiMainThird = '';
+        for (let i = 0; i < keys.length; i++) {
+            const slot = this._mpInstances[keys[i]];
+            if (!slot) continue;
+            if (slot.playing !== true) {
+                slot.meta = null;
+                slot.time = null;
+            }
+        }
+        this.mpMeta = null;
+        this.mpPlaying = false;
+        this._activeMpInst = '';
+        this.time = null;
+        this._lastHmiProg = null;
+        this._hmiProgAdvCount = 0;
+        this._mpTimeAdvCount = 0;
+        this._hmiProgStallSince = 0;
+        this.playing = false;
+        this._coverClearAt = 0;
+        this._cancelCoverTimers();
+        if (this.cover) {
+            this.cover = null;
+            this._coverUpdatedAt = 0;
+            this.coverRev++;
+        }
+        this._notifyMediaChange('disconnect');
     }
 
     feedHmiMainMenuMetadata(v) {
@@ -850,11 +967,25 @@ class MediaTracker {
         if (parsed.empty) {
             if (!this._hmiEmptySince) this._hmiEmptySince = now;
             if (now - this._hmiEmptySince >= 5000) {
-                this.hmiMeta = null;
+                this._clearDisconnectedMedia(now);
+            } else if (!this._hmiEmptyTimer && !this._stopped) {
+                this._hmiEmptyTimer = setTimeout(() => {
+                    this._hmiEmptyTimer = null;
+                    if (!this._stopped && this._hmiEmptySince && (Date.now() - this._hmiEmptySince >= 5000)) {
+                        this._clearDisconnectedMedia(Date.now());
+                    }
+                }, 5100);
+                if (this._hmiEmptyTimer && typeof this._hmiEmptyTimer.unref === 'function') {
+                    this._hmiEmptyTimer.unref();
+                }
             }
             return;
         }
         this._hmiEmptySince = 0;
+        if (this._hmiEmptyTimer) {
+            clearTimeout(this._hmiEmptyTimer);
+            this._hmiEmptyTimer = null;
+        }
         this._everActive = true;
         const prevMeta = this.hmiMeta;
         const prevKey = prevMeta ? (prevMeta.title + '|' + prevMeta.artist) : '';
@@ -870,10 +1001,6 @@ class MediaTracker {
             this.mpMeta.artist !== parsed.title && this.mpMeta.artist !== parsed.artist &&
             this.mpMeta.title !== parsed.title) {
             this.mpMeta = null;
-        }
-        // Clear stale CarPlayMedia PAUSED state when fresh BT/USB track/lyrics arrive
-        if (!this.mpPlaying && !this.playing && (!this._hmiProgStallSince || (now - this._hmiProgStallSince < 2500))) {
-            this.playing = true;
         }
         const trackIdChanged = parsed.trackId !== null && prevTrackId !== null && parsed.trackId !== prevTrackId;
         const albumChanged = Boolean(prevAlbum && parsed.album && parsed.album !== prevAlbum);
@@ -928,7 +1055,9 @@ class MediaTracker {
                 }
             } else if (Math.abs(dElap) <= 0.15 && !durationChanged) {
                 if (!this._hmiProgStallSince) this._hmiProgStallSince = prev.atMs;
-                if (!this.mpPlaying && (now - this._hmiProgStallSince >= 2500) && this.playing) {
+                const activeMpStall = this._pickActiveMp();
+                const mpStalePlay = Boolean(activeMpStall && activeMpStall.stateAt < this._hmiProgStallSince && (now - this._hmiProgStallSince >= 3000));
+                if (this.playing && ((!this.mpPlaying && (now - this._hmiProgStallSince >= 2500)) || mpStalePlay)) {
                     this.playing = false;
                     this._notifyMediaChange('hmi_pause');
                 }
@@ -948,18 +1077,23 @@ class MediaTracker {
     feedHmiCoverArt(v, syncDecode, fromPoll) {
         if (!isObj(v)) return false;
         if (v.sink === 1 || v.sink === 2 || v.sink === 'FOND_LEFT' || v.sink === 'FOND_RIGHT') return false;
-        const chunk = toBytesBuffer(v.coverArt || v.data || v.image || v.bytes);
+        const chunk = toBytesBuffer(v.coverArt || v.data || v.image || v.bytes || v.imageData || v.binaryData || v.picture);
         const uriStr = (typeof v.filePath === 'string' && v.filePath.trim()) ||
             (typeof v.coverArtUri === 'string' && v.coverArtUri.trim()) ||
-            (typeof v.uri === 'string' && v.uri.trim()) || '';
-        if ((!chunk || chunk.length === 0) && uriStr && /^\//.test(uriStr)) {
-            this._loadCoverFile(uriStr);
+            (typeof v.uri === 'string' && v.uri.trim()) ||
+            (typeof v.path === 'string' && v.path.trim()) ||
+            (typeof v.coverPath === 'string' && v.coverPath.trim()) ||
+            (typeof v.artworkUri === 'string' && v.artworkUri.trim()) ||
+            (typeof v.imageUri === 'string' && v.imageUri.trim()) || '';
+        if ((!chunk || chunk.length === 0) && uriStr && /^(?:file:\/\/(?:localhost)?)?\//i.test(uriStr)) {
+            this._loadCoverFile(uriStr, true);
             return true;
         }
         const cidRaw = normId(v.coverArtId);
         const trkRaw = normId(v.trackId);
         const cid = (cidRaw ? cidRaw : 'noid') + ':' + trkRaw;
-        const totalSize = typeof v.totalSize === 'number' && isFinite(v.totalSize) ? v.totalSize : (chunk ? chunk.length : 0);
+        const rawTotal = typeof v.totalSize === 'number' && isFinite(v.totalSize) ? v.totalSize : -1;
+        const totalSize = rawTotal > 0 ? rawTotal : (chunk && chunk.length > 0 ? chunk.length : 0);
         const offset = typeof v.offset === 'number' && isFinite(v.offset) && v.offset >= 0 ? v.offset : 0;
 
         if (!chunk || chunk.length === 0 || totalSize <= 0) {
@@ -1027,14 +1161,27 @@ class MediaTracker {
 
     feedMediaPlayerState(v, nowMs, instName) {
         const now = typeof nowMs === 'number' ? nowMs : Date.now();
-        const raw = isObj(v) ? (v.name !== undefined ? v.name : v.value) : v;
+        let raw = isObj(v)
+            ? (v.playerState !== undefined ? v.playerState
+                : (v.playState !== undefined ? v.playState
+                    : (v.state !== undefined ? v.state
+                        : (v.name !== undefined ? v.name : v.value))))
+            : v;
+        if (isObj(raw)) raw = raw.name !== undefined ? raw.name : raw.value;
         let playing = null;
+        let explicitStop = false;
         if (typeof raw === 'number') {
             if (raw === 1) playing = true;
-            else if (raw === 2 || raw === 3) playing = false;
+            else if (raw === 0 || raw === 2 || raw === 3 || raw === 4) {
+                playing = false;
+                if (raw === 0 || raw === 3 || raw === 4) explicitStop = true;
+            }
         } else if (typeof raw === 'string') {
             if (/(^|_)PLAY(ING)?$/i.test(raw)) playing = true;
-            else if (/PAUSE|STOP/i.test(raw)) playing = false;
+            else if (/PAUSE|STOP|IDLE|NONE|NOT_PLAY|INACTIVE/i.test(raw)) {
+                playing = false;
+                if (/STOP|IDLE|NONE|INACTIVE/i.test(raw)) explicitStop = true;
+            }
         }
         if (playing === null) return;
 
@@ -1042,6 +1189,10 @@ class MediaTracker {
         slot.playing = playing;
         slot.stateAt = now;
         slot.updatedAt = Math.max(slot.updatedAt, now);
+        if (explicitStop && !this.hmiMeta) {
+            slot.meta = null;
+            slot.time = null;
+        }
 
         const activeMp = this._pickActiveMp();
         this.mpPlaying = Boolean(activeMp && activeMp.playing === true);
@@ -1093,9 +1244,21 @@ class MediaTracker {
         const slot = this._getMpSlot(instName);
         if (!parsed) {
             slot.meta = null;
+            slot.time = null;
             if (slot.inst === this._activeMpInst) {
                 const nextActive = this._pickActiveMp();
                 this.mpMeta = nextActive ? nextActive.meta : null;
+                if (!nextActive && !this.hmiMeta) {
+                    this._activeMpInst = '';
+                    this.time = null;
+                    this.playing = false;
+                    if (this.cover) {
+                        this.cover = null;
+                        this._coverUpdatedAt = 0;
+                        this.coverRev++;
+                    }
+                    this._notifyMediaChange('disconnect');
+                }
             }
             return;
         }
@@ -1139,7 +1302,9 @@ class MediaTracker {
         } else if (!this.trackSinceMs) {
             this.trackSinceMs = now;
         }
-        if (parsed.coverFile && (coverFileChanged || !this.cover || this._coverPending)) {
+        if (parsed.coverBytes && hasImageMagic(parsed.coverBytes)) {
+            this._applyCoverBytes('mp:' + slot.inst, parsed.coverBytes, false);
+        } else if (parsed.coverFile && (coverFileChanged || !this.cover || this._coverPending)) {
             this._loadCoverFile(parsed.coverFile, true);
         } else if (trackChanged && !isLyricOnlyUpdate) {
             this._scheduleCoverRefetch();
@@ -1168,10 +1333,14 @@ class MediaTracker {
         this.time = slot.time;
         if (!this._activeMpInst) this._activeMpInst = slot.inst;
         if (prevTime && (t.elapsedSec - prevTime.elapsedSec) > 0.15 && (now - prevTime.atMs) < 15000) {
-            if (slot.playing === null && !this.playing) {
+            this._mpTimeAdvCount++;
+            if (slot.playing !== false && !this.playing) {
                 this.playing = true;
                 this._notifyMediaChange('mp_play');
             }
+        } else if (prevTime && Math.abs(t.elapsedSec - prevTime.elapsedSec) <= 0.15 && !durationChanged && (now - prevTime.atMs) >= 2500 && slot.playing !== true && this.playing) {
+            this.playing = false;
+            this._notifyMediaChange('mp_pause');
         }
         if (durationChanged || trackRestarted) {
             this._markTrackChanged();
@@ -1331,14 +1500,13 @@ class MediaTracker {
         const now = typeof nowMs === 'number' ? nowMs : Date.now();
         if (isDemo) return this.demoSnapshot(now);
         if (this._hmiEmptySince && now - this._hmiEmptySince >= 5000) {
-            this.hmiMeta = null;
-            this._hmiEmptySince = 0;
+            this._clearDisconnectedMedia(now);
         }
         if (this._coverClearAt && now >= this._coverClearAt) {
             this._coverClearAt = 0;
             this.cover = null;
             this.coverRev++;
-            this._coverUpdatedAt = now;
+            this._coverUpdatedAt = 0;
         }
 
         let title = '';
@@ -1403,17 +1571,29 @@ class MediaTracker {
         }
 
         const active = Boolean(title);
+        const explicitMpPaused = Boolean(
+            activeMp &&
+            activeMp.playing === false &&
+            activeMp.inst === this._activeMpInst &&
+            !(this._hmiProgAdvAt > activeMp.stateAt + 300)
+        );
         const hmiSilentPause = Boolean(
             this.playing &&
             !mPlaying &&
             this.time &&
-            this._hmiProgAdvCount >= 2 &&
             (now - this.time.atMs) >= 3500
         );
-        const effectivePlaying = this.playing && !hmiSilentPause;
+        const effectivePlaying = this.playing && !explicitMpPaused && !hmiSilentPause;
         const prog = active ? this._computeProgress(now, effectivePlaying) : null;
 
-        const rawAlbum = (m && m.album) || (h && h.album) || '';
+        let rawAlbum = '';
+        if (mpFresherThanHmi) {
+            rawAlbum = (m && m.album) || (mpMatchesHmi && h ? h.album : '') || '';
+        } else if (h) {
+            rawAlbum = h.album || (mpMatchesHmi && m ? m.album : '') || '';
+        } else if (m) {
+            rawAlbum = m.album || '';
+        }
         const album = (rawAlbum && rawAlbum !== title && rawAlbum !== artist) ? rawAlbum : '';
 
         return {
@@ -1519,6 +1699,10 @@ class MediaTracker {
         if (this._decodeTimer) {
             clearTimeout(this._decodeTimer);
             this._decodeTimer = null;
+        }
+        if (this._hmiEmptyTimer) {
+            clearTimeout(this._hmiEmptyTimer);
+            this._hmiEmptyTimer = null;
         }
         this._cancelCoverTimers();
         for (let i = 0; i < this._subs.length; i++) {

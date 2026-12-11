@@ -1100,6 +1100,7 @@ class OverlayRenderer {
         this._alertBcBase = 0;
         this._alertDismissed = false;
         this._iceChgState = {};
+        this._effDisplay = { numAtMs: 0, barFuelL100: null, barEvKmKwh: null, numFuelL100: null, numEvKmKwh: null, mode: '' };
         this._backdropCache = null;
         this.hostConfigKey = '';
         this.userMapMode = 'fullview_dials';
@@ -2149,7 +2150,7 @@ class OverlayRenderer {
                     const hasAlbumLine = Boolean(showMediaAlbum && media && media.active && media.title && media.album);
                     const tElapsed = media ? Math.max(0, now - (media.titleSinceMs || media.trackSinceMs || 0)) : 0;
                     const titleInfo = (media && media.active && media.title)
-                        ? computeTitleMarquee(lRw.cv, media.title, hasAlbumLine ? 390 : 392, hasAlbumLine ? [34, 32, 30] : [38, 35, 32], hasAlbumLine ? 30 : 32, tElapsed)
+                        ? computeTitleMarquee(lRw.cv, media.title, hasAlbumLine ? 390 : 392, hasAlbumLine ? [33, 30, 28] : [38, 35, 32], hasAlbumLine ? 28 : 32, tElapsed)
                         : null;
                     this.mediaMarqueeActive = Boolean(titleInfo && titleInfo.scrolling && media.playing !== false);
                     const offKey = titleInfo ? (titleInfo.scrolling ? Math.round(titleInfo.offsetPx / 2) : 0) : 0;
@@ -2191,15 +2192,19 @@ class OverlayRenderer {
                 } else {
                     this.mediaMarqueeActive = false;
                     const isEvNow = Boolean(profile && profile.isEv);
+                    const dispEff = this._smoothTripEfficiency(eff, profile, now);
+                    const dispHero = isEvNow
+                        ? formatEvEff(dispEff.evKmPerKwh, units)
+                        : formatFuelEff(dispEff.fuelLPer100km, dispEff.isDfco, units);
                     const isRegenNow = isEvNow
                         ? Boolean((profile && profile.mode === 'ev_regen') || (typeof t.hvKw === 'number' && t.hvKw <= -0.5))
-                        : Boolean(eff.isDfco || (typeof t.hvKw === 'number' && t.hvKw <= -1.0));
+                        : Boolean(dispEff.isDfco || (typeof t.hvKw === 'number' && t.hvKw <= -1.0));
                     const tripAvgL100 = (typeof t.avgFuelL100 === 'number' && isFinite(t.avgFuelL100) && t.avgFuelL100 > 0)
                         ? t.avgFuelL100
                         : ((typeof t.bcFuelLPer100km === 'number' && isFinite(t.bcFuelLPer100km) && t.bcFuelLPer100km > 0)
                             ? t.bcFuelLPer100km
-                            : (eff && typeof eff.tripAvgFuelL100 === 'number' && isFinite(eff.tripAvgFuelL100) && eff.tripAvgFuelL100 > 0
-                                ? eff.tripAvgFuelL100 : -1));
+                            : (dispEff && typeof dispEff.tripAvgFuelL100 === 'number' && isFinite(dispEff.tripAvgFuelL100) && dispEff.tripAvgFuelL100 > 0
+                                ? dispEff.tripAvgFuelL100 : -1));
                     const rwKey = 'T|' + getLanguage() + '|' + (profile ? profile.vehicleType : '') + '|' + [
                         isEvNow ? 'E' : 'F', isRegenNow ? 1 : 0, t.sailing ? 1 : 0, t.iceStartReason || '',
                         typeof t.regenRecoveryPct === 'number' ? t.regenRecoveryPct : '-',
@@ -2213,10 +2218,13 @@ class OverlayRenderer {
                         Math.round(tripAvgL100 * 10),
                         typeof t.avgEvKmPerKwh === 'number' ? t.avgEvKmPerKwh.toFixed(2) : '-',
                         isRegenNow && typeof t.hvKw === 'number' ? Math.round(t.hvKw) : 0,
-                        hero.value, hero.unit,
+                        isEvNow
+                            ? (typeof dispEff.evBarKmPerKwh === 'number' ? Math.round(dispEff.evBarKmPerKwh * 4) : '-')
+                            : (typeof dispEff.fuelBarLPer100km === 'number' ? Math.round(dispEff.fuelBarLPer100km * 4) : '-'),
+                        dispHero.value, dispHero.unit,
                     ].join('|');
                     if (rwKey !== this.lastRightWidgetKey || !lRw.prevBuf) {
-                        this._paintRightTrip(lRw.cv, t, hero, profile, units, eff);
+                        this._paintRightTrip(lRw.cv, t, dispHero, profile, units, dispEff);
                         this.lastRightWidgetKey = rwKey;
                     }
                 }
@@ -2751,7 +2759,7 @@ class OverlayRenderer {
         const drawMediaTxt = drawTextBoldShadow;
         const coverSide = COVER_SIDE; // 176
         const coverX = 132; // world x = 1244 + 132 = 1376
-        const coverY = 98;  // world y = 88 + 98 = 186 -> 362 (balanced top/bottom margins inside wing)
+        const coverY = 98;  // world y = 88 + 98 = 186 -> 362 (OEM stock cover position)
         const fgCx = coverX + Math.round(coverSide / 2); // 220 (world x = 1464)
 
         const hasMedia = Boolean(media && media.active && media.title);
@@ -2806,29 +2814,29 @@ class OverlayRenderer {
             return;
         }
 
-        const titleSizes = showAlbum ? [34, 32, 30] : [38, 35, 32];
+        const titleSizes = showAlbum ? [33, 30, 28] : [38, 35, 32];
         const tInfo = titleInfoPre || computeTitleMarquee(cv, media.title, showAlbum ? 390 : 392, titleSizes, titleSizes[titleSizes.length - 1], 0);
         if (tInfo && tInfo.text) {
-            this._drawMarqueeTitle(cv, tInfo, fgCx, showAlbum ? 296 : 338, showAlbum ? 390 : 392);
+            this._drawMarqueeTitle(cv, tInfo, fgCx, showAlbum ? 316 : 324, showAlbum ? 390 : 392);
         }
 
         const subRaw = media.artist || media.source || '';
         if (subRaw) {
-            const aFit = fitTextLine(cv, subRaw, showAlbum ? 384 : 388, showAlbum ? [26, 24, 22] : [31, 28, 25], 'label');
-            drawMediaTxt(cv, aFit.text, fgCx, showAlbum ? 336 : 382, aFit.size, '#dde3ec', { font: 'label', align: 'center' });
+            const aFit = fitTextLine(cv, subRaw, showAlbum ? 384 : 388, showAlbum ? [25, 23, 21] : [30, 27, 24], 'label');
+            drawMediaTxt(cv, aFit.text, fgCx, showAlbum ? 350 : 366, aFit.size, '#dde3ec', { font: 'label', align: 'center' });
         }
 
         if (showAlbum) {
-            const alFit = fitTextLine(cv, media.album, 376, [22, 20, 18], 'label');
+            const alFit = fitTextLine(cv, media.album, 376, [21, 19, 18], 'label');
             if (alFit.text) {
-                drawMediaTxt(cv, alFit.text, fgCx, 372, alFit.size, '#a6b9cf', { font: 'label', align: 'center' });
+                drawMediaTxt(cv, alFit.text, fgCx, 380, alFit.size, '#a6b9cf', { font: 'label', align: 'center' });
             }
         }
 
         const barW = 356;
         const barX0 = fgCx - Math.round(barW / 2); // 42 -> world x = 1286..1642
         const barX1 = barX0 + barW;
-        const barY = 440; // world y = 528..540 (balanced top/bottom clearance above stock '20 mi' at y=556 & 'Power %' at y=586)
+        const barY = 424; // world y = 512..524 (raised 16px clear of lower OEM needle and tach/power scale numbers)
         const barH = 12;
 
         if (typeof media.totalSec === 'number' && media.totalSec > 0 && typeof media.elapsedSec === 'number') {
@@ -2836,14 +2844,14 @@ class OverlayRenderer {
             const fillW = Math.max(barH + 2, Math.round(barW * frac));
             const rem = typeof media.remainSec === 'number' ? Math.max(0, media.remainSec) : Math.max(0, media.totalSec - media.elapsedSec);
             const remLabel = media.playing === false ? (tr('PAUSED') + '  -' + formatDuration(rem)) : ('-' + formatDuration(rem));
-            drawMediaTxt(cv, remLabel, barX1, showAlbum ? 424 : 426, showAlbum ? 21 : 22, media.playing === false ? COL.amber : '#e4eaf2', { font: 'label', align: 'right' });
+            drawMediaTxt(cv, remLabel, barX1, 412, showAlbum ? 20 : 21, media.playing === false ? COL.amber : '#e4eaf2', { font: 'label', align: 'right' });
 
             const playBarRgba = isIce ? [255, 118, 28, 255] : [69, 214, 255, 255];
             fillSlantBar(cv, barX0, barY, barW, barH, barW, COL.progTrack);
             fillSlantBar(cv, barX0, barY, barW, barH, fillW, media.playing === false ? [255, 179, 71, 255] : playBarRgba);
         } else {
             const liveTag = media.playing === false ? tr('PAUSED') : (media.source || tr('LIVE AUDIO'));
-            drawMediaTxt(cv, liveTag, barX1, 428, 20, media.playing === false ? COL.amber : COL.mediaTime, { font: 'label', align: 'right' });
+            drawMediaTxt(cv, liveTag, barX1, 416, 20, media.playing === false ? COL.amber : COL.mediaTime, { font: 'label', align: 'right' });
         }
     }
 
@@ -2865,7 +2873,7 @@ class OverlayRenderer {
         const totKey = media && typeof media.totalSec === 'number' ? Math.floor(media.totalSec) : -1;
         const tElapsed = media ? Math.max(0, now - (media.titleSinceMs || media.trackSinceMs || 0)) : 0;
         const titleInfo = (media && media.active && media.title)
-            ? computeTitleMarquee(lRw.cv, media.title, hasAlbumLine ? 390 : 392, hasAlbumLine ? [34, 32, 30] : [38, 35, 32], hasAlbumLine ? 30 : 32, tElapsed)
+            ? computeTitleMarquee(lRw.cv, media.title, hasAlbumLine ? 390 : 392, hasAlbumLine ? [33, 30, 28] : [38, 35, 32], hasAlbumLine ? 28 : 32, tElapsed)
             : null;
         this.mediaMarqueeActive = Boolean(titleInfo && titleInfo.scrolling && media.playing !== false);
         const offKey = titleInfo ? (titleInfo.scrolling ? Math.round(titleInfo.offsetPx / 2) : 0) : 0;
@@ -2879,6 +2887,42 @@ class OverlayRenderer {
         this.lastRightWidgetKey = rwKey;
         this._upload('right_widget');
         return true;
+    }
+
+    _smoothTripEfficiency(eff, profile, nowMs) {
+        const e = eff || {};
+        const now = typeof nowMs === 'number' && isFinite(nowMs) ? nowMs : Date.now();
+        const st = this._effDisplay || (this._effDisplay = { numAtMs: 0, barFuelL100: null, barEvKmKwh: null, numFuelL100: null, numEvKmKwh: null, mode: '' });
+        const modeKey = (profile && profile.isEv ? 'E' : 'F') + ':' + (e.isDfco ? 'D' : 'N');
+        const rawFuel = (typeof e.fuelLPer100km === 'number' && isFinite(e.fuelLPer100km) && e.fuelLPer100km > 0) ? e.fuelLPer100km : null;
+        const rawEv = (typeof e.evKmPerKwh === 'number' && isFinite(e.evKmPerKwh) && e.evKmPerKwh > 0) ? e.evKmPerKwh : null;
+        const immediate = (st.numAtMs === 0) || (now < st.numAtMs) || (modeKey !== st.mode) ||
+            ((rawFuel === null) !== (st.barFuelL100 === null)) ||
+            ((rawEv === null) !== (st.barEvKmKwh === null));
+        if (immediate) {
+            st.mode = modeKey;
+            st.barFuelL100 = rawFuel;
+            st.barEvKmKwh = rawEv;
+            st.numFuelL100 = rawFuel;
+            st.numEvKmKwh = rawEv;
+            st.numAtMs = now;
+        } else {
+            // Responsive 250ms curved bar with light EMA (alpha=0.38)
+            st.barFuelL100 = rawFuel !== null ? (st.barFuelL100 !== null ? (st.barFuelL100 * 0.62 + rawFuel * 0.38) : rawFuel) : null;
+            st.barEvKmKwh = rawEv !== null ? (st.barEvKmKwh !== null ? (st.barEvKmKwh * 0.62 + rawEv * 0.38) : rawEv) : null;
+            // Calm 600ms numeric readout sampled from smoothed bar value
+            if ((now - st.numAtMs) >= 600) {
+                st.numFuelL100 = st.barFuelL100;
+                st.numEvKmKwh = st.barEvKmKwh;
+                st.numAtMs = now;
+            }
+        }
+        return Object.assign({}, e, {
+            fuelLPer100km: st.numFuelL100,
+            evKmPerKwh: st.numEvKmKwh,
+            fuelBarLPer100km: st.barFuelL100,
+            evBarKmPerKwh: st.barEvKmKwh,
+        });
     }
 
     /**
@@ -2920,27 +2964,29 @@ class OverlayRenderer {
             else scale = { max: 90, mid: '45', top: '90', unit: 'MPG', higherBetter: true };
         }
 
-        // 2. Instantaneous value + formatted display text
+        // 2. Instantaneous value (responsive curved bar) + formatted display text (calm numeric readout)
         let instNum = null;
         let instText = '---';
         if (isEv) {
             const ef = formatEvEff(eff && eff.evKmPerKwh, units);
             instText = ef.value;
-            if (eff && typeof eff.evKmPerKwh === 'number' && isFinite(eff.evKmPerKwh) && eff.evKmPerKwh > 0) {
-                if (evMode === 'kwh_100km') instNum = isRegen ? 0 : (100 / eff.evKmPerKwh);
-                else if (evMode === 'wh_mi') instNum = isRegen ? 0 : (1000 / (eff.evKmPerKwh * 0.6213711922));
-                else instNum = eff.evKmPerKwh * 0.6213711922;
+            const barEv = (eff && typeof eff.evBarKmPerKwh === 'number' && isFinite(eff.evBarKmPerKwh)) ? eff.evBarKmPerKwh : (eff && eff.evKmPerKwh);
+            if (typeof barEv === 'number' && isFinite(barEv) && barEv > 0) {
+                if (evMode === 'kwh_100km') instNum = isRegen ? 0 : (100 / barEv);
+                else if (evMode === 'wh_mi') instNum = isRegen ? 0 : (1000 / (barEv * 0.6213711922));
+                else instNum = barEv * 0.6213711922;
             }
         } else {
             const ff = formatFuelEff(eff && eff.fuelLPer100km, isDfco, units);
             instText = ff.value;
+            const barFuel = (eff && typeof eff.fuelBarLPer100km === 'number' && isFinite(eff.fuelBarLPer100km)) ? eff.fuelBarLPer100km : (eff && eff.fuelLPer100km);
             if (isDfco) {
                 instNum = scale.higherBetter ? scale.max : 0;
-            } else if (eff && typeof eff.fuelLPer100km === 'number' && isFinite(eff.fuelLPer100km) && eff.fuelLPer100km > 0) {
-                if (fuelMode === 'l_100km') instNum = eff.fuelLPer100km;
-                else if (fuelMode === 'km_l') instNum = 100 / eff.fuelLPer100km;
-                else if (fuelMode === 'mpg_uk') instNum = 282.480936 / eff.fuelLPer100km;
-                else instNum = 235.214583 / eff.fuelLPer100km;
+            } else if (typeof barFuel === 'number' && isFinite(barFuel) && barFuel > 0) {
+                if (fuelMode === 'l_100km') instNum = barFuel;
+                else if (fuelMode === 'km_l') instNum = 100 / barFuel;
+                else if (fuelMode === 'mpg_uk') instNum = 282.480936 / barFuel;
+                else instNum = 235.214583 / barFuel;
             }
         }
 
@@ -3097,29 +3143,40 @@ class OverlayRenderer {
 
         const heroX = 214;
         const heroCol = isRegen ? COL.cyan : COL.white;
-        const heroFit = fitTextLine(cv, instText, 188, instText.length >= 4 ? [62, 54, 46] : [72, 62, 52], 'num');
-        drawTextOutline(cv, heroFit.text, heroX, 214, heroFit.size, heroCol, { font: 'num', align: 'right' });
-        const unitFit = fitTextLine(cv, scale.unit, 188, [23, 20, 18], 'bold');
-        drawTextOutline(cv, unitFit.text, heroX, 250, unitFit.size, isEv ? COL.softBlue : '#d6e0ec', { font: 'bold', align: 'right' });
+        const heroFit = fitTextLine(cv, instText, 188, instText.length >= 4 ? [48, 44, 38] : [54, 48, 42], 'num');
+        drawTextOutline(cv, heroFit.text, heroX, 210, heroFit.size, heroCol, { font: 'num', align: 'right' });
+        const unitFit = fitTextLine(cv, scale.unit, 188, [21, 19, 17], 'bold');
+        drawTextOutline(cv, unitFit.text, heroX, 242, unitFit.size, isEv ? COL.softBlue : '#d6e0ec', { font: 'bold', align: 'right' });
         const pwrTag = isEv ? (isRegen ? tr('EV REGEN') : tr('EV DRIVE')) : (isDfco ? tr('COASTING') : tr('GAS ENGINE'));
         const pwrCol = isEv ? COL.cyan : (isDfco ? COL.cyan : (isIce ? '#f6ba67' : '#b6c6d8'));
-        drawTextOutline(cv, pwrTag, heroX, 280, 17, pwrCol, { font: 'bold', align: 'right' });
+        drawTextOutline(cv, pwrTag, heroX, 270, 16, pwrCol, { font: 'bold', align: 'right' });
 
         const stInfo = formatEfficiencyStatus(tel, eff, profile, units);
-        const stFit = fitTextLine(cv, stInfo.text, 354, [18, 17, 16, 15], 'bold');
-        const stW = cv.textWidth(stFit.text, stFit.size, { font: 'bold' });
-        const dotX = Math.max(leftX + 2, Math.round(midX - (stW + 16) / 2) + 5);
-        cv.circle(dotX, 381, 4.6, stInfo.dotRgb);
-        drawTextOutline(cv, stFit.text, dotX + 12, 387, stFit.size, stInfo.color, { font: 'bold', align: 'left' });
+        let divY = 378;
+        let lblY = 397;
+        let valY = 423;
+        if (stInfo && stInfo.text) {
+            const stFit = fitTextLine(cv, stInfo.text, 354, [18, 17, 16, 15], 'bold');
+            const stW = cv.textWidth(stFit.text, stFit.size, { font: 'bold' });
+            const dotX = Math.max(leftX + 2, Math.round(midX - (stW + 16) / 2) + 5);
+            cv.circle(dotX, 373, 4.6, stInfo.dotRgb);
+            drawTextOutline(cv, stFit.text, dotX + 12, 379, stFit.size, stInfo.color, { font: 'bold', align: 'left' });
+            divY = 392;
+            lblY = 410;
+            valY = 435;
+        }
 
-        cv.fillRect(botLeft, 403, botRight - botLeft, 1, COL.divider);
+        cv.fillRect(botLeft, divY, botRight - botLeft, 1, COL.divider);
         const fmtDist = (km) => (typeof km === 'number' && isFinite(km) && km >= 0)
             ? ((km * dScale).toFixed(1) + dUnit) : '--';
         const fmtTime = (mins) => {
             if (typeof mins !== 'number' || !isFinite(mins) || mins < 0) return '--';
             const m = Math.round(mins);
             const h = Math.floor(m / 60);
-            return h > 0 ? (h + 'h ' + (m % 60) + 'm') : (m + 'm');
+            const lang = getLanguage();
+            if (lang === 'zh-CN') return h > 0 ? (h + '时' + (m % 60) + '分') : (m + '分钟');
+            if (lang === 'zh-TW') return h > 0 ? (h + '時' + (m % 60) + '分') : (m + '分鐘');
+            return h > 0 ? (h + 'h ' + (m % 60) + 'm') : (m + ' min');
         };
         const avgSpdStr = (typeof tel.bcAvgSpeedKmh === 'number' && isFinite(tel.bcAvgSpeedKmh) && tel.bcAvgSpeedKmh > 0.5)
             ? (formatSpeed(tel.bcAvgSpeedKmh, units).value + ' ' + formatSpeed(tel.bcAvgSpeedKmh, units).unit) : '--';
@@ -3158,9 +3215,9 @@ class OverlayRenderer {
         const xs = [botLeft, botCx, botRight];
         const aligns = ['left', 'center', 'right'];
         for (let i = 0; i < 3; i++) {
-            drawTextOutline(cv, cols[i].lbl, xs[i], 421, 14, COL.tagBlue, { font: 'bold', align: aligns[i] });
+            drawTextOutline(cv, cols[i].lbl, xs[i], lblY, 14, COL.tagBlue, { font: 'bold', align: aligns[i] });
             const vFit = fitTextLine(cv, cols[i].val, 118, [24, 22, 20], 'num');
-            drawTextOutline(cv, vFit.text, xs[i], 447, vFit.size, cols[i].col, { font: 'num', align: aligns[i] });
+            drawTextOutline(cv, vFit.text, xs[i], valY, vFit.size, cols[i].col, { font: 'num', align: aligns[i] });
         }
     }
 
@@ -4239,11 +4296,7 @@ function formatEfficiencyStatus(t, eff, profile, units) {
     if (isDfco) {
         return { text: tr('COASTING  -  FUEL CUT'), color: COL.cyan, dotRgb: [56, 199, 255, 255] };
     }
-    if (typeof tel.bcAvgSpeedKmh === 'number' && isFinite(tel.bcAvgSpeedKmh) && tel.bcAvgSpeedKmh > 1) {
-        const sp = formatSpeed(tel.bcAvgSpeedKmh, units);
-        return { text: tr('AVG SPEED') + '  ' + sp.value + ' ' + sp.unit, color: '#cbd5e1', dotRgb: [148, 176, 206, 230] };
-    }
-    return { text: tr('FUEL EFFICIENCY'), color: '#cbd5e1', dotRgb: [148, 176, 206, 230] };
+    return null;
 }
 
 module.exports = {
