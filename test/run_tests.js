@@ -3088,7 +3088,15 @@ function inBox(x, y, box) {
         const alphaAt = (wx, wy) => bg[((wy - 88) * 536 + (wx - 1244)) * 4 + 3];
         assert.strictEqual(alphaAt(1300, 90), 0, 'top edge must stay inset cleanly below y=90');
         assert.strictEqual(alphaAt(1520, 600), 0, 'bottom edge must stay inset cleanly above y=600');
-        assert(alphaAt(1768, 358) > 35, 'middle-right backdrop must reach cyan arc around x=1768 at y=358, got alpha=' + alphaAt(1768, 358));
+        assert(alphaAt(1766, 358) > 35, 'middle-right backdrop must reach cyan arc around x=1766 at y=358, got alpha=' + alphaAt(1766, 358));
+        assert(alphaAt(1768, 358) > 10, 'middle-right backdrop AA edge must reach x=1768 at y=358, got alpha=' + alphaAt(1768, 358));
+        const bgNoVig = buildStockBackdrop(cov, 536, 520, { ox: 1244, oy: 88, vx: 220, vy: 274, noVignette: true });
+        const alphaNoVig = (wx, wy) => bgNoVig[((wy - 88) * 536 + (wx - 1244)) * 4 + 3];
+        assert.strictEqual(alphaNoVig(1520, 358), 0, 'tightened inner elbow must exclude x=1520 at y=358');
+        assert(alphaNoVig(1545, 358) > 60, 'tightened inner elbow must fill x=1545 at y=358, got alpha=' + alphaNoVig(1545, 358));
+        assert.strictEqual(alphaNoVig(1595, 599), 0, 'tightened lower-right outer edge must exclude x=1595 at y=599');
+        assert(alphaNoVig(1300, 102) > 60, 'calibrated pan-handle must fill (1300, 102), got alpha=' + alphaNoVig(1300, 102));
+        assert.strictEqual(alphaNoVig(1300, 118), 0, 'calibrated pan-handle underside must exclude (1300, 118)');
 
         // 4. Cluster below_speed & map_speed per-line Off settings
         const r = new OverlayRenderer({ allowPanel: true });
@@ -3317,7 +3325,7 @@ function inBox(x, y, box) {
         assert.strictEqual(appSpec.id, 'id7_cockpit_plus');
         assert.strictEqual(appSpec.title, 'Cockpit+');
         assert.strictEqual(appSpec.loggingId, 'OA7C');
-        assert.strictEqual(appSpec.requires && appSpec.requires['cluster-render'], '2.9.10');
+        assert.strictEqual(appSpec.requires && appSpec.requires['cluster-render'], '2.9.11');
         assert.strictEqual(appSpec.requires && appSpec.requires['waze-on-cluster'], '2.9.8');
         assert.strictEqual(appSpec.requires && appSpec.requires['cockpit-fullview'], '1.1.0');
         assert(!appSpec.npmFiles, 'jpeg_decoder.js must be bundled directly without npmFiles');
