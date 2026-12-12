@@ -39,7 +39,7 @@ const {
 } = require('./hud_nav_renderer');
 const { drawArrow } = require('./redline_hud_nav');
 const { metres } = require('./redline_nav');
-const { buildStockBackdrop, buildWingJunctionImage } = require('./image_decode');
+const { buildStockBackdrop } = require('./image_decode');
 const { getCarTopSchematic } = require('./car_schematic');
 const { COVER_SIDE, computeTitleMarquee, resolveRightWidgetPage } = require('./media_tracker');
 const { computeIceBatteryCharge } = require('./signals');
@@ -4472,15 +4472,68 @@ class OverlayRenderer {
     _paintRightJunction(cv, junc, ox, oy, turnDistMeters) {
         cv.clear(COL.clear);
         if (!junc || !junc.rgba || !junc.w || !junc.h) return;
-        const masked = buildWingJunctionImage(junc.rgba, junc.w, junc.h, cv.w, cv.h, ox, oy);
-        cv.d.set(masked);
-        // Subtle compact badge pill near top of right-wing pocket
+        // Clean 4:3 rectangular card strictly inside KOMBI4 right-wing safe pocket
+        // (world x=1300..1644, y=198..488: >=14px clear of right tach bezel ticks & >=22px above GEAR_WIN)
+        const cardX = 56, cardY = 110, cardW = 344, cardH = 290;
+        cv.roundRect(cardX, cardY, cardW, cardH, 10, [110, 185, 255, 215]);
+        cv.roundRect(cardX + 2, cardY + 2, cardW - 4, cardH - 4, 8, [6, 12, 22, 236]);
         const label = (typeof turnDistMeters === 'number' && isFinite(turnDistMeters) && turnDistMeters > 0)
             ? (tr('3D JUNCTION') + '  ' + Math.round(turnDistMeters) + 'm')
             : tr('3D JUNCTION');
-        cv.roundRect(157, 41, 208, 32, 9, [96, 165, 250, 175]);
-        cv.roundRect(159, 43, 204, 28, 7, [6, 12, 22, 195]);
-        drawTextOutline(cv, label, 261, 49, 16, COL.white, { align: 'center', font: 'label' });
+        drawTextOutline(cv, label, cardX + Math.round(cardW / 2), cardY + 7, 16, COL.white, { align: 'center', font: 'label' });
+
+        // Crisp unclipped 4:3 rectangular 3D junction image (332x250) with bilinear scaling
+        const imgX = cardX + 6;
+        const imgY = cardY + 34;
+        const imgW = cardW - 12;
+        const imgH = cardH - 40;
+        const sw = junc.w, sh = junc.h, rgba = junc.rgba;
+        const scaleX = sw / imgW;
+        const scaleY = sh / imgH;
+        const rad = 4;
+        for (let py = 0; py < imgH; py++) {
+            const dy = imgY + py;
+            if (dy < 0 || dy >= cv.h) continue;
+            const syF = py * scaleY;
+            const sy0 = Math.min(sh - 1, Math.floor(syF));
+            const sy1 = Math.min(sh - 1, sy0 + 1);
+            const fy = syF - sy0;
+            const rowOff = dy * cv.w;
+            for (let px = 0; px < imgW; px++) {
+                if (px < rad && py < rad) {
+                    const ux = rad - px, uy = rad - py;
+                    if (ux * ux + uy * uy > rad * rad) continue;
+                } else if (px >= imgW - rad && py < rad) {
+                    const ux = px - (imgW - rad - 1), uy = rad - py;
+                    if (ux * ux + uy * uy > rad * rad) continue;
+                } else if (px < rad && py >= imgH - rad) {
+                    const ux = rad - px, uy = py - (imgH - rad - 1);
+                    if (ux * ux + uy * uy > rad * rad) continue;
+                } else if (px >= imgW - rad && py >= imgH - rad) {
+                    const ux = px - (imgW - rad - 1), uy = py - (imgH - rad - 1);
+                    if (ux * ux + uy * uy > rad * rad) continue;
+                }
+                const dx = imgX + px;
+                if (dx < 0 || dx >= cv.w) continue;
+                const sxF = px * scaleX;
+                const sx0 = Math.min(sw - 1, Math.floor(sxF));
+                const sx1 = Math.min(sw - 1, sx0 + 1);
+                const fx = sxF - sx0;
+                const o00 = (sy0 * sw + sx0) * 4;
+                const o10 = (sy0 * sw + sx1) * 4;
+                const o01 = (sy1 * sw + sx0) * 4;
+                const o11 = (sy1 * sw + sx1) * 4;
+                const w00 = (1 - fx) * (1 - fy);
+                const w10 = fx * (1 - fy);
+                const w01 = (1 - fx) * fy;
+                const w11 = fx * fy;
+                const doff = (rowOff + dx) * 4;
+                cv.d[doff] = Math.round(rgba[o00] * w00 + rgba[o10] * w10 + rgba[o01] * w01 + rgba[o11] * w11);
+                cv.d[doff + 1] = Math.round(rgba[o00 + 1] * w00 + rgba[o10 + 1] * w10 + rgba[o01 + 1] * w01 + rgba[o11 + 1] * w11);
+                cv.d[doff + 2] = Math.round(rgba[o00 + 2] * w00 + rgba[o10 + 2] * w10 + rgba[o01 + 2] * w01 + rgba[o11 + 2] * w11);
+                cv.d[doff + 3] = 252;
+            }
+        }
     }
 
     _paintHudJunction(cv, junc) {

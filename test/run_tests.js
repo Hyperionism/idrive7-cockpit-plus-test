@@ -5079,6 +5079,12 @@ function inBox(x, y, box) {
         // Priority 1 active: CID 3D junction wins on HUD & Right-BC, CarPlay HUD crop stays on=0, hud_cid_lane shows below
         r.render(mkModel(), baseSettings, 3000);
         assert.strictEqual(r.lastSummary.rightWidgetPage, 'junction3d', 'Right-BC must auto-switch to 3D junction');
+        const rwCv = r.layers.right_widget.cv;
+        const rwAlpha = (x, y) => rwCv.d[(y * rwCv.w + x) * 4 + 3];
+        assert(rwAlpha(70, 152) >= 230 && rwAlpha(386, 152) >= 230 && rwAlpha(70, 386) >= 230 && rwAlpha(386, 386) >= 230,
+            'Right-BC 3D junction must render as a clean 4:3 rectangle with all 4 corners unclipped');
+        assert.strictEqual(rwAlpha(1778 - 1244, 358 - 88), 0, 'Right-BC 3D junction must stay strictly clear of right tach bezel');
+        assert.strictEqual(rwAlpha(20, 150), 0, 'Right-BC 3D junction must stay transparent outside the rectangular card');
         assert.strictEqual(r.lastSummary.hudCidJuncActive, true, 'HUD Priority 1 CID 3D junction must be active');
         assert.strictEqual(r.lastSummary.hudCarplayJuncActive, false, 'HUD Priority 2 must yield when Priority 1 is active');
         assert.strictEqual(r.lastSummary.hudCidLaneActive, true, 'HUD CID lane cutout must show when protocol lanes absent');
