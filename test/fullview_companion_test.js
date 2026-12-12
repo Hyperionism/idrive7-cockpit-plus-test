@@ -381,7 +381,7 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
   fs.writeFileSync(
     path.join(wocDir, 'src', 'map_feeds.cpp'),
     [
-      '#include <cstdio>',
+      '#include <algorithm>',
       'MapFeeds::MapFeeds(const FeedConfig &base, bool cluster, bool hud, unsigned hud_fps)',
       '    : base_(base), hud_fps_(hud_fps), cluster_on_(cluster), hud_on_(hud) {}',
       'void MapFeeds::follow() {',
@@ -408,6 +408,15 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
       '{',
       '    bool renderer_ev = false;',
       '    return renderer_ev;',
+      '}',
+      'FeedStatus MapFeeds::status() const {',
+      '    FeedStatus s;',
+      '    s.cluster = cluster_on_;',
+      '    s.hud = hud_on_;',
+      '    if (!hud_) {',
+      '        s.hud_state = "off";',
+      '    }',
+      '    return s;',
       '}'
     ].join('\n'),
     'utf8'
@@ -444,7 +453,7 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
   const mfhOut = fs.readFileSync(path.join(wocDir, 'src', 'map_feed.h'), 'utf8');
   assert.ok(mfhOut.includes('native_zoom_pct_') && mfhOut.includes('last_zoom_check_ms_') && mfhOut.includes('COCKPIT_HUD_JUNCTION') && mfhOut.includes('HudJunctionSpec'));
   const mfscOut = fs.readFileSync(path.join(wocDir, 'src', 'map_feeds.cpp'), 'utf8');
-  assert.ok(mfscOut.includes('poll_hud_junction') && mfscOut.includes('/dev/shm/cockpit-hud-junction') && mfscOut.includes('carplay_preview.rgb'));
+  assert.ok(mfscOut.includes('#include <cstdio>') && mfscOut.includes('poll_hud_junction') && mfscOut.includes('/dev/shm/cockpit-hud-junction') && mfscOut.includes('carplay_preview.rgb') && mfscOut.includes('s.hud = user_hud_on_;'));
   const cpOut = fs.readFileSync(path.join(wocDir, 'patch', 'carplay_patch.js'), 'utf8');
   assert.ok(cpOut.includes('COCKPIT_PROPORTIONAL_MM') && cpOut.includes('w === 1632 && h === 720') && cpOut.includes('207') && cpOut.includes('92'));
   assert.ok(fs.readFileSync(path.join(crDir, 'src', 'compositor.h'), 'utf8').includes('mask_effects()'));

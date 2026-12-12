@@ -783,8 +783,8 @@ function patchHudJunctionOverlay(wocDir) {
         [
           '    /* COCKPIT_HUD_JUNCTION */',
           '    } else if (cfg_.target == "hud" && hud_junc_.on && cfg_.video.w >= 64 && cfg_.video.h >= 32) {',
-          '        uint32_t jw = (hud_junc_.w < 64 ? 64 : hud_junc_.w) & ~3u;',
-          '        uint32_t jh = (hud_junc_.h < 32 ? 32 : hud_junc_.h) & ~3u;',
+          '        uint32_t jw = (hud_junc_.w < 64u ? 64u : hud_junc_.w) & ~3u;',
+          '        uint32_t jh = (hud_junc_.h < 32u ? 32u : hud_junc_.h) & ~3u;',
           '        if (jw > tw) jw = tw & ~3u;',
           '        if (jh > th) jh = th & ~3u;',
           '        if (jw > cfg_.video.w) jw = cfg_.video.w & ~3u;',
@@ -896,8 +896,8 @@ function patchHudJunctionOverlay(wocDir) {
     if (mfsc.indexOf('COCKPIT_HUD_JUNCTION') === -1) {
       mfsc = replaceExactOrThrow(
         mfsc,
-        '#include <cstdio>\n',
-        '#include <cstdio>\n#include <cstring>\n#include <sys/stat.h>\n',
+        '#include <algorithm>\n',
+        '#include <algorithm>\n#include <cstdio>\n#include <cstring>\n#include <sys/stat.h>\n',
         'waze-on-cluster/src/map_feeds.cpp includes'
       );
       mfsc = replaceExactOrThrow(
@@ -1035,10 +1035,11 @@ function patchHudJunctionOverlay(wocDir) {
           '    ::mkdir("/dev/shm/cockpit-vision", 0755);',
           '    FILE *fp = std::fopen("/dev/shm/cockpit-vision/carplay_preview.rgb.tmp", "wb");',
           '    if (fp) {',
-          '        std::fwrite(rgb.data(), 1, rgb.size(), fp);',
+          '        const size_t written = std::fwrite(rgb.data(), 1, rgb.size(), fp);',
           '        std::fclose(fp);',
-          '        std::rename("/dev/shm/cockpit-vision/carplay_preview.rgb.tmp", "/dev/shm/cockpit-vision/carplay_preview.rgb");',
-          '        last_preview_ms_ = now_ms;',
+          '        if (written == rgb.size() &&',
+          '            std::rename("/dev/shm/cockpit-vision/carplay_preview.rgb.tmp", "/dev/shm/cockpit-vision/carplay_preview.rgb") == 0)',
+          '            last_preview_ms_ = now_ms;',
           '    }',
           '}'
         ].join('\n'),
@@ -1055,6 +1056,12 @@ function patchHudJunctionOverlay(wocDir) {
         'bool MapFeeds::poll(int64_t now_ms, const std::vector<pollfd> &fds, size_t first)\n{\n    bool renderer_ev = false;',
         'bool MapFeeds::poll(int64_t now_ms, const std::vector<pollfd> &fds, size_t first)\n{\n    poll_hud_junction(now_ms);\n    bool renderer_ev = false;',
         'waze-on-cluster/src/map_feeds.cpp poll(fds)'
+      );
+      mfsc = replaceExactOrThrow(
+        mfsc,
+        '    s.cluster = cluster_on_;\n    s.hud = hud_on_;\n    if (!hud_) {',
+        '    s.cluster = cluster_on_;\n    s.hud = user_hud_on_;\n    if (!hud_ || !user_hud_on_) {',
+        'waze-on-cluster/src/map_feeds.cpp status'
       );
       fs.writeFileSync(mfscPath, mfsc, 'utf8');
     }
