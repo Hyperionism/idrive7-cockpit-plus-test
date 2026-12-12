@@ -3326,8 +3326,8 @@ function inBox(x, y, box) {
         assert.strictEqual(appSpec.title, 'Cockpit+');
         assert.strictEqual(appSpec.loggingId, 'OA7C');
         assert.strictEqual(appSpec.requires && appSpec.requires['cluster-render'], '2.9.11');
-        assert.strictEqual(appSpec.requires && appSpec.requires['waze-on-cluster'], '2.9.8');
-        assert.strictEqual(appSpec.requires && appSpec.requires['cockpit-fullview'], '1.1.0');
+        assert.strictEqual(appSpec.requires && appSpec.requires['waze-on-cluster'], '2.9.9');
+        assert.strictEqual(appSpec.requires && appSpec.requires['cockpit-fullview'], '1.2.0');
         assert(!appSpec.npmFiles, 'jpeg_decoder.js must be bundled directly without npmFiles');
         assert(fs.existsSync(path.join(APP_DIR, 'jpeg_decoder.js')));
 
@@ -4943,6 +4943,345 @@ function inBox(x, y, box) {
         assert.strictEqual(dStop.fuelBarLPer100km, null, 'Stopped (---) transition must update curved bar immediately');
         rDamp.close();
         fs.rmSync(tmpEffD, { recursive: true, force: true });
+    });
+
+    /* 44. Option C: nav_tracker 150m junction trigger, QR PNG, CidVisionClient IPC, 112-pt wing junction mask, HUD Priority 1/2, Sport pause & Calibration */
+    await test('Option C: HUD junction priority 1/2, Right-BC 3D junction wing mask & BC dismiss, protocol-first lane cutout, Sport pause & QR calibration', async () => {
+        const { renderQrPng } = require(path.join(APP_DIR, 'qr_gen'));
+        const { CidVisionClient, buildDemoLaneRgba, buildDemoJunctionRgba } = require(path.join(APP_DIR, 'cid_vision_client'));
+        const { buildWingJunctionImage } = require(path.join(APP_DIR, 'image_decode'));
+
+        // 1. Pure-JS QR code PNG generator
+        const qrBuf = renderQrPng('http://172.16.222.1:18777/?t=0123456789abcdef', { size: 280 });
+        assert(Buffer.isBuffer(qrBuf) && qrBuf.length > 200, 'QR PNG must be non-empty buffer');
+        assert.strictEqual(qrBuf.slice(0, 8).toString('hex'), '89504e470d0a1a0a', 'QR PNG must have valid PNG signature');
+        const qrW = qrBuf.readUInt32BE(16);
+        const qrH = qrBuf.readUInt32BE(20);
+        assert(qrW === qrH && qrW >= 200 && qrW <= 280, 'QR PNG must be square ~280px, got ' + qrW + 'x' + qrH);
+
+        // 2. nav_tracker <= 150m trigger + post-turn hold + straight-on / BMW non-trigger
+        const nt = new NavTracker();
+        nt.feedField('carplay', 'projectedGuidanceActive', { projectedGuidanceActive: true }, 1000);
+        nt.feedField('guidance', 'guidingProvider', 'CAR_PLAY', 1000);
+        nt.feedEvents({
+            viewContent: [{
+                eventsInView: [{
+                    maneuver: {
+                        intersection: {
+                            uid: 101,
+                            turnDirection: 'RIGHT',
+                            formattedDistance: { distance: '120', unit: 'METER', rawDistance: 120 },
+                            description: { elements: [{ text: 'Main St' }] },
+                        },
+                    },
+                }],
+            }],
+        }, 1200, 1100);
+        const sn1 = nt.snapshot(1200, 1200);
+        assert.strictEqual(sn1.needsJunction, true);
+        assert.strictEqual(sn1.junctionTrigger, true, 'CarPlay right turn at 120m must trigger Priority-2 junction');
+
+        // Transition from 30m -> new maneuver 600m away must hold junctionTrigger briefly (~6s)
+        nt.feedEvents({
+            viewContent: [{
+                eventsInView: [{
+                    maneuver: {
+                        intersection: {
+                            uid: 101,
+                            turnDirection: 'RIGHT',
+                            formattedDistance: { distance: '30', unit: 'METER', rawDistance: 30 },
+                            description: { elements: [{ text: 'Main St' }] },
+                        },
+                    },
+                }],
+            }],
+        }, 2000, 1900);
+        nt.snapshot(2000, 2000);
+        nt.feedEvents({
+            viewContent: [{
+                eventsInView: [{
+                    maneuver: {
+                        intersection: {
+                            uid: 102,
+                            turnDirection: 'STRAIGHT_ON',
+                            formattedDistance: { distance: '600', unit: 'METER', rawDistance: 600 },
+                            description: { elements: [{ text: 'Oak Ave' }] },
+                        },
+                    },
+                }],
+            }],
+        }, 3000, 2900);
+        assert.strictEqual(nt.snapshot(3000, 3000).junctionTrigger, true, 'Post-turn transition must hold junctionTrigger for ~6s');
+        assert.strictEqual(nt.snapshot(10000, 10000).junctionTrigger, false, 'After hold expires, straight-on 600m must clear junctionTrigger');
+
+        // 3. 112-point Right-Wing 3D Junction masking
+        const demoJunc = buildDemoJunctionRgba();
+        const demoLane = buildDemoLaneRgba();
+        const wingJunc = buildWingJunctionImage(demoJunc.rgba, demoJunc.w, demoJunc.h, 536, 520, 1244, 88);
+        assert.strictEqual(wingJunc[((90 - 88) * 536 + (1300 - 1244)) * 4 + 3], 0, 'Wing junction mask must clip top outside y=90');
+        assert.strictEqual(wingJunc[((358 - 88) * 536 + (1778 - 1244)) * 4 + 3], 0, 'Wing junction mask must clip outside right bezel ticks');
+        assert(wingJunc[((358 - 88) * 536 + (1620 - 1244)) * 4 + 3] > 200, 'Wing junction mask must keep interior visible');
+
+        // 4. CidVisionClient IPC control + state/RGBA hash dedup + /dev/shm/cockpit-hud-junction
+        const tmpV = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-vision-test-'));
+        const hudJuncFile = path.join(tmpV, 'cockpit-hud-junction');
+        const vc = new CidVisionClient({ shmDir: tmpV, hudJunctionPath: hudJuncFile, cfgPaths: [path.join(tmpV, 'cfg.json')] });
+        vc.updateControl({ active: true, needLane: true, needJunction: true }, 1000);
+        const ctrlJson = JSON.parse(fs.readFileSync(path.join(tmpV, 'control.json'), 'utf8'));
+        assert.strictEqual(ctrlJson.active, true);
+        fs.writeFileSync(path.join(tmpV, 'lane.rgba'), demoLane.rgba);
+        fs.writeFileSync(path.join(tmpV, 'junction.rgba'), demoJunc.rgba);
+        fs.writeFileSync(path.join(tmpV, 'state.json'), JSON.stringify({
+            rev: 2, ts: 2000, grabberAlive: true,
+            lane: { active: true, w: demoLane.w, h: demoLane.h, hash: 'h-lane-1', roi: 'laneUpper' },
+            junction: { active: true, w: demoJunc.w, h: demoJunc.h, hash: 'h-junc-1' },
+        }));
+        const stV = vc.pollState(2000);
+        assert.strictEqual(stV.daemonAlive, true);
+        assert.strictEqual(stV.lane.active, true);
+        assert.strictEqual(stV.junction.active, true);
+        assert.strictEqual(stV.junction.rgba.length, demoJunc.rgba.length);
+
+        // 5. OverlayRenderer Option C arbitration:
+        //    - Right-BC 3D junction takeover + BC dismiss + auto-fallback
+        //    - HUD Priority 1 (CID 3D) beats Priority 2 (CarPlay 150m)
+        //    - HUD Priority 2 (CarPlay 150m) writes on=1 when CID 3D absent
+        //    - Protocol-first lane rule (hasLanes=true hides hud_cid_lane; hasLanes=false shows it)
+        //    - hudPauseInSport hides all HUD overlays and sets on=0
+        const r = new OverlayRenderer({ allowPanel: true, wazeStatusPath: path.join(tmpV, 'w.json'), nativeZoomPath: path.join(tmpV, 'z') });
+        const baseSettings = {
+            enabled: true, displayTarget: 'both', hudNavMode: 'own_nav_minimap',
+            hudJunctionMode: 'auto', cidJunctionCluster: true, cidLaneMode: 'hud',
+            hudPauseInSport: false, widgetMedia: true, widgetTrip: true,
+        };
+        const mkModel = (overrides) => Object.assign({
+            telemetry: Object.assign({
+                speedKmh: 55, stage: 'D', driveMode: 'comfort',
+                media: { bcStep: 0, active: false },
+                hudNav: {
+                    routeActive: true, guide: 'CAR_PLAY', hasLanes: false,
+                    junctionTrigger: true, turnDistMeters: 110,
+                    show: { kind: 'turn', dir: 'RIGHT', dist: '110', unit: 'm', road: 'Main St' },
+                },
+            }, overrides && overrides.telemetry),
+            units: unitsMod.METRIC_PRESET,
+            profile: { isEv: false, vehicleType: 'ice', engineOn: true },
+            efficiency: { fuelLPer100km: 8.5, isDfco: false },
+            cidVision: {
+                daemonAlive: true,
+                lane: Object.assign({ active: true }, demoLane),
+                junction: Object.assign({ active: true }, demoJunc),
+                layout: vc.layout,
+            },
+            syncHudJunctionCrop: (spec) => vc.syncHudJunctionCrop(spec),
+        }, overrides);
+
+        // Priority 1 active: CID 3D junction wins on HUD & Right-BC, CarPlay HUD crop stays on=0, hud_cid_lane shows below
+        r.render(mkModel(), baseSettings, 3000);
+        assert.strictEqual(r.lastSummary.rightWidgetPage, 'junction3d', 'Right-BC must auto-switch to 3D junction');
+        assert.strictEqual(r.lastSummary.hudCidJuncActive, true, 'HUD Priority 1 CID 3D junction must be active');
+        assert.strictEqual(r.lastSummary.hudCarplayJuncActive, false, 'HUD Priority 2 must yield when Priority 1 is active');
+        assert.strictEqual(r.lastSummary.hudCidLaneActive, true, 'HUD CID lane cutout must show when protocol lanes absent');
+        assert.strictEqual(r.lastSummary.showHudRoad, true, 'hud_road must stay visible above HUD 3D junction');
+        assert.strictEqual(r.layers.hud_road.visible, true);
+        assert.strictEqual(
+            !(r.layers.hud_road.rect.y + r.layers.hud_road.rect.h > r.layers.hud_junction.rect.y),
+            true,
+            'Standard mode: hud_road must sit cleanly above hud_junction with 0 overlap'
+        );
+        assert.strictEqual(
+            !(r.layers.hud_junction.rect.y + r.layers.hud_junction.rect.h > r.layers.hud_cid_lane.rect.y),
+            true,
+            'Standard mode: hud_junction must sit cleanly above hud_cid_lane with 0 overlap'
+        );
+        assert(fs.readFileSync(hudJuncFile, 'utf8').indexOf('on=0 ') === 0, 'Priority 2 control file must be on=0 when Priority 1 active');
+
+        // Driver presses BC button (bcStep 0 -> 1) -> dismisses Right-BC junction cleanly
+        r.render(mkModel({ telemetry: { speedKmh: 55, stage: 'D', driveMode: 'comfort', media: { bcStep: 1, active: false }, hudNav: { routeActive: true, guide: 'CAR_PLAY', hasLanes: false, junctionTrigger: true, turnDistMeters: 110, show: { kind: 'turn', dir: 'RIGHT', dist: '110', unit: 'm', road: 'Main St' } } } }), baseSettings, 3200);
+        assert.notStrictEqual(r.lastSummary.rightWidgetPage, 'junction3d', 'BC button must dismiss Right-BC 3D junction');
+
+        // Priority 2 fallback: CID 3D junction absent + protocol lanes present -> CarPlay crop on=1, hud_cid_lane hidden (protocol-first!)
+        r.render(mkModel({
+            telemetry: {
+                speedKmh: 55, stage: 'D', driveMode: 'comfort', media: { bcStep: 1, active: false },
+                hudNav: {
+                    routeActive: true, guide: 'CAR_PLAY', hasLanes: true,
+                    junctionTrigger: true, turnDistMeters: 95,
+                    show: { kind: 'turn', dir: 'RIGHT', dist: '95', unit: 'm', road: 'Main St' },
+                },
+            },
+            cidVision: {
+                daemonAlive: true,
+                lane: Object.assign({ active: true }, demoLane),
+                junction: { active: false, rgba: null },
+                layout: vc.layout,
+            },
+        }), baseSettings, 3500);
+        assert.strictEqual(r.lastSummary.hudCidJuncActive, false);
+        assert.strictEqual(r.lastSummary.hudCarplayJuncActive, true, 'HUD Priority 2 must activate when CID 3D absent & <=150m');
+        assert.strictEqual(r.lastSummary.hudCidLaneActive, false, 'Protocol-first: hud_cid_lane must stay hidden when hasLanes=true');
+        assert(fs.readFileSync(hudJuncFile, 'utf8').indexOf('on=1 ') === 0, 'Priority 2 control file must write on=1');
+
+        // Sport mode auto-pause: hides all HUD overlays & resets CarPlay HUD crop to on=0
+        r.render(mkModel({
+            telemetry: {
+                speedKmh: 85, stage: 'D', driveMode: 'sport', media: { bcStep: 1, active: false },
+                hudNav: { routeActive: true, guide: 'CAR_PLAY', hasLanes: false, junctionTrigger: true, turnDistMeters: 95, show: { kind: 'turn', dir: 'RIGHT', dist: '95', unit: 'm', road: 'Main St' } },
+            },
+            cidVision: { daemonAlive: true, lane: Object.assign({ active: true }, demoLane), junction: { active: false, rgba: null }, layout: vc.layout },
+        }), Object.assign({}, baseSettings, { hudPauseInSport: true }), 4000);
+        assert.strictEqual(r.lastSummary.hudYieldReason, 'sport_mode');
+        assert.strictEqual(r.lastSummary.hudCarplayJuncActive, false);
+        assert.strictEqual(r.lastSummary.hudCidLaneActive, false);
+        assert(fs.readFileSync(hudJuncFile, 'utf8').indexOf('on=0 ') === 0, 'Sport pause must turn off /dev/shm/cockpit-hud-junction');
+
+        // 30s HUD Alignment Crosshair
+        r.render(mkModel({ hudCalibActive: true }), baseSettings, 4500);
+        assert.strictEqual(r.lastSummary.hudCalibActive, true);
+        assert(r.layers.hud_calib && r.layers.hud_calib.visible === true, 'hud_calib crosshair layer must be visible');
+
+        // 6. Dual Lane Mode (amapLaneOutput === 'oem', Amap-only):
+        //    - Amap + OEM active -> suppress hud_cid_lane (no double lane bar)
+        //    - Baidu + OEM active -> Amap-only rule keeps hud_cid_lane active
+        //    - Amap + OEM inactive -> fallback cleanly to hud_cid_lane cutout
+        const oemSettings = Object.assign({}, baseSettings, { amapLaneOutput: 'oem' });
+        r.render(mkModel({
+            cidVision: {
+                daemonAlive: true, app: 'amap',
+                oemLane: { active: true, mode: 'active', endpoint: 'setter:currentLaneGuiding', laneCount: 4 },
+                lane: Object.assign({ active: true }, demoLane),
+                junction: { active: false, rgba: null },
+                layout: vc.layout,
+            },
+        }), oemSettings, 4700);
+        assert.strictEqual(r.lastSummary.oemAmapLaneActive, true, 'OEM Amap lane mode must be active');
+        assert.strictEqual(r.lastSummary.hudCidLaneActive, false, 'When OEM Amap lane injection is active, cutout must hide to prevent double lane bars');
+
+        r.render(mkModel({
+            cidVision: {
+                daemonAlive: true, app: 'baidu',
+                oemLane: { active: true, mode: 'active', endpoint: 'setter:currentLaneGuiding', laneCount: 4 },
+                lane: Object.assign({ active: true }, demoLane),
+                junction: { active: false, rgba: null },
+                layout: vc.layout,
+            },
+        }), oemSettings, 4900);
+        assert.strictEqual(r.lastSummary.oemAmapLaneActive, false, 'OEM lane mode must apply ONLY to Amap (not Baidu)');
+        assert.strictEqual(r.lastSummary.hudCidLaneActive, true, 'Baidu must still use cutout lane overlay');
+
+        r.render(mkModel({
+            cidVision: {
+                daemonAlive: true, app: 'amap',
+                oemLane: { active: false, mode: 'unsupported', endpoint: 'none', laneCount: 0 },
+                lane: Object.assign({ active: true }, demoLane),
+                junction: { active: false, rgba: null },
+                layout: vc.layout,
+            },
+        }), oemSettings, 5100);
+        assert.strictEqual(r.lastSummary.oemAmapLaneActive, false);
+        assert.strictEqual(r.lastSummary.hudCidLaneActive, true, 'If OEM injector is unavailable, must fall back to cutout lane overlay');
+
+        // 7. HUD Non-Overlap, Reduced-Height graceful expansion, oem_nav_vision & unlocked hudNudgeY
+        const rectsOverlap = (a, b) => !(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y);
+
+        // 7a. Standard mode: hud_nav + hud_cid_lane active simultaneously (no 3D junction) -> 0 overlap!
+        r.render(mkModel({
+            telemetry: {
+                speedKmh: 55, stage: 'D', driveMode: 'comfort', media: { bcStep: 1, active: false },
+                hudNav: {
+                    routeActive: true, guide: 'CAR_PLAY', hasLanes: false,
+                    junctionTrigger: false, turnDistMeters: 420,
+                    show: { kind: 'turn', dir: 'RIGHT', dist: '420', unit: 'm', road: 'Main St' },
+                },
+            },
+            cidVision: {
+                daemonAlive: true, app: 'amap',
+                lane: Object.assign({ active: true }, demoLane),
+                junction: { active: false, rgba: null },
+                layout: vc.layout,
+            },
+        }), Object.assign({}, baseSettings, { hudLayoutProfile: 'standard', hudLine1: 'efficiency_gear' }), 5300);
+        assert.strictEqual(r.layers.hud_nav.visible, true);
+        assert.strictEqual(r.layers.hud_cid_lane.visible, true);
+        assert.strictEqual(rectsOverlap(r.layers.hud_nav.rect, r.layers.hud_cid_lane.rect), false, 'Standard mode: hud_nav and hud_cid_lane must have 0 overlap');
+        assert(r.layers.hud_nav.rect.y + r.layers.hud_nav.rect.h <= r.layers.hud_cid_lane.rect.y - 4, 'Standard mode: hud_nav must end cleanly above hud_cid_lane');
+        assert.strictEqual(rectsOverlap(r.layers.hud_main.rect, r.layers.hud_nav.rect), false, 'hud_main and hud_nav must not overlap');
+
+        // 7b. Reduced-Height mode: regular turn (no lane/junction) -> hud_road stays visible snugly above compact hud_nav with 0 overlap
+        r.render(mkModel({
+            telemetry: {
+                speedKmh: 55, stage: 'D', driveMode: 'comfort', media: { bcStep: 1, active: false },
+                hudNav: {
+                    routeActive: true, guide: 'CAR_PLAY', hasLanes: false,
+                    junctionTrigger: false, turnDistMeters: 420,
+                    show: { kind: 'turn', dir: 'RIGHT', dist: '420', unit: 'm', road: 'Main St' },
+                },
+            },
+            cidVision: { daemonAlive: true, app: 'amap', lane: { active: false, rgba: null }, junction: { active: false, rgba: null }, layout: vc.layout },
+        }), Object.assign({}, baseSettings, { hudLayoutProfile: 'reduced' }), 5500);
+        assert.strictEqual(r.layers.hud_road.visible, true, 'Reduced-Height mode must keep road/junction name hud_road visible');
+        assert.strictEqual(r.layers.hud_nav.visible, true);
+        assert(r.layers.hud_nav.rect.y >= 200 && r.layers.hud_nav.rect.h <= 128, 'Reduced-Height regular turn must stay compact in lower half-height band');
+        assert.strictEqual(rectsOverlap(r.layers.hud_road.rect, r.layers.hud_nav.rect), false, 'Reduced-Height: hud_road and hud_nav must have 0 overlap');
+
+        // 7c. Reduced-Height mode: turn + hud_cid_lane -> lifts hud_nav & hud_road cleanly above hud_cid_lane with 0 overlap
+        r.render(mkModel({
+            telemetry: {
+                speedKmh: 55, stage: 'D', driveMode: 'comfort', media: { bcStep: 1, active: false },
+                hudNav: {
+                    routeActive: true, guide: 'CAR_PLAY', hasLanes: false,
+                    junctionTrigger: false, turnDistMeters: 300,
+                    show: { kind: 'turn', dir: 'RIGHT', dist: '300', unit: 'm', road: 'Main St' },
+                },
+            },
+            cidVision: { daemonAlive: true, app: 'amap', lane: Object.assign({ active: true }, demoLane), junction: { active: false, rgba: null }, layout: vc.layout },
+        }), Object.assign({}, baseSettings, { hudLayoutProfile: 'reduced' }), 5700);
+        assert.strictEqual(r.layers.hud_road.visible, true, 'Reduced-Height turn+lane must keep hud_road visible');
+        assert.strictEqual(rectsOverlap(r.layers.hud_road.rect, r.layers.hud_nav.rect), false, 'Reduced-Height turn+lane: hud_road and hud_nav must have 0 overlap');
+        assert.strictEqual(rectsOverlap(r.layers.hud_nav.rect, r.layers.hud_cid_lane.rect), false, 'Reduced-Height: hud_nav and hud_cid_lane must have 0 overlap');
+
+        // 7d. Reduced-Height mode: 3D junction + hud_cid_lane -> keeps hud_road visible above 188x148 junction with 0 overlap
+        r.render(mkModel(), Object.assign({}, baseSettings, { hudLayoutProfile: 'reduced' }), 5900);
+        assert.strictEqual(r.layers.hud_road.visible, true, 'Reduced-Height 3D junction must keep hud_road visible');
+        assert.strictEqual(r.layers.hud_junction.visible, true);
+        assert.strictEqual(r.layers.hud_cid_lane.visible, true);
+        assert.strictEqual(r.layers.hud_nav.visible, false);
+        assert.strictEqual(r.layers.hud_junction.rect.w, 188);
+        assert.strictEqual(r.layers.hud_junction.rect.h, 148);
+        assert.strictEqual(rectsOverlap(r.layers.hud_road.rect, r.layers.hud_junction.rect), false, 'Reduced-Height: hud_road and hud_junction must have 0 overlap');
+        assert.strictEqual(rectsOverlap(r.layers.hud_junction.rect, r.layers.hud_cid_lane.rect), false, 'Reduced-Height: hud_junction and hud_cid_lane must have 0 overlap');
+
+        // 7d2. Reduced-Height mode with left telemetry (showHudMain=true): hud_road anchors at y=100 (shared top row of hud_main) with 0 overlap against hud_junction
+        r.render(mkModel(), Object.assign({}, baseSettings, { hudLayoutProfile: 'reduced', hudLine1: 'efficiency_gear' }), 5950);
+        assert.strictEqual(r.layers.hud_road.visible, true);
+        assert.strictEqual(r.layers.hud_main.visible, true);
+        assert.strictEqual(r.layers.hud_road.rect.y, 100, 'When hud_main is active in Reduced-Height, hud_road must anchor at hudTopY=100');
+        assert.strictEqual(rectsOverlap(r.layers.hud_road.rect, r.layers.hud_junction.rect), false, 'Reduced-Height + hud_main: hud_road and hud_junction must have 0 overlap');
+
+        // 7e. hudNavMode === 'oem_nav_vision' hides hud_nav & hud_road while keeping hud_cid_lane & hud_junction
+        r.render(mkModel({
+            telemetry: {
+                speedKmh: 55, stage: 'D', driveMode: 'comfort', media: { bcStep: 1, active: false },
+                hudNav: {
+                    routeActive: true, guide: 'CAR_PLAY', hasLanes: false,
+                    junctionTrigger: false, turnDistMeters: 300,
+                    show: { kind: 'turn', dir: 'RIGHT', dist: '300', unit: 'm', road: 'Main St' },
+                },
+            },
+            cidVision: { daemonAlive: true, app: 'amap', lane: Object.assign({ active: true }, demoLane), junction: { active: false, rgba: null }, layout: vc.layout },
+        }), Object.assign({}, baseSettings, { hudNavMode: 'oem_nav_vision' }), 6100);
+        assert.strictEqual(r.layers.hud_nav.visible, false, 'oem_nav_vision must not draw duplicate hud_nav');
+        assert.strictEqual(r.layers.hud_road.visible, false, 'oem_nav_vision must not draw duplicate hud_road');
+        assert.strictEqual(r.layers.hud_cid_lane.visible, true, 'oem_nav_vision must still show hud_cid_lane');
+
+        // 7f. Unlocked hudNudgeY shifts right-side HUD nav/junction/lane layers freely while keeping left telemetry above ACC (y<=201)
+        r.render(mkModel(), Object.assign({}, baseSettings, { hudLayoutProfile: 'reduced', hudLine1: 'efficiency_gear', hudNudgeY: 28 }), 6300);
+        assert.strictEqual(r.layers.hud_junction.rect.y, 176, 'hudNudgeY=28 must move Reduced-Height hud_junction from y=148 to y=176');
+        assert(r.layers.hud_main.rect.y + r.layers.hud_main.rect.h <= 202, 'hud_main must still stay safely above BMW ACC (y<=202)');
+
+        vc.shutdown();
+        r.close();
+        fs.rmSync(tmpV, { recursive: true, force: true });
     });
 
     console.log('\nAll ' + passed + ' tests passed.');

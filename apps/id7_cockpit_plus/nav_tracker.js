@@ -537,6 +537,9 @@ class NavTracker {
         this.lanesSeenForTurn = false;
         this.lanesSwitchedToMiniMap = false;
         this.lanesMiniMapSince = 0;
+        this.junctionHoldUntilMs = 0;
+        this.lastTurnDistForJunc = null;
+        this.lastTurnKeyForJunc = '';
         this.routeActiveSince = 0;
         this.lastValidShowAt = -Infinity;
         this.viewTargets = Object.create(null);
@@ -620,6 +623,9 @@ class NavTracker {
         this.lanesSeenForTurn = false;
         this.lanesSwitchedToMiniMap = false;
         this.lanesMiniMapSince = 0;
+        this.junctionHoldUntilMs = 0;
+        this.lastTurnDistForJunc = null;
+        this.lastTurnKeyForJunc = '';
         this.hudRenderedMiniMap = false;
         this.hudRenderedReason = '';
         const vkeys = Object.keys(this.viewStates);
@@ -1018,6 +1024,45 @@ class NavTracker {
             (mNow - Math.max(this.routeActiveSince, this.lastValidShowAt) >= NO_TURN_FALLBACK_MS)
         );
 
+        // Priority-2 HUD CarPlay junction trigger: <= 150 m before a non-straight turn/branch/roundabout,
+        // with a ~6s (~50m) post-turn hold when transitioning through the intersection.
+        const isProjected = routeActive && guide !== 'BMW' && guide !== 'NONE';
+        const maneuverNeedsJunction = Boolean(
+            show && !show.passive && (
+                !straightOn(show) ||
+                show.kind === 'roundabout' ||
+                show.kind === 'branch' ||
+                show.kind === 'exit'
+            )
+        );
+        const curJuncKey = show ? this._keyOf(show) : '';
+        if (!isProjected) {
+            this.junctionHoldUntilMs = 0;
+            this.lastTurnDistForJunc = null;
+            this.lastTurnKeyForJunc = '';
+        } else {
+            const jumpedPostTurn = this.lastTurnDistForJunc !== null && this.lastTurnDistForJunc <= 45 && (
+                (curJuncKey && this.lastTurnKeyForJunc && curJuncKey !== this.lastTurnKeyForJunc) ||
+                (turnDistMeters !== null && turnDistMeters > this.lastTurnDistForJunc + 80)
+            );
+            if (jumpedPostTurn) {
+                this.junctionHoldUntilMs = mNow + 6000;
+            }
+            if (maneuverNeedsJunction && turnDistMeters !== null) {
+                this.lastTurnDistForJunc = turnDistMeters;
+                this.lastTurnKeyForJunc = curJuncKey;
+            } else if (curJuncKey !== this.lastTurnKeyForJunc) {
+                this.lastTurnDistForJunc = null;
+                this.lastTurnKeyForJunc = curJuncKey;
+            }
+        }
+        const junctionTrigger = Boolean(
+            isProjected && (
+                (maneuverNeedsJunction && turnDistMeters !== null && turnDistMeters <= 150) ||
+                (this.junctionHoldUntilMs > 0 && mNow < this.junctionHoldUntilMs)
+            )
+        );
+
         let summary = 'No active route';
         if (this.wocHudShowing) {
             summary = 'Waze HUD map (overlaying metrics)';
@@ -1044,6 +1089,9 @@ class NavTracker {
             hasStackedLanes,
             laneAnimating,
             turnDistMeters,
+            needsJunction: maneuverNeedsJunction,
+            junctionTrigger,
+            junctionDistMeters: junctionTrigger ? turnDistMeters : null,
             eta,
             miniMapActive,
             miniMapReason,

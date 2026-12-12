@@ -491,6 +491,81 @@ function buildStockBackdrop(cover, cw, ch, opts) {
     return out;
 }
 
+/**
+ * Scales & masks a 3D junction RGBA image cleanly inside the calibrated 112-point
+ * KOMBI4 right-wing gauge face so it never bleeds over BMW's outer tach/power ticks.
+ */
+function buildWingJunctionImage(rgba, sw, sh, dstW, dstH, ox, oy) {
+    const out = new Uint8Array(dstW * dstH * 4);
+    if (!rgba || !sw || !sh || !dstW || !dstH) return out;
+    const g = DEFAULT_WING_GEOM;
+    const m = buildWingMaskMeta(g);
+    const originX = typeof ox === 'number' ? ox : 1244;
+    const originY = typeof oy === 'number' ? oy : 88;
+
+    // Fit junction image comfortably inside the main right-wing visual pocket
+    // (x: 1384..1762, y: 120..566 in cluster coordinates -> ~378x446)
+    const boxX0 = 1384 - originX;
+    const boxY0 = 116 - originY;
+    const boxW = 382;
+    const boxH = 468;
+
+    const scaleX = sw / boxW;
+    const scaleY = sh / boxH;
+
+    for (let y = 0; y < dstH; y++) {
+        const wy = originY + y;
+        if (wy < m.minY - 2 || wy > m.botY + 2) continue;
+        const outerX = pwl(g.outer, wy);
+        const innerX = pwl(g.inner, wy);
+        const botMask = smoothstep(m.botY + 1.5, m.botY - 2.5, wy);
+        if (botMask <= 0.002) continue;
+        const rowOff = y * dstW;
+
+        const syF = (y - boxY0) * scaleY;
+        const sy0 = Math.max(0, Math.min(sh - 1, Math.floor(syF)));
+        const sy1 = Math.min(sh - 1, sy0 + 1);
+        const fy = Math.max(0, Math.min(1, syF - sy0));
+
+        for (let x = 0; x < dstW; x++) {
+            const wx = originX + x;
+            if (wx > outerX + 1.5) continue;
+            const topY = evalWingTopY(g, m, wx);
+            if (wy < topY - 2.0) continue;
+            const topMask = smoothstep(topY - 1.5, topY + 2.5, wy);
+            const rightMask = smoothstep(outerX + 1.0, outerX - 3.0, wx);
+            const leftMask = evalWingLeftMask(g, m, wx, wy, innerX);
+            const mask = topMask * botMask * rightMask * leftMask;
+            if (mask <= 0.003) continue;
+
+            const sxF = (x - boxX0) * scaleX;
+            const sx0 = Math.max(0, Math.min(sw - 1, Math.floor(sxF)));
+            const sx1 = Math.min(sw - 1, sx0 + 1);
+            const fx = Math.max(0, Math.min(1, sxF - sx0));
+
+            const o00 = (sy0 * sw + sx0) * 4;
+            const o10 = (sy0 * sw + sx1) * 4;
+            const o01 = (sy1 * sw + sx0) * 4;
+            const o11 = (sy1 * sw + sx1) * 4;
+            const w00 = (1 - fx) * (1 - fy);
+            const w10 = fx * (1 - fy);
+            const w01 = (1 - fx) * fy;
+            const w11 = fx * fy;
+
+            const r = Math.round(rgba[o00] * w00 + rgba[o10] * w10 + rgba[o01] * w01 + rgba[o11] * w11);
+            const gg = Math.round(rgba[o00 + 1] * w00 + rgba[o10 + 1] * w10 + rgba[o01 + 1] * w01 + rgba[o11 + 1] * w11);
+            const b = Math.round(rgba[o00 + 2] * w00 + rgba[o10 + 2] * w10 + rgba[o01 + 2] * w01 + rgba[o11 + 2] * w11);
+
+            const oo = (rowOff + x) * 4;
+            out[oo] = r;
+            out[oo + 1] = gg;
+            out[oo + 2] = b;
+            out[oo + 3] = Math.min(255, Math.round(244 * mask));
+        }
+    }
+    return out;
+}
+
 module.exports = {
     MAX_BYTES,
     MAX_SIDE,
@@ -499,4 +574,5 @@ module.exports = {
     shrinkSquare,
     decodeCoverThumb,
     buildStockBackdrop,
+    buildWingJunctionImage,
 };

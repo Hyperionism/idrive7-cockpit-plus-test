@@ -2,7 +2,7 @@
   "id": "id7_cockpit_plus",
   "title": "Cockpit+",
   "description": "Cockpit+ for BMW iDrive 7 (KOMBI4 + HUD): calibrated KOMBI4 bezel SDF FullView with 340/7 halo & custom fade width, symmetric Center Small Map (0x203), Pure Stock 0x100+0x200 mode, smooth BC card cycling, raised 5AU turn card & ETA pill, and bold HUD navigation",
-  "version": "0.9.29",
+  "version": "0.9.30",
   "autostart": true,
   "license": "GPL-3.0-only",
   "vendor": "idrive7-cockpit-plus",
@@ -29,8 +29,8 @@
   "mguHmi": ["ID7"],
   "requires": {
     "cluster-render": "2.9.11",
-    "waze-on-cluster": "2.9.8",
-    "cockpit-fullview": "1.1.0"
+    "waze-on-cluster": "2.9.9",
+    "cockpit-fullview": "1.2.0"
   },
   "signals": {
     "de.bmw.infotainment.vehicle.CDS": {
@@ -512,6 +512,12 @@
       "repoLink": false,
       "settings": [
         "hudNavMode",
+        "hudLayoutProfile",
+        "hudPauseInSport",
+        "hudJunctionMode",
+        "cidJunctionCluster",
+        "cidLaneMode",
+        "amapLaneOutput",
         "hudHeadway",
         "hudLine1",
         "hudLine2",
@@ -520,6 +526,43 @@
           "button",
           "BTN_HUD_TO_POS",
           "Adjust HUD position (free X/Y)..."
+        ],
+        [
+          "button",
+          "BTN_HUD_TO_CALIB",
+          "HUD & Vision Calibration (Demo / Phone QR)..."
+        ]
+      ]
+    },
+    {
+      "name": "HUD_CALIB",
+      "kind": "menu",
+      "title": "HUD & Vision Calibration",
+      "repoLink": false,
+      "items": [
+        [
+          "button",
+          "BTN_HUD_CALIB_BOX",
+          "30s HUD Alignment Crosshair"
+        ],
+        [
+          "button",
+          "BTN_HUD_DEMO_REPLAY",
+          "30s Offline Demo Replay (Lanes + 3D Junction)"
+        ],
+        [
+          "button",
+          "BTN_HUD_PHONE_QR",
+          "Start Phone QR Calibration (10 min)"
+        ],
+        [
+          "tworow",
+          "HUD_CALIB_INFO",
+          "Calibration Status"
+        ],
+        [
+          "graphic",
+          "HUD_CALIB_QR"
         ]
       ]
     },
@@ -700,6 +743,98 @@
         [
           "yield_route",
           "Hide HUD metrics during entire active route"
+        ],
+        [
+          "oem_nav_vision",
+          "Keep BMW OEM HUD turns (overlay lanes & 3D junction only)"
+        ]
+      ]
+    },
+    {
+      "key": "hudLayoutProfile",
+      "label": "HUD height layout",
+      "type": "choice",
+      "default": "standard",
+      "options": [
+        [
+          "standard",
+          "Standard height (balanced)"
+        ],
+        [
+          "reduced",
+          "Reduced height (compact + graceful expand)"
+        ]
+      ]
+    },
+    {
+      "key": "hudPauseInSport",
+      "label": "Auto-pause HUD in Sport mode",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "hudJunctionMode",
+      "label": "HUD junction view",
+      "type": "choice",
+      "default": "auto",
+      "options": [
+        [
+          "auto",
+          "Auto (CID 3D + 150m CarPlay fallback)"
+        ],
+        [
+          "cid_only",
+          "CID 3D junction only"
+        ],
+        [
+          "carplay_only",
+          "150m CarPlay map crop only"
+        ],
+        [
+          "off",
+          "Off"
+        ]
+      ]
+    },
+    {
+      "key": "cidJunctionCluster",
+      "label": "Right BC 3D junction view",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "cidLaneMode",
+      "label": "CID lane cutout (when protocol absent)",
+      "type": "choice",
+      "default": "hud",
+      "options": [
+        [
+          "hud",
+          "HUD only (default)"
+        ],
+        [
+          "both",
+          "HUD + Cluster"
+        ],
+        [
+          "off",
+          "Off"
+        ]
+      ]
+    },
+    {
+      "key": "amapLaneOutput",
+      "label": "Amap lane display style",
+      "type": "choice",
+      "default": "cutout",
+      "options": [
+        [
+          "cutout",
+          "Overlay cutout (default)"
+        ],
+        [
+          "oem",
+          "BMW OEM native lanes (Amap only)"
         ]
       ]
     },

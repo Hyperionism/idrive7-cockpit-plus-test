@@ -17,7 +17,7 @@ const UPSTREAM_PINS = {
   idriveAppsRepo: 'robertnisipeanu/idrive-apps',
   idriveAppsCommit: '115018dc7125637cb7fa9edf005df454716afea9',
   clusterRenderVersion: '2.9.11',
-  wazeOnClusterVersion: '2.9.8',
+  wazeOnClusterVersion: '2.9.9',
   robertnWazeAppVersion: '0.7.1'
 };
 
@@ -718,6 +718,349 @@ function patchNativeMapZoom(wocDir) {
   }
 }
 
+function patchHudJunctionOverlay(wocDir) {
+  const mfhPath = path.join(wocDir, 'src', 'map_feed.h');
+  if (fs.existsSync(mfhPath)) {
+    let mfh = fs.readFileSync(mfhPath, 'utf8');
+    if (mfh.indexOf('COCKPIT_HUD_JUNCTION') === -1) {
+      mfh = replaceExactOrThrow(
+        mfh,
+        'struct FeedConfig {',
+        [
+          '/* COCKPIT_HUD_JUNCTION: dynamic non-destructive CarPlay HUD junction crop controlled via /dev/shm/cockpit-hud-junction */',
+          'struct HudJunctionSpec {',
+          '    bool on = false;',
+          '    int x = 442;',
+          '    int y = 104;',
+          '    uint32_t w = 224;',
+          '    uint32_t h = 192;',
+          '    uint32_t cx = 320;',
+          '    uint32_t cy = 220;',
+          '    uint32_t cw = 360;',
+          '    uint32_t ch = 560;',
+          '    bool preview = false;',
+          '    bool operator==(const HudJunctionSpec &o) const {',
+          '        return on == o.on && x == o.x && y == o.y && w == o.w && h == o.h &&',
+          '               cx == o.cx && cy == o.cy && cw == o.cw && ch == o.ch && preview == o.preview;',
+          '    }',
+          '    bool operator!=(const HudJunctionSpec &o) const { return !(*this == o); }',
+          '};',
+          '',
+          'struct FeedConfig {'
+        ].join('\n'),
+        'waze-on-cluster/src/map_feed.h HudJunctionSpec'
+      );
+      mfh = replaceExactOrThrow(
+        mfh,
+        '    void set_hud_width(unsigned pct);',
+        [
+          '    void set_hud_width(unsigned pct);',
+          '    void set_hud_junction(const HudJunctionSpec &spec);'
+        ].join('\n'),
+        'waze-on-cluster/src/map_feed.h set_hud_junction'
+      );
+      mfh = replaceExactOrThrow(
+        mfh,
+        '    uint32_t native_zoom_pct_ = 140;\n    int64_t last_zoom_check_ms_ = 0;',
+        [
+          '    uint32_t native_zoom_pct_ = 140;',
+          '    int64_t last_zoom_check_ms_ = 0;',
+          '    HudJunctionSpec hud_junc_;'
+        ].join('\n'),
+        'waze-on-cluster/src/map_feed.h member'
+      );
+      fs.writeFileSync(mfhPath, mfh, 'utf8');
+    }
+  }
+
+  const mfPath = path.join(wocDir, 'src', 'map_feed.cpp');
+  if (fs.existsSync(mfPath)) {
+    let mf = fs.readFileSync(mfPath, 'utf8');
+    if (mf.indexOf('COCKPIT_HUD_JUNCTION') === -1) {
+      mf = replaceExactOrThrow(
+        mf,
+        '    } else if (cfg_.target == "hud" && cfg_.scale_down && (sw < cfg_.video.w || sh < cfg_.video.h) && sw >= 64 &&\n               sh >= 32 && sw <= cfg_.video.w && sh <= cfg_.video.h) {',
+        [
+          '    /* COCKPIT_HUD_JUNCTION */',
+          '    } else if (cfg_.target == "hud" && hud_junc_.on && cfg_.video.w >= 64 && cfg_.video.h >= 32) {',
+          '        uint32_t jw = (hud_junc_.w < 64 ? 64 : hud_junc_.w) & ~3u;',
+          '        uint32_t jh = (hud_junc_.h < 32 ? 32 : hud_junc_.h) & ~3u;',
+          '        if (jw > tw) jw = tw & ~3u;',
+          '        if (jh > th) jh = th & ~3u;',
+          '        if (jw > cfg_.video.w) jw = cfg_.video.w & ~3u;',
+          '        if (jh > cfg_.video.h) jh = cfg_.video.h & ~3u;',
+          '        int jx = hud_junc_.x < 0 ? 0 : hud_junc_.x;',
+          '        int jy = hud_junc_.y < 0 ? 0 : hud_junc_.y;',
+          '        if ((uint32_t)jx + jw > tw) jx = (int)(tw - jw);',
+          '        if ((uint32_t)jy + jh > th) jy = (int)(th - jh);',
+          '        uint32_t cw = (uint32_t)(((uint64_t)cfg_.video.w * std::min<uint32_t>(1000u, std::max<uint32_t>(100u, hud_junc_.cw)) + 500u) / 1000u) & ~3u;',
+          '        uint32_t ch = (uint32_t)(((uint64_t)cfg_.video.h * std::min<uint32_t>(1000u, std::max<uint32_t>(100u, hud_junc_.ch)) + 500u) / 1000u) & ~1u;',
+          '        if (cw < jw) cw = jw;',
+          '        if (ch < jh) ch = jh;',
+          '        if (cw > cfg_.video.w) cw = cfg_.video.w & ~3u;',
+          '        if (ch > cfg_.video.h) ch = cfg_.video.h & ~1u;',
+          '        uint32_t cx = (uint32_t)(((uint64_t)cfg_.video.w * std::min<uint32_t>(900u, hud_junc_.cx) + 500u) / 1000u) & ~1u;',
+          '        uint32_t cy = (uint32_t)(((uint64_t)cfg_.video.h * std::min<uint32_t>(900u, hud_junc_.cy) + 500u) / 1000u) & ~1u;',
+          '        if (cx + cw > cfg_.video.w) cx = (cfg_.video.w - cw) & ~1u;',
+          '        if (cy + ch > cfg_.video.h) cy = (cfg_.video.h - ch) & ~1u;',
+          '        q = crk::QuadRect{(uint32_t)jx, (uint32_t)jy, jw, jh};',
+          '        vo.w = jw;',
+          '        vo.h = jh;',
+          '        scaling_ = true;',
+          '        shape_ = ScaleShape();',
+          '        shape_.w = cfg_.video.w;',
+          '        shape_.h = cfg_.video.h;',
+          '        shape_.dw = jw;',
+          '        shape_.dh = jh;',
+          '        shape_.crop_x = cx;',
+          '        shape_.crop_y = cy;',
+          '        shape_.crop_w = cw;',
+          '        shape_.crop_h = ch;',
+          '        shape_.level_bits = cfg_.scaled_level_bits;',
+          '        shape_.radius = jh / 14 > 6 ? jh / 14 : 6;',
+          '        shape_.black = true;',
+          '    } else if (cfg_.target == "hud" && cfg_.scale_down && (sw < cfg_.video.w || sh < cfg_.video.h) && sw >= 64 &&\n               sh >= 32 && sw <= cfg_.video.w && sh <= cfg_.video.h) {'
+        ].join('\n'),
+        'waze-on-cluster/src/map_feed.cpp make_layer junction'
+      );
+      mf = replaceExactOrThrow(
+        mf,
+        [
+          '    lo_.klass = "content";',
+          '    /* the map takes the slot back from the stock map; in a host\'s scene',
+          '     * the scene\'s owner decides that */',
+          '    lo_.contend = !hosted();',
+          '    lo_.guide_hold = cfg_.guide_hold;',
+          '    lo_.yield = hosted() || cfg_.target != "hud" || !cfg_.hud_keep_shown;'
+        ].join('\n'),
+        [
+          '    const bool junc_overlay = (cfg_.target == "hud" && !hosted() && hud_junc_.on);',
+          '    lo_.klass = junc_overlay ? "overlay" : "content";',
+          '    /* the map takes the slot back from the stock map; in a host\'s scene',
+          '     * the scene\'s owner decides that; in HUD junction overlay mode never contend */',
+          '    lo_.contend = !hosted() && !junc_overlay;',
+          '    lo_.guide_hold = junc_overlay ? false : cfg_.guide_hold;',
+          '    lo_.yield = junc_overlay ? false : (hosted() || cfg_.target != "hud" || !cfg_.hud_keep_shown);',
+          '    if (junc_overlay) lo_.z = 14;'
+        ].join('\n'),
+        'waze-on-cluster/src/map_feed.cpp layer options'
+      );
+      mf = replaceExactOrThrow(
+        mf,
+        'void MapFeed::set_hud_width(unsigned pct)',
+        [
+          'void MapFeed::set_hud_junction(const HudJunctionSpec &spec)',
+          '{',
+          '    if (spec == hud_junc_)',
+          '        return;',
+          '    hud_junc_ = spec;',
+          '    if (cfg_.target != "hud" || !layer_ || hosted() || !client_.connected())',
+          '        return;',
+          '    remake_layer();',
+          '}',
+          '',
+          'void MapFeed::set_hud_width(unsigned pct)'
+        ].join('\n'),
+        'waze-on-cluster/src/map_feed.cpp set_hud_junction'
+      );
+      fs.writeFileSync(mfPath, mf, 'utf8');
+    }
+  }
+
+  const mfshPath = path.join(wocDir, 'src', 'map_feeds.h');
+  if (fs.existsSync(mfshPath)) {
+    let mfsh = fs.readFileSync(mfshPath, 'utf8');
+    if (mfsh.indexOf('COCKPIT_HUD_JUNCTION') === -1) {
+      mfsh = replaceExactOrThrow(
+        mfsh,
+        '    bool cluster_on_, hud_on_;',
+        [
+          '    /* COCKPIT_HUD_JUNCTION */',
+          '    void poll_hud_junction(int64_t now_ms);',
+          '    void maybe_export_preview(int64_t now_ms);',
+          '    bool cluster_on_, hud_on_;',
+          '    bool user_hud_on_ = false;',
+          '    HudJunctionSpec hud_junc_;',
+          '    int64_t last_hud_junc_ms_ = 0;',
+          '    int64_t last_preview_ms_ = 0;'
+        ].join('\n'),
+        'waze-on-cluster/src/map_feeds.h'
+      );
+      fs.writeFileSync(mfshPath, mfsh, 'utf8');
+    }
+  }
+
+  const mfscPath = path.join(wocDir, 'src', 'map_feeds.cpp');
+  if (fs.existsSync(mfscPath)) {
+    let mfsc = fs.readFileSync(mfscPath, 'utf8');
+    if (mfsc.indexOf('COCKPIT_HUD_JUNCTION') === -1) {
+      mfsc = replaceExactOrThrow(
+        mfsc,
+        '#include <cstdio>\n',
+        '#include <cstdio>\n#include <cstring>\n#include <sys/stat.h>\n',
+        'waze-on-cluster/src/map_feeds.cpp includes'
+      );
+      mfsc = replaceExactOrThrow(
+        mfsc,
+        'MapFeeds::MapFeeds(const FeedConfig &base, bool cluster, bool hud, unsigned hud_fps)\n    : base_(base), hud_fps_(hud_fps), cluster_on_(cluster), hud_on_(hud)',
+        [
+          '/* COCKPIT_HUD_JUNCTION */',
+          'static HudJunctionSpec read_cockpit_hud_junction()',
+          '{',
+          '    HudJunctionSpec s;',
+          '    static const char *const kPaths[] = {"/dev/shm/cockpit-hud-junction", "/tmp/cockpit-hud-junction"};',
+          '    FILE *fp = nullptr;',
+          '    for (size_t i = 0; i < 2 && !fp; i++)',
+          '        fp = std::fopen(kPaths[i], "r");',
+          '    if (!fp)',
+          '        return s;',
+          '    char buf[256];',
+          '    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, fp);',
+          '    std::fclose(fp);',
+          '    buf[n] = 0;',
+          '    char *p = buf;',
+          '    while (*p) {',
+          '        while (*p == \' \' || *p == \'\\t\' || *p == \'\\r\' || *p == \'\\n\') p++;',
+          '        if (!*p) break;',
+          '        char key[32] = {0};',
+          '        int val = 0;',
+          '        int consumed = 0;',
+          '        if (std::sscanf(p, "%31[^=\\r\\n ]=%d%n", key, &val, &consumed) == 2 && consumed > 0) {',
+          '            if (std::strcmp(key, "on") == 0) s.on = (val != 0);',
+          '            else if (std::strcmp(key, "x") == 0) s.x = val;',
+          '            else if (std::strcmp(key, "y") == 0) s.y = val;',
+          '            else if (std::strcmp(key, "w") == 0 && val > 0) s.w = (uint32_t)val;',
+          '            else if (std::strcmp(key, "h") == 0 && val > 0) s.h = (uint32_t)val;',
+          '            else if (std::strcmp(key, "cx") == 0 && val >= 0) s.cx = (uint32_t)val;',
+          '            else if (std::strcmp(key, "cy") == 0 && val >= 0) s.cy = (uint32_t)val;',
+          '            else if (std::strcmp(key, "cw") == 0 && val > 0) s.cw = (uint32_t)val;',
+          '            else if (std::strcmp(key, "ch") == 0 && val > 0) s.ch = (uint32_t)val;',
+          '            else if (std::strcmp(key, "preview") == 0) s.preview = (val != 0);',
+          '            p += consumed;',
+          '        } else {',
+          '            while (*p && *p != \' \' && *p != \'\\n\') p++;',
+          '        }',
+          '    }',
+          '    return s;',
+          '}',
+          '',
+          'MapFeeds::MapFeeds(const FeedConfig &base, bool cluster, bool hud, unsigned hud_fps)',
+          '    : base_(base), hud_fps_(hud_fps), cluster_on_(cluster), hud_on_(hud), user_hud_on_(hud)'
+        ].join('\n'),
+        'waze-on-cluster/src/map_feeds.cpp ctor'
+      );
+      mfsc = replaceExactOrThrow(
+        mfsc,
+        '    if (hud_on_ && !hud_) {\n        FeedConfig fc = base_;\n        fc.target = "hud";\n        fc.rect = MapRect();   /* map_rect is the cluster\'s */\n        fc.video.fps = hud_fps_;',
+        [
+          '    const bool eff_hud = user_hud_on_ || hud_junc_.on;',
+          '    hud_on_ = eff_hud;',
+          '    if (hud_on_ && !hud_) {',
+          '        FeedConfig fc = base_;',
+          '        fc.target = "hud";',
+          '        fc.rect = MapRect();   /* map_rect is the cluster\'s */',
+          '        fc.video.fps = (!user_hud_on_ && hud_junc_.on) ? (hud_fps_ > 0 ? hud_fps_ : 4u) : hud_fps_;'
+        ].join('\n'),
+        'waze-on-cluster/src/map_feeds.cpp follow start'
+      );
+      mfsc = replaceExactOrThrow(
+        mfsc,
+        '        hud_.reset(new MapFeed(fc));\n        hud_->set_stream(live_, frozen_, picture_);',
+        [
+          '        hud_.reset(new MapFeed(fc));',
+          '        if (!user_hud_on_ && hud_junc_.on)',
+          '            hud_->set_hud_junction(hud_junc_);',
+          '        hud_->set_stream(live_, frozen_, picture_);'
+        ].join('\n'),
+        'waze-on-cluster/src/map_feeds.cpp follow hud init'
+      );
+      mfsc = replaceExactOrThrow(
+        mfsc,
+        'void MapFeeds::set_hud(bool on)\n{\n    hud_on_ = on;\n    follow();\n}',
+        [
+          'void MapFeeds::set_hud(bool on)',
+          '{',
+          '    user_hud_on_ = on;',
+          '    follow();',
+          '    if (hud_)',
+          '        hud_->set_hud_junction(user_hud_on_ ? HudJunctionSpec() : hud_junc_);',
+          '}',
+          '',
+          'void MapFeeds::poll_hud_junction(int64_t now_ms)',
+          '{',
+          '    if (now_ms - last_hud_junc_ms_ < 200)',
+          '        return;',
+          '    last_hud_junc_ms_ = now_ms;',
+          '    const HudJunctionSpec next = read_cockpit_hud_junction();',
+          '    if (next != hud_junc_) {',
+          '        hud_junc_ = next;',
+          '        follow();',
+          '        if (hud_ && !user_hud_on_)',
+          '            hud_->set_hud_junction(hud_junc_);',
+          '    }',
+          '    if (hud_junc_.preview)',
+          '        maybe_export_preview(now_ms);',
+          '}',
+          '',
+          'void MapFeeds::maybe_export_preview(int64_t now_ms)',
+          '{',
+          '    if (now_ms - last_preview_ms_ < 1000 || !cluster_ || !base_.video.w || !base_.video.h)',
+          '        return;',
+          '    std::vector<uint8_t> atlas;',
+          '    if (!cluster_->latest(&atlas))',
+          '        return;',
+          '    const uint32_t sw = base_.video.w, sh = base_.video.h;',
+          '    if (atlas.size() < (size_t)sw * (sh + sh / 2))',
+          '        return;',
+          '    const uint32_t pw = 408, ph = 180;',
+          '    std::vector<uint8_t> rgb((size_t)pw * ph * 3);',
+          '    for (uint32_t dy = 0; dy < ph; dy++) {',
+          '        const uint32_t sy = dy * sh / ph;',
+          '        const uint32_t cy = sh + (sy >> 1);',
+          '        for (uint32_t dx = 0; dx < pw; dx++) {',
+          '            const uint32_t sx = dx * sw / pw;',
+          '            const int Y = (int)atlas[(size_t)sy * sw + sx];',
+          '            const int U = (int)atlas[(size_t)cy * sw + (sx >> 1)] - 128;',
+          '            const int V = (int)atlas[(size_t)cy * sw + (sw >> 1) + (sx >> 1)] - 128;',
+          '            int r = Y + ((359 * V) >> 8);',
+          '            int g = Y - ((88 * U + 183 * V) >> 8);',
+          '            int b = Y + ((454 * U) >> 8);',
+          '            r = r < 0 ? 0 : (r > 255 ? 255 : r);',
+          '            g = g < 0 ? 0 : (g > 255 ? 255 : g);',
+          '            b = b < 0 ? 0 : (b > 255 ? 255 : b);',
+          '            const size_t o = ((size_t)dy * pw + dx) * 3;',
+          '            rgb[o] = (uint8_t)r; rgb[o + 1] = (uint8_t)g; rgb[o + 2] = (uint8_t)b;',
+          '        }',
+          '    }',
+          '    ::mkdir("/dev/shm/cockpit-vision", 0755);',
+          '    FILE *fp = std::fopen("/dev/shm/cockpit-vision/carplay_preview.rgb.tmp", "wb");',
+          '    if (fp) {',
+          '        std::fwrite(rgb.data(), 1, rgb.size(), fp);',
+          '        std::fclose(fp);',
+          '        std::rename("/dev/shm/cockpit-vision/carplay_preview.rgb.tmp", "/dev/shm/cockpit-vision/carplay_preview.rgb");',
+          '        last_preview_ms_ = now_ms;',
+          '    }',
+          '}'
+        ].join('\n'),
+        'waze-on-cluster/src/map_feeds.cpp set_hud and poll_hud_junction'
+      );
+      mfsc = replaceExactOrThrow(
+        mfsc,
+        'void MapFeeds::poll(int64_t now_ms)\n{\n    if (cluster_)',
+        'void MapFeeds::poll(int64_t now_ms)\n{\n    poll_hud_junction(now_ms);\n    if (cluster_)',
+        'waze-on-cluster/src/map_feeds.cpp poll(now_ms)'
+      );
+      mfsc = replaceExactOrThrow(
+        mfsc,
+        'bool MapFeeds::poll(int64_t now_ms, const std::vector<pollfd> &fds, size_t first)\n{\n    bool renderer_ev = false;',
+        'bool MapFeeds::poll(int64_t now_ms, const std::vector<pollfd> &fds, size_t first)\n{\n    poll_hud_junction(now_ms);\n    bool renderer_ev = false;',
+        'waze-on-cluster/src/map_feeds.cpp poll(fds)'
+      );
+      fs.writeFileSync(mfscPath, mfsc, 'utf8');
+    }
+  }
+}
+
 function patchIdriveApps(rootDir) {
   const crDir = path.join(rootDir, 'native', 'cluster-render');
   const wocDir = path.join(rootDir, 'native', 'waze-on-cluster');
@@ -745,6 +1088,8 @@ function patchIdriveApps(rootDir) {
 
   // 3b. Scale/crop unhosted 1632x720 frame with live 1.0x..1.5x centered zoom in native 1088x480 mode
   patchNativeMapZoom(wocDir);
+  // 3b2. Zero-extra-decode dynamic HUD junction crop overlay via /dev/shm/cockpit-hud-junction
+  patchHudJunctionOverlay(wocDir);
   // 3c. Scale CarPlay physical mm proportionally with --res so 1632x720 stays at ~200 PPI (@2x, never @3x)
   patchCarplayPhysicalSize(wocDir);
 
@@ -890,5 +1235,6 @@ module.exports = {
   patchMapGeometry,
   patchHostVideoMask,
   patchNativeMapZoom,
+  patchHudJunctionOverlay,
   patchIdriveApps
 };

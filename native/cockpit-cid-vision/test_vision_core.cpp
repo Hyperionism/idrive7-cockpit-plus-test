@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Hyperionism (ID7 Cockpit+ Contributors)
+
+#include "vision_core.h"
+
+#include <cassert>
+#include <cstdio>
+#include <vector>
+
+using namespace cockpit_vision;
+
+namespace {
+
+void fillRectBgra(std::vector<uint8_t> &img, int fw, int fh,
+                  int x0, int y0, int x1, int y1,
+                  uint8_t r, uint8_t g, uint8_t b) {
+    x0 = std::max(0, x0); y0 = std::max(0, y0);
+    x1 = std::min(fw, x1); y1 = std::min(fh, y1);
+    for (int y = y0; y < y1; y++) {
+        for (int x = x0; x < x1; x++) {
+            const size_t o = ((size_t)y * fw + x) * 4;
+            img[o] = b; img[o + 1] = g; img[o + 2] = r; img[o + 3] = 255;
+        }
+    }
+}
+
+void drawUpArrowBgra(std::vector<uint8_t> &img, int fw, int fh, int cx, int y0,
+                     uint8_t r, uint8_t g, uint8_t b) {
+    fillRectBgra(img, fw, fh, cx - 4, y0 + 14, cx + 4, y0 + 48, r, g, b);
+    for (int row = 0; row < 14; row++) {
+        const int hw = row + 2;
+        fillRectBgra(img, fw, fh, cx - hw, y0 + row, cx + hw + 1, y0 + row + 1, r, g, b);
+    }
+}
+
+void drawRightArrowBgra(std::vector<uint8_t> &img, int fw, int fh, int cx, int y0,
+                        uint8_t r, uint8_t g, uint8_t b) {
+    fillRectBgra(img, fw, fh, cx - 10, y0 + 14, cx - 2, y0 + 48, r, g, b);
+    fillRectBgra(img, fw, fh, cx - 10, y0 + 10, cx + 14, y0 + 18, r, g, b);
+    for (int col = 0; col < 10; col++) {
+        const int hh = std::max(1, 10 - col);
+        fillRectBgra(img, fw, fh, cx + 10 + col, y0 + 14 - hh, cx + 11 + col, y0 + 14 + hh, r, g, b);
+    }
+}
+
+std::vector<uint8_t> makeNightAmapBgra(bool withLanes, bool withJunction3d, int yShift = 0) {
+    const int fw = 1920, fh = 720;
+    std::vector<uint8_t> img((size_t)fw * fh * 4, 255);
+    fillRectBgra(img, fw, fh, 0, 0, fw, fh, 18, 34, 46);
+    fillRectBgra(img, fw, fh, 0, 0, 144, fh, 42, 46, 52);
+
+    // Top-left Amap deep navy-black turn card
+    fillRectBgra(img, fw, fh, 158, 14 + yShift, 810, 310 + yShift, 6, 10, 18);
+    fillRectBgra(img, fw, fh, 200, 42 + yShift, 260, 130 + yShift, 250, 250, 250);
+    fillRectBgra(img, fw, fh, 300, 56 + yShift, 520, 100 + yShift, 245, 245, 245);
+    fillRectBgra(img, fw, fh, 200, 145 + yShift, 640, 178 + yShift, 230, 235, 240);
+
+    // Thin horizontal separator highlight line (must be filtered out!)
+    fillRectBgra(img, fw, fh, 195, 229 + yShift, 770, 230 + yShift, 120, 130, 145);
+
+    if (withLanes) {
+        // 4 centered lane arrows: 2 gray straight + 2 bright white right turns
+        drawUpArrowBgra(img, fw, fh, 395, 240 + yShift, 96, 100, 108);
+        drawUpArrowBgra(img, fw, fh, 455, 240 + yShift, 96, 100, 108);
+        drawRightArrowBgra(img, fw, fh, 515, 240 + yShift, 255, 255, 255);
+        drawRightArrowBgra(img, fw, fh, 575, 240 + yShift, 255, 255, 255);
+    }
+
+    if (withJunction3d) {
+        for (int y = 173; y < 540; y++) {
+            for (int x = 163; x < 806; x++) {
+                uint8_t r, g, b;
+                if (y < 280) {
+                    r = (uint8_t)(24 + ((x * 3) & 31));
+                    g = (uint8_t)(112 + ((y - 173) / 2));
+                    b = (uint8_t)(205 - ((x / 8) & 31));
+                    if (x > 260 && x < 700 && y > 200 && y < 265) {
+                        r = 14; g = 148; b = 82;
+                        if (((x + y) % 13) < 4) { r = 245; g = 248; b = 245; }
+                    }
+                } else {
+                    const int dx = (x - 480);
+                    r = (uint8_t)(52 + ((x * 7 + y * 3) % 45));
+                    g = (uint8_t)(58 + ((y - 280) / 4));
+                    b = (uint8_t)(72 + ((std::abs(dx) / 5) % 40));
+                    if (std::abs(dx) < 35) { r = 20; g = 165; b = 235; }
+                }
+                const size_t o = ((size_t)y * fw + x) * 4;
+                img[o] = b; img[o + 1] = g; img[o + 2] = r; img[o + 3] = 255;
+            }
+        }
+    }
+    return img;
+}
+
+}  // namespace
+
+int main() {
+    VisionConfig cfg;
+    const int fw = 1920, fh = 720;
+
+    // 1. Night Amap BGRA32 4-lane frame -> transparent cutout + structured 4 lanes (2 gray straight + 2 bright right)
+    {
+        auto img = makeNightAmapBgra(true, false, 0);
+        assert(detectNavApp(img.data(), fw, fh, PixelFormat::BGRA32) == "amap");
+        assert(detectGuidanceHeader(img.data(), fw, fh, PixelFormat::BGRA32));
+        LaneResult lr;
+        assert(extractLaneCutout(img.data(), fw, fh, PixelFormat::BGRA32, cfg, &lr));
+        assert(lr.active && lr.roiName == "laneUpper" && lr.appName == "amap");
+        assert(lr.img.rgba[3] == 0);
+        assert(lr.lanes.size() == 4);
+        assert(!lr.lanes[0].hi && !lr.lanes[1].hi);
+        assert(lr.lanes[2].hi && lr.lanes[3].hi);
+        JunctionResult jr;
+        assert(!extractJunction3d(img.data(), fw, fh, PixelFormat::BGRA32, cfg, &jr));
+    }
+
+    // 2. Button-bar pushed-down (+108px) Amap lane bar detected via laneUpperShifted
+    {
+        auto shifted = makeNightAmapBgra(true, false, 108);
+        LaneResult lr;
+        assert(extractLaneCutout(shifted.data(), fw, fh, PixelFormat::BGRA32, cfg, &lr));
+        assert(lr.active && lr.roiName == "laneUpperShifted");
+    }
+
+    // 3. Left-aligned music lyric line inside lane ROI -> rejected by horizontal center check!
+    {
+        auto lyric = makeNightAmapBgra(false, false, 0);
+        fillRectBgra(lyric, fw, fh, 200, 255, 340, 282, 230, 235, 240);
+        LaneResult lr;
+        assert(!extractLaneCutout(lyric.data(), fw, fh, PixelFormat::BGRA32, cfg, &lr));
+    }
+
+    // 4. Daylight flat map with pastel green park (R=173) & pastel blue water (R=170) -> NO 3D junction false positive!
+    {
+        std::vector<uint8_t> dayMap((size_t)fw * fh * 4, 255);
+        fillRectBgra(dayMap, fw, fh, 0, 0, fw, fh, 238, 240, 242);
+        fillRectBgra(dayMap, fw, fh, 160, 170, 500, 540, 173, 218, 168); // pastel park
+        fillRectBgra(dayMap, fw, fh, 500, 170, 820, 540, 170, 208, 238); // pastel lake
+        JunctionResult jr;
+        assert(!extractJunction3d(dayMap.data(), fw, fh, PixelFormat::BGRA32, cfg, &jr));
+    }
+
+    // 5. 3D junction view + 2-frame debounce pipeline on BGRA32
+    {
+        auto jImg = makeNightAmapBgra(false, true, 0);
+        auto plainImg = makeNightAmapBgra(true, false, 0);
+        VisionPipeline pipe;
+        LaneResult lr;
+        JunctionResult jr;
+        pipe.processFrame(jImg.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr, &jr);
+        assert(!jr.active);
+        pipe.processFrame(jImg.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr, &jr);
+        assert(jr.active && jr.roiName == "junction3d");
+        assert(jr.img.w == 320 && jr.img.h == 280);
+        pipe.processFrame(plainImg.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr, &jr);
+        assert(jr.active);
+        pipe.processFrame(plainImg.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr, &jr);
+        assert(!jr.active && lr.active);
+    }
+
+    std::printf("cockpit-cid-vision BGRA32 & Amap/Baidu tests: ALL PASSED\n");
+    return 0;
+}

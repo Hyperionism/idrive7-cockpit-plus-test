@@ -653,7 +653,44 @@ function drawHudNav(cv, m, opts) {
         }
     }
 
-    const botY = cv.h - 14;
+    const compact = Boolean(o.compact);
+    const reserveBottomPx = (typeof o.reserveBottomPx === 'number' && o.reserveBottomPx > 0) ? Math.round(o.reserveBottomPx) : 0;
+    const effH = Math.max(88, cv.h - reserveBottomPx);
+    const botY = effH - (compact ? 10 : 14);
+    if (compact) {
+        // Sleek horizontal BMW-proportioned turn card for Reduced-Height mode or above CID lane bar
+        const topPad = hasInlineHeader ? (roadLines.length >= 2 ? 48 : 28) : 6;
+        const midCy = Math.round((topPad + effH - 6) / 2);
+        const arrowCx = 46;
+        drawArrow(cv, m, arrowCx, midCy, hasInlineHeader ? 0.86 : 0.96, col, dim);
+        const rx = 96;
+        const rMax = Math.max(40, cv.w - rx - 6);
+        if (rawDist) {
+            let dSz = 36, uSz = 19;
+            let uW = unit ? cv.textWidth(unit, uSz, UOPTS) : 0;
+            let dW = cv.textWidth(rawDist, dSz, DOPTS);
+            if (dW + (uW ? 5 + uW : 0) > rMax) {
+                dSz = 30; uSz = 17;
+                uW = unit ? cv.textWidth(unit, uSz, UOPTS) : 0;
+                dW = cv.textWidth(rawDist, dSz, DOPTS);
+            }
+            const dStr = fitAscii(cv, rawDist, dSz, Math.max(30, rMax - (uW ? 5 + uW : 0)), DOPTS);
+            const dy = th ? (midCy - 4) : (midCy + 12);
+            const drawnW = textOutline(cv, dStr, rx, dy, dSz, col, DOPTS);
+            if (unit) textOutline(cv, unit, rx + drawnW + 5, dy - 2, uSz, unitCol, UOPTS);
+        }
+        if (th) {
+            const ty = midCy + 28;
+            const thenW = textOutline(cv, tr('then'), rx, ty, 16, unitCol, ROPTS);
+            const ax = rx + thenW + 16;
+            drawArrow(cv, th, ax, ty - 6, 0.36, col, dim);
+            if (thGap) {
+                const gFit = fitAscii(cv, thGap, 16, Math.max(20, cv.w - (ax + 14) - 4), ROPTS);
+                if (gFit) textOutline(cv, gFit, ax + 14, ty, 16, col, ROPTS);
+            }
+        }
+        return true;
+    }
     if (nL > 0) {
         const nextRow = (m.lanes && m.lanes.next && m.lanes.next.lanes && m.lanes.next.lanes.length > 0) ? m.lanes.next : null;
         const anim = (m.lanes && m.lanes.anim && typeof m.lanes.anim.t === 'number' && m.lanes.anim.t >= 0 && m.lanes.anim.t < 1)
@@ -791,38 +828,38 @@ function drawHudNav(cv, m, opts) {
             drawLanes(cv, m.lanes, lx, botLaneCy, lw, col, dim, ACCENT_BLUE);
         }
     } else {
-        const heroTop = hasInlineHeader ? 50 : 8;
-        const heroBot = botY - 46;
+        const heroTop = hasInlineHeader ? 46 : 8;
+        const heroBot = botY - 40;
         const heroCy = Math.round((heroTop + heroBot) / 2);
         if (th) {
-            drawArrow(cv, m, 82, heroCy, hasInlineHeader ? 1.38 : 1.56, col, dim);
-            const tCx = 198;
-            textOutline(cv, tr('then'), tCx, heroCy - 34, 20, unitCol, COPTS);
-            drawArrow(cv, th, tCx, heroCy + 2, 0.66, col, dim);
+            drawArrow(cv, m, 80, heroCy, hasInlineHeader ? 1.12 : 1.24, col, dim);
+            const tCx = 194;
+            textOutline(cv, tr('then'), tCx, heroCy - 30, 18, unitCol, COPTS);
+            drawArrow(cv, th, tCx, heroCy + 2, 0.56, col, dim);
             if (thGap) {
-                const gFit = fitAscii(cv, thGap, 20, 118, ROPTS);
-                if (gFit) textOutline(cv, gFit, tCx, heroCy + 46, 20, col, COPTS);
+                const gFit = fitAscii(cv, thGap, 18, 114, ROPTS);
+                if (gFit) textOutline(cv, gFit, tCx, heroCy + 40, 18, col, COPTS);
             }
         } else {
-            drawArrow(cv, m, midX, heroCy, hasInlineHeader ? 1.48 : 1.72, col, dim);
+            drawArrow(cv, m, midX, heroCy, hasInlineHeader ? 1.18 : 1.32, col, dim);
         }
 
         if (rawDist) {
-            let dSz = 52, uSz = 26;
+            let dSz = 42, uSz = 22;
             const maxLineW = cv.w - 12;
             let uW = unit ? cv.textWidth(unit, uSz, UOPTS) : 0;
-            let dStr = fitAscii(cv, rawDist, dSz, maxLineW - (uW ? 8 + uW : 0), DOPTS);
+            let dStr = fitAscii(cv, rawDist, dSz, maxLineW - (uW ? 7 + uW : 0), DOPTS);
             let dW = cv.textWidth(dStr, dSz, DOPTS);
-            if (dW + (uW ? 8 + uW : 0) > maxLineW) {
-                dSz = 44; uSz = 23;
+            if (dW + (uW ? 7 + uW : 0) > maxLineW) {
+                dSz = 36; uSz = 20;
                 uW = unit ? cv.textWidth(unit, uSz, UOPTS) : 0;
-                dStr = fitAscii(cv, rawDist, dSz, maxLineW - (uW ? 7 + uW : 0), DOPTS);
+                dStr = fitAscii(cv, rawDist, dSz, maxLineW - (uW ? 6 + uW : 0), DOPTS);
                 dW = cv.textWidth(dStr, dSz, DOPTS);
             }
-            const totalW = dW + (uW ? 8 + uW : 0);
+            const totalW = dW + (uW ? 7 + uW : 0);
             const dx = Math.max(6, Math.round((cv.w - totalW) / 2));
             const drawnW = textOutline(cv, dStr, dx, botY, dSz, col, DOPTS);
-            if (unit) textOutline(cv, unit, dx + drawnW + 8, botY - 2, uSz, unitCol, UOPTS);
+            if (unit) textOutline(cv, unit, dx + drawnW + 7, botY - 2, uSz, unitCol, UOPTS);
         }
     }
     return true;

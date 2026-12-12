@@ -1,0 +1,477 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Hyperionism (ID7 Cockpit+ Contributors)
+//
+// On-demand local Wi-Fi calibration server for ID7 Cockpit+ Vision & HUD.
+// Binds ONLY to the vehicle Wi-Fi hotspot interface (or --host), requires a
+// per-session random token, auto-expires after TTL seconds, and writes ROI &
+// HUD layout changes atomically to vision_config.json.
+// Strict Node 8.16.2 / ES2017, zero external dependencies.
+'use strict';
+
+const fs = require('fs');
+const http = require('http');
+const os = require('os');
+const path = require('path');
+const url = require('url');
+const zlib = require('zlib');
+const crypto = require('crypto');
+const childProcess = require('child_process');
+
+const DEFAULT_CONFIG = {
+    laneEnabled: true,
+    junctionEnabled: true,
+    laneUpper: { x: 10.0, y: 31.5, w: 30.5, h: 11.0 },
+    laneUpperShifted: { x: 10.0, y: 46.5, w: 30.5, h: 11.0 },
+    laneLower: { x: 10.0, y: 66.0, w: 30.5, h: 10.5 },
+    laneDashboard: { x: 71.0, y: 26.0, w: 22.0, h: 11.0 },
+    junction3d: { x: 8.5, y: 24.0, w: 33.5, h: 51.0 },
+    junction3dDashboard: { x: 68.5, y: 11.5, w: 30.5, h: 48.0 },
+    carplayJunction: { x: 32.0, y: 22.0, w: 36.0, h: 56.0 },
+    hudJunction: { x: 442, y: 104, w: 224, h: 192 },
+    hudLane: { x: 412, y: 304, w: 264, h: 60 },
+};
+
+function cloneDefaults() {
+    return JSON.parse(JSON.stringify(DEFAULT_CONFIG));
+}
+
+function clampNum(v, lo, hi, def) {
+    const n = Number(v);
+    if (!isFinite(n)) return def;
+    return Math.max(lo, Math.min(hi, n));
+}
+
+function sanitizeRoi(raw, def) {
+    const r = raw && typeof raw === 'object' ? raw : {};
+    const x = Math.round(clampNum(r.x, 0, 95, def.x) * 10) / 10;
+    const y = Math.round(clampNum(r.y, 0, 95, def.y) * 10) / 10;
+    const w = Math.round(clampNum(r.w, 4, 100 - x, def.w) * 10) / 10;
+    const h = Math.round(clampNum(r.h, 4, 100 - y, def.h) * 10) / 10;
+    return { x, y, w, h };
+}
+
+function sanitizeHudRect(raw, def, minW, minH, maxW, maxH) {
+    const r = raw && typeof raw === 'object' ? raw : {};
+    const w = Math.round(clampNum(r.w, minW, maxW, def.w) / 4) * 4;
+    const h = Math.round(clampNum(r.h, minH, maxH, def.h) / 4) * 4;
+    const x = Math.round(clampNum(r.x, 120, 800 - w, def.x));
+    const y = Math.round(clampNum(r.y, 80, 460 - h, def.y));
+    return { x, y, w, h };
+}
+
+function sanitizeConfig(raw) {
+    const d = cloneDefaults();
+    const s = raw && typeof raw === 'object' ? raw : {};
+    return {
+        laneEnabled: s.laneEnabled !== false,
+        junctionEnabled: s.junctionEnabled !== false,
+        laneUpper: sanitizeRoi(s.laneUpper, d.laneUpper),
+        laneUpperShifted: sanitizeRoi(s.laneUpperShifted, d.laneUpperShifted),
+        laneLower: sanitizeRoi(s.laneLower, d.laneLower),
+        laneDashboard: sanitizeRoi(s.laneDashboard, d.laneDashboard),
+        junction3d: sanitizeRoi(s.junction3d, d.junction3d),
+        junction3dDashboard: sanitizeRoi(s.junction3dDashboard, d.junction3dDashboard),
+        carplayJunction: sanitizeRoi(s.carplayJunction, d.carplayJunction),
+        hudJunction: sanitizeHudRect(s.hudJunction, d.hudJunction, 120, 100, 320, 240),
+        hudLane: sanitizeHudRect(s.hudLane, d.hudLane, 140, 32, 320, 96),
+    };
+}
+
+function loadConfig(cfgPath) {
+    try {
+        if (fs.existsSync(cfgPath)) {
+            return sanitizeConfig(JSON.parse(fs.readFileSync(cfgPath, 'utf8')));
+        }
+    } catch (e) { /* fall back to defaults */ }
+    return cloneDefaults();
+}
+
+function saveConfig(cfgPath, cfg) {
+    const clean = sanitizeConfig(cfg);
+    const dir = path.dirname(cfgPath);
+    if (!fs.existsSync(dir)) {
+        try { fs.mkdirSync(dir); } catch (e) { /* ignore */ }
+    }
+    const tmp = cfgPath + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(clean, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, cfgPath);
+    return clean;
+}
+
+// Pure-JS CRC32 + minimal RGB24 -> PNG encoder (zero native deps)
+const CRC_TABLE = (function () {
+    const t = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+        let c = n;
+        for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+        t[n] = c >>> 0;
+    }
+    return t;
+})();
+
+function crc32(buf) {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+    const tBuf = Buffer.from(type, 'ascii');
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32BE(data.length, 0);
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE(crc32(Buffer.concat([tBuf, data])), 0);
+    return Buffer.concat([lenBuf, tBuf, data, crcBuf]);
+}
+
+function encodeRgb24ToPng(rgbBuf, w, h) {
+    const stride = w * 3;
+    const raw = Buffer.alloc((stride + 1) * h);
+    for (let y = 0; y < h; y++) {
+        const dst = y * (stride + 1);
+        raw[dst] = 0; // filter None
+        rgbBuf.copy(raw, dst + 1, y * stride, (y + 1) * stride);
+    }
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(w, 0);
+    ihdr.writeUInt32BE(h, 4);
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 2; // RGB color type
+    const idat = zlib.deflateSync(raw, { level: 3 });
+    return Buffer.concat([
+        Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+        pngChunk('IHDR', ihdr),
+        pngChunk('IDAT', idat),
+        pngChunk('IEND', Buffer.alloc(0)),
+    ]);
+}
+
+function makePlaceholderRgb(w, h, mode) {
+    const buf = Buffer.alloc(w * h * 3);
+    for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+            const o = (y * w + x) * 3;
+            const grid = ((x % 32 === 0) || (y % 32 === 0)) ? 14 : 0;
+            buf[o] = 16 + grid;
+            buf[o + 1] = (mode === 'carplay' ? 28 : 22) + grid;
+            buf[o + 2] = (mode === 'carplay' ? 42 : 34) + grid;
+        }
+    }
+    return buf;
+}
+
+function detectHotspotIp() {
+    const ifaces = os.networkInterfaces();
+    const preferred = ['wlan_bridge', 'ap0', 'wlan0', 'uap0'];
+    for (let i = 0; i < preferred.length; i++) {
+        const list = ifaces[preferred[i]];
+        if (!Array.isArray(list)) continue;
+        for (let j = 0; j < list.length; j++) {
+            if (list[j].family === 'IPv4' && !list[j].internal) return list[j].address;
+        }
+    }
+    const keys = Object.keys(ifaces);
+    for (let i = 0; i < keys.length; i++) {
+        const list = ifaces[keys[i]];
+        if (!Array.isArray(list)) continue;
+        for (let j = 0; j < list.length; j++) {
+            if (list[j].family === 'IPv4' && !list[j].internal && /^172\.16\./.test(list[j].address)) {
+                return list[j].address;
+            }
+        }
+    }
+    return '0.0.0.0';
+}
+
+const NFT_COMMENT = 'cockpit-vision-calib';
+
+function buildNftInsertArgs(port, iface) {
+    return [
+        'insert', 'rule', 'ip', 'filter', 'input',
+        'iifname', '"' + (iface || 'wlan_bridge') + '"',
+        'tcp', 'dport', String(port),
+        'accept', 'comment', '"' + NFT_COMMENT + '"',
+    ];
+}
+
+function manageFirewall(port, open) {
+    if (process.platform !== 'linux') return;
+    try {
+        const list = childProcess.spawnSync('nft', ['-a', 'list', 'chain', 'ip', 'filter', 'input'], {
+            encoding: 'utf8',
+            timeout: 2000,
+        });
+        if (list.status === 0) {
+            const lines = String(list.stdout || '').split('\n');
+            for (let i = 0; i < lines.length; i++) {
+                if (lines[i].indexOf('comment "' + NFT_COMMENT + '"') >= 0) {
+                    const m = /# handle (\d+)\s*$/.exec(lines[i]);
+                    if (m) {
+                        childProcess.spawnSync('nft', ['delete', 'rule', 'ip', 'filter', 'input', 'handle', m[1]], { timeout: 1500 });
+                    }
+                }
+            }
+            if (open) {
+                childProcess.spawnSync('nft', buildNftInsertArgs(port, 'wlan_bridge'), { timeout: 1500 });
+            }
+            return;
+        }
+    } catch (e) { /* fall back to iptables */ }
+    try {
+        const flag = open ? '-I' : '-D';
+        childProcess.spawnSync('iptables', [flag, 'INPUT', '-p', 'tcp', '--dport', String(port), '-j', 'ACCEPT'], { timeout: 1500 });
+    } catch (e) { /* best-effort */ }
+}
+
+const CALIB_HTML = [
+    '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">',
+    '<title>ID7 Cockpit+ Vision Calibration</title>',
+    '<style>',
+    'body{margin:0;background:#0b111b;color:#e6eef8;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;padding:12px}',
+    'h1{font-size:18px;margin:0 0 8px;color:#7cc4ff} .sub{font-size:12px;color:#8fa3bc;margin-bottom:12px}',
+    '.tabs{display:flex;gap:8px;margin-bottom:10px}.tab{flex:1;padding:10px;border:1px solid #263850;background:#131d2d;color:#cfe2f8;border-radius:8px;font-weight:600;cursor:pointer}',
+    '.tab.on{background:#1b4f8a;border-color:#53a8ff;color:#fff}',
+    '.stage{position:relative;width:100%;max-width:720px;background:#05090f;border:1px solid #2a3e5a;border-radius:10px;overflow:hidden;touch-action:none}',
+    'canvas{display:block;width:100%;height:auto}',
+    '.bar{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}',
+    'button{padding:9px 14px;border-radius:8px;border:1px solid #2b4464;background:#16253a;color:#e6eef8;font-size:13px;cursor:pointer}',
+    'button.pri{background:#1a73e8;border-color:#4ea0ff;color:#fff;font-weight:600}',
+    'button.warn{background:#5c2222;border-color:#b84a4a}',
+    '.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin-top:10px;max-width:720px}',
+    '.card{background:#121b29;border:1px solid #223249;border-radius:8px;padding:10px;font-size:12px}',
+    '.card label{display:block;margin:6px 0 2px;color:#9ab0c8}.card input[type=range]{width:100%}',
+    '.pill{display:inline-block;padding:3px 8px;border-radius:99px;font-size:11px;margin-right:6px;cursor:pointer;border:1px solid #355070}',
+    '.pill.sel{background:#235a99;border-color:#6cb6ff;color:#fff}',
+    '#msg{font-size:12px;color:#7ee0a2;min-height:18px;margin:6px 0}',
+    '</style></head><body>',
+    '<h1>Cockpit+ 视觉与 HUD 标定</h1>',
+    '<div class="sub">拖动框体或右下角圆点调整高德车道条 / 3D 路口图 / CarPlay 路口裁剪区域</div>',
+    '<div class="tabs"><button class="tab on" id="tCid">中控屏 CID (1920×720)</button><button class="tab" id="tCp">CarPlay 地图 (1632×720)</button></div>',
+    '<div class="bar" id="roiPills"></div>',
+    '<div class="stage"><canvas id="cv" width="640" height="240"></canvas></div>',
+    '<div id="msg"></div>',
+    '<div class="bar">',
+    '<button class="pri" id="bSave">保存并立即生效</button>',
+    '<button id="bRefresh">刷新实时画面</button>',
+    '<button id="bReset">恢复默认</button>',
+    '<button class="warn" id="bStop">结束标定</button>',
+    '</div>',
+    '<div class="grid">',
+    '<div class="card"><b>HUD 路口图位置 (800×480)</b>',
+    '<label>X: <span id="vJx"></span></label><input type="range" id="rJx" min="140" max="580" step="2">',
+    '<label>Y: <span id="vJy"></span></label><input type="range" id="rJy" min="90" max="260" step="2">',
+    '<label>宽 W: <span id="vJw"></span></label><input type="range" id="rJw" min="140" max="300" step="4">',
+    '<label>高 H: <span id="vJh"></span></label><input type="range" id="rJh" min="112" max="232" step="4">',
+    '</div>',
+    '<div class="card"><b>HUD 车道抠图位置</b>',
+    '<label>X: <span id="vLx"></span></label><input type="range" id="rLx" min="140" max="580" step="2">',
+    '<label>Y: <span id="vLy"></span></label><input type="range" id="rLy" min="240" max="400" step="2">',
+    '<label>最大宽 W: <span id="vLw"></span></label><input type="range" id="rLw" min="160" max="300" step="4">',
+    '<label>最大高 H: <span id="vLh"></span></label><input type="range" id="rLh" min="40" max="88" step="4">',
+    '</div></div>',
+    '<script>',
+    'var tok=(new URLSearchParams(location.search)).get("t")||"";',
+    'var cfg=null, tab="cid", sel="laneUpper", drag=null, img=new Image(), imgOk=false;',
+    'var ROIS_CID=[["laneUpper","上车道条","#39e68c"],["laneUpperShifted","下移车道","#7ee0a2"],["laneLower","下车道条","#ffd166"],["laneDashboard","分屏车道","#c792ea"],["junction3d","全屏3D路口","#4ea8ff"],["junction3dDashboard","分屏3D路口","#5bd6ff"]];',
+    'var ROIS_CP=[["carplayJunction","CarPlay 路口裁剪","#ff8a4c"]];',
+    'var cv=document.getElementById("cv"), ctx=cv.getContext("2d");',
+    'function api(p,opt){opt=opt||{};opt.headers=Object.assign({"X-Cockpit-Token":tok,"Content-Type":"application/json"},opt.headers||{});return fetch(p,opt);}',
+    'function msg(s){document.getElementById("msg").textContent=s;}',
+    'function activeList(){return tab==="cid"?ROIS_CID:ROIS_CP;}',
+    'function renderPills(){var el=document.getElementById("roiPills");el.innerHTML="";activeList().forEach(function(it){var s=document.createElement("span");s.className="pill"+(sel===it[0]?" sel":"");s.textContent=it[1];s.style.borderColor=it[2];s.onclick=function(){sel=it[0];renderPills();draw();};el.appendChild(s);});}',
+    'function draw(){ctx.clearRect(0,0,cv.width,cv.height);if(imgOk)ctx.drawImage(img,0,0,cv.width,cv.height);else{ctx.fillStyle="#0d1724";ctx.fillRect(0,0,cv.width,cv.height);}if(!cfg)return;activeList().forEach(function(it){var k=it[0],col=it[2],r=cfg[k];var x=r.x/100*cv.width,y=r.y/100*cv.height,w=r.w/100*cv.width,h=r.h/100*cv.height;ctx.strokeStyle=col;ctx.lineWidth=(sel===k)?3:1.5;ctx.strokeRect(x,y,w,h);ctx.fillStyle=col+"28";ctx.fillRect(x,y,w,h);ctx.fillStyle=col;ctx.font="bold 12px sans-serif";ctx.fillText(it[1]+" ("+r.x+"%,"+r.y+"% "+r.w+"×"+r.h+"%)",x+4,y>16?y-4:y+14);if(sel===k){ctx.beginPath();ctx.arc(x+w,y+h,7,0,Math.PI*2);ctx.fill();}});}',
+    'function syncSliders(){if(!cfg)return;[["Jx","hudJunction","x"],["Jy","hudJunction","y"],["Jw","hudJunction","w"],["Jh","hudJunction","h"],["Lx","hudLane","x"],["Ly","hudLane","y"],["Lw","hudLane","w"],["Lh","hudLane","h"]].forEach(function(a){var r=document.getElementById("r"+a[0]);var v=document.getElementById("v"+a[0]);r.value=cfg[a[1]][a[2]];v.textContent=cfg[a[1]][a[2]];r.oninput=function(){cfg[a[1]][a[2]]=Number(r.value);v.textContent=r.value;};});}',
+    'function loadImg(){var u=(tab==="cid"?"/api/preview/cid.png":"/api/preview/carplay.png")+"?t="+encodeURIComponent(tok)+"&ts="+Date.now();img.onload=function(){imgOk=true;draw();};img.onerror=function(){imgOk=false;draw();};img.src=u;}',
+    'function pt(e){var b=cv.getBoundingClientRect();var t=e.touches?e.touches[0]:e;return {x:(t.clientX-b.left)/b.width*100,y:(t.clientY-b.top)/b.height*100};}',
+    'cv.addEventListener("pointerdown",function(e){if(!cfg)return;cv.setPointerCapture(e.pointerId);var p=pt(e),r=cfg[sel];var corner=Math.abs(p.x-(r.x+r.w))<5&&Math.abs(p.y-(r.y+r.h))<7;drag={mode:corner?"resize":"move",sx:p.x,sy:p.y,ox:r.x,oy:r.y,ow:r.w,oh:r.h};});',
+    'cv.addEventListener("pointermove",function(e){if(!drag||!cfg)return;var p=pt(e),r=cfg[sel];if(drag.mode==="resize"){r.w=Math.round(Math.max(4,Math.min(100-r.x,drag.ow+(p.x-drag.sx)))*10)/10;r.h=Math.round(Math.max(4,Math.min(100-r.y,drag.oh+(p.y-drag.sy)))*10)/10;}else{r.x=Math.round(Math.max(0,Math.min(100-r.w,drag.ox+(p.x-drag.sx)))*10)/10;r.y=Math.round(Math.max(0,Math.min(100-r.h,drag.oy+(p.y-drag.sy)))*10)/10;}draw();});',
+    'cv.addEventListener("pointerup",function(){drag=null;});',
+    'document.getElementById("tCid").onclick=function(){tab="cid";sel="laneUpper";this.className="tab on";document.getElementById("tCp").className="tab";cv.width=640;cv.height=240;renderPills();loadImg();};',
+    'document.getElementById("tCp").onclick=function(){tab="cp";sel="carplayJunction";this.className="tab on";document.getElementById("tCid").className="tab";cv.width=408;cv.height=180;renderPills();loadImg();};',
+    'document.getElementById("bRefresh").onclick=loadImg;',
+    'document.getElementById("bSave").onclick=function(){api("/api/config",{method:"POST",body:JSON.stringify(cfg)}).then(function(r){return r.json();}).then(function(d){cfg=d;syncSliders();draw();msg("已保存并同步到车机！");}).catch(function(){msg("保存失败");});};',
+    'document.getElementById("bReset").onclick=function(){api("/api/reset",{method:"POST"}).then(function(r){return r.json();}).then(function(d){cfg=d;syncSliders();draw();msg("已恢复默认标定");});};',
+    'document.getElementById("bStop").onclick=function(){api("/api/stop",{method:"POST"}).then(function(){msg("标定服务已关闭");});};',
+    'api("/api/config").then(function(r){return r.json();}).then(function(d){cfg=d;renderPills();syncSliders();loadImg();setInterval(loadImg,2500);}).catch(function(){msg("鉴权失败，请重新扫码");});',
+    '</script></body></html>',
+].join('');
+
+function createCalibrationServer(opts) {
+    const o = opts || {};
+    const host = o.host || detectHotspotIp();
+    const port = typeof o.port === 'number' ? o.port : 18777;
+    const token = o.token || crypto.randomBytes(12).toString('hex');
+    const ttlSec = typeof o.ttlSec === 'number' ? o.ttlSec : 600;
+    const configPath = o.configPath || '/var/opt/cockpit-fullview/vision_config.json';
+    const shmDir = o.shmDir || '/dev/shm/cockpit-vision';
+    const manageFw = o.manageFirewall === true;
+
+    let stopped = false;
+    let expiryTimer = null;
+
+    function isAuthed(req, parsedUrl) {
+        const hdr = req.headers['x-cockpit-token'];
+        const qTok = parsedUrl.query && parsedUrl.query.t;
+        const provided = typeof hdr === 'string' ? hdr : (typeof qTok === 'string' ? qTok : '');
+        return provided.length > 0 && provided === token;
+    }
+
+    const server = http.createServer((req, res) => {
+        const parsed = url.parse(req.url, true);
+        const pathname = parsed.pathname || '/';
+
+        if (req.method === 'GET' && pathname === '/') {
+            if (!isAuthed(req, parsed)) {
+                res.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8' });
+                res.end('Unauthorized: scan QR code on ID7 screen');
+                return;
+            }
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+            res.end(CALIB_HTML);
+            return;
+        }
+
+        if (!isAuthed(req, parsed)) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'unauthorized' }));
+            return;
+        }
+
+        if (req.method === 'GET' && pathname === '/api/config') {
+            const cfg = loadConfig(configPath);
+            res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify(cfg));
+            return;
+        }
+
+        if (req.method === 'POST' && pathname === '/api/config') {
+            let body = '';
+            req.on('data', (chunk) => {
+                body += chunk;
+                if (body.length > 65536) req.destroy();
+            });
+            req.on('end', () => {
+                try {
+                    const parsedBody = JSON.parse(body || '{}');
+                    const saved = saveConfig(configPath, parsedBody);
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify(saved));
+                } catch (e) {
+                    res.writeHead(400, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ error: 'invalid_json' }));
+                }
+            });
+            return;
+        }
+
+        if (req.method === 'POST' && pathname === '/api/reset') {
+            const saved = saveConfig(configPath, cloneDefaults());
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(saved));
+            return;
+        }
+
+        if (req.method === 'POST' && pathname === '/api/stop') {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true }));
+            setTimeout(() => stop(), 50);
+            return;
+        }
+
+        if (req.method === 'GET' && (pathname === '/api/preview/cid.png' || pathname === '/api/preview/carplay.png')) {
+            const isCp = pathname.indexOf('carplay') >= 0;
+            const w = isCp ? 408 : 640;
+            const h = isCp ? 180 : 240;
+            const file = path.join(shmDir, isCp ? 'carplay_preview.rgb' : 'cid_preview.rgb');
+            let rgb = null;
+            try {
+                if (fs.existsSync(file)) {
+                    const buf = fs.readFileSync(file);
+                    if (buf.length === w * h * 3) rgb = buf;
+                }
+            } catch (e) { /* use placeholder */ }
+            if (!rgb) rgb = makePlaceholderRgb(w, h, isCp ? 'carplay' : 'cid');
+            const png = encodeRgb24ToPng(rgb, w, h);
+            res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' });
+            res.end(png);
+            return;
+        }
+
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'not_found' }));
+    });
+
+    function stop(cb) {
+        if (stopped) { if (cb) cb(); return; }
+        stopped = true;
+        if (expiryTimer) { clearTimeout(expiryTimer); expiryTimer = null; }
+        if (manageFw) manageFirewall(port, false);
+        try {
+            server.close(() => { if (cb) cb(); });
+        } catch (e) {
+            if (cb) cb();
+        }
+    }
+
+    function start(cb) {
+        if (manageFw) manageFirewall(port, true);
+        server.listen(port, host, () => {
+            const addr = server.address();
+            const actualPort = addr && typeof addr.port === 'number' ? addr.port : port;
+            if (ttlSec > 0) {
+                expiryTimer = setTimeout(() => stop(), ttlSec * 1000);
+                if (expiryTimer && typeof expiryTimer.unref === 'function') expiryTimer.unref();
+            }
+            if (cb) cb(null, { host, port: actualPort, token });
+        });
+        server.on('error', (err) => {
+            if (manageFw) manageFirewall(port, false);
+            if (cb) cb(err);
+        });
+    }
+
+    return { server, start, stop, token, host, port };
+}
+
+function parseCli(argv) {
+    const out = { port: 18777, ttlSec: 600, manageFirewall: true };
+    for (let i = 0; i < argv.length; i++) {
+        const a = argv[i];
+        if (a === '--host' && argv[i + 1]) out.host = argv[++i];
+        else if (a === '--port' && argv[i + 1]) out.port = parseInt(argv[++i], 10);
+        else if (a === '--token' && argv[i + 1]) out.token = argv[++i];
+        else if (a === '--ttl' && argv[i + 1]) out.ttlSec = parseInt(argv[++i], 10);
+        else if (a === '--config' && argv[i + 1]) out.configPath = argv[++i];
+        else if (a === '--shm' && argv[i + 1]) out.shmDir = argv[++i];
+        else if (a === '--no-firewall') out.manageFirewall = false;
+    }
+    return out;
+}
+
+if (require.main === module) {
+    const opts = parseCli(process.argv.slice(2));
+    const srv = createCalibrationServer(opts);
+    srv.start((err, info) => {
+        if (err) {
+            process.stderr.write('[cockpit-vision-web] failed: ' + err.message + '\n');
+            process.exit(1);
+        }
+        process.stdout.write(JSON.stringify({ ok: true, host: info.host, port: info.port }) + '\n');
+    });
+    process.on('SIGTERM', () => srv.stop(() => process.exit(0)));
+    process.on('SIGINT', () => srv.stop(() => process.exit(0)));
+}
+
+module.exports = {
+    DEFAULT_CONFIG,
+    cloneDefaults,
+    sanitizeConfig,
+    loadConfig,
+    saveConfig,
+    encodeRgb24ToPng,
+    detectHotspotIp,
+    buildNftInsertArgs,
+    createCalibrationServer,
+};

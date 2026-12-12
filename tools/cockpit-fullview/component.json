@@ -1,9 +1,9 @@
 {
   "id": "cockpit-fullview",
   "kind": "tool",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "title": "Cockpit+ FullView Companion",
-  "description": "Configures waze-on-cluster for pure 1632x720 FullView CarPlay/AMAP/Baidu map projection alongside Cockpit+ by disabling overlapping C++ speed/guidance/trip pods cleanly and reversibly",
+  "description": "Configures waze-on-cluster for pure 1632x720 FullView CarPlay/AMAP/Baidu map projection alongside Cockpit+, and bundles the on-demand C++ CID vision daemon, Amap OEM lane injector & phone calibration web UI",
   "author": "Hyperionism",
   "mguHmi": ["ID7"],
   "uninstallable": true,
@@ -12,10 +12,37 @@
       "path": "cockpit_fullview.js",
       "mode": "0755",
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "path": "cockpit_vision_web.js",
+      "mode": "0755",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "path": "cockpit_lane_inject.js",
+      "mode": "0755",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "path": "cockpit-cid-vision",
+      "mode": "0755",
+      "optional": true,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
     }
   ],
-  "units": [],
-  "restart": [],
+  "units": [
+    {
+      "name": "cockpit-cid-vision.service",
+      "from": "cockpit-cid-vision.service",
+      "enable": true
+    },
+    {
+      "name": "cockpit-lane-inject.service",
+      "from": "cockpit-lane-inject.service",
+      "enable": true
+    }
+  ],
+  "restart": ["cockpit-cid-vision.service", "cockpit-lane-inject.service"],
   "activate": ["node", "cockpit_fullview.js", "activate"],
   "deactivate": ["node", "cockpit_fullview.js", "deactivate"]
 }

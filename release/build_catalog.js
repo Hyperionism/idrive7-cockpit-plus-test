@@ -149,23 +149,65 @@ function verifyToolPackage(tgzPath) {
       throw new Error(`SHA-256 mismatch for ${tarKey}: expected ${f.sha256}, got ${actualSha}`);
     }
   }
+  for (const u of (comp.units || [])) {
+    const uFrom = typeof u === 'string' ? u : (u.from || u.name);
+    const tarKey = `units/${uFrom}`;
+    if (!entries.has(tarKey)) throw new Error(`Tool archive missing ${tarKey}`);
+    if (u && typeof u === 'object' && u.sha256) {
+      const actualSha = sha256Buffer(entries.get(tarKey));
+      if (actualSha !== u.sha256) {
+        throw new Error(`SHA-256 mismatch for ${tarKey}: expected ${u.sha256}, got ${actualSha}`);
+      }
+    }
+  }
   return comp;
 }
 
 function buildToolArchive(py, outTgz) {
   const compPath = path.join(TOOL_DIR, 'component.json');
   const comp = JSON.parse(fs.readFileSync(compPath, 'utf8'));
-  comp.files = (comp.files || []).map((f) => {
+  const requireNative = process.env.REQUIRE_NATIVE_VISION === '1';
+  const packedFiles = [];
+  let hasVisionBin = false;
+  for (const f of (comp.files || [])) {
     const filePath = path.join(TOOL_DIR, 'files', f.path);
     if (!fs.existsSync(filePath)) {
+      if (f.optional && !requireNative) {
+        continue;
+      }
       throw new Error(`Tool payload file missing: ${filePath}`);
     }
-    return {
+    if (f.path === 'cockpit-cid-vision') hasVisionBin = true;
+    packedFiles.push({
       path: f.path,
       mode: f.mode || '0644',
       sha256: sha256File(filePath)
-    };
-  });
+    });
+  }
+  comp.files = packedFiles;
+
+  const packedUnits = [];
+  for (const u of (comp.units || [])) {
+    const uFrom = typeof u === 'string' ? u : (u.from || u.name);
+    const uName = typeof u === 'string' ? u : (u.name || u.from);
+    if (uName === 'cockpit-cid-vision.service' && !hasVisionBin && !requireNative) {
+      continue;
+    }
+    const unitPath = path.join(TOOL_DIR, 'units', uFrom);
+    if (!fs.existsSync(unitPath)) {
+      throw new Error(`Tool unit file missing: ${unitPath}`);
+    }
+    packedUnits.push({
+      name: uName,
+      from: uFrom,
+      enable: typeof u === 'object' ? u.enable !== false : true,
+      sha256: sha256File(unitPath)
+    });
+  }
+  comp.units = packedUnits;
+  if (!hasVisionBin && !requireNative && Array.isArray(comp.restart)) {
+    comp.restart = comp.restart.filter((r) => r !== 'cockpit-cid-vision.service');
+  }
 
   const pyScript = [
     'import json, os, sys, tarfile, io',
@@ -190,7 +232,18 @@ function buildToolArchive(py, outTgz) {
     '        fi.mtime = 0',
     '        fi.uid = 0',
     '        fi.gid = 0',
-    '        tf.addfile(fi, io.BytesIO(data))'
+    '        tf.addfile(fi, io.BytesIO(data))',
+    '    for u in comp.get("units", []):',
+    '        u_from = u["from"] if isinstance(u, dict) else u',
+    '        src = os.path.join(tool_dir, "units", u_from)',
+    '        data = open(src, "rb").read()',
+    '        ui = tarfile.TarInfo("units/" + u_from.replace("\\\\", "/"))',
+    '        ui.size = len(data)',
+    '        ui.mode = 0o644',
+    '        ui.mtime = 0',
+    '        ui.uid = 0',
+    '        ui.gid = 0',
+    '        tf.addfile(ui, io.BytesIO(data))'
   ].join('\n');
 
   const res = childProcess.spawnSync(

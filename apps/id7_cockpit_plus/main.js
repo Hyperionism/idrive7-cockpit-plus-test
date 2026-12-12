@@ -17,6 +17,7 @@ const { SignalHub } = require('./signals');
 const { EfficiencyTracker } = require('./efficiency');
 const { VehicleProfile } = require('./vehicle_profile');
 const { OverlayRenderer } = require('./overlay_renderer');
+const { CidVisionClient } = require('./cid_vision_client');
 const { formatTemp, formatSpeed } = require('./units');
 
 function asciiOnly(str) {
@@ -171,6 +172,7 @@ function createBackgroundRuntime(bg) {
     const effTracker = new EfficiencyTracker();
     const profileEval = new VehicleProfile();
     const renderer = new OverlayRenderer({ log, dataDir });
+    const visionClient = new CidVisionClient();
     let prevEnabled = settings.get('enabled') !== false;
 
     const state = {
@@ -178,11 +180,24 @@ function createBackgroundRuntime(bg) {
         effTracker,
         profileEval,
         renderer,
+        visionClient,
         diagVisible: false,
         alertPreviewKey: null,
         alertPreviewSeq: 0,
         alertPreviewUntilMs: 0,
+        hudCalibUntilMs: 0,
+        hudReplayUntilMs: 0,
         onUiTick: null,
+        setHudCalib(sec, nowMs) {
+            const now = typeof nowMs === 'number' ? nowMs : Date.now();
+            state.hudCalibUntilMs = sec > 0 ? (now + sec * 1000) : 0;
+            return state.hudCalibUntilMs > now;
+        },
+        setHudReplay(sec, nowMs) {
+            const now = typeof nowMs === 'number' ? nowMs : Date.now();
+            state.hudReplayUntilMs = sec > 0 ? (now + sec * 1000) : 0;
+            return state.hudReplayUntilMs > now;
+        },
         setAlertPreview(key, nowMs) {
             const now = typeof nowMs === 'number' ? nowMs : Date.now();
             if (!key) {
@@ -218,7 +233,59 @@ function createBackgroundRuntime(bg) {
                 state.alertPreviewKey = null;
                 state.alertPreviewUntilMs = 0;
             }
-            return { telemetry, units, profile, efficiency, previewAlert, alertPreviewRemSec };
+            const hudCalibActive = state.hudCalibUntilMs > now;
+            if (!hudCalibActive && state.hudCalibUntilMs > 0) state.hudCalibUntilMs = 0;
+            const hudReplayActive = state.hudReplayUntilMs > now;
+            if (!hudReplayActive && state.hudReplayUntilMs > 0) state.hudReplayUntilMs = 0;
+
+            const hn = telemetry.hudNav || null;
+            const isProjNav = Boolean(hn && hn.routeActive && hn.guide !== 'BMW' && hn.guide !== 'NONE');
+            const isParkedNow = telemetry.stage === 'P';
+            const appOn = settings.get('enabled') !== false;
+            const jMode = settings.get('hudJunctionMode') || 'auto';
+            const lMode = settings.get('cidLaneMode') || 'hud';
+            const wantCidJunc = (jMode === 'auto' || jMode === 'cid_only') || (settings.get('cidJunctionCluster') !== false);
+            const wantCidLane = lMode !== 'off' && !(hn && hn.hasLanes);
+            const wantDaemon = Boolean(appOn && !isParkedNow && isProjNav && (wantCidJunc || wantCidLane));
+            const laneOutputMode = settings.get('amapLaneOutput') === 'oem' ? 'oem' : 'cutout';
+            visionClient.updateControl({
+                active: wantDaemon,
+                needLane: wantCidLane,
+                needJunction: wantCidJunc,
+                laneOutputMode,
+            }, now);
+            const liveVision = visionClient.pollState(now);
+            const cidVision = hudReplayActive
+                ? {
+                    daemonAlive: liveVision.daemonAlive,
+                    grabberAlive: liveVision.grabberAlive,
+                    app: 'amap',
+                    oemLane: { active: false, mode: 'demo', endpoint: 'none', laneCount: 0, lastError: '' },
+                    lane: Object.assign({ active: true, roi: 'demo', lanes: [] }, visionClient.getDemoState().lane),
+                    junction: Object.assign({ active: true }, visionClient.getDemoState().junction),
+                    layout: visionClient.layout,
+                }
+                : {
+                    daemonAlive: liveVision.daemonAlive,
+                    grabberAlive: liveVision.grabberAlive,
+                    app: liveVision.app,
+                    oemLane: liveVision.oemLane,
+                    lane: liveVision.lane,
+                    junction: liveVision.junction,
+                    layout: visionClient.layout,
+                };
+            return {
+                telemetry,
+                units,
+                profile,
+                efficiency,
+                previewAlert,
+                alertPreviewRemSec,
+                hudCalibActive,
+                hudReplayActive,
+                cidVision,
+                syncHudJunctionCrop: (spec) => visionClient.syncHudJunctionCrop(spec),
+            };
         },
         tick(nowMs, forceUi) {
             const now = typeof nowMs === 'number' ? nowMs : Date.now();
@@ -244,6 +311,7 @@ function createBackgroundRuntime(bg) {
             }
             syncLaneAnimTimer(false);
             syncMediaMarqueeTimer(false);
+            visionClient.shutdown();
             hub.stop();
             renderer.close();
         },
@@ -378,12 +446,13 @@ mgu.run({
     async start(ctx) {
         const { ui, settings, log } = ctx;
         const runtime = ctx.background || createBackgroundRuntime(ctx);
-        const { hub, renderer, computeModel, tick } = runtime;
+        const { hub, renderer, visionClient, computeModel, tick } = runtime;
 
         let mainVisible = true;
         let clusterVisible = false;
         let alertsVisible = false;
         let layoutPosVisible = false;
+        let hudCalibVisible = false;
         let diagVisible = false;
         let lastProbeActive = false;
         let lastMainUpdate = 0;
@@ -447,7 +516,7 @@ mgu.run({
             speed_overlay:  { label: 'Digital speed overlay',    xKey: 'speedOverlayNudgeX',  yKey: 'speedOverlayNudgeY', minX: -300, maxX: 960, minY: -300, maxY: 220 },
             gear_d:         { label: 'Gear display',             xKey: 'gearNudgeX',          yKey: 'gearNudgeY',         minX: -300, maxX: 960, minY: -360, maxY: 220 },
             cluster_all:    { label: 'Cluster outer readouts',   xKey: 'clusterNudgeX',       yKey: 'clusterNudgeY',      minX: -12,  maxX: 12,  minY: -12,  maxY: 12  },
-            hud_all:        { label: 'HUD telemetry & nav',      xKey: 'hudNudgeX',           yKey: 'hudNudgeY',          minX: -40,  maxX: 40,  minY: -40,  maxY: 40  },
+            hud_all:        { label: 'HUD telemetry & nav',      xKey: 'hudNudgeX',           yKey: 'hudNudgeY',          minX: -40,  maxX: 40,  minY: -40,  maxY: 80  },
         };
 
         function currentPosTarget() {
@@ -639,8 +708,16 @@ mgu.run({
                 (typeof sum.turnDistMeters === 'number' ? (' | Turn:' + sum.turnDistMeters + 'm') : '') +
                 (hn.show && hn.show.src ? (' | Src:' + hn.show.src) : '') +
                 (hn.routeActive ? (' | ev=' + (hn.lastEventCount || 0) + '/' + (hn.lastEventRaw || 0) + (hn.lastEventKinds && hn.lastEventKinds.length ? '(' + hn.lastEventKinds.join(',') + ')' : '')) : '');
+            const vObj = model.cidVision || {};
+            const oemTag = (vObj.oemLane && vObj.oemLane.active)
+                ? (' | Lane:OEM(' + (vObj.oemLane.laneCount || 0) + ')')
+                : (sum.hudCidLaneActive ? ' | Lane:Cutout' : '');
+            const visionTag = ' | CID:' + (vObj.daemonAlive ? ('OK(' + (vObj.app || '?') + ')') : 'Standby') +
+                oemTag +
+                (sum.hudCidJuncActive ? ' [P1-3D]' : (sum.hudCarplayJuncActive ? ' [P2-CarPlay]' : ''));
             const navDetail = (hn.summary || 'No active route') +
                 cockpitNavNote +
+                visionTag +
                 (hn.hudSlots ? (' | DCSM: ' + hn.hudSlots) : '') +
                 ' | Mode: ' + navModeLabel;
             setTwoRow(
@@ -820,6 +897,9 @@ mgu.run({
             syncChargingWidgetCheckbox(model, clusterVisible || forceUi);
             if (alertsVisible || forceUi) syncAlertPreviewStatus(model);
             if (layoutPosVisible || forceUi) syncLayoutPosStatus();
+            if (hudCalibVisible && (forceUi || now - lastMainUpdate >= 1000)) {
+                try { syncHudCalibStatus(model, now); } catch (e) { /* ignore */ }
+            }
 
             if ((mainVisible || forceUi) && (forceUi || now - lastMainUpdate >= 1000)) {
                 lastMainUpdate = now;
@@ -889,8 +969,66 @@ mgu.run({
             openLayoutPos(null);
         });
 
+        function syncHudCalibStatus(model, nowMs) {
+            const now = typeof nowMs === 'number' ? nowMs : Date.now();
+            const phone = visionClient.getPhoneCalibrationStatus(now);
+            const parts = [];
+            if (phone.active) {
+                parts.push(phone.url + ' (' + phone.remainSec + 's)');
+            } else {
+                parts.push(tr('Phone QR calibration idle'));
+            }
+            if (model && model.hudCalibActive) {
+                parts.push(tr('Crosshair') + ' ' + Math.ceil((runtime.hudCalibUntilMs - now) / 1000) + 's');
+            }
+            if (model && model.hudReplayActive) {
+                parts.push(tr('Demo Replay') + ' ' + Math.ceil((runtime.hudReplayUntilMs - now) / 1000) + 's');
+            }
+            const vAlive = Boolean(model && model.cidVision && model.cidVision.daemonAlive);
+            parts.push('CID Vision: ' + (vAlive ? 'OK' : 'Standby'));
+            setTwoRow('HUD_CALIB_INFO', tr('Calibration Status'), parts.join(' | '));
+            try {
+                ui.text('BTN_HUD_PHONE_QR', phone.active ? tr('Stop Phone QR Calibration') : tr('Start Phone QR Calibration (10 min)'));
+            } catch (e) { /* ignore */ }
+        }
+
         ui.onClick('BTN_HUD_TO_POS', () => {
             openLayoutPos('hud_all');
+        });
+
+        ui.onClick('BTN_HUD_TO_CALIB', () => {
+            hudCalibVisible = true;
+            syncHudCalibStatus(computeModel(Date.now()), Date.now());
+            ui.open('HUD_CALIB');
+        });
+
+        ui.onClick('BTN_HUD_CALIB_BOX', () => {
+            const now = Date.now();
+            runtime.setHudCalib(runtime.hudCalibUntilMs > now ? 0 : 30, now);
+            const m = tick(now, true);
+            syncHudCalibStatus(m, now);
+        });
+
+        ui.onClick('BTN_HUD_DEMO_REPLAY', () => {
+            const now = Date.now();
+            runtime.setHudReplay(runtime.hudReplayUntilMs > now ? 0 : 30, now);
+            const m = tick(now, true);
+            syncHudCalibStatus(m, now);
+        });
+
+        ui.onClick('BTN_HUD_PHONE_QR', () => {
+            const now = Date.now();
+            const cur = visionClient.getPhoneCalibrationStatus(now);
+            if (cur.active) {
+                visionClient.stopPhoneCalibration();
+            } else {
+                const st = visionClient.startPhoneCalibration({ ttlSec: 600 });
+                if (st && st.qrPng && typeof ui.image === 'function') {
+                    ui.image('HUD_CALIB_QR', st.qrPng);
+                }
+            }
+            const m = tick(now, true);
+            syncHudCalibStatus(m, now);
         });
 
         ui.onClick('BTN_POS_LEFT', () => { nudgeSelectedPos(-1, 0); });
@@ -962,6 +1100,16 @@ mgu.run({
             } else if (name === 'LAYOUT_POS') {
                 layoutPosVisible = shown;
                 if (shown) syncLayoutPosStatus();
+            } else if (name === 'HUD_CALIB') {
+                hudCalibVisible = shown;
+                if (shown) {
+                    const now = Date.now();
+                    syncHudCalibStatus(computeModel(now), now);
+                    const st = visionClient.getPhoneCalibrationStatus(now);
+                    if (st.active && st.qrPng && typeof ui.image === 'function') {
+                        ui.image('HUD_CALIB_QR', st.qrPng);
+                    }
+                }
             } else if (name === 'DIAG') {
                 diagVisible = shown;
                 runtime.diagVisible = shown;
