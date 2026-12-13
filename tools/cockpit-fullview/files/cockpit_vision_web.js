@@ -21,15 +21,15 @@ const childProcess = require('child_process');
 const DEFAULT_CONFIG = {
     laneEnabled: true,
     junctionEnabled: true,
-    laneUpper: { x: 10.0, y: 31.5, w: 30.5, h: 11.0 },
-    laneUpperShifted: { x: 10.0, y: 46.5, w: 30.5, h: 11.0 },
-    laneLower: { x: 10.0, y: 66.0, w: 30.5, h: 10.5 },
+    laneUpper: { x: 9.5, y: 32.0, w: 31.5, h: 10.8 },
+    laneUpperShifted: { x: 9.5, y: 45.0, w: 31.5, h: 10.8 },
+    laneLower: { x: 9.5, y: 84.0, w: 31.5, h: 12.0 },
     laneDashboard: { x: 71.0, y: 26.0, w: 22.0, h: 11.0 },
-    junction3d: { x: 8.5, y: 24.0, w: 33.5, h: 51.0 },
+    junction3d: { x: 8.2, y: 25.5, w: 33.8, h: 58.5 },
     junction3dDashboard: { x: 68.5, y: 11.5, w: 30.5, h: 48.0 },
     carplayJunction: { x: 32.0, y: 22.0, w: 36.0, h: 56.0 },
-    hudJunction: { x: 442, y: 104, w: 224, h: 192 },
-    hudLane: { x: 412, y: 304, w: 264, h: 60 },
+    hudJunction: { x: 446, y: 142, w: 208, h: 160 },
+    hudLane: { x: 426, y: 332, w: 248, h: 48 },
 };
 
 function cloneDefaults() {
@@ -161,27 +161,36 @@ function makePlaceholderRgb(w, h, mode) {
     return buf;
 }
 
-function detectHotspotIp() {
+function detectHotspotInfo() {
     const ifaces = os.networkInterfaces();
     const preferred = ['wlan_bridge', 'ap0', 'wlan0', 'uap0'];
     for (let i = 0; i < preferred.length; i++) {
         const list = ifaces[preferred[i]];
         if (!Array.isArray(list)) continue;
         for (let j = 0; j < list.length; j++) {
-            if (list[j].family === 'IPv4' && !list[j].internal) return list[j].address;
-        }
-    }
-    const keys = Object.keys(ifaces);
-    for (let i = 0; i < keys.length; i++) {
-        const list = ifaces[keys[i]];
-        if (!Array.isArray(list)) continue;
-        for (let j = 0; j < list.length; j++) {
-            if (list[j].family === 'IPv4' && !list[j].internal && /^172\.16\./.test(list[j].address)) {
-                return list[j].address;
+            if (list[j].family === 'IPv4' && !list[j].internal) {
+                return { ip: list[j].address, iface: preferred[i] };
             }
         }
     }
-    return '0.0.0.0';
+    const keys = Object.keys(ifaces);
+    const patterns = [/^172\.16\./, /^172\.20\.10\./, /^192\.168\./];
+    for (let p = 0; p < patterns.length; p++) {
+        for (let i = 0; i < keys.length; i++) {
+            const list = ifaces[keys[i]];
+            if (!Array.isArray(list)) continue;
+            for (let j = 0; j < list.length; j++) {
+                if (list[j].family === 'IPv4' && !list[j].internal && patterns[p].test(list[j].address)) {
+                    return { ip: list[j].address, iface: keys[i] };
+                }
+            }
+        }
+    }
+    return { ip: '0.0.0.0', iface: 'wlan_bridge' };
+}
+
+function detectHotspotIp() {
+    return detectHotspotInfo().ip;
 }
 
 const NFT_COMMENT = 'cockpit-vision-calib';
@@ -195,7 +204,7 @@ function buildNftInsertArgs(port, iface) {
     ];
 }
 
-function manageFirewall(port, open) {
+function manageFirewall(port, open, iface) {
     if (process.platform !== 'linux') return;
     try {
         const list = childProcess.spawnSync('nft', ['-a', 'list', 'chain', 'ip', 'filter', 'input'], {
@@ -213,7 +222,7 @@ function manageFirewall(port, open) {
                 }
             }
             if (open) {
-                childProcess.spawnSync('nft', buildNftInsertArgs(port, 'wlan_bridge'), { timeout: 1500 });
+                childProcess.spawnSync('nft', buildNftInsertArgs(port, iface || 'wlan_bridge'), { timeout: 1500 });
             }
             return;
         }
@@ -273,7 +282,8 @@ const CALIB_HTML = [
     '</div></div>',
     '<script>',
     'var tok=(new URLSearchParams(location.search)).get("t")||"";',
-    'var cfg=null, tab="cid", sel="laneUpper", drag=null, img=new Image(), imgOk=false;',
+    'if(tok&&history.replaceState){try{history.replaceState(null,"",location.pathname);}catch(e){}}',
+    'var cfg=null, tab="cid", sel="laneUpper", drag=null, img=new Image(), imgOk=false, pollTimer=null;',
     'var ROIS_CID=[["laneUpper","上车道条","#39e68c"],["laneUpperShifted","下移车道","#7ee0a2"],["laneLower","下车道条","#ffd166"],["laneDashboard","分屏车道","#c792ea"],["junction3d","全屏3D路口","#4ea8ff"],["junction3dDashboard","分屏3D路口","#5bd6ff"]];',
     'var ROIS_CP=[["carplayJunction","CarPlay 路口裁剪","#ff8a4c"]];',
     'var cv=document.getElementById("cv"), ctx=cv.getContext("2d");',
@@ -293,16 +303,20 @@ const CALIB_HTML = [
     'document.getElementById("bRefresh").onclick=loadImg;',
     'document.getElementById("bSave").onclick=function(){api("/api/config",{method:"POST",body:JSON.stringify(cfg)}).then(function(r){return r.json();}).then(function(d){cfg=d;syncSliders();draw();msg("已保存并同步到车机！");}).catch(function(){msg("保存失败");});};',
     'document.getElementById("bReset").onclick=function(){api("/api/reset",{method:"POST"}).then(function(r){return r.json();}).then(function(d){cfg=d;syncSliders();draw();msg("已恢复默认标定");});};',
-    'document.getElementById("bStop").onclick=function(){api("/api/stop",{method:"POST"}).then(function(){msg("标定服务已关闭");});};',
-    'api("/api/config").then(function(r){return r.json();}).then(function(d){cfg=d;renderPills();syncSliders();loadImg();setInterval(loadImg,2500);}).catch(function(){msg("鉴权失败，请重新扫码");});',
+    'document.getElementById("bStop").onclick=function(){if(pollTimer){clearInterval(pollTimer);pollTimer=null;}api("/api/stop",{method:"POST"}).then(function(){msg("标定服务已关闭");});};',
+    'document.addEventListener("visibilitychange",function(){if(!document.hidden&&pollTimer)loadImg();});',
+    'api("/api/config").then(function(r){return r.json();}).then(function(d){cfg=d;renderPills();syncSliders();loadImg();pollTimer=setInterval(function(){if(!document.hidden)loadImg();},2500);}).catch(function(){msg("鉴权失败，请重新扫码");});',
     '</script></body></html>',
 ].join('');
 
 function createCalibrationServer(opts) {
     const o = opts || {};
-    const host = o.host || detectHotspotIp();
+    const hs = detectHotspotInfo();
+    const host = o.host || hs.ip;
+    const iface = o.iface || hs.iface;
     const port = typeof o.port === 'number' ? o.port : 18777;
     const token = o.token || crypto.randomBytes(12).toString('hex');
+    const tokenBuf = Buffer.from(token, 'utf8');
     const ttlSec = typeof o.ttlSec === 'number' ? o.ttlSec : 600;
     const configPath = o.configPath || '/var/opt/cockpit-fullview/vision_config.json';
     const shmDir = o.shmDir || '/dev/shm/cockpit-vision';
@@ -310,12 +324,16 @@ function createCalibrationServer(opts) {
 
     let stopped = false;
     let expiryTimer = null;
+    const sockets = new Set();
 
     function isAuthed(req, parsedUrl) {
         const hdr = req.headers['x-cockpit-token'];
         const qTok = parsedUrl.query && parsedUrl.query.t;
         const provided = typeof hdr === 'string' ? hdr : (typeof qTok === 'string' ? qTok : '');
-        return provided.length > 0 && provided === token;
+        if (!provided) return false;
+        const pBuf = Buffer.from(provided, 'utf8');
+        if (pBuf.length !== tokenBuf.length) return false;
+        return crypto.timingSafeEqual(pBuf, tokenBuf);
     }
 
     const server = http.createServer((req, res) => {
@@ -403,11 +421,18 @@ function createCalibrationServer(opts) {
         res.end(JSON.stringify({ error: 'not_found' }));
     });
 
+    server.on('connection', (sock) => {
+        sockets.add(sock);
+        sock.on('close', () => { sockets.delete(sock); });
+    });
+
     function stop(cb) {
         if (stopped) { if (cb) cb(); return; }
         stopped = true;
         if (expiryTimer) { clearTimeout(expiryTimer); expiryTimer = null; }
-        if (manageFw) manageFirewall(port, false);
+        if (manageFw) manageFirewall(port, false, iface);
+        sockets.forEach((s) => { try { s.destroy(); } catch (e) { /* ignore */ } });
+        sockets.clear();
         try {
             server.close(() => { if (cb) cb(); });
         } catch (e) {
@@ -416,7 +441,7 @@ function createCalibrationServer(opts) {
     }
 
     function start(cb) {
-        if (manageFw) manageFirewall(port, true);
+        if (manageFw) manageFirewall(port, true, iface);
         server.listen(port, host, () => {
             const addr = server.address();
             const actualPort = addr && typeof addr.port === 'number' ? addr.port : port;
@@ -424,15 +449,15 @@ function createCalibrationServer(opts) {
                 expiryTimer = setTimeout(() => stop(), ttlSec * 1000);
                 if (expiryTimer && typeof expiryTimer.unref === 'function') expiryTimer.unref();
             }
-            if (cb) cb(null, { host, port: actualPort, token });
+            if (cb) cb(null, { host, iface, port: actualPort, token });
         });
         server.on('error', (err) => {
-            if (manageFw) manageFirewall(port, false);
+            if (manageFw) manageFirewall(port, false, iface);
             if (cb) cb(err);
         });
     }
 
-    return { server, start, stop, token, host, port };
+    return { server, start, stop, token, host, iface, port };
 }
 
 function parseCli(argv) {
@@ -440,6 +465,7 @@ function parseCli(argv) {
     for (let i = 0; i < argv.length; i++) {
         const a = argv[i];
         if (a === '--host' && argv[i + 1]) out.host = argv[++i];
+        else if (a === '--iface' && argv[i + 1]) out.iface = argv[++i];
         else if (a === '--port' && argv[i + 1]) out.port = parseInt(argv[++i], 10);
         else if (a === '--token' && argv[i + 1]) out.token = argv[++i];
         else if (a === '--ttl' && argv[i + 1]) out.ttlSec = parseInt(argv[++i], 10);
@@ -471,6 +497,7 @@ module.exports = {
     loadConfig,
     saveConfig,
     encodeRgb24ToPng,
+    detectHotspotInfo,
     detectHotspotIp,
     buildNftInsertArgs,
     createCalibrationServer,

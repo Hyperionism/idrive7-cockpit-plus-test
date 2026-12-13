@@ -557,6 +557,42 @@ function loadBundledLatinTtf(log) {
     }
 }
 
+let cjkWarmupStarted = false;
+
+function warmupCjkAsync(log, cb) {
+    if (cjkTtf || cjkTried || cjkWarmupStarted) {
+        if (typeof cb === 'function') cb(cjkTtf);
+        return;
+    }
+    cjkWarmupStarted = true;
+    const packPath = path.join(__dirname, CJK_PACK_FILENAME);
+    const t0 = Date.now();
+    fs.readFile(packPath, (err, raw) => {
+        if (err || !raw || raw.length < 16 || raw.toString('ascii', 0, 5) !== 'CGOT1') {
+            if (typeof cb === 'function') cb(null);
+            return;
+        }
+        zlib.inflate(raw.slice(12), (zErr, ttfBuf) => {
+            if (zErr || !ttfBuf) {
+                if (typeof cb === 'function') cb(null);
+                return;
+            }
+            if (!cjkTtf) {
+                const parsed = parseTtf(ttfBuf);
+                if (parsed) {
+                    cjkTtf = parsed;
+                    cjkTried = true;
+                    cjkSource = 'vector_cjk';
+                    if (log && typeof log.info === 'function') {
+                        log.info('bmw_font: async prewarmed vector CJK (' + cjkTtf.numGlyphs + ' glyphs, ' + (Date.now() - t0) + 'ms)');
+                    }
+                }
+            }
+            if (typeof cb === 'function') cb(cjkTtf);
+        });
+    });
+}
+
 function loadCjkVectorTtf(log) {
     if (cjkTried) return cjkTtf;
     cjkTried = true;
@@ -660,7 +696,12 @@ function loadSportVectorTtf() {
 function getOrRasterizeGlyph(ttf, fontTag, pxSize, emb, cp, skewRatio, xStretch) {
     const key = fontTag + ':' + pxSize + ':' + cp;
     const hit = glyphCache.get(key);
-    if (hit !== undefined) return hit;
+    if (hit !== undefined) {
+        // True LRU promotion: move recently accessed glyph to most-recent tail
+        glyphCache.delete(key);
+        glyphCache.set(key, hit);
+        return hit;
+    }
 
     const g = rasterizeGlyph(ttf, cp, pxSize, emb, skewRatio || 0, xStretch || 1);
     const scale = pxSize / ttf.unitsPerEm;
@@ -953,6 +994,7 @@ module.exports = {
     rasterizeGlyph,
     bakeSizeAtlas,
     installStockBmwFonts,
+    warmupCjkAsync,
     getFontSource,
     getFontStatus,
 };

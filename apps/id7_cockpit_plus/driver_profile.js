@@ -57,6 +57,8 @@ class DriverProfileStore {
         this._applying = false;
         this._subs = [];
         this._retryTimer = null;
+        this._saveTimer = null;
+        this._saveDirty = false;
         this._stopped = false;
         this.store = { v: 1, shared: null, profiles: {} };
 
@@ -81,6 +83,11 @@ class DriverProfileStore {
     }
 
     _saveDisk() {
+        this._saveDirty = false;
+        if (this._saveTimer) {
+            clearTimeout(this._saveTimer);
+            this._saveTimer = null;
+        }
         try {
             const tmp = this.filePath + '.tmp';
             fs.writeFileSync(tmp, JSON.stringify(this.store, null, 2) + '\n', 'utf8');
@@ -88,6 +95,26 @@ class DriverProfileStore {
         } catch (e) {
             try { fs.writeFileSync(this.filePath, JSON.stringify(this.store, null, 2) + '\n', 'utf8'); } catch (e2) { /* ignore */ }
         }
+    }
+
+    _scheduleSaveDisk() {
+        this._saveDirty = true;
+        if (this._saveTimer || this._stopped) return;
+        this._saveTimer = setTimeout(() => {
+            this._saveTimer = null;
+            if (this._saveDirty) this._saveDisk();
+        }, 500);
+        if (this._saveTimer && typeof this._saveTimer.unref === 'function') {
+            this._saveTimer.unref();
+        }
+    }
+
+    flushDisk() {
+        if (this._saveTimer) {
+            clearTimeout(this._saveTimer);
+            this._saveTimer = null;
+        }
+        if (this._saveDirty) this._saveDisk();
     }
 
     isOwnActive(profileId) {
@@ -124,7 +151,14 @@ class DriverProfileStore {
             }
             this.settings.values.driverProfileOwn = Boolean(ownFlag);
             if (this.settings.file) {
-                try { fs.writeFileSync(this.settings.file, JSON.stringify(this.settings.values, null, 1)); } catch (e) { /* ignore */ }
+                const payload = JSON.stringify(this.settings.values, null, 1);
+                try {
+                    const tmpSettings = this.settings.file + '.tmp';
+                    fs.writeFileSync(tmpSettings, payload);
+                    fs.renameSync(tmpSettings, this.settings.file);
+                } catch (e) {
+                    try { fs.writeFileSync(this.settings.file, payload); } catch (e2) { /* ignore */ }
+                }
             }
         } finally {
             this._applying = false;
@@ -145,7 +179,7 @@ class DriverProfileStore {
         } else {
             this.store.shared = clonePlainSettings(this.settings.values);
         }
-        this._saveDisk();
+        this._scheduleSaveDisk();
     }
 
     setOwnForCurrentDriver(own) {
@@ -267,6 +301,7 @@ class DriverProfileStore {
 
     stop() {
         this._stopped = true;
+        this.flushDisk();
         if (this._retryTimer) {
             clearTimeout(this._retryTimer);
             this._retryTimer = null;

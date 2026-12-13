@@ -3332,7 +3332,7 @@ function inBox(x, y, box) {
         assert.strictEqual(appSpec.loggingId, 'OA7C');
         assert.strictEqual(appSpec.requires && appSpec.requires['cluster-render'], '2.9.11');
         assert.strictEqual(appSpec.requires && appSpec.requires['waze-on-cluster'], '2.9.9');
-        assert.strictEqual(appSpec.requires && appSpec.requires['cockpit-fullview'], '1.2.1');
+        assert.strictEqual(appSpec.requires && appSpec.requires['cockpit-fullview'], '1.2.2');
         assert(!appSpec.npmFiles, 'jpeg_decoder.js must be bundled directly without npmFiles');
         assert(fs.existsSync(path.join(APP_DIR, 'jpeg_decoder.js')));
 
@@ -5505,9 +5505,9 @@ function inBox(x, y, box) {
         const jiInkAvg = jiInk / Math.max(1, probeJi.w * probeJi.h);
         assert(jiInkAvg >= 68 && jiInkAvg <= 115, 'cjk_gothic.pack must use static Regular/Medium weight (not Thin 100 VF master), got inkAvg=' + jiInkAvg.toFixed(1));
 
-        // 7. cockpit-cid-vision.service ensures world-writable /dev/shm/cockpit-vision (fixes EACCES for non-root app!)
+        // 7. cockpit-cid-vision.service ensures world-writable sticky /dev/shm/cockpit-vision (fixes EACCES for non-root app!)
         const svcText = fs.readFileSync(path.join(ROOT, 'tools', 'cockpit-fullview', 'units', 'cockpit-cid-vision.service'), 'utf8');
-        assert(svcText.indexOf('chmod 0777 /dev/shm/cockpit-vision') >= 0, 'cockpit-cid-vision.service must chmod 0777 /dev/shm/cockpit-vision');
+        assert(svcText.indexOf('chmod 01777 /dev/shm/cockpit-vision') >= 0, 'cockpit-cid-vision.service must chmod 01777 /dev/shm/cockpit-vision');
 
         // 8. Chinese green exit badge & China G/S expressway shield extraction + rendering
         const { decodeDescription } = require(path.join(APP_DIR, 'nav_tracker'));
@@ -5549,6 +5549,94 @@ function inBox(x, y, box) {
             if (cnStripCv.d[i + 3] >= 200 && cnStripCv.d[i + 1] > 100 && cnStripCv.d[i + 1] > cnStripCv.d[i] + 40) stripGreenPx++;
         }
         assert(stripGreenPx > 120, 'HUD turn strip must render Chinese green exit badge & G shield cleanly, got ' + stripGreenPx);
+    });
+
+    await test('v0.9.32 P0+P1 perf, bugfixes & hardening', async () => {
+        const bmwFont = require(path.join(APP_DIR, 'bmw_font'));
+        const { DriverProfileStore } = require(path.join(APP_DIR, 'driver_profile'));
+        const { CidVisionClient, DEFAULT_LAYOUT, detectHotspotInfo } = require(path.join(APP_DIR, 'cid_vision_client'));
+        const visionWeb = require(path.join(ROOT, 'tools', 'cockpit-fullview', 'files', 'cockpit_vision_web'));
+        const laneInject = require(path.join(ROOT, 'tools', 'cockpit-fullview', 'files', 'cockpit_lane_inject'));
+        const { OverlayRenderer } = require(path.join(APP_DIR, 'overlay_renderer'));
+
+        // 1. Default HUD layout parity between cid_vision_client.js and cockpit_vision_web.js
+        assert.deepStrictEqual(visionWeb.DEFAULT_CONFIG.hudJunction, DEFAULT_LAYOUT.hudJunction, 'hudJunction defaults must match');
+        assert.deepStrictEqual(visionWeb.DEFAULT_CONFIG.hudLane, DEFAULT_LAYOUT.hudLane, 'hudLane defaults must match');
+
+        // 2. detectHotspotInfo returns { ip, iface }
+        const hs = detectHotspotInfo();
+        assert(hs && typeof hs.ip === 'string' && hs.ip.length > 0, 'detectHotspotInfo must return non-empty ip');
+        assert(typeof hs.iface === 'string' && hs.iface.length > 0, 'detectHotspotInfo must return non-empty iface');
+
+        // 3. Async CJK warmup + LRU glyphCache
+        assert.strictEqual(typeof bmwFont.warmupCjkAsync, 'function');
+        await new Promise((resolve, reject) => {
+            bmwFont.warmupCjkAsync(null, (ttf) => {
+                try {
+                    assert(ttf && ttf.numGlyphs >= 25000, 'warmupCjkAsync must resolve loaded CJK TTF');
+                    resolve();
+                } catch (e) { reject(e); }
+            });
+        });
+
+        // 4. DriverProfileStore debounced save + flushDisk() + atomic settings.json write
+        const tmpDp = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-dp32-'));
+        const settingsFile = path.join(tmpDp, 'settings.json');
+        const profileFile = path.join(tmpDp, 'profiles.json');
+        fs.writeFileSync(settingsFile, JSON.stringify({ mapDisplayMode: 'fullview_dials' }));
+        const fakeSettings = { file: settingsFile, values: { mapDisplayMode: 'fullview_dials' }, get(k) { return this.values[k]; } };
+        const dp = new DriverProfileStore({ settings: fakeSettings, filePath: profileFile, log: null });
+        dp.onSettingChanged('mapDisplayMode', 'native');
+        assert.strictEqual(fs.existsSync(profileFile), false, 'onSettingChanged must debounce disk write');
+        dp.flushDisk();
+        assert.strictEqual(fs.existsSync(profileFile), true, 'flushDisk must persist profile immediately');
+        dp.stop();
+        fs.rmSync(tmpDp, { recursive: true, force: true });
+
+        // 5. CidVisionClient active daemonAlive tightens to <10s
+        const tmpVc = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-vc32-'));
+        const vc = new CidVisionClient({ shmDir: tmpVc, hudJunctionPath: path.join(tmpVc, 'hj'), cfgPaths: [path.join(tmpVc, 'c.json')] });
+        const stPath = path.join(tmpVc, 'state.json');
+        fs.writeFileSync(stPath, JSON.stringify({ rev: 1, ts: Date.now() - 25000, grabberAlive: false, lane: { active: false }, junction: { active: false } }));
+        const staleDate = new Date(Date.now() - 25000);
+        fs.utimesSync(stPath, staleDate, staleDate);
+        vc._lastCtrlActive = true;
+        const stActive = vc.pollState(Date.now());
+        assert.strictEqual(stActive.daemonAlive, false, 'Active CID daemon with >10s stale state.json must report daemonAlive=false');
+        vc._lastCtrlActive = false;
+        const stDormant = vc.pollState(Date.now() + 300);
+        assert.strictEqual(stDormant.daemonAlive, true, 'Dormant CID daemon with 25s old state.json remains daemonAlive=true');
+        vc.shutdown();
+        fs.rmSync(tmpVc, { recursive: true, force: true });
+
+        // 6. OverlayRenderer cached slotStatus, renderHudNavFast & partial marquee strip
+        assert.strictEqual(typeof OverlayRenderer.prototype.renderHudNavFast, 'function');
+        const mainSrc = fs.readFileSync(path.join(APP_DIR, 'main.js'), 'utf8');
+        assert(/turn_card_text:[^}]+yKey:\s*null/.test(mainSrc), 'turn_card_text must not share turnCardNudgeY');
+        assert(mainSrc.indexOf('lastHudCalibUpdate') >= 0, 'HUD_CALIB must use dedicated lastHudCalibUpdate throttle');
+        assert(mainSrc.indexOf('renderer.renderHudNavFast(') >= 0, 'laneAnimTimer must use lightweight renderHudNavFast');
+        assert(mainSrc.indexOf('warmupCjkAsync') >= 0, 'main.js must schedule async CJK warmup');
+
+        // 7. cockpit_lane_inject.js adaptive polling, backoff & async shutdown
+        const laneSrc = fs.readFileSync(path.join(ROOT, 'tools', 'cockpit-fullview', 'files', 'cockpit_lane_inject.js'), 'utf8');
+        assert(laneSrc.indexOf('scheduleTick(1500)') >= 0, 'cockpit_lane_inject must relax idle poll to 1500ms');
+        assert(laneSrc.indexOf('cachedPmgSchema') >= 0 && laneSrc.indexOf('initBackoffMs') >= 0, 'cockpit_lane_inject must cache schema and backoff on error');
+        assert(laneSrc.indexOf('clearPromise = sendLanes([], ++state.uid)') >= 0, 'cockpit_lane_inject shutdown must await lane clear promise');
+        assert.strictEqual(typeof laneInject.buildLanePayload, 'function');
+
+        // 8. cockpit_vision_web.js timingSafeEqual, dynamic iface & clean socket close
+        const webSrc = fs.readFileSync(path.join(ROOT, 'tools', 'cockpit-fullview', 'files', 'cockpit_vision_web.js'), 'utf8');
+        assert(webSrc.indexOf('timingSafeEqual') >= 0, 'cockpit_vision_web must use timingSafeEqual for token auth');
+        assert(webSrc.indexOf('history.replaceState') >= 0, 'CALIB_HTML must scrub token from URL');
+        assert(webSrc.indexOf('document.hidden') >= 0, 'CALIB_HTML must pause polling when hidden');
+
+        // 9. C++ cockpit-cid-vision hardening: sticky 01777, CLOCK_MONOTONIC, dormant buffer release, single detectCardSide
+        const cppMain = fs.readFileSync(path.join(ROOT, 'native', 'cockpit-cid-vision', 'main.cpp'), 'utf8');
+        const cppCore = fs.readFileSync(path.join(ROOT, 'native', 'cockpit-cid-vision', 'vision_core.cpp'), 'utf8');
+        assert(cppMain.indexOf('01777') >= 0, 'main.cpp must use sticky 01777 on /dev/shm/cockpit-vision');
+        assert(cppMain.indexOf('CLOCK_MONOTONIC') >= 0 && cppMain.indexOf('dead-man') >= 0, 'ControlTracker must use CLOCK_MONOTONIC');
+        assert(cppMain.indexOf('std::vector<uint8_t>().swap(frameBuf)') >= 0, 'main.cpp must release 5.53MiB frameBuf when dormant');
+        assert(cppCore.indexOf('const int side = (needLane || needJunc) ? detectCardSide(frame, fw, fh, fmt) : 0;') >= 0, 'VisionPipeline::processFrame must compute detectCardSide once');
     });
 
     console.log('\nAll ' + passed + ' tests passed.');

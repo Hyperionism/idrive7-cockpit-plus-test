@@ -12,7 +12,7 @@
 const mgu = require('./kit/mgu');
 const fontsMod = require('./kit/fonts');
 const { t: tr, getLanguage, setLanguage } = require('./kit/i18n');
-const { installStockBmwFonts, getFontStatus } = require('./bmw_font');
+const { installStockBmwFonts, warmupCjkAsync, getFontStatus } = require('./bmw_font');
 const { SignalHub } = require('./signals');
 const { EfficiencyTracker } = require('./efficiency');
 const { VehicleProfile } = require('./vehicle_profile');
@@ -169,6 +169,11 @@ function createBackgroundRuntime(bg) {
         }
     }
 
+    const cjkWarmupTimer = setTimeout(() => {
+        try { warmupCjkAsync(log); } catch (e) { /* non-fatal */ }
+    }, 1500);
+    if (cjkWarmupTimer && typeof cjkWarmupTimer.unref === 'function') cjkWarmupTimer.unref();
+
     const hub = new SignalHub(bg);
     const effTracker = new EfficiencyTracker();
     const profileEval = new VehicleProfile();
@@ -324,6 +329,7 @@ function createBackgroundRuntime(bg) {
         },
         cleanup() {
             clearInterval(timer);
+            clearTimeout(cjkWarmupTimer);
             if (speedFastTimer) {
                 clearTimeout(speedFastTimer);
                 speedFastTimer = null;
@@ -344,7 +350,18 @@ function createBackgroundRuntime(bg) {
     function syncLaneAnimTimer(active) {
         if (active && !laneAnimTimer) {
             laneAnimTimer = setInterval(() => {
-                try { state.tick(Date.now(), false); } catch (e) { log.warn('anim tick: ' + (e.message || e)); }
+                try {
+                    const now = Date.now();
+                    if (hub.navTracker && typeof renderer.renderHudNavFast === 'function') {
+                        const navSnap = hub.navTracker.snapshot(now);
+                        const stillAnim = Boolean(navSnap && navSnap.laneAnimating);
+                        if (renderer.renderHudNavFast(navSnap, settings.values, now)) {
+                            if (!stillAnim) syncLaneAnimTimer(false);
+                            return;
+                        }
+                    }
+                    state.tick(now, false);
+                } catch (e) { log.warn('anim tick: ' + (e.message || e)); }
             }, 50);
             if (laneAnimTimer && typeof laneAnimTimer.unref === 'function') laneAnimTimer.unref();
         } else if (!active && laneAnimTimer) {
@@ -479,6 +496,7 @@ mgu.run({
         let diagVisible = false;
         let lastProbeActive = false;
         let lastMainUpdate = 0;
+        let lastHudCalibUpdate = 0;
         let lastDiagUpdate = 0;
         let lastChargingActive = null;
         const lastRowCache = Object.create(null);
@@ -539,7 +557,7 @@ mgu.run({
 
         const POS_TARGETS = {
             turn_card:      { label: 'Top-center iOS turn card', xKey: 'turnCardNudgeX',      yKey: 'turnCardNudgeY',     minX: -520, maxX: 520, minY: -18,  maxY: 500 },
-            turn_card_text: { label: 'Turn card text offset',    xKey: 'turnCardTextOffsetX', yKey: 'turnCardNudgeY',     minX: -80,  maxX: 80,  minY: -18,  maxY: 500 },
+            turn_card_text: { label: 'Turn card text offset',    xKey: 'turnCardTextOffsetX', yKey: null,                 minX: -80,  maxX: 80,  minY: 0,    maxY: 0   },
             eta_pill:       { label: 'Bottom ETA capsule',       xKey: 'etaPillNudgeX',       yKey: 'etaPillNudgeY',      minX: -520, maxX: 520, minY: -560, maxY: 60  },
             speed_overlay:  { label: 'Digital speed overlay',    xKey: 'speedOverlayNudgeX',  yKey: 'speedOverlayNudgeY', minX: -300, maxX: 960, minY: -300, maxY: 220 },
             gear_d:         { label: 'Gear display',             xKey: 'gearNudgeX',          yKey: 'gearNudgeY',         minX: -300, maxX: 960, minY: -360, maxY: 220 },
@@ -560,25 +578,27 @@ mgu.run({
         function syncLayoutPosStatus() {
             const cfg = currentPosTarget();
             const step = currentPosStep();
-            const vx = Math.round(Number(settings.get(cfg.xKey)) || 0);
-            const vy = Math.round(Number(settings.get(cfg.yKey)) || 0);
+            const vx = cfg.xKey ? Math.round(Number(settings.get(cfg.xKey)) || 0) : 0;
+            const vy = cfg.yKey ? Math.round(Number(settings.get(cfg.yKey)) || 0) : 0;
             const fmtSigned = (n) => (n > 0 ? ('+' + n) : String(n));
-            setTwoRow(
-                'POS_STATUS',
-                tr(cfg.label) + '  |  X ' + fmtSigned(vx) + ' px, Y ' + fmtSigned(vy) + ' px',
-                tr('Step') + ': ' + step + ' px  |  X [' + cfg.minX + '..+' + cfg.maxX + '], Y [' + cfg.minY + '..+' + cfg.maxY + ']'
-            );
+            const row1 = cfg.yKey
+                ? (tr(cfg.label) + '  |  X ' + fmtSigned(vx) + ' px, Y ' + fmtSigned(vy) + ' px')
+                : (tr(cfg.label) + '  |  X ' + fmtSigned(vx) + ' px');
+            const row2 = cfg.yKey
+                ? (tr('Step') + ': ' + step + ' px  |  X [' + cfg.minX + '..+' + cfg.maxX + '], Y [' + cfg.minY + '..+' + cfg.maxY + ']')
+                : (tr('Step') + ': ' + step + ' px  |  X [' + cfg.minX + '..+' + cfg.maxX + ']');
+            setTwoRow('POS_STATUS', row1, row2);
         }
 
         function nudgeSelectedPos(dx, dy) {
             const cfg = currentPosTarget();
             const step = currentPosStep();
-            if (dx) {
+            if (dx && cfg.xKey) {
                 const curX = Math.round(Number(settings.get(cfg.xKey)) || 0);
                 const nextX = Math.max(cfg.minX, Math.min(cfg.maxX, curX + dx * step));
                 settings.set(cfg.xKey, nextX);
             }
-            if (dy) {
+            if (dy && cfg.yKey) {
                 const curY = Math.round(Number(settings.get(cfg.yKey)) || 0);
                 const nextY = Math.max(cfg.minY, Math.min(cfg.maxY, curY + dy * step));
                 settings.set(cfg.yKey, nextY);
@@ -927,7 +947,8 @@ mgu.run({
             syncChargingWidgetCheckbox(model, clusterVisible || forceUi);
             if (alertsVisible || forceUi) syncAlertPreviewStatus(model);
             if (layoutPosVisible || forceUi) syncLayoutPosStatus();
-            if (hudCalibVisible && (forceUi || now - lastMainUpdate >= 1000)) {
+            if (hudCalibVisible && (forceUi || now - lastHudCalibUpdate >= 1000)) {
+                lastHudCalibUpdate = now;
                 try { syncHudCalibStatus(model, now); } catch (e) { /* ignore */ }
             }
 
@@ -1067,14 +1088,17 @@ mgu.run({
         ui.onClick('BTN_POS_DOWN', () => { nudgeSelectedPos(0, 1); });
         ui.onClick('BTN_POS_RESET_ONE', () => {
             const cfg = currentPosTarget();
-            settings.set(cfg.xKey, 0);
-            settings.set(cfg.yKey, 0);
+            if (cfg.xKey) settings.set(cfg.xKey, 0);
+            if (cfg.yKey) settings.set(cfg.yKey, 0);
             syncLayoutPosStatus();
         });
         ui.onClick('BTN_POS_RESET_ALL', () => {
+            const seen = Object.create(null);
             Object.keys(POS_TARGETS).forEach((k) => {
-                settings.set(POS_TARGETS[k].xKey, 0);
-                settings.set(POS_TARGETS[k].yKey, 0);
+                const xk = POS_TARGETS[k].xKey;
+                const yk = POS_TARGETS[k].yKey;
+                if (xk && !seen[xk]) { seen[xk] = true; settings.set(xk, 0); }
+                if (yk && !seen[yk]) { seen[yk] = true; settings.set(yk, 0); }
             });
             syncLayoutPosStatus();
         });

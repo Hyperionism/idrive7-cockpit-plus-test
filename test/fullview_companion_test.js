@@ -162,7 +162,7 @@ function testAppRequiresAndSchema2Catalog() {
   const appJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'apps', 'id7_cockpit_plus', 'app.json'), 'utf8'));
   assert.strictEqual(appJson.requires['cluster-render'], '2.9.11');
   assert.strictEqual(appJson.requires['waze-on-cluster'], '2.9.9');
-  assert.strictEqual(appJson.requires['cockpit-fullview'], '1.2.1');
+  assert.strictEqual(appJson.requires['cockpit-fullview'], '1.2.2');
 
   const dryRes = childProcess.execFileSync(
     process.execPath,
@@ -818,7 +818,7 @@ async function testVisionCalibrationWebServer() {
   assert.ok(nftArgs.includes('"wlan_bridge"') && nftArgs.includes('18777') && nftArgs.includes('ip') && nftArgs.includes('filter'));
   const sc = sanitizeConfig({ junction3dDashboard: { x: 68.5, y: 11.5, w: 30.5, h: 48.0 } });
   assert.strictEqual(sc.junction3dDashboard.x, 68.5);
-  assert.strictEqual(sc.laneUpperShifted.y, 46.5);
+  assert.strictEqual(sc.laneUpperShifted.y, 45);
   const tmp = mkTempDir();
   const cfgPath = path.join(tmp, 'vision_config.json');
   const shmDir = path.join(tmp, 'shm');
@@ -851,7 +851,7 @@ async function testVisionCalibrationWebServer() {
     const rGet = await req('GET', '/api/config', { 'X-Cockpit-Token': 'testtok1234' });
     assert.strictEqual(rGet.status, 200);
     const cfg0 = JSON.parse(rGet.buf.toString('utf8'));
-    assert.strictEqual(cfg0.laneUpper.x, 10.0);
+    assert.strictEqual(cfg0.laneUpper.x, 9.5);
     // 3. POST /api/config saves atomically
     cfg0.laneUpper.x = 12.5;
     const rPost = await req('POST', '/api/config', { 'X-Cockpit-Token': 'testtok1234', 'Content-Type': 'application/json' }, JSON.stringify(cfg0));
@@ -864,7 +864,7 @@ async function testVisionCalibrationWebServer() {
     // 5. POST /api/reset restores default
     const rRes = await req('POST', '/api/reset', { 'X-Cockpit-Token': 'testtok1234' });
     assert.strictEqual(rRes.status, 200);
-    assert.strictEqual(JSON.parse(rRes.buf.toString('utf8')).laneUpper.x, 10.0);
+    assert.strictEqual(JSON.parse(rRes.buf.toString('utf8')).laneUpper.x, 9.5);
   } finally {
     await new Promise((resolve) => srv.stop(resolve));
     fs.rmSync(tmp, { recursive: true, force: true });

@@ -311,12 +311,24 @@ function runService(shmDir) {
         });
     }
 
+    let cachedPmgSchema = null;
+    let cachedGSchema = null;
+    let schemaLoaded = false;
+    let initRetryAt = 0;
+    let initBackoffMs = 2000;
+
     function initSomeipIfNeeded() {
         if (someipReady || lastError === 'unsupported_schema') return;
+        const now = Date.now();
+        if (now < initRetryAt) return;
         try {
-            const all = JSON.parse(fs.readFileSync(IFACES_PATH, 'utf8'));
-            const pmgSchema = buildInterfaceSchema(all, PMG_IFACE);
-            endpoint = findLaneEndpoint(pmgSchema);
+            if (!schemaLoaded) {
+                const all = JSON.parse(fs.readFileSync(IFACES_PATH, 'utf8'));
+                cachedPmgSchema = buildInterfaceSchema(all, PMG_IFACE);
+                cachedGSchema = buildInterfaceSchema(all, GUIDANCE_IFACE);
+                schemaLoaded = true;
+            }
+            endpoint = findLaneEndpoint(cachedPmgSchema);
             if (!endpoint) {
                 lastError = 'unsupported_schema';
                 publishStatus('unsupported', 0);
@@ -331,7 +343,10 @@ function runService(shmDir) {
                 }
             }
             if (!someip) someip = require('/usr/lib/someip.node');
-            pmgProxy = someip.buildProxy(pmgSchema, 'Main_Instance');
+            const pmgInstKeys = cachedPmgSchema && cachedPmgSchema.instances && typeof cachedPmgSchema.instances === 'object'
+                ? Object.keys(cachedPmgSchema.instances) : [];
+            const pmgInst = pmgInstKeys.length ? pmgInstKeys[0] : 'Main_Instance';
+            pmgProxy = someip.buildProxy(cachedPmgSchema, pmgInst);
             if (pmgProxy && typeof pmgProxy.subscribeField === 'function') {
                 try {
                     pmgProxy.subscribeField('currentLaneGuiding', (v) => {
@@ -343,10 +358,12 @@ function runService(shmDir) {
                     });
                 } catch (e) { /* optional */ }
             }
-            const gSchema = buildInterfaceSchema(all, GUIDANCE_IFACE);
-            if (gSchema) {
+            if (cachedGSchema) {
                 try {
-                    const gProxy = someip.buildProxy(gSchema, 'Main_Instance');
+                    const gInstKeys = cachedGSchema.instances && typeof cachedGSchema.instances === 'object'
+                        ? Object.keys(cachedGSchema.instances) : [];
+                    const gInst = gInstKeys.length ? gInstKeys[0] : 'Main_Instance';
+                    const gProxy = someip.buildProxy(cachedGSchema, gInst);
                     if (gProxy && typeof gProxy.subscribeField === 'function') {
                         gProxy.subscribeField('guidanceState', (v) => {
                             foreignBmw = (v === 'ACTIVE' || v === 2);
@@ -356,36 +373,52 @@ function runService(shmDir) {
             }
             someipReady = true;
             lastError = '';
+            initBackoffMs = 2000;
+            initRetryAt = 0;
             publishStatus('ready', 0);
         } catch (e) {
             lastError = String((e && e.message) || e).slice(0, 120);
+            initRetryAt = Date.now() + initBackoffMs;
+            initBackoffMs = Math.min(30000, Math.round(initBackoffMs * 2.5));
             publishStatus('error', 0);
         }
     }
 
     function sendLanes(lanes, uid) {
-        if (!someipReady || !pmgProxy || !endpoint) return;
+        if (!someipReady || !pmgProxy || !endpoint) return Promise.resolve();
         const payload = buildLanePayload(endpoint, lanes, uid);
         lastSelfSendAt = Date.now();
         try {
             if (endpoint.kind === 'setter' && typeof pmgProxy.setField === 'function') {
-                pmgProxy.setField(endpoint.name, payload, 2000).catch((e) => {
+                return Promise.resolve(pmgProxy.setField(endpoint.name, payload, 2000)).catch((e) => {
                     lastError = String((e && e.message) || e).slice(0, 120);
                 });
-            } else if (endpoint.kind === 'method' && typeof pmgProxy.callMethod === 'function') {
-                pmgProxy.callMethod(endpoint.name, payload, 2000).catch((e) => {
+            }
+            if (endpoint.kind === 'method' && typeof pmgProxy.callMethod === 'function') {
+                return Promise.resolve(pmgProxy.callMethod(endpoint.name, payload, 2000)).catch((e) => {
                     lastError = String((e && e.message) || e).slice(0, 120);
                 });
             }
         } catch (e) {
             lastError = String((e && e.message) || e).slice(0, 120);
         }
+        return Promise.resolve();
     }
 
     let lastStatusWriteAt = 0;
     let lastLaneCount = 0;
+    let stopped = false;
+    let timer = null;
     publishStatus('idle', 0);
-    const timer = setInterval(() => {
+
+    function scheduleTick(ms) {
+        if (stopped) return;
+        timer = setTimeout(pollOnce, ms);
+    }
+
+    function pollOnce() {
+        timer = null;
+        if (stopped) return;
         const ctrl = readJsonSafe(path.join(dir, 'control.json'), 15000);
         if (!ctrl || !ctrl.active || ctrl.laneOutputMode !== 'oem') {
             if (state.injected) {
@@ -396,10 +429,14 @@ function runService(shmDir) {
                 publishStatus('idle', 0);
                 lastStatusWriteAt = Date.now();
             }
+            scheduleTick(1500);
             return;
         }
         initSomeipIfNeeded();
-        if (!someipReady || !endpoint) return;
+        if (!someipReady || !endpoint) {
+            scheduleTick(300);
+            return;
+        }
         const vst = readJsonSafe(path.join(dir, 'state.json'), 10000);
         const foreign = foreignBmw || foreignLanes;
         const dec = decideLaneAction(state, ctrl, vst, foreign);
@@ -422,16 +459,23 @@ function runService(shmDir) {
             publishStatus('active', lastLaneCount);
             lastStatusWriteAt = now;
         }
-    }, 300);
+        scheduleTick(300);
+    }
+    scheduleTick(300);
 
     function shutdown() {
-        clearInterval(timer);
+        if (stopped) return;
+        stopped = true;
+        if (timer) { clearTimeout(timer); timer = null; }
+        let clearPromise = Promise.resolve();
         if (state.injected) {
             state.injected = false;
-            sendLanes([], ++state.uid);
+            clearPromise = sendLanes([], ++state.uid);
         }
         publishStatus('stopped', 0);
-        process.exit(0);
+        const guard = setTimeout(() => { process.exit(0); }, 500);
+        if (guard && typeof guard.unref === 'function') guard.unref();
+        clearPromise.then(() => { clearTimeout(guard); process.exit(0); }, () => { clearTimeout(guard); process.exit(0); });
     }
     process.on('SIGTERM', shutdown);
     process.on('SIGINT', shutdown);

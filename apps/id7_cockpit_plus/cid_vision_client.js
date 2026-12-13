@@ -48,27 +48,36 @@ function writeAtomic(filePath, content) {
     }
 }
 
-function detectHotspotIp() {
+function detectHotspotInfo() {
     const ifaces = os.networkInterfaces();
     const preferred = ['wlan_bridge', 'ap0', 'wlan0', 'uap0'];
     for (let i = 0; i < preferred.length; i++) {
         const list = ifaces[preferred[i]];
         if (!Array.isArray(list)) continue;
         for (let j = 0; j < list.length; j++) {
-            if (list[j].family === 'IPv4' && !list[j].internal) return list[j].address;
-        }
-    }
-    const keys = Object.keys(ifaces);
-    for (let i = 0; i < keys.length; i++) {
-        const list = ifaces[keys[i]];
-        if (!Array.isArray(list)) continue;
-        for (let j = 0; j < list.length; j++) {
-            if (list[j].family === 'IPv4' && !list[j].internal && /^172\.16\./.test(list[j].address)) {
-                return list[j].address;
+            if (list[j].family === 'IPv4' && !list[j].internal) {
+                return { ip: list[j].address, iface: preferred[i] };
             }
         }
     }
-    return '172.16.222.1';
+    const keys = Object.keys(ifaces);
+    const patterns = [/^172\.16\./, /^172\.20\.10\./, /^192\.168\./];
+    for (let p = 0; p < patterns.length; p++) {
+        for (let i = 0; i < keys.length; i++) {
+            const list = ifaces[keys[i]];
+            if (!Array.isArray(list)) continue;
+            for (let j = 0; j < list.length; j++) {
+                if (list[j].family === 'IPv4' && !list[j].internal && patterns[p].test(list[j].address)) {
+                    return { ip: list[j].address, iface: keys[i] };
+                }
+            }
+        }
+    }
+    return { ip: '172.16.222.1', iface: 'wlan_bridge' };
+}
+
+function detectHotspotIp() {
+    return detectHotspotInfo().ip;
 }
 
 function buildDemoLaneRgba() {
@@ -248,6 +257,7 @@ class CidVisionClient {
         if (!due) return;
         this.lastCtrlKey = key;
         this.lastCtrlWriteMs = now;
+        this._lastCtrlActive = Boolean(active || calibrate);
         const payload = JSON.stringify({
             active,
             needLane,
@@ -272,9 +282,10 @@ class CidVisionClient {
         let raw = null;
         try {
             const stat = fs.statSync(stPath);
-            // Consider daemon alive if state.json exists and was updated within last 60s (or dormant rev>=1)
+            // Active grabbing requires fresh heartbeat (<10s); dormant daemon keeps rev>=1 liveness up to 1h
             raw = JSON.parse(fs.readFileSync(stPath, 'utf8'));
-            this.state.daemonAlive = Boolean(raw && typeof raw.rev === 'number' && (now - stat.mtimeMs < 3600000));
+            const maxAgeMs = this._lastCtrlActive ? 10000 : 3600000;
+            this.state.daemonAlive = Boolean(raw && typeof raw.rev === 'number' && (now - stat.mtimeMs < maxAgeMs));
         } catch (e) {
             this.state.daemonAlive = false;
             this.state.grabberAlive = false;
@@ -437,7 +448,9 @@ class CidVisionClient {
         const port = typeof o.port === 'number' ? o.port : 18777;
         const ttlSec = typeof o.ttlSec === 'number' ? o.ttlSec : 600;
         const token = crypto.randomBytes(8).toString('hex');
-        const ip = o.host || detectHotspotIp();
+        const hs = detectHotspotInfo();
+        const ip = o.host || hs.ip;
+        const iface = o.iface || hs.iface;
         const urlStr = 'http://' + ip + ':' + port + '/?t=' + token;
         const qrPng = renderQrPng(urlStr, { size: 280 });
 
@@ -454,6 +467,7 @@ class CidVisionClient {
                 const args = [
                     scriptPath,
                     '--host', ip === '172.16.222.1' ? '0.0.0.0' : ip,
+                    '--iface', iface,
                     '--port', String(port),
                     '--token', token,
                     '--ttl', String(ttlSec),
@@ -527,6 +541,8 @@ class CidVisionClient {
 module.exports = {
     CidVisionClient,
     DEFAULT_LAYOUT,
+    detectHotspotInfo,
+    detectHotspotIp,
     buildDemoLaneRgba,
     buildDemoJunctionRgba,
 };

@@ -86,12 +86,12 @@ std::vector<ParsedLane> classifyLaneArrows(const ImageRgba &cutout, bool isDarkC
 
 // Extract transparent RGBA lane cutout + structured lane list from configured ROIs.
 bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
-                       const VisionConfig &cfg, LaneResult *out);
+                       const VisionConfig &cfg, LaneResult *out, int precomputedSide = -1);
 
 // Detect and bilinearly downscale 3D photorealistic junction view (320x280 RGBA),
 // rejecting daylight pastel parks/water and supporting full-screen & split-screen.
 bool extractJunction3d(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
-                       const VisionConfig &cfg, JunctionResult *out);
+                       const VisionConfig &cfg, JunctionResult *out, int precomputedSide = -1);
 
 // Downscale full frame to 640x240 RGB24 for on-demand phone calibration preview.
 void makePreviewRgb24(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
@@ -103,7 +103,7 @@ public:
     void reset();
     void processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
                       const VisionConfig &cfg, bool wantLane, bool wantJunction,
-                      LaneResult *laneOut, JunctionResult *juncOut);
+                      LaneResult *laneOut, JunctionResult *juncOut, int *sideOut = nullptr);
 
 private:
     int laneHitStreak_ = 0;

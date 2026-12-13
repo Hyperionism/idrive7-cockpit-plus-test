@@ -3386,33 +3386,51 @@ class SignalHub {
 
         const isEnabled = () => !this.ctx.settings || this.ctx.settings.get('enabled') !== false;
         let dscBusy = false;
+        let dscStillSince = 0;
+        let dscLastBar = null;
+        let dscLastPollAt = 0;
 
         // Dedicated real-time DSC 0x29 hydraulic caliper pressure loop (260 ms, ~3.8 Hz):
         // Never relies on event-only StabilizationManagement.statusBrakingDriver (which stays false during normal
         // braking on G30!). Polls DSC 0xDBE5/0xDB29 directly whenever not in Park and foot is off throttle (< 4%),
-        // matching the exact responsive caliper pressure seen during the 30s Brake Probe, with zero UDS traffic while on gas!
+        // with adaptive 1 Hz stationary backoff when stopped at red lights (speed < 0.5 km/h & stable pressure >= 2s).
         const dscTimer = setInterval(() => {
             if (this.stopped || !isEnabled() || !this._demand.brakeUds || this.isDemoActive() || this.live.carLocked) return;
-            if (this.probe.untilMs > Date.now()) return;
+            const now = Date.now();
+            if (this.probe.untilMs > now) return;
             const stg = this.live.stage || null;
             if (stg === 'P') {
+                dscStillSince = 0;
                 if (this.dsc.caliperBar !== null && this.dsc.caliperBar !== 0) {
                     this.dsc.caliperBar = 0;
-                    this.dsc.t = Date.now();
+                    this.dsc.t = now;
                 }
                 return;
             }
             const ped = this.live.pedalPct;
             const onThrottle = typeof ped === 'number' && ped >= 4.0 && !this.live.absActive;
             if (onThrottle) {
+                dscStillSince = 0;
                 if (this.dsc.caliperBar !== null) {
                     this.dsc.caliperBar = 0;
-                    this.dsc.t = Date.now();
+                    this.dsc.t = now;
                 }
                 return;
             }
+            const spd = typeof this.live.speedKmh === 'number' ? this.live.speedKmh : null;
+            const curBar = this.dsc.caliperBar;
+            if (spd !== null && spd < 0.5 && !this.live.absActive && curBar === dscLastBar) {
+                if (!dscStillSince) dscStillSince = now;
+                if ((now - dscStillSince >= 2000) && (now - dscLastPollAt < 1000)) {
+                    return;
+                }
+            } else {
+                dscStillSince = 0;
+            }
+            dscLastBar = curBar;
             if (!dscBusy && this.dsc.pressDid !== 0) {
                 dscBusy = true;
+                dscLastPollAt = now;
                 readDscPressureFast().catch(() => {}).then(() => { dscBusy = false; });
             }
         }, 260);

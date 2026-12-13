@@ -126,14 +126,31 @@ struct ControlState {
     bool calibrate = false;
 };
 
-ControlState readControl(const std::string &shmDir) {
+struct ControlTracker {
+    time_t lastMtime = 0;
+    std::string lastBody;
+    int64_t lastSeenMonoMs = 0;
+    bool everSeen = false;
+};
+
+ControlState readControl(const std::string &shmDir, int64_t monoNowMs, ControlTracker *tracker) {
     ControlState c;
     std::string body;
     time_t mt = 0;
-    if (!readFileStr(shmDir + "/control.json", &body, &mt)) return c;
-    const time_t nowSec = std::time(nullptr);
-    if (nowSec > mt && (int64_t)(nowSec - mt) * 1000 > kDeadmanMs) {
-        return c;  // dead-man's switch expired
+    if (!readFileStr(shmDir + "/control.json", &body, &mt)) {
+        if (tracker) tracker->everSeen = false;
+        return c;
+    }
+    // Use CLOCK_MONOTONIC for dead-man's switch so GPS/NTP wall-clock jumps never kill or stick grabber!
+    if (tracker) {
+        if (!tracker->everSeen || mt != tracker->lastMtime || body != tracker->lastBody) {
+            tracker->everSeen = true;
+            tracker->lastMtime = mt;
+            tracker->lastBody = body;
+            tracker->lastSeenMonoMs = monoNowMs;
+        } else if (monoNowMs - tracker->lastSeenMonoMs > kDeadmanMs) {
+            return c;  // dead-man's switch expired (monotonic)
+        }
     }
     c.active = jsonBool(body, "active", false);
     c.needLane = jsonBool(body, "needLane", true);
@@ -352,8 +369,8 @@ int main(int argc, char **argv) {
     for (int i = 1; i + 1 < argc; i++) {
         if (std::strcmp(argv[i], "--shm") == 0) shmDir = argv[++i];
     }
-    ::mkdir(shmDir.c_str(), 0777);
-    ::chmod(shmDir.c_str(), 0777);
+    ::mkdir(shmDir.c_str(), 01777);
+    ::chmod(shmDir.c_str(), 01777);
 
     cockpit_vision::VisionConfig cfg;
     time_t cfgMtime = 0;
@@ -361,11 +378,14 @@ int main(int argc, char **argv) {
 
     cockpit_vision::VisionPipeline pipeline;
     GrabberProc grabber;
+    ControlTracker ctrlTracker;
 
-    // Single static reusable 1920x720 BGRA32 frame buffer (zero per-frame heap allocation)
-    std::vector<uint8_t> frameBuf(kFrameBytesBgra);
+    // On-demand 1920x720 BGRA32 frame buffer: allocated only while grabbing, released (0 B) when dormant
+    std::vector<uint8_t> frameBuf;
     std::vector<uint8_t> previewBuf;
     size_t frameOff = 0;
+    int64_t partialFrameStartMs = 0;
+    int64_t lastHealthCheckMs = 0;
 
     uint64_t rev = 0;
     uint64_t framesRead = 0;
@@ -386,16 +406,19 @@ int main(int argc, char **argv) {
         const int64_t now = nowMs();
         if (now - lastCtrlCheck >= 250) {
             lastCtrlCheck = now;
-            ctrl = readControl(shmDir);
+            ctrl = readControl(shmDir, now, &ctrlTracker);
             reloadConfigIfChanged(&cfg, &cfgMtime);
         }
 
         const bool wantGrab = ctrl.active || ctrl.calibrate;
         if (!wantGrab) {
-            if (grabber.running()) {
+            if (grabber.running() || !frameBuf.empty()) {
                 grabber.stop();
                 pipeline.reset();
                 frameOff = 0;
+                partialFrameStartMs = 0;
+                std::vector<uint8_t>().swap(frameBuf);
+                std::vector<uint8_t>().swap(previewBuf);
                 lastLaneActive = false;
                 lastJuncActive = false;
                 lastLaneHash = 0;
@@ -411,6 +434,10 @@ int main(int argc, char **argv) {
             if (now - lastRetryMs >= 3000) {
                 lastRetryMs = now;
                 frameOff = 0;
+                partialFrameStartMs = 0;
+                if (frameBuf.size() != kFrameBytesBgra) {
+                    frameBuf.resize(kFrameBytesBgra);
+                }
                 if (grabber.start(shmDir + "/cid.fifo")) {
                     writeStateJson(shmDir, ++rev, true, cockpit_vision::LaneResult(), cockpit_vision::JunctionResult(), lastPreviewTs, framesRead, "unknown");
                     lastStateWriteMs = now;
@@ -427,27 +454,43 @@ int main(int argc, char **argv) {
         pfd.revents = 0;
         const int pr = ::poll(&pfd, 1, 250);
         if (pr <= 0 || !(pfd.revents & POLLIN)) {
+            if (now - lastHealthCheckMs >= 1000) {
+                lastHealthCheckMs = now;
+                if (!grabber.checkAlive()) {
+                    frameOff = 0;
+                    partialFrameStartMs = 0;
+                } else if (frameOff > 0 && partialFrameStartMs > 0 && (now - partialFrameStartMs > 3000)) {
+                    // Partial frame stalled >3s: reset frame alignment and restart grabber
+                    frameOff = 0;
+                    partialFrameStartMs = 0;
+                    grabber.stop();
+                }
+            }
             continue;
         }
 
         const ssize_t n = ::read(grabber.fd(), frameBuf.data() + frameOff, kFrameBytesBgra - frameOff);
         if (n <= 0) {
             if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+            frameOff = 0;
+            partialFrameStartMs = 0;
             grabber.stop();
             continue;
         }
+        if (frameOff == 0) partialFrameStartMs = now;
         frameOff += (size_t)n;
         if (frameOff < kFrameBytesBgra) continue;
         frameOff = 0;
+        partialFrameStartMs = 0;
         framesRead++;
 
         // Complete 1920x720 BGRA32 frame received
         cockpit_vision::LaneResult lane;
         cockpit_vision::JunctionResult junc;
+        int detectedSide = 0;
         pipeline.processFrame(frameBuf.data(), kCidW, kCidH, cockpit_vision::PixelFormat::BGRA32,
                               cfg, ctrl.active && ctrl.needLane, ctrl.active && ctrl.needJunction,
-                              &lane, &junc);
-        const int detectedSide = cockpit_vision::detectCardSide(frameBuf.data(), kCidW, kCidH, cockpit_vision::PixelFormat::BGRA32);
+                              &lane, &junc, &detectedSide);
         const char *sideName = detectedSide == 2 ? "right" : (detectedSide == 1 ? "left" : "unknown");
 
         bool stateDirty = false;

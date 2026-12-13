@@ -757,7 +757,7 @@ std::vector<ParsedLane> classifyLaneArrows(const ImageRgba &cutout, bool /*isDar
 }
 
 bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
-                       const VisionConfig &cfg, LaneResult *out) {
+                       const VisionConfig &cfg, LaneResult *out, int precomputedSide) {
     out->active = false;
     out->appName = detectNavApp(frame, fw, fh, fmt);
     out->roiName.clear();
@@ -765,7 +765,7 @@ bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     out->lanes.clear();
     if (!frame || !cfg.laneEnabled) return false;
 
-    const int side = detectCardSide(frame, fw, fh, fmt);
+    const int side = precomputedSide >= 0 ? precomputedSide : detectCardSide(frame, fw, fh, fmt);
     const bool rhd = (side == 2);
     auto adj = [&](const RoiPct &r) -> RoiPct { return rhd ? mirrorRoiX(r) : r; };
     bool isDark = true;
@@ -805,13 +805,13 @@ bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
 }
 
 bool extractJunction3d(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
-                       const VisionConfig &cfg, JunctionResult *out) {
+                       const VisionConfig &cfg, JunctionResult *out, int precomputedSide) {
     out->active = false;
     out->roiName.clear();
     out->img = ImageRgba();
     if (!frame || !cfg.junctionEnabled) return false;
 
-    const int side = detectCardSide(frame, fw, fh, fmt);
+    const int side = precomputedSide >= 0 ? precomputedSide : detectCardSide(frame, fw, fh, fmt);
     const bool rhd = (side == 2);
     auto adj = [&](const RoiPct &r) -> RoiPct { return rhd ? mirrorRoiX(r) : r; };
 
@@ -864,10 +864,15 @@ void VisionPipeline::reset() {
 
 void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
                                   const VisionConfig &cfg, bool wantLane, bool wantJunction,
-                                  LaneResult *laneOut, JunctionResult *juncOut) {
-    if (wantLane && cfg.laneEnabled) {
+                                  LaneResult *laneOut, JunctionResult *juncOut, int *sideOut) {
+    const bool needLane = wantLane && cfg.laneEnabled;
+    const bool needJunc = wantJunction && cfg.junctionEnabled;
+    const int side = (needLane || needJunc) ? detectCardSide(frame, fw, fh, fmt) : 0;
+    if (sideOut) *sideOut = side;
+
+    if (needLane) {
         LaneResult cur;
-        if (extractLaneCutout(frame, fw, fh, fmt, cfg, &cur)) {
+        if (extractLaneCutout(frame, fw, fh, fmt, cfg, &cur, side)) {
             laneHitStreak_++;
             laneMissStreak_ = 0;
             if (laneHitStreak_ >= 2) {
@@ -889,9 +894,9 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
         lastLane_ = LaneResult();
     }
 
-    if (wantJunction && cfg.junctionEnabled) {
+    if (needJunc) {
         JunctionResult cur;
-        if (extractJunction3d(frame, fw, fh, fmt, cfg, &cur)) {
+        if (extractJunction3d(frame, fw, fh, fmt, cfg, &cur, side)) {
             juncHitStreak_++;
             juncMissStreak_ = 0;
             if (juncHitStreak_ >= 2) {
