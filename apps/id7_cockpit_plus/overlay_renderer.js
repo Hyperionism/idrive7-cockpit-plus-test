@@ -1194,7 +1194,10 @@ class OverlayRenderer {
             ? 'native'
             : ((mode === 'center_panel' || mode === 'center') ? 'center_panel' : 'fullview_dials');
         this.userMapMode = cleanMode;
-        const canShaderHost = Boolean(panelAllowed) && (!this.ready || this.crHostMask);
+        // ClusterRender replays queued hosts before emitting ready. A host
+        // queued before hello would cover the dials without a shader mask.
+        const canShaderHost = Boolean(panelAllowed) &&
+            (!this.cr || (this.ready && this.crHostLayers && this.crHostMask));
         let effectiveMode = 'native';
         let maskModeNum = 0;
         if (canShaderHost && cleanMode === 'fullview_dials') {
@@ -1412,6 +1415,8 @@ class OverlayRenderer {
             }
         });
         cr.on('disconnected', () => {
+            // Forget the previous peer's host before reconnect negotiates capabilities.
+            if (typeof cr.unhost === 'function') cr.unhost('map');
             this.ready = false;
             this.connected = false;
             this.crHostLayers = false;
@@ -1573,15 +1578,19 @@ class OverlayRenderer {
             Boolean(hn && hn.show)
         );
         const hudNavStripMode = Boolean(showOwnHudNav && hudJunctionActive);
-        // Full-width top-row street, highway shield & exit badge banner (respects hudShowRoad toggle)
+        const hasHudRoadContent = Boolean(hn && hn.show && (
+            (hn.show.road && hn.show.road.length > 0) ||
+            (hn.show.exitBadge && hn.show.exitBadge.length > 0) ||
+            (Array.isArray(hn.show.shields) && hn.show.shields.length > 0)
+        ));
+        // When the HUD junction turn strip is active and road display is enabled, fold road/exit/shields
+        // directly into the turn strip (arrow + distance + road name) so all info stays intact without duplicating hud_road.
+        const stripWithRoad = Boolean(hudNavStripMode && hudShowRoadOpt && hasHudRoadContent);
+        // Full-width top-row street, highway shield & exit badge banner (respects hudShowRoad toggle & avoids duplicating stripWithRoad)
         const showHudRoad = Boolean(
-            showHud && hudShowRoadOpt && !wocHudOn && !oemAmapLaneActive &&
+            showHud && hudShowRoadOpt && !stripWithRoad && !wocHudOn && !oemAmapLaneActive &&
             hudNavMode !== 'yield_route' && hudNavMode !== 'keep' && hudNavMode !== 'oem_nav_vision' &&
-            (showOwnHudNav || hudJunctionActive) && hn && hn.show && (
-                (hn.show.road && hn.show.road.length > 0) ||
-                (hn.show.exitBadge && hn.show.exitBadge.length > 0) ||
-                (Array.isArray(hn.show.shields) && hn.show.shields.length > 0)
-            )
+            (showOwnHudNav || hudJunctionActive) && hasHudRoadContent
         );
         const wocHudOverlay = Boolean(showHud && wocHudOn);
 
@@ -2370,19 +2379,19 @@ class OverlayRenderer {
 
         const minRightTopY = (showHudRoad && (!isReducedHud || showHudMain)) ? (hudTopY + HUD_ROAD_H + 2) : 92;
         const navCompact = Boolean(!hudNavStripMode && (isReducedHud || showHudCidLane));
-        const navW = hudNavStripMode ? (isReducedHud ? 204 : 224) : (isReducedHud ? 224 : HUD_NAV_W);
+        const navW = hudNavStripMode ? (isReducedHud ? 256 : 268) : (isReducedHud ? 224 : HUD_NAV_W);
         const navH = hudNavStripMode
-            ? 44
+            ? (stripWithRoad ? 64 : 44)
             : (isReducedHud
                 ? (showHudCidLane ? 116 : 124)
                 : (showHudCidLane ? 136 : HUD_NAV_H));
-        const navX = clamp((hudNavStripMode ? (isReducedHud ? 448 : 438) : (isReducedHud ? 436 : HUD_NAV_BASE.x)) + hx, 406, 680 - navW);
+        const navX = clamp((hudNavStripMode ? (isReducedHud ? 420 : 412) : (isReducedHud ? 436 : HUD_NAV_BASE.x)) + hx, 406, 680 - navW);
         const baseNavY = hudNavStripMode
-            ? (isReducedHud ? 142 : 140)
+            ? (showHudRoad ? (isReducedHud ? 142 : 140) : 104)
             : (isReducedHud
                 ? (showHudCidLane ? 172 : 212)
                 : (showHudRoad ? HUD_NAV_BASE.y : 116));
-        const minNavY = (showHudRoad && (!isReducedHud || showHudMain)) ? (hudTopY + HUD_ROAD_H + 1) : 92;
+        const minNavY = (showHudRoad && (!isReducedHud || showHudMain)) ? (hudTopY + HUD_ROAD_H + 1) : (hudNavStripMode ? 100 : 92);
         const maxNavY = hudNavStripMode
             ? Math.max(minNavY, 260)
             : (showHudCidLane
@@ -2394,9 +2403,9 @@ class OverlayRenderer {
         const jCfg = (!isReducedHud && visionLayout && visionLayout.hudJunction) ? visionLayout.hudJunction : defaultJuncBase;
         const juncMinY = hudNavStripMode ? (navY + navH + 4) : minRightTopY;
         const hudJuncW = clamp(Math.round(hudNavStripMode ? (isReducedHud ? 184 : 204) : jCfg.w) & ~3, 120, 320);
-        const maxJuncH = showHudCidLane ? Math.max(96, (hudLaneRect.y - 6) - juncMinY) : (hudNavStripMode ? 160 : 240);
+        const maxJuncH = showHudCidLane ? Math.max(96, (hudLaneRect.y - 6) - juncMinY) : (hudNavStripMode ? 180 : 240);
         const rawJuncH = hudNavStripMode
-            ? (showHudCidLane ? (isReducedHud ? 128 : 136) : (isReducedHud ? 144 : 156))
+            ? (showHudCidLane ? (isReducedHud ? 148 : 152) : (isReducedHud ? 156 : 164))
             : jCfg.h;
         const hudJuncH = clamp(Math.round(rawJuncH) & ~3, 96, Math.max(96, maxJuncH & ~3));
         const maxJuncY = showHudCidLane ? Math.max(juncMinY, hudLaneRect.y - hudJuncH - 6) : Math.max(juncMinY, 400 - hudJuncH);
@@ -2473,9 +2482,9 @@ class OverlayRenderer {
             const lHudNav = this._ensureOrLocal('hud_nav', {
                 target: 'hud', klass: 'overlay', x: navX, y: navY, w: navW, h: navH, visible: true, z: 13,
             });
-            const nk = hudNavKey(hn.show) + '|hr=' + (showHudRoad ? 1 : 0) + '|c=' + (navCompact ? 1 : 0) + '|st=' + (hudNavStripMode ? 1 : 0) + '|s=' + navW + 'x' + navH;
+            const nk = hudNavKey(hn.show) + '|hr=' + (showHudRoad ? 1 : 0) + '|sr=' + (stripWithRoad ? 1 : 0) + '|c=' + (navCompact ? 1 : 0) + '|st=' + (hudNavStripMode ? 1 : 0) + '|s=' + navW + 'x' + navH;
             if (nk !== this.lastHudNavKey || !lHudNav.prevBuf) {
-                drawHudNav(lHudNav.cv, hn.show, { hideRoad: showHudRoad || hudNavStripMode, compact: navCompact, strip: hudNavStripMode });
+                drawHudNav(lHudNav.cv, hn.show, { hideRoad: hudNavStripMode ? !stripWithRoad : showHudRoad, compact: navCompact, strip: hudNavStripMode });
                 this.lastHudNavKey = nk;
             }
             this._setVisible('hud_nav', true);

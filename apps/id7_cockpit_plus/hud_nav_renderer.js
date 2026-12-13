@@ -391,6 +391,7 @@ const EXIT_BORDER = [220, 252, 231, 245];
 const SHIELD_RED = [214, 40, 40, 255];
 const SHIELD_BLUE = [29, 78, 216, 255];
 const SHIELD_GREEN = [21, 128, 61, 255];
+const SHIELD_YELLOW = [234, 179, 8, 255];
 const SHIELD_WHITE = [244, 247, 251, 255];
 const SHIELD_INK = [15, 23, 42, 255];
 
@@ -418,14 +419,14 @@ function drawExitBadge(cv, badge, x, y, h, fontSz) {
     cv.roundRect(x - 1, y - 1, bw + 2, h + 2, 7, OUTLINE);
     cv.roundRect(x, y, bw, h, 6, EXIT_GREEN);
     cv.strokeRoundRect(x + 1, y + 1, bw - 2, h - 2, 5, 1.5, EXIT_BORDER);
-    cv.text(badge, Math.round(x + bw / 2), Math.round(y + h - 7), sz, [248, 252, 250, 255], COPTS);
+    cv.text(badge, Math.round(x + bw / 2), Math.round(y + h - (h <= 24 ? 5 : 7)), sz, [248, 252, 250, 255], COPTS);
     return bw;
 }
 
 function shieldFontSize(num, h) {
     const len = String(num || '').length;
-    if (h <= 26) return len >= 3 ? 14 : 16;
-    return len >= 3 ? 17 : 19;
+    if (h <= 26) return len >= 5 ? 12 : (len >= 3 ? 14 : 16);
+    return len >= 5 ? 14 : (len >= 3 ? 17 : 19);
 }
 
 function measureRoadShield(cv, sh, h) {
@@ -436,6 +437,10 @@ function measureRoadShield(cv, sh, h) {
     if (sh && sh.kind === 'state') {
         const minW = hh <= 26 ? 38 : 46;
         return Math.max(minW, Math.round(cv.textWidth(num, sz, ROPTS) + 22));
+    }
+    if (sh && (sh.kind === 'cn_g' || sh.kind === 'cn_s')) {
+        const minW = hh <= 26 ? 34 : 42;
+        return Math.max(minW, Math.round(cv.textWidth(num, sz, ROPTS) + 14));
     }
     const minW = hh <= 26 ? 32 : 38;
     return Math.max(minW, Math.round(cv.textWidth(num, sz, ROPTS) + 16));
@@ -540,6 +545,17 @@ function drawRoadShield(cv, sh, x, y, h) {
         return bw;
     }
 
+    if (kind === 'cn_g' || kind === 'cn_s') {
+        // GB 5768 China National (G: green body + red header) / Provincial (S: green body + yellow header) expressway shield
+        const barH = Math.max(5, Math.round(hh * 0.24));
+        cv.roundRect(x - 1, y - 1, bw + 2, hh + 2, 6, OUTLINE);
+        cv.roundRect(x, y, bw, hh, 5, SHIELD_GREEN);
+        cv.fillRect(x + 2, y + 2, Math.max(4, bw - 4), barH, kind === 'cn_g' ? SHIELD_RED : SHIELD_YELLOW);
+        cv.strokeRoundRect(x + 1, y + 1, bw - 2, hh - 2, 4, 1.5, SHIELD_WHITE);
+        cv.text(num, Math.round(x + bw / 2), Math.round(y + hh - (hh <= 26 ? 4 : 5)), sz, SHIELD_WHITE, COPTS);
+        return bw;
+    }
+
     if (kind === 'eu_blue' || kind === 'eu_green') {
         const fill = kind === 'eu_green' ? SHIELD_GREEN : SHIELD_BLUE;
         cv.roundRect(x - 1, y - 1, bw + 2, hh + 2, 7, OUTLINE);
@@ -561,7 +577,7 @@ function drawRoadShield(cv, sh, x, y, h) {
 function drawHudRoadBanner(cv, m) {
     cv.clear([0, 0, 0, 0]);
     if (!m) return false;
-    const badge = m.exitBadge ? foldAscii(m.exitBadge) : '';
+    const badge = m.exitBadge ? cleanDisplayText(m.exitBadge) : '';
     const shields = Array.isArray(m.shields) ? m.shields.filter((s) => s && s.num).slice(0, 2) : [];
     const road = m.road ? cleanDisplayText(m.road) : '';
     if (!badge && !shields.length && !road) return false;
@@ -627,8 +643,88 @@ function drawHudNav(cv, m, opts) {
     const th = m.then || null;
     const thGap = (th && isNum(th.gap)) ? gapText(th.gap, unit, m.uk) : '';
 
+    const strip = Boolean(o.strip);
+    if (strip) {
+        // Complete compact HUD turn strip ([Arrow] + [Distance + Unit + ExitBadge] / [Road Name]) shown above HUD junction view
+        const hideRoadStrip = Boolean(o.hideRoad);
+        const badgeStrip = !hideRoadStrip && m.exitBadge ? cleanDisplayText(m.exitBadge) : '';
+        const shieldsStrip = (!hideRoadStrip && Array.isArray(m.shields)) ? m.shields.filter((s) => s && s.num).slice(0, 1) : [];
+        const roadStrip = !hideRoadStrip && m.road ? cleanDisplayText(m.road) : '';
+        const hasRoadRow = Boolean(badgeStrip || shieldsStrip.length > 0 || roadStrip);
+
+        const midCy = Math.round(cv.h / 2);
+        const arrowCx = 28;
+        const arrowScale = (hasRoadRow && cv.h >= 56) ? 0.68 : 0.58;
+        drawArrow(cv, m, arrowCx, midCy, arrowScale, col, dim);
+
+        const rx = 58;
+        const rMax = Math.max(40, cv.w - rx - 6);
+        if (hasRoadRow && cv.h >= 56) {
+            let distEndX = rx;
+            if (rawDist) {
+                let dSz = 24, uSz = 14;
+                let uW = unit ? cv.textWidth(unit, uSz, UOPTS) : 0;
+                let dW = cv.textWidth(rawDist, dSz, DOPTS);
+                if (dW + (uW ? 4 + uW : 0) > rMax) {
+                    dSz = 20; uSz = 13;
+                    uW = unit ? cv.textWidth(unit, uSz, UOPTS) : 0;
+                    dW = cv.textWidth(rawDist, dSz, DOPTS);
+                }
+                const dStr = fitAscii(cv, rawDist, dSz, Math.max(24, rMax - (uW ? 4 + uW : 0)), DOPTS);
+                const drawnW = textOutline(cv, dStr, rx, 26, dSz, col, DOPTS);
+                distEndX = rx + drawnW;
+                if (unit) {
+                    const uwDrawn = textOutline(cv, unit, distEndX + 4, 25, uSz, unitCol, UOPTS);
+                    distEndX += 4 + uwDrawn;
+                }
+            }
+            let badgeOnRow1 = false;
+            if (badgeStrip) {
+                const bw = measureExitBadge(cv, badgeStrip, 14);
+                if (distEndX + 8 + bw <= cv.w - 4) {
+                    drawExitBadge(cv, badgeStrip, distEndX + 8, 5, 22, 14);
+                    badgeOnRow1 = true;
+                }
+            }
+            let curX = rx;
+            if (badgeStrip && !badgeOnRow1) {
+                const bw = measureExitBadge(cv, badgeStrip, 14);
+                drawExitBadge(cv, badgeStrip, curX, 34, 22, 14);
+                curX += bw + 6;
+            }
+            if (shieldsStrip.length) {
+                const sw = measureRoadShield(cv, shieldsStrip[0], 24);
+                if (curX + sw + 6 < cv.w - 30) {
+                    drawRoadShield(cv, shieldsStrip[0], curX, 33, 24);
+                    curX += sw + 6;
+                }
+            }
+            if (roadStrip) {
+                const availRoadW = Math.max(36, cv.w - curX - 4);
+                let rSz = 19;
+                if (cv.textWidth(roadStrip, rSz, ROPTS) > availRoadW) rSz = 17;
+                const rFit = fitDisplayText(cv, roadStrip, rSz, availRoadW, ROPTS);
+                textOutline(cv, rFit, curX, 53, rSz, col, ROPTS);
+            }
+        } else if (rawDist) {
+            let dSz = 28, uSz = 16;
+            let uW = unit ? cv.textWidth(unit, uSz, UOPTS) : 0;
+            let dW = cv.textWidth(rawDist, dSz, DOPTS);
+            if (dW + (uW ? 4 + uW : 0) > rMax) {
+                dSz = 24; uSz = 14;
+                uW = unit ? cv.textWidth(unit, uSz, UOPTS) : 0;
+                dW = cv.textWidth(rawDist, dSz, DOPTS);
+            }
+            const dStr = fitAscii(cv, rawDist, dSz, Math.max(24, rMax - (uW ? 4 + uW : 0)), DOPTS);
+            const dy = midCy + Math.round(dSz * 0.36);
+            const drawnW = textOutline(cv, dStr, rx, dy, dSz, col, DOPTS);
+            if (unit) textOutline(cv, unit, rx + drawnW + 4, dy - 1, uSz, unitCol, UOPTS);
+        }
+        return true;
+    }
+
     const hideRoad = Boolean(o.hideRoad);
-    const badge = !hideRoad && m.exitBadge ? foldAscii(m.exitBadge) : '';
+    const badge = !hideRoad && m.exitBadge ? cleanDisplayText(m.exitBadge) : '';
     const roadS = !hideRoad && m.road ? cleanDisplayText(m.road) : '';
     const roadSingleSz = nL ? 22 : 24;
     const roadWrapSz = 19;
@@ -651,31 +747,6 @@ function drawHudNav(cv, m, opts) {
             textOutline(cv, roadLines[0], sx, 21, roadWrapSz, col, ROPTS);
             textOutline(cv, roadLines[1], midX, 43, roadWrapSz, withAlpha(col, 0.92), COPTS);
         }
-    }
-
-    const strip = Boolean(o.strip);
-    if (strip) {
-        // Ultra-compact single-row HUD turn strip ([Arrow] [Distance + Unit]) shown above HUD junction view
-        const midCy = Math.round(cv.h / 2);
-        const arrowCx = 28;
-        drawArrow(cv, m, arrowCx, midCy, 0.58, col, dim);
-        const rx = 60;
-        const rMax = Math.max(40, cv.w - rx - 6);
-        if (rawDist) {
-            let dSz = 28, uSz = 16;
-            let uW = unit ? cv.textWidth(unit, uSz, UOPTS) : 0;
-            let dW = cv.textWidth(rawDist, dSz, DOPTS);
-            if (dW + (uW ? 4 + uW : 0) > rMax) {
-                dSz = 24; uSz = 14;
-                uW = unit ? cv.textWidth(unit, uSz, UOPTS) : 0;
-                dW = cv.textWidth(rawDist, dSz, DOPTS);
-            }
-            const dStr = fitAscii(cv, rawDist, dSz, Math.max(24, rMax - (uW ? 4 + uW : 0)), DOPTS);
-            const dy = midCy + Math.round(dSz * 0.36);
-            const drawnW = textOutline(cv, dStr, rx, dy, dSz, col, DOPTS);
-            if (unit) textOutline(cv, unit, rx + drawnW + 4, dy - 1, uSz, unitCol, UOPTS);
-        }
-        return true;
     }
 
     const compact = Boolean(o.compact);

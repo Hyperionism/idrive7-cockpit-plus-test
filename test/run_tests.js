@@ -3477,7 +3477,11 @@ function inBox(x, y, box) {
         fs.writeFileSync(crStatFile, '');
         const r1 = new OverlayRenderer({ ClusterRender: env1.MockCR, confDir, crStatusPath: crStatFile, wazeStatusPath: wazeFile, allowPanel: true });
         r1.connect();
+        // A render tick can precede the asynchronous hello. The client replays
+        // any queued layer hosts before the renderer sees its ready event.
+        r1.render(model, { enabled: true }, 900);
         await wait(50);
+        assert(!env1.ops.some((o) => o.op === 'host'), 'must not replay an unmasked rectangle at hello');
 
         // 1a. Default fullview_dials -> hosts 1632x540 (y=76..616) with mask_mode=1, mask_feather=52, ZERO effect layers, speed ON (auto)
         r1.render(model, { enabled: true }, 1000);
@@ -3590,6 +3594,13 @@ function inBox(x, y, box) {
         assert.strictEqual(r1.lastSummary.hostModeActive, 'native');
         assert(env1.ops.some((o) => o.op === 'unhost' && o.target === 'map'), 'disabling must call unhost("map")');
 
+        // A new peer may lack mask support. Drop the old host even if no
+        // render tick occurs between disconnect and the next hello.
+        r1.render(drivingModel, { enabled: true, mapHostMode: 'fullview_dials' }, 4000);
+        assert(r1.cr.layerHosts.has('map'));
+        r1.cr.ready = false;
+        r1.cr.emit('disconnected');
+        assert(!r1.cr.layerHosts.has('map'), 'disconnect must clear the replayable FullView host');
         r1.close();
         env1.closeServer();
 
@@ -3597,6 +3608,7 @@ function inBox(x, y, box) {
         const env2 = makeMockCR({ host_layers: 1, host_mask: 0, render_state: 1 });
         const r2 = new OverlayRenderer({ ClusterRender: env2.MockCR, confDir, wazeStatusPath: wazeFile, allowPanel: true });
         r2.connect();
+        r2.render(model, { enabled: true, mapHostMode: 'fullview_dials' }, 2900);
         await wait(50);
         r2.render(model, { enabled: true, mapHostMode: 'fullview_dials' }, 3000);
         await wait(50);
@@ -5093,12 +5105,13 @@ function inBox(x, y, box) {
         assert.strictEqual(r.lastSummary.hudCidJuncActive, true, 'HUD Priority 1 CID 3D junction must be active');
         assert.strictEqual(r.lastSummary.hudCarplayJuncActive, false, 'HUD Priority 2 must yield when Priority 1 is active');
         assert.strictEqual(r.lastSummary.hudCidLaneActive, true, 'HUD CID lane cutout must show when protocol lanes absent');
-        assert.strictEqual(r.lastSummary.showHudRoad, true, 'hud_road must stay visible above HUD 3D junction');
-        assert.strictEqual(r.layers.hud_road.visible, true);
+        assert.strictEqual(r.lastSummary.showHudRoad, false, 'hud_road yields while the integrated 64px turn strip displays road name inline above HUD 3D junction');
+        assert.strictEqual(r.layers.hud_nav.visible, true, 'Standard mode: integrated turn strip must stay visible above HUD 3D junction');
+        assert.strictEqual(r.layers.hud_nav.rect.h, 64, 'Standard mode: integrated turn strip (arrow + distance + road) must be 64px tall');
         assert.strictEqual(
-            !(r.layers.hud_road.rect.y + r.layers.hud_road.rect.h > r.layers.hud_junction.rect.y),
+            !(r.layers.hud_nav.rect.y + r.layers.hud_nav.rect.h > r.layers.hud_junction.rect.y),
             true,
-            'Standard mode: hud_road must sit cleanly above hud_junction with 0 overlap'
+            'Standard mode: hud_nav strip must sit cleanly above hud_junction with 0 overlap'
         );
         assert.strictEqual(
             !(r.layers.hud_junction.rect.y + r.layers.hud_junction.rect.h > r.layers.hud_cid_lane.rect.y),
@@ -5251,23 +5264,33 @@ function inBox(x, y, box) {
         assert.strictEqual(rectsOverlap(r.layers.hud_road.rect, r.layers.hud_nav.rect), false, 'Reduced-Height turn+lane: hud_road and hud_nav must have 0 overlap');
         assert.strictEqual(rectsOverlap(r.layers.hud_nav.rect, r.layers.hud_cid_lane.rect), false, 'Reduced-Height: hud_nav and hud_cid_lane must have 0 overlap');
 
-        // 7d. Reduced-Height mode: 3D junction + hud_cid_lane -> keeps hud_road AND compact hud_nav strip visible above junction with 0 overlap!
+        // 7d. Reduced-Height mode: 3D junction + hud_cid_lane -> integrated 64px hud_nav strip (arrow + distance + road name) above junction with 0 overlap & no duplicate hud_road!
         r.render(mkModel(), Object.assign({}, baseSettings, { hudLayoutProfile: 'reduced' }), 5900);
-        assert.strictEqual(r.layers.hud_road.visible, true, 'Reduced-Height 3D junction must keep hud_road visible');
-        assert.strictEqual(r.layers.hud_nav.visible, true, 'HUD junction view must keep turn arrow & distance strip visible');
-        assert.strictEqual(r.layers.hud_nav.rect.h, 44, 'HUD junction turn strip must be 44px compact strip');
+        assert.strictEqual(r.layers.hud_road.visible, false, 'When turn strip renders road name inline above junction, hud_road yields to avoid duplicate road name');
+        assert.strictEqual(r.layers.hud_nav.visible, true, 'HUD junction view must keep complete turn arrow + distance + road strip visible');
+        assert.strictEqual(r.layers.hud_nav.rect.h, 64, 'HUD junction complete turn strip (arrow + distance + road) must be 64px tall');
+        let stArrowPx = 0, stDistPx = 0, stRoadPx = 0;
+        const stCv = r.layers.hud_nav.cv;
+        for (let py = 0; py < stCv.h; py++) {
+            for (let px = 0; px < stCv.w; px++) {
+                if (stCv.d[(py * stCv.w + px) * 4 + 3] > 0) {
+                    if (px < 52) stArrowPx++;
+                    else if (py < 32) stDistPx++;
+                    else if (py >= 34) stRoadPx++;
+                }
+            }
+        }
+        assert(stArrowPx > 40 && stDistPx > 40 && stRoadPx > 40, 'HUD junction turn strip must render arrow (' + stArrowPx + '), distance (' + stDistPx + '), and road name (' + stRoadPx + ')');
         assert.strictEqual(r.layers.hud_junction.visible, true);
         assert.strictEqual(r.layers.hud_cid_lane.visible, true);
-        assert.strictEqual(rectsOverlap(r.layers.hud_road.rect, r.layers.hud_nav.rect), false, 'Reduced-Height: hud_road and hud_nav strip must have 0 overlap');
         assert.strictEqual(rectsOverlap(r.layers.hud_nav.rect, r.layers.hud_junction.rect), false, 'Reduced-Height: hud_nav strip and hud_junction must have 0 overlap');
         assert.strictEqual(rectsOverlap(r.layers.hud_junction.rect, r.layers.hud_cid_lane.rect), false, 'Reduced-Height: hud_junction and hud_cid_lane must have 0 overlap');
 
-        // 7d2. Reduced-Height mode with left telemetry (showHudMain=true): hud_road anchors at y=100 (shared top row of hud_main) with 0 overlap against hud_nav & hud_junction
+        // 7d2. Reduced-Height mode with left telemetry (showHudMain=true): hud_main (left) and hud_nav strip (right) + hud_junction have 0 overlap
         r.render(mkModel(), Object.assign({}, baseSettings, { hudLayoutProfile: 'reduced', hudLine1: 'efficiency_gear' }), 5950);
-        assert.strictEqual(r.layers.hud_road.visible, true);
         assert.strictEqual(r.layers.hud_main.visible, true);
-        assert.strictEqual(r.layers.hud_road.rect.y, 100, 'When hud_main is active in Reduced-Height, hud_road must anchor at hudTopY=100');
-        assert.strictEqual(rectsOverlap(r.layers.hud_road.rect, r.layers.hud_nav.rect), false, 'Reduced-Height + hud_main: hud_road and hud_nav strip must have 0 overlap');
+        assert.strictEqual(r.layers.hud_nav.visible, true);
+        assert.strictEqual(rectsOverlap(r.layers.hud_main.rect, r.layers.hud_nav.rect), false, 'Reduced-Height + hud_main: hud_main and hud_nav strip must have 0 overlap');
         assert.strictEqual(rectsOverlap(r.layers.hud_nav.rect, r.layers.hud_junction.rect), false, 'Reduced-Height + hud_main: hud_nav strip and hud_junction must have 0 overlap');
 
         // 7e. hudNavMode === 'oem_nav_vision' hides hud_nav & hud_road while keeping hud_cid_lane & hud_junction
@@ -5430,9 +5453,23 @@ function inBox(x, y, box) {
             enabled: true, hudNavMode: 'own_nav_minimap', hudLine1: 'efficiency_gear',
             hudShowRoad: true, hudShowTurn: true, hudShowVitals: true, hudJunctionMode: 'auto',
         }, 1500);
-        assert.strictEqual(Boolean(rIat.layers.hud_road && rIat.layers.hud_road.visible), true, 'hudShowRoad=true must show hud_road');
-        assert.strictEqual(Boolean(rIat.layers.hud_nav && rIat.layers.hud_nav.visible), true, 'hudShowTurn=true must show hud_nav');
+        assert.strictEqual(Boolean(rIat.layers.hud_nav && rIat.layers.hud_nav.visible), true, 'hudShowTurn=true must show integrated hud_nav strip');
+        assert.strictEqual(rIat.layers.hud_nav.rect.h, 64, 'hudShowRoad=true + hudShowTurn=true during junction must use 64px strip with road name');
+        assert.strictEqual(Boolean(rIat.layers.hud_road && rIat.layers.hud_road.visible), false, 'hud_road yields while turn strip already shows road name');
         assert.strictEqual(Boolean(rIat.layers.hud_main && rIat.layers.hud_main.visible), true, 'hudShowVitals=true must show hud_main');
+        rIat.render(hudModel, {
+            enabled: true, hudNavMode: 'own_nav_minimap', hudLine1: 'efficiency_gear',
+            hudShowRoad: true, hudShowTurn: false, hudShowVitals: true, hudJunctionMode: 'auto',
+        }, 1700);
+        assert.strictEqual(Boolean(rIat.layers.hud_road && rIat.layers.hud_road.visible), true, 'hudShowRoad=true with hudShowTurn=false must show standalone hud_road');
+        assert.strictEqual(Boolean(rIat.layers.hud_nav && rIat.layers.hud_nav.visible), false, 'hudShowTurn=false must hide hud_nav');
+        rIat.render(hudModel, {
+            enabled: true, hudNavMode: 'own_nav_minimap', hudLine1: 'efficiency_gear',
+            hudShowRoad: false, hudShowTurn: true, hudShowVitals: true, hudJunctionMode: 'auto',
+        }, 1850);
+        assert.strictEqual(Boolean(rIat.layers.hud_nav && rIat.layers.hud_nav.visible), true, 'hudShowRoad=false with hudShowTurn=true must keep hud_nav strip visible');
+        assert.strictEqual(rIat.layers.hud_nav.rect.h, 44, 'hudShowRoad=false must shrink turn strip to 44px arrow+distance only');
+        assert.strictEqual(Boolean(rIat.layers.hud_road && rIat.layers.hud_road.visible), false, 'hudShowRoad=false must hide hud_road');
         rIat.render(hudModel, {
             enabled: true, hudNavMode: 'own_nav_minimap', hudLine1: 'efficiency_gear',
             hudShowRoad: false, hudShowTurn: false, hudShowVitals: false, hudJunctionMode: 'auto',
@@ -5466,6 +5503,47 @@ function inBox(x, y, box) {
         // 7. cockpit-cid-vision.service ensures world-writable /dev/shm/cockpit-vision (fixes EACCES for non-root app!)
         const svcText = fs.readFileSync(path.join(ROOT, 'tools', 'cockpit-fullview', 'units', 'cockpit-cid-vision.service'), 'utf8');
         assert(svcText.indexOf('chmod 0777 /dev/shm/cockpit-vision') >= 0, 'cockpit-cid-vision.service must chmod 0777 /dev/shm/cockpit-vision');
+
+        // 8. Chinese green exit badge & China G/S expressway shield extraction + rendering
+        const { decodeDescription } = require(path.join(APP_DIR, 'nav_tracker'));
+        const { drawHudRoadBanner, drawHudNav, drawRoadShield } = require(path.join(APP_DIR, 'hud_nav_renderer'));
+        const cnEx1 = decodeDescription({ description: { elements: [{ text: '出口 去往 青衣(北) 荃灣' }] } }, false);
+        assert.strictEqual(cnEx1.exitBadge, '出口');
+        assert.strictEqual(cnEx1.road, '去往 青衣(北) 荃灣');
+        const cnEx2 = decodeDescription({ description: { elements: [{ text: '12A号出口 G42沪蓉高速' }] } }, false);
+        assert.strictEqual(cnEx2.exitBadge, '出口 12A');
+        assert.deepStrictEqual(cnEx2.shields, [{ kind: 'cn_g', num: 'G42' }]);
+        assert.strictEqual(cnEx2.road, '沪蓉高速');
+        const cnS = decodeDescription({ description: { elements: [{ text: '进入S20外环高速' }] } }, false);
+        assert.deepStrictEqual(cnS.shields, [{ kind: 'cn_s', num: 'S20' }]);
+        assert.strictEqual(cnS.road, '进入外环高速');
+        const cn5g = decodeDescription({ description: { elements: [{ text: '5G通信路' }] } }, false);
+        assert.strictEqual(cn5g.shields.length, 0, '5G must not falsely match China G expressway shield');
+        const cnAutoEx = decodeDescription({ description: { elements: [{ text: '去往 三环路成渝立交' }] } }, true);
+        assert.strictEqual(cnAutoEx.exitBadge, '出口', 'Chinese highway exit maneuver must auto-tag green 出口 badge');
+
+        const { Canvas } = require(path.join(KIT_RT, 'canvas'));
+        const cnBannerCv = new Canvas(544, 38);
+        drawHudRoadBanner(cnBannerCv, { exitBadge: '出口 3A', shields: [{ kind: 'cn_g', num: 'G1503' }, { kind: 'cn_s', num: 'S20' }], road: '沪蓉高速' });
+        let cnGreenPx = 0, cnRedPx = 0, cnYellowPx = 0;
+        for (let i = 0; i < cnBannerCv.d.length; i += 4) {
+            const r = cnBannerCv.d[i], g = cnBannerCv.d[i + 1], b = cnBannerCv.d[i + 2], a = cnBannerCv.d[i + 3];
+            if (a < 200) continue;
+            if (g > 100 && g > r + 40 && g > b + 30) cnGreenPx++;
+            if (r > 180 && g < 80 && b < 80) cnRedPx++;
+            if (r > 200 && g > 150 && b < 40) cnYellowPx++;
+        }
+        assert(cnGreenPx > 200, 'Chinese green exit badge & G/S shield body must paint green pixels, got ' + cnGreenPx);
+        assert(cnRedPx > 40, 'China G expressway shield must paint red top header bar, got ' + cnRedPx);
+        assert(cnYellowPx > 30, 'China S expressway shield must paint yellow top header bar, got ' + cnYellowPx);
+
+        const cnStripCv = new Canvas(268, 64);
+        drawHudNav(cnStripCv, { kind: 'turn', dir: 'RIGHT', dist: '611', unit: 'm', exitBadge: '出口', shields: [{ kind: 'cn_g', num: 'G42' }], road: '去往 青衣(北) 荃灣' }, { strip: true });
+        let stripGreenPx = 0;
+        for (let i = 0; i < cnStripCv.d.length; i += 4) {
+            if (cnStripCv.d[i + 3] >= 200 && cnStripCv.d[i + 1] > 100 && cnStripCv.d[i + 1] > cnStripCv.d[i] + 40) stripGreenPx++;
+        }
+        assert(stripGreenPx > 120, 'HUD turn strip must render Chinese green exit badge & G shield cleanly, got ' + stripGreenPx);
     });
 
     console.log('\nAll ' + passed + ' tests passed.');

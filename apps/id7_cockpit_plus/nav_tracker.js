@@ -87,6 +87,10 @@ function classifyShieldToken(rawText, meta, fromIcon) {
     const stRe = new RegExp('^(?:' + US_STATE_CODES + '|STATE\\s+ROUTE|HWY|HIGHWAY)[\\-\\s](\\d{1,3}[A-Z]?)$', 'i');
     const mSt = stRe.exec(s);
     if (mSt) return { kind: 'state', num: mSt[1].toUpperCase() };
+    const mCnG = /^G(\d{1,4})(?:高速)?$/.exec(s);
+    if (mCnG) return { kind: 'cn_g', num: 'G' + mCnG[1] };
+    const mCnS = /^S(\d{1,4})(?:高速)?$/.exec(s);
+    if (mCnS) return { kind: 'cn_s', num: 'S' + mCnS[1] };
     if (fromIcon) {
         const mEuE = /^E[-\s]?(\d{1,3})$/i.exec(s);
         if (mEuE) return { kind: 'eu_green', num: 'E' + mEuE[1] };
@@ -118,6 +122,7 @@ function extractInlineShields(roadStr, shields) {
         { kind: 'us', re: /\bU\.?S\.?(?:\s*(?:Hwy|Highway|Route|Rte))?[-\s](\d{1,3}[A-Z]?)\b/gi },
         { kind: 'state', re: new RegExp('\\b(?:' + US_STATE_CODES + '|State\\s+Route|Hwy)[\\-\\s](\\d{1,3}[A-Z]?)\\b', 'gi') },
     ];
+    const hasCjk = /[\u4e00-\u9fff]/.test(s);
     // Collect matches with their string positions so left-to-right highway order is preserved
     const hits = [];
     for (let p = 0; p < patterns.length; p++) {
@@ -126,6 +131,21 @@ function extractInlineShields(roadStr, shields) {
         let m;
         while ((m = pat.re.exec(s)) !== null) {
             hits.push({ idx: m.index, end: m.index + m[0].length, kind: pat.kind, num: m[1].toUpperCase() });
+        }
+    }
+    if (hasCjk) {
+        const cnPats = [
+            { kind: 'cn_g', re: /(^|[^A-Za-z0-9])(G\d{1,4})(?=$|[^A-Za-z0-9])/g },
+            { kind: 'cn_s', re: /(^|[^A-Za-z0-9])(S\d{1,4})(?=$|[^A-Za-z0-9])/g },
+        ];
+        for (let p = 0; p < cnPats.length; p++) {
+            const pat = cnPats[p];
+            pat.re.lastIndex = 0;
+            let m;
+            while ((m = pat.re.exec(s)) !== null) {
+                const start = m.index + m[1].length;
+                hits.push({ idx: start, end: start + m[2].length, kind: pat.kind, num: m[2] });
+            }
         }
     }
     if (!hits.length) return s;
@@ -170,9 +190,17 @@ function decodeDescription(b, isHighwayExit) {
             if (!ic) continue;
             const meta = iconMetaStr(el.icon);
             const exMatch = /^(?:EXIT|AUSFAHRT|SORTIE)\s+([0-9]{1,4}[A-Z]?)$/i.exec(ic);
-            const isExplicitExit = Boolean(exMatch || /EXIT|AUSFAHRT/.test(meta));
+            const cnExMatch1 = /^(?:出口|驶出|駛出)\s*([0-9]{1,4}[A-Z]?|[A-Z][0-9]{0,2})?(?:号|號)?$/i.exec(ic);
+            const cnExMatch2 = /^([0-9]{1,4}[A-Z]?|[A-Z])(?:号|號)?出口$/i.exec(ic);
+            const isExplicitExit = Boolean(exMatch || cnExMatch1 || cnExMatch2 || /EXIT|AUSFAHRT/.test(meta));
             if (!exitBadge && isExplicitExit) {
-                exitBadge = (exMatch ? exMatch[1] : ic).toUpperCase();
+                if (cnExMatch1) {
+                    exitBadge = cnExMatch1[1] ? ('出口 ' + cnExMatch1[1].toUpperCase()) : '出口';
+                } else if (cnExMatch2) {
+                    exitBadge = '出口 ' + cnExMatch2[1].toUpperCase();
+                } else {
+                    exitBadge = (exMatch ? exMatch[1] : ic).toUpperCase();
+                }
             } else if (!exitBadge && i === 0 && !/INTERSTATE|HIGHWAY|ROUTE|SHIELD|AUTOBAHN|MOTORWAY/.test(meta) && (
                 (isHighwayExit && /^[0-9]{1,4}[A-Z]?$/i.test(ic)) ||
                 /^[0-9]{1,4}[A-Z]$/i.test(ic)
@@ -198,10 +226,28 @@ function decodeDescription(b, isHighwayExit) {
         if (leadExit) {
             exitBadge = leadExit[1].toUpperCase();
             road = leadExit[2].trim();
+        } else {
+            const cnLead1 = /^出口\s*([0-9]{1,4}[A-Z]?|[A-Z](?![a-z]))?(?:号|號)?[\s:：,\-\/]*(.*)$/.exec(road);
+            const cnLead2 = /^(?:从|從|走)?\s*([0-9]{1,4}[A-Z]?|[A-Z])(?:号|號)?出口(?:驶出|駛出|方向)?[\s:：,\-\/]*(.*)$/.exec(road);
+            const cnEmb = /(^|[\s,，\/\-])([0-9]{1,4}[A-Z]?|[A-Z])(?:号|號)?出口(?=$|[\s,，\/\-])/.exec(road);
+            if (cnLead1) {
+                exitBadge = cnLead1[1] ? ('出口 ' + cnLead1[1].toUpperCase()) : '出口';
+                road = cnLead1[2].trim();
+            } else if (cnLead2) {
+                exitBadge = '出口 ' + cnLead2[1].toUpperCase();
+                road = cnLead2[2].trim();
+            } else if (cnEmb) {
+                exitBadge = '出口 ' + cnEmb[2].toUpperCase();
+                road = (road.slice(0, cnEmb.index) + ' ' + road.slice(cnEmb.index + cnEmb[0].length))
+                    .replace(/\s+/g, ' ').trim();
+            }
         }
     }
     if (road) {
         road = extractInlineShields(road, shields);
+    }
+    if (!exitBadge && isHighwayExit && /[\u4e00-\u9fff]/.test(road)) {
+        exitBadge = '出口';
     }
     return { road, exitBadge, shields };
 }
