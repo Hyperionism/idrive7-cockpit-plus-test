@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 'use strict';
-// Builds apps/id7_cockpit_plus/cjk_gothic.pack (CGOT1 format) from an open-source
-// TrueType CJK font (e.g. SIL OFL 1.1 NotoSansSC-VF.ttf) by keeping ONLY the 7
-// TrueType tables required by bmw_font.js (cmap, glyf, head, hhea, hmtx, loca, maxp).
-// This eliminates variable-font delta tables (gvar/fvar/HVAR) & GSUB/GPOS bloat while
-// preserving ALL 31,036 glyphs (20,992 BMP CJK Unified Ideographs + 6,582 CJK Ext-A + HK/TW/SC/JP).
+// Builds apps/id7_cockpit_plus/cjk_gothic.pack (CGOT1 format) from a STATIC
+// Regular/Medium-weight open-source TrueType CJK font (e.g. SIL OFL 1.1 NotoSansSC
+// instantiated at wght=500) by keeping ONLY the 7 TrueType tables required by
+// bmw_font.js (cmap, glyf, head, hhea, hmtx, loca, maxp).
+// Rejects un-instantiated variable fonts (gvar/fvar) and Thin (<65 inkAvg) masters.
 
 const fs = require('fs');
 const path = require('path');
@@ -116,13 +116,21 @@ function main() {
         const gid = parsed.cmapLookup(cp);
         if (!gid) throw new Error('Missing expected CJK glyph: ' + sample[i]);
     }
+    // Guard against accidentally stripping a Variable Font whose default glyf master is Thin 100
+    const probeG = bmwFont.rasterizeGlyph(parsed, '机'.codePointAt(0), 32, 0);
+    let inkSum = 0;
+    for (let i = 0; i < probeG.bmp.length; i++) inkSum += probeG.bmp[i];
+    const inkAvg = inkSum / Math.max(1, probeG.w * probeG.h);
+    if (inkAvg < 65) {
+        throw new Error('Source font stroke weight is too thin (inkAvg=' + inkAvg.toFixed(1) + ' < 65); instantiate variable font to static wght=500 first!');
+    }
     const compressed = zlib.deflateSync(stripped, { level: 9 });
     const magic = Buffer.alloc(12, 0);
     magic.write('CGOT1', 0, 5, 'ascii');
     magic.writeUInt32BE(stripped.length, 8);
     const pack = Buffer.concat([magic, compressed]);
     fs.writeFileSync(dstPath, pack);
-    console.log('Wrote ' + dstPath + ': ' + parsed.numGlyphs + ' glyphs, raw=' + stripped.length + 'B, pack=' + pack.length + 'B');
+    console.log('Wrote ' + dstPath + ': ' + parsed.numGlyphs + ' glyphs, inkAvg=' + inkAvg.toFixed(1) + ', ascent=' + parsed.ascent + ', descent=' + parsed.descent + ', raw=' + stripped.length + 'B, pack=' + pack.length + 'B');
 }
 
 main();

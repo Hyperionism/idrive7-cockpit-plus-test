@@ -5499,6 +5499,11 @@ function inBox(x, y, box) {
             const gid = cjkTtf.cmapLookup(ch.codePointAt(0));
             assert(gid !== 0, 'Expanded cjk_gothic.pack must cover rare CJK character: ' + ch);
         });
+        const probeJi = bmwFont.rasterizeGlyph(cjkTtf, '机'.codePointAt(0), 32, 0);
+        let jiInk = 0;
+        for (let i = 0; i < probeJi.bmp.length; i++) jiInk += probeJi.bmp[i];
+        const jiInkAvg = jiInk / Math.max(1, probeJi.w * probeJi.h);
+        assert(jiInkAvg >= 68 && jiInkAvg <= 115, 'cjk_gothic.pack must use static Regular/Medium weight (not Thin 100 VF master), got inkAvg=' + jiInkAvg.toFixed(1));
 
         // 7. cockpit-cid-vision.service ensures world-writable /dev/shm/cockpit-vision (fixes EACCES for non-root app!)
         const svcText = fs.readFileSync(path.join(ROOT, 'tools', 'cockpit-fullview', 'units', 'cockpit-cid-vision.service'), 'utf8');
