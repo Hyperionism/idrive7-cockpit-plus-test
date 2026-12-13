@@ -529,6 +529,8 @@ let latinPackTried = false;
 let cjkTtf = null;
 let cjkTried = false;
 let cjkSource = '';
+let sysCjkTtf = null;
+let sysCjkTried = false;
 let activeSource = 'bundled_ubuntu';
 let activeFontDir = '';
 let lastFontError = '';
@@ -579,6 +581,37 @@ function loadCjkVectorTtf(log) {
         }
     }
     return cjkTtf;
+}
+
+function loadSystemCjkFallbackTtf(log) {
+    if (sysCjkTried) return sysCjkTtf;
+    sysCjkTried = true;
+    const dirs = [process.env.BMW_FONT_DIR, SHARED_FONT_DIR, DEFAULT_MGU_FONT_DIR, '/usr/share/fonts', '/usr/share/fonts/truetype'];
+    for (let i = 0; i < dirs.length; i++) {
+        const dir = dirs[i];
+        if (!dir || typeof dir !== 'string') continue;
+        let entries;
+        try { entries = fs.readdirSync(dir); } catch (e) { continue; }
+        for (let j = 0; j < entries.length; j++) {
+            const fn = entries[j];
+            if (!/\.ttf$/i.test(fn) || /^BMWTARG\.ttf$|^BMWTALG\.ttf$/i.test(fn)) continue;
+            const full = path.join(dir, fn);
+            try {
+                const st = fs.statSync(full);
+                if (!st.isFile() || st.size < 1024 * 1024 || st.size > 32 * 1024 * 1024) continue;
+                const parsed = parseTtf(fs.readFileSync(full));
+                if (parsed && parsed.cmapLookup(0x4e2d) !== 0 && parsed.cmapLookup(0x8def) !== 0) {
+                    sysCjkTtf = parsed;
+                    cjkSource = (cjkSource ? cjkSource + '+' : '') + fn;
+                    if (log && typeof log.info === 'function') {
+                        log.info('bmw_font: loaded system CJK fallback ' + full + ' (' + parsed.numGlyphs + ' glyphs)');
+                    }
+                    return sysCjkTtf;
+                }
+            } catch (e) { /* skip unreadable font */ }
+        }
+    }
+    return null;
 }
 
 const SPORT_FONT_B64 = 'nZbLqiQ3DIZfJdRah1hXy/0qRS8GAgmEQDZZDfPuQb5INZyBkNl9NCr716+L++v1z/XC1hpcXw78dr0+OOD36/X1atfr7jzgvm9EBTUEfMONOEBHgxZsAkZj8eDJEWNDikkAyRfjgLHCtSvYOkXFAiNAdNEb7psbgbLO30kcUBcL9+KBO+b9fsOF1+tmt5BMqudQSwod2pYWbSCjV8DKjtnAeJwDaXqAcaA4l5zxkOYMoivXUYjYwXgLcCtmB/IlgXgUE2ZW6pRspBDWTm5pFLZMqtsxUui4K5aeOwH7+l4MN8/kOJJrOpMjBW7LDefEYSCNtuterD3T74WjVdGtWH2kGHXNBpCWDYBUeR2KtjlVbrx56pbrddtoszGp5z0czbOZBIFs/+4jWVhBx86iUenlh95e8aZaLATYZcWYFWtqZivsFRH+bBTP81AGWMustMbtuw43AibLUm5EaqC7LTw86I/B2+yYpflullxBCHedHkz+6LqfGNqwMXt12LNkVnNk/TlHUtwHyBkS9eLW/3/Tz+k7tY3pmxxbhcyAc6u0x1Z5sOqOmeJ79Bv5FN+0PKWRwiTrLlhOcwVHrU9C6Jvn6R7WSPu0ZmeBz5rV+UWu2XPS0OJnxaj95JqNXXaGvD849920sLfcEN8v5gfbiZlJjln/tWqkxqu3mgZ6bI/nJsHx6MTaHr22h+T2qDKEjJSV2yPEj/5oOQK2PZjGxd6fr8rH9bpFpvjYniTbFEpUB5b9bWub57d/Ru+0+SJx1N1lG91Amu0vFGTvJENLZunAeNLxXCyS80CKgL5z4R+4gGRg24Zxbp+6/oqCrB3a4yX0fX90176SykxziGf1vLjJktE0avPxyAgKVw8jf1Y4HESXJ923jCnw1/mUz6HjuGaniX3AnpBo4kXUxg6Yn/4RnnP/5PmoPHX0Yh4/8JaHlnJvxf/lM8a+KqP/DjE213q0dF7qCLgXdTw4iLSa2Rjc84Hs54GsKW6Sntcfm1D1gZq6kjHuVN7K8Dgcc49UScVjJX0nTslCfcfMXH6Zzdzgfr+/ffsX';
@@ -746,6 +779,12 @@ function ensureFontsHooked(fontsMod, log) {
                     const cjkTag = primaryFont._vec === 'bold' ? 'cjk_b' : 'cjk';
                     return getOrRasterizeGlyph(ct, cjkTag, sz, cjkEmb, cp, 0, 1);
                 }
+                const sct = loadSystemCjkFallbackTtf(log);
+                if (sct && sct.cmapLookup(cp) !== 0) {
+                    const cjkEmb = primaryFont._vec === 'bold' ? 0.005 : 0;
+                    const cjkTag = primaryFont._vec === 'bold' ? 'scjk_b' : 'scjk';
+                    return getOrRasterizeGlyph(sct, cjkTag, sz, cjkEmb, cp, 0, 1);
+                }
                 if (origResolveFn) {
                     const legacy = origResolveFn.call(fontsMod, primaryFont, cp);
                     if (legacy && legacy.g) return legacy;
@@ -772,6 +811,13 @@ function ensureFontsHooked(fontsMod, log) {
                 const cjkEmb = primaryFont.family === 'bold' ? 0.005 : 0;
                 const cjkTag = primaryFont.family === 'bold' ? 'cjk_b' : 'cjk';
                 return getOrRasterizeGlyph(ct, cjkTag, sz, cjkEmb, cp);
+            }
+            const sct = loadSystemCjkFallbackTtf(log);
+            if (sct && sct.cmapLookup(cp) !== 0) {
+                const sz = Math.max(12, Math.round(primaryFont.size || 28));
+                const cjkEmb = primaryFont.family === 'bold' ? 0.005 : 0;
+                const cjkTag = primaryFont.family === 'bold' ? 'scjk_b' : 'scjk';
+                return getOrRasterizeGlyph(sct, cjkTag, sz, cjkEmb, cp);
             }
         }
         return origResolveFn ? origResolveFn.call(fontsMod, primaryFont, cp) : null;

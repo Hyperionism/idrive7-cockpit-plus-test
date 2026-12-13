@@ -570,6 +570,10 @@ class MediaTracker {
         this._coverFileSeq = 0;
         this._hmiSub = null;
         this._mpSub = null;
+        this._hmiSourceKind = '';
+        this._tunerCoverBuf = null;
+        this._tunerCoverKey = '';
+        this._tunerStationName = '';
 
         // Right-wing BC page cycling state (checkbox-driven; isolated per-channel stalk tracking)
         this.bcStep = 0;
@@ -933,6 +937,101 @@ class MediaTracker {
             this.coverRev++;
         }
         this._notifyMediaChange('disconnect');
+    }
+
+    feedHmiMenu(v) {
+        if (!isObj(v)) return;
+        const sel = normId(v.selectedEntryId);
+        const list = Array.isArray(v.menuEntries) ? v.menuEntries : [];
+        if (!sel || !list.length) return;
+        let hit = null;
+        for (let i = 0; i < list.length; i++) {
+            const it = list[i];
+            if (it && typeof it === 'object' && normId(it.id) === sel) {
+                if (hit) return; // ambiguous
+                hit = it;
+            }
+        }
+        if (!hit) return;
+        const rawKind = hit.iconKind !== undefined ? String(hit.iconKind) : '';
+        this._hmiSourceKind = rawKind.toUpperCase();
+        if (this._isTunerSource() && this._tunerCoverBuf && !this.mpPlaying) {
+            this._applyCoverBytes('tuner:' + this._tunerCoverKey, this._tunerCoverBuf, false);
+        }
+    }
+
+    _isTunerSource() {
+        const k = this._hmiSourceKind || '';
+        if (/^(FM|AM|DAB|TUNER|RADIO|HD_RADIO|FM_DAB|SDARS|SXM)/.test(k)) return true;
+        if (this._tunerStationName && this.hmiMeta && !this.mpPlaying) {
+            const t = (this.hmiMeta.title || '').toLowerCase();
+            const a = (this.hmiMeta.artist || '').toLowerCase();
+            const st = this._tunerStationName.toLowerCase();
+            if (st && (t.indexOf(st) >= 0 || a.indexOf(st) >= 0 || st.indexOf(t) >= 0)) return true;
+        }
+        return false;
+    }
+
+    feedTunerStation(v, syncDecode) {
+        if (!isObj(v)) return false;
+        const pickStr = (obj, keys) => {
+            if (!isObj(obj)) return '';
+            for (let i = 0; i < keys.length; i++) {
+                const val = obj[keys[i]];
+                if (typeof val === 'string' && val.trim()) return val.trim();
+            }
+            return '';
+        };
+        const entry = isObj(v.stationListEntry) ? v.stationListEntry : v;
+        const stName = pickStr(entry, ['stationLongName', 'stationShortName', 'stationName', 'name']);
+        if (stName) this._tunerStationName = stName;
+
+        const picCandidates = [
+            entry.albumCoverPicture,
+            v.albumCoverPicture,
+            v.pictureSlideShow,
+            entry.pictureSlideShow,
+            entry.stationIconPicture,
+            v.stationIconPicture,
+            entry.stationLogo,
+            v.stationLogo,
+        ];
+        let buf = null;
+        let uriStr = '';
+        for (let i = 0; i < picCandidates.length; i++) {
+            const c = picCandidates[i];
+            if (!c) continue;
+            if (isObj(c)) {
+                const b = toBytesBuffer(c.data || c.bytes || c.image || c.imageData || c.picture || c.coverArt);
+                if (b && b.length >= 16) { buf = b; break; }
+                const u = pickStr(c, ['filePath', 'uri', 'path', 'url']);
+                if (u && /^(?:file:\/\/(?:localhost)?)?\//i.test(u)) { uriStr = u; break; }
+            } else {
+                const b = toBytesBuffer(c);
+                if (b && b.length >= 16) { buf = b; break; }
+                if (typeof c === 'string' && /^(?:file:\/\/(?:localhost)?)?\//i.test(c.trim())) {
+                    uriStr = c.trim();
+                    break;
+                }
+            }
+        }
+
+        if (buf && buf.length <= MAX_BYTES) {
+            const key = this._tunerStationName + ':' + buf.length + ':' + fnv1aHex(buf);
+            this._tunerCoverBuf = buf;
+            this._tunerCoverKey = key;
+            const shouldApply = !this.mpPlaying && (this._isTunerSource() || !this.cover || this._coverPending);
+            if (shouldApply) {
+                if (!this.source || this.source === 'HMI') this.source = 'FM/Radio';
+                return this._applyCoverBytes('tuner:' + key, buf, Boolean(syncDecode));
+            }
+            return true;
+        }
+        if (uriStr && !this.mpPlaying && (this._isTunerSource() || !this.cover || this._coverPending)) {
+            this._loadCoverFile(uriStr, true);
+            return true;
+        }
+        return false;
     }
 
     feedHmiMainMenuMetadata(v) {
@@ -1653,9 +1752,35 @@ class MediaTracker {
                     mainMenuMetadata: (v) => this.feedHmiMainMenuMetadata(v),
                     trackProgress: (v) => this.feedHmiProgress(v, Date.now()),
                     coverArt: (v) => this.feedHmiCoverArt(v, false),
+                    menu: (v) => this.feedHmiMenu(v),
                 },
                 log
             ), (r) => { this._hmiSub = r; });
+        } catch (e) { /* optional */ }
+
+        try {
+            let tunerInst = '1';
+            if (ctx.signals && typeof ctx.signals.loadConfig === 'function') {
+                const tCfg = ctx.signals.loadConfig('de.bmw.infotainment.tuner.fmamdab.tunerfmamdab.TunerFmAmDab');
+                if (tCfg && tCfg.instances && typeof tCfg.instances === 'object') {
+                    const tKeys = Object.keys(tCfg.instances);
+                    if (tKeys.length) tunerInst = tKeys[0];
+                }
+            }
+            addSub(ctx.signals.watch(
+                'de.bmw.infotainment.tuner.fmamdab.tunerfmamdab.TunerFmAmDab',
+                tunerInst,
+                {
+                    currentStationFmDabAm: (v) => this.feedTunerStation(v, false),
+                },
+                log
+            ), (r) => {
+                if (r && r.proxy && typeof r.proxy.getValue === 'function') {
+                    r.proxy.getValue('currentStationFmDabAm', 2500).then((v) => {
+                        if (!this._stopped && v) this.feedTunerStation(v, false);
+                    }).catch(() => {});
+                }
+            });
         } catch (e) { /* optional */ }
 
         const mpInsts = discoverMediaPlayerInstances(ctx.signals);

@@ -30,7 +30,7 @@ const DEFAULT_WEB_PATHS = [
 const DEFAULT_LAYOUT = {
     carplayJunction: { x: 32.0, y: 22.0, w: 36.0, h: 56.0 },
     hudJunction: { x: 446, y: 142, w: 208, h: 160 },
-    hudLane: { x: 426, y: 310, w: 248, h: 52 },
+    hudLane: { x: 426, y: 332, w: 248, h: 48 },
 };
 
 function writeAtomic(filePath, content) {
@@ -191,12 +191,16 @@ class CidVisionClient {
         this.state = {
             daemonAlive: false,
             grabberAlive: false,
+            frames: 0,
+            side: 'unknown',
             app: 'unknown',
             rev: 0,
             lane: { active: false, w: 0, h: 0, hash: '', roi: '', lanes: [], rgba: null },
             junction: { active: false, w: 0, h: 0, hash: '', roi: '', rgba: null },
+            carplayJunction: { active: false, w: 0, h: 0, hash: '', rgba: null },
             oemLane: { active: false, mode: 'idle', endpoint: 'none', laneCount: 0, lastError: '' },
         };
+        this._lastCpPrevMtime = 0;
 
         this._demoCache = null;
         this._webProc = null;
@@ -281,6 +285,8 @@ class CidVisionClient {
 
         this.state.rev = Number(raw.rev) || 0;
         this.state.grabberAlive = Boolean(raw.grabberAlive);
+        this.state.frames = Number(raw.frames) || 0;
+        this.state.side = typeof raw.side === 'string' && raw.side ? raw.side : 'unknown';
         this.state.app = typeof raw.app === 'string' && raw.app ? raw.app : 'unknown';
 
         // Read optional OEM lane injector status written by cockpit-lane-inject.service
@@ -358,6 +364,47 @@ class CidVisionClient {
             }
         } else {
             this.state.junction.active = false;
+        }
+
+        // Priority-2 CarPlay preview crop (/dev/shm/cockpit-vision/carplay_preview.rgb: 408x180 RGB24 from waze-on-cluster 2.9.9)
+        try {
+            const cpPath = path.join(this.shmDir, 'carplay_preview.rgb');
+            const cpStat = fs.statSync(cpPath);
+            if (now - cpStat.mtimeMs < 5000 && cpStat.size === 408 * 180 * 3) {
+                if (cpStat.mtimeMs !== this._lastCpPrevMtime || !this.state.carplayJunction.rgba) {
+                    const rawRgb = fs.readFileSync(cpPath);
+                    const cp = this.layout.carplayJunction || DEFAULT_LAYOUT.carplayJunction;
+                    const sx0 = Math.max(0, Math.min(407, Math.round((cp.x || 32) * 408 / 100)));
+                    const sy0 = Math.max(0, Math.min(179, Math.round((cp.y || 22) * 180 / 100)));
+                    const cw = Math.max(32, Math.min(408 - sx0, Math.round((cp.w || 36) * 408 / 100)));
+                    const ch = Math.max(32, Math.min(180 - sy0, Math.round((cp.h || 56) * 180 / 100)));
+                    const rgba = Buffer.alloc(cw * ch * 4);
+                    for (let y = 0; y < ch; y++) {
+                        for (let x = 0; x < cw; x++) {
+                            const so = ((sy0 + y) * 408 + (sx0 + x)) * 3;
+                            const doff = (y * cw + x) * 4;
+                            rgba[doff] = rawRgb[so];
+                            rgba[doff + 1] = rawRgb[so + 1];
+                            rgba[doff + 2] = rawRgb[so + 2];
+                            rgba[doff + 3] = 255;
+                        }
+                    }
+                    this._lastCpPrevMtime = cpStat.mtimeMs;
+                    this.state.carplayJunction = {
+                        active: true,
+                        w: cw,
+                        h: ch,
+                        hash: 'cp:' + Math.round(cpStat.mtimeMs),
+                        rgba,
+                    };
+                } else {
+                    this.state.carplayJunction.active = true;
+                }
+            } else {
+                this.state.carplayJunction.active = false;
+            }
+        } catch (e) {
+            this.state.carplayJunction.active = false;
         }
 
         return this.state;

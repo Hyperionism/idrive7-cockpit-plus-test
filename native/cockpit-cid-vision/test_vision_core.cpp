@@ -3,8 +3,10 @@
 
 #include "vision_core.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 using namespace cockpit_vision;
@@ -67,21 +69,21 @@ std::vector<uint8_t> makeNightAmapBgra(bool withLanes, bool withJunction3d, int 
     }
 
     if (withJunction3d) {
-        for (int y = 173; y < 540; y++) {
-            for (int x = 163; x < 806; x++) {
+        for (int y = 184; y < 605; y++) {
+            for (int x = 158; x < 806; x++) {
                 uint8_t r, g, b;
-                if (y < 280) {
+                if (y < 300) {
                     r = (uint8_t)(24 + ((x * 3) & 31));
-                    g = (uint8_t)(112 + ((y - 173) / 2));
+                    g = (uint8_t)(112 + ((y - 184) / 2));
                     b = (uint8_t)(205 - ((x / 8) & 31));
-                    if (x > 260 && x < 700 && y > 200 && y < 265) {
+                    if (x > 260 && x < 700 && y > 210 && y < 275) {
                         r = 14; g = 148; b = 82;
                         if (((x + y) % 13) < 4) { r = 245; g = 248; b = 245; }
                     }
                 } else {
                     const int dx = (x - 480);
                     r = (uint8_t)(52 + ((x * 7 + y * 3) % 45));
-                    g = (uint8_t)(58 + ((y - 280) / 4));
+                    g = (uint8_t)(58 + ((y - 300) / 4));
                     b = (uint8_t)(72 + ((std::abs(dx) / 5) % 40));
                     if (std::abs(dx) < 35) { r = 20; g = 165; b = 235; }
                 }
@@ -90,6 +92,28 @@ std::vector<uint8_t> makeNightAmapBgra(bool withLanes, bool withJunction3d, int 
             }
         }
     }
+    return img;
+}
+
+std::vector<uint8_t> makeRhdSchematicAmapBgra() {
+    const int fw = 1920, fh = 720;
+    std::vector<uint8_t> img((size_t)fw * fh * 4, 255);
+    fillRectBgra(img, fw, fh, 0, 0, fw, fh, 226, 232, 236); // daylight map
+    fillRectBgra(img, fw, fh, 1776, 0, fw, fh, 238, 240, 244); // RHD right CarPlay dock
+    // RHD top-right Amap deep navy header (x=1112..1762, y=14..184)
+    fillRectBgra(img, fw, fh, 1112, 14, 1762, 184, 12, 16, 28);
+    fillRectBgra(img, fw, fh, 1150, 40, 1210, 120, 250, 250, 250);
+    fillRectBgra(img, fw, fh, 1250, 50, 1500, 96, 248, 248, 248);
+    fillRectBgra(img, fw, fh, 1180, 120, 1620, 158, 235, 240, 245);
+    // Vector schematic junction: flat green grass + dark road + white lane borders + bright yellow arrow
+    fillRectBgra(img, fw, fh, 1112, 184, 1762, 605, 108, 196, 115);
+    fillRectBgra(img, fw, fh, 1370, 184, 1510, 605, 32, 34, 38);
+    fillRectBgra(img, fw, fh, 1364, 184, 1370, 605, 245, 245, 245);
+    fillRectBgra(img, fw, fh, 1510, 184, 1516, 605, 245, 245, 245);
+    fillRectBgra(img, fw, fh, 1425, 195, 1455, 600, 252, 208, 20);
+    // Bottom 1-lane bar inside the 3D junction card (y=605..696)
+    fillRectBgra(img, fw, fh, 1112, 605, 1762, 696, 12, 16, 28);
+    drawUpArrowBgra(img, fw, fh, 1437, 624, 255, 255, 255);
     return img;
 }
 
@@ -159,6 +183,20 @@ int main() {
         assert(!jr.active && lr.active);
     }
 
-    std::printf("cockpit-cid-vision BGRA32 & Amap/Baidu tests: ALL PASSED\n");
+    // 6. Hong Kong RHD Amap schematic green-grass/yellow-arrow junction + bottom 1-lane bar
+    {
+        auto rhdImg = makeRhdSchematicAmapBgra();
+        assert(detectCardSide(rhdImg.data(), fw, fh, PixelFormat::BGRA32) == 2);
+        assert(detectNavApp(rhdImg.data(), fw, fh, PixelFormat::BGRA32) == "amap");
+        JunctionResult jr;
+        assert(extractJunction3d(rhdImg.data(), fw, fh, PixelFormat::BGRA32, cfg, &jr));
+        assert(jr.active && jr.roiName == "junction3d_rhd");
+        LaneResult lr;
+        assert(extractLaneCutout(rhdImg.data(), fw, fh, PixelFormat::BGRA32, cfg, &lr));
+        assert(lr.active && lr.roiName == "laneLower_rhd");
+        assert(lr.lanes.size() == 1 && lr.lanes[0].hi);
+    }
+
+    std::printf("cockpit-cid-vision BGRA32 & Amap/Baidu LHD/RHD tests: ALL PASSED\n");
     return 0;
 }

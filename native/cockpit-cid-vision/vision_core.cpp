@@ -49,11 +49,25 @@ inline int colorDistL1(uint8_t r1, uint8_t g1, uint8_t b1,
 }
 
 inline bool isDeepJunctionAccent(uint8_t r, uint8_t g, uint8_t b) {
-    // Reject daylight pastel parks (R~173) and pastel water (R~170) by requiring R < 140
-    return r < 140 && (
+    // Reject daylight pastel parks (R~173) and pastel water (R~170) by requiring R < 145
+    return r < 145 && (
         ((int)g > 95 && (int)g > (int)r + 15 && (int)g > (int)b + 8) ||
         ((int)b > 120 && (int)b > (int)r + 25 && (int)g > (int)r + 15)
     );
+}
+
+inline bool isSchematicGrass(uint8_t r, uint8_t g, uint8_t b) {
+    // Amap 2D/2.5D schematic junction green grass (e.g. R~108, G~196, B~115)
+    return r < 145 && g > 140 && (int)g > (int)r + 35 && (int)g > (int)b + 25;
+}
+
+inline bool isSchematicArrowAccent(uint8_t r, uint8_t g, uint8_t b) {
+    // Bright yellow route arrow (R>190, G>155, B<105) or crisp white lane border (luma>215)
+    return (r > 190 && g > 155 && b < 105) || (r > 215 && g > 215 && b > 215);
+}
+
+inline RoiPct mirrorRoiX(const RoiPct &roi) {
+    return {std::max(0.0f, 100.0f - roi.x - roi.w), roi.y, roi.w, roi.h};
 }
 
 RectPx roiToPx(const RoiPct &roi, uint32_t fw, uint32_t fh) {
@@ -287,13 +301,14 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
 
     const float fgRatio = (float)fgCount / (float)nPix;
     if (maxX <= minX || maxY <= minY) return false;
-    if (fgRatio < 0.015f || fgRatio > 0.55f) return false;
-    if (brightFgCount < 16) return false;
+    // Allow 1-lane & 2-lane bars (single straight arrow is ~0.5% of ROI pixels!)
+    if (fgRatio < 0.0025f || fgRatio > 0.55f) return false;
+    if (fgCount < 80 || brightFgCount < 20) return false;
 
     // Anti-lyric check: lane bars are centered inside the guidance card; reject left-aligned text/lyrics
     const float fgCenterX = 0.5f * (float)(minX + maxX);
     const float roiCenterX = 0.5f * (float)rw;
-    const float maxCenterOffset = std::max(60.0f, (float)rw * 0.16f);
+    const float maxCenterOffset = std::max(72.0f, (float)rw * 0.22f);
     if (std::fabs(fgCenterX - roiCenterX) > maxCenterOffset) return false;
 
     const int pad = 4;
@@ -303,7 +318,7 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     const int cy1 = std::min(validRows, maxY + 1 + pad);
     const int cw = cx1 - cx0;
     const int ch = cy1 - cy0;
-    if (cw < 20 || ch < 16) return false;
+    if (cw < 10 || ch < 14) return false;
 
     // 6. Build cropped transparent RGBA with 1px soft anti-aliased edge feathering
     std::vector<uint8_t> raw((size_t)cw * (size_t)ch * 4, 0);
@@ -356,13 +371,13 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
 }
 
 bool tryExtractJunctionRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
-                           const RoiPct &roi, ImageRgba *out) {
+                           const RoiPct &roi, bool mirroredRhd, ImageRgba *out) {
     const RectPx r = roiToPx(roi, fw, fh);
     const int rw = r.w();
     const int rh = r.h();
     if (rw < 80 || rh < 80) return false;
 
-    // 1. Horizontal seam contrast at top of 3D junction diagram (between guidance header and 3D scene)
+    // 1. Horizontal seam contrast at top of 3D/schematic junction diagram (between guidance header and junction scene)
     int topSeamHits = 0;
     int topSeamSamples = 0;
     if (r.y0 >= 6 && r.y0 + 6 < (int)fh) {
@@ -376,13 +391,16 @@ bool tryExtractJunctionRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixel
         }
     }
 
-    // 2. 4x4 grid richness + strict R<140 deep green/blue junction color gate (rejects daylight pastel parks/water!)
+    // 2. 4x4 grid richness + Amap vector schematic (green grass + dark asphalt + yellow/white arrow) + photorealistic 3D gate
     const int gridN = 4;
     const int cellW = rw / gridN;
     const int cellH = rh / gridN;
     int richCells = 0;
     int sumChroma = 0;
     int deepAccentPixels = 0;
+    int schematicGrassPixels = 0;
+    int darkRoadPixels = 0;
+    int arrowAccentPixels = 0;
     int totalSamples = 0;
     int upperLumaSum = 0, upperCount = 0;
     int lowerLumaSum = 0, lowerCount = 0;
@@ -407,6 +425,9 @@ bool tryExtractJunctionRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixel
                     prevL = l;
                     sumChroma += ch;
                     if (isDeepJunctionAccent(cR, cG, cB)) deepAccentPixels++;
+                    if (isSchematicGrass(cR, cG, cB)) schematicGrassPixels++;
+                    if (l < 75 && ch < 35) darkRoadPixels++;
+                    if (isSchematicArrowAccent(cR, cG, cB)) arrowAccentPixels++;
                     if (gy < 2) { upperLumaSum += l; upperCount++; }
                     else { lowerLumaSum += l; lowerCount++; }
                     cellSamples++;
@@ -423,12 +444,17 @@ bool tryExtractJunctionRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixel
     if (totalSamples < 100) return false;
     const float meanChroma = (float)sumChroma / (float)totalSamples;
     const float deepAccentRatio = (float)deepAccentPixels / (float)totalSamples;
+    const float grassRatio = (float)schematicGrassPixels / (float)totalSamples;
+    const float roadRatio = (float)darkRoadPixels / (float)totalSamples;
+    const float arrowRatio = (float)arrowAccentPixels / (float)totalSamples;
     const float upperMean = upperCount > 0 ? (float)upperLumaSum / (float)upperCount : 0.0f;
     const float lowerMean = lowerCount > 0 ? (float)lowerLumaSum / (float)lowerCount : 0.0f;
 
     int borderContrast = 0;
     int borderSamples = 0;
-    const int edgeX = (r.x1 + 4 < (int)fw) ? r.x1 : r.x0;
+    const int edgeX = mirroredRhd
+        ? (r.x0 >= 4 ? r.x0 : r.x1)
+        : ((r.x1 + 4 < (int)fw) ? r.x1 : r.x0);
     if (edgeX + 4 < (int)fw && edgeX - 4 >= 0) {
         for (int y = r.y0 + 12; y < r.y1 - 12; y += 6) {
             uint8_t rIn, gIn, bIn, rOut, gOut, bOut;
@@ -441,10 +467,14 @@ bool tryExtractJunctionRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixel
     const float borderRatio = borderSamples > 0 ? (float)borderContrast / (float)borderSamples : 0.0f;
     const bool hasSeam = (topSeamSamples == 0) || (topSeamHits >= 6);
 
-    const bool hasStructure = richCells >= 9 && meanChroma >= 22.0f && hasSeam;
-    const bool hasJunctionCue = deepAccentRatio >= 0.08f ||
-                                (std::fabs(upperMean - lowerMean) >= 24.0f && borderRatio >= 0.45f && deepAccentRatio >= 0.02f);
-    if (!hasStructure || !hasJunctionCue) return false;
+    // Path A: Amap 2D/2.5D schematic junction (green grass + dark asphalt road + yellow/white arrow)
+    const bool isSchematicJunction = hasSeam && grassRatio >= 0.18f && roadRatio >= 0.10f &&
+                                     arrowRatio >= 0.012f && borderRatio >= 0.35f;
+    // Path B: Photorealistic 3D junction (expressway gantry / blue sky / bridge)
+    const bool isPhoto3dJunction = richCells >= 6 && meanChroma >= 20.0f && hasSeam &&
+                                   (deepAccentRatio >= 0.08f ||
+                                    (std::fabs(upperMean - lowerMean) >= 24.0f && borderRatio >= 0.40f && deepAccentRatio >= 0.02f));
+    if (!isSchematicJunction && !isPhoto3dJunction) return false;
 
     std::vector<uint8_t> srcRgba((size_t)rw * (size_t)rh * 4);
     for (int y = 0; y < rh; y++) {
@@ -467,6 +497,42 @@ bool tryExtractJunctionRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixel
     return true;
 }
 
+bool checkHeaderRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt, const RoiPct &roi) {
+    const RectPx r = roiToPx(roi, fw, fh);
+    if (r.w() < 40 || r.h() < 30) return false;
+    int lumaHist[32] = {0};
+    int total = 0;
+    for (int y = r.y0; y < r.y1; y += 3) {
+        for (int x = r.x0; x < r.x1; x += 4) {
+            uint8_t cR, cG, cB;
+            readRgb(frame, fw, fmt, x, y, cR, cG, cB);
+            lumaHist[lumaOf(cR, cG, cB) >> 3]++;
+            total++;
+        }
+    }
+    if (total < 64) return false;
+    int modalBin = 0;
+    for (int i = 1; i < 32; i++) if (lumaHist[i] > lumaHist[modalBin]) modalBin = i;
+    const int bgLuma = modalBin * 8 + 4;
+    const bool darkMode = bgLuma < 60;
+    const bool lightMode = bgLuma > 176;
+    if (!darkMode && !lightMode) return false;
+
+    int nearBg = 0, highContrast = 0;
+    for (int y = r.y0; y < r.y1; y += 3) {
+        for (int x = r.x0; x < r.x1; x += 4) {
+            uint8_t cR, cG, cB;
+            readRgb(frame, fw, fmt, x, y, cR, cG, cB);
+            const int dl = std::abs(lumaOf(cR, cG, cB) - bgLuma);
+            if (dl <= 30) nearBg++;
+            else if (dl >= 75) highContrast++;
+        }
+    }
+    const float bgRatio = (float)nearBg / (float)total;
+    const float fgRatio = (float)highContrast / (float)total;
+    return bgRatio >= 0.52f && fgRatio >= 0.025f && fgRatio <= 0.42f;
+}
+
 }  // namespace
 
 uint64_t fnv1a_64(const uint8_t *data, size_t len) {
@@ -478,19 +544,43 @@ uint64_t fnv1a_64(const uint8_t *data, size_t len) {
     return h;
 }
 
+int detectCardSide(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt) {
+    if (!frame || fw < 320 || fh < 180) return 0;
+    const RoiPct leftRois[2] = {
+        {8.5f, 3.0f, 33.0f, 24.0f},
+        {8.5f, 15.0f, 33.0f, 24.0f}
+    };
+    const RoiPct rightRois[2] = {
+        {58.5f, 3.0f, 33.0f, 24.0f},
+        {58.5f, 15.0f, 33.0f, 24.0f}
+    };
+    for (int i = 0; i < 2; i++) {
+        if (checkHeaderRoi(frame, fw, fh, fmt, leftRois[i])) return 1;
+    }
+    for (int i = 0; i < 2; i++) {
+        if (checkHeaderRoi(frame, fw, fh, fmt, rightRois[i])) return 2;
+    }
+    return 0;
+}
+
 std::string detectNavApp(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt) {
     if (!frame || fw < 640 || fh < 360) return "unknown";
-    // 1. Check Amap blue watermark badge in full-screen or split-screen Dashboard
+    // 1. Check Amap blue watermark badge in full-screen (LHD & RHD) or split-screen Dashboard
     const int fsX = (int)((uint64_t)686 * fw / 1920);
     const int fsY = (int)((uint64_t)663 * fh / 720);
+    const int rhdX = (int)((uint64_t)136 * fw / 1920);
+    const int rhdY = (int)((uint64_t)663 * fh / 720);
     const int spX = (int)((uint64_t)151 * fw / 1920);
     const int spY = (int)((uint64_t)569 * fh / 720);
     if (hasBlueMapBadge(frame, fw, fh, fmt, fsX, fsY, 32, 34) ||
+        hasBlueMapBadge(frame, fw, fh, fmt, rhdX, rhdY, 36, 34) ||
         hasBlueMapBadge(frame, fw, fh, fmt, spX, spY, 38, 36)) {
         return "amap";
     }
-    // 2. Distinguish Amap deep navy-black (<28 or navy B>R+4) vs Baidu charcoal (R~38,G~37,B~43) on top-left card
-    const RectPx r = roiToPx({8.5f, 3.0f, 33.0f, 24.0f}, fw, fh);
+    // 2. Distinguish Amap deep navy-black (<28 or navy B>R+4) vs Baidu charcoal (R~38,G~37,B~43) on active card side
+    const int side = detectCardSide(frame, fw, fh, fmt);
+    const RoiPct cardRoi = (side == 2) ? RoiPct{58.5f, 3.0f, 33.0f, 24.0f} : RoiPct{8.5f, 3.0f, 33.0f, 24.0f};
+    const RectPx r = roiToPx(cardRoi, fw, fh);
     int amapDark = 0, baiduDark = 0, samples = 0;
     for (int y = r.y0; y < r.y1; y += 4) {
         for (int x = r.x0; x < r.x1; x += 6) {
@@ -511,48 +601,7 @@ std::string detectNavApp(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFo
 }
 
 bool detectGuidanceHeader(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt) {
-    if (!frame || fw < 320 || fh < 180) return false;
-    // Check both standard top card (y=3..29%) and button-bar pushed-down card (y=17..43%)
-    const RoiPct headerRois[2] = {
-        {8.5f, 3.0f, 33.0f, 26.0f},
-        {8.5f, 17.0f, 33.0f, 26.0f}
-    };
-    for (int ri = 0; ri < 2; ri++) {
-        const RectPx r = roiToPx(headerRois[ri], fw, fh);
-        if (r.w() < 40 || r.h() < 30) continue;
-        int lumaHist[32] = {0};
-        int total = 0;
-        for (int y = r.y0; y < r.y1; y += 3) {
-            for (int x = r.x0; x < r.x1; x += 4) {
-                uint8_t cR, cG, cB;
-                readRgb(frame, fw, fmt, x, y, cR, cG, cB);
-                lumaHist[lumaOf(cR, cG, cB) >> 3]++;
-                total++;
-            }
-        }
-        if (total < 64) continue;
-        int modalBin = 0;
-        for (int i = 1; i < 32; i++) if (lumaHist[i] > lumaHist[modalBin]) modalBin = i;
-        const int bgLuma = modalBin * 8 + 4;
-        const bool darkMode = bgLuma < 60;
-        const bool lightMode = bgLuma > 176;
-        if (!darkMode && !lightMode) continue;
-
-        int nearBg = 0, highContrast = 0;
-        for (int y = r.y0; y < r.y1; y += 3) {
-            for (int x = r.x0; x < r.x1; x += 4) {
-                uint8_t cR, cG, cB;
-                readRgb(frame, fw, fmt, x, y, cR, cG, cB);
-                const int dl = std::abs(lumaOf(cR, cG, cB) - bgLuma);
-                if (dl <= 30) nearBg++;
-                else if (dl >= 75) highContrast++;
-            }
-        }
-        const float bgRatio = (float)nearBg / (float)total;
-        const float fgRatio = (float)highContrast / (float)total;
-        if (bgRatio >= 0.52f && fgRatio >= 0.025f && fgRatio <= 0.42f) return true;
-    }
-    return false;
+    return detectCardSide(frame, fw, fh, fmt) != 0;
 }
 
 std::vector<ParsedLane> classifyLaneArrows(const ImageRgba &cutout, bool /*isDarkCard*/) {
@@ -716,31 +765,39 @@ bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     out->lanes.clear();
     if (!frame || !cfg.laneEnabled) return false;
 
-    const bool hasHeader = detectGuidanceHeader(frame, fw, fh, fmt);
+    const int side = detectCardSide(frame, fw, fh, fmt);
+    const bool rhd = (side == 2);
+    auto adj = [&](const RoiPct &r) -> RoiPct { return rhd ? mirrorRoiX(r) : r; };
     bool isDark = true;
-    if (hasHeader) {
-        if (tryExtractLaneRoi(frame, fw, fh, fmt, cfg.laneUpper, &out->img, &isDark)) {
+    if (side != 0) {
+        if (tryExtractLaneRoi(frame, fw, fh, fmt, adj(cfg.laneUpper), &out->img, &isDark)) {
             out->active = true;
-            out->roiName = "laneUpper";
+            out->roiName = rhd ? "laneUpper_rhd" : "laneUpper";
             out->lanes = classifyLaneArrows(out->img, isDark);
             return true;
         }
-        if (tryExtractLaneRoi(frame, fw, fh, fmt, cfg.laneUpperShifted, &out->img, &isDark)) {
+        if (tryExtractLaneRoi(frame, fw, fh, fmt, adj(cfg.laneUpperShifted), &out->img, &isDark)) {
             out->active = true;
-            out->roiName = "laneUpperShifted";
+            out->roiName = rhd ? "laneUpperShifted_rhd" : "laneUpperShifted";
             out->lanes = classifyLaneArrows(out->img, isDark);
             return true;
         }
-        if (tryExtractLaneRoi(frame, fw, fh, fmt, cfg.laneLower, &out->img, &isDark)) {
+        if (tryExtractLaneRoi(frame, fw, fh, fmt, adj(cfg.laneLower), &out->img, &isDark)) {
             out->active = true;
-            out->roiName = "laneLower";
+            out->roiName = rhd ? "laneLower_rhd" : "laneLower";
+            out->lanes = classifyLaneArrows(out->img, isDark);
+            return true;
+        }
+        if (tryExtractLaneRoi(frame, fw, fh, fmt, adj(cfg.laneLowerMid), &out->img, &isDark)) {
+            out->active = true;
+            out->roiName = rhd ? "laneLowerMid_rhd" : "laneLowerMid";
             out->lanes = classifyLaneArrows(out->img, isDark);
             return true;
         }
     }
-    if (tryExtractLaneRoi(frame, fw, fh, fmt, cfg.laneDashboard, &out->img, &isDark)) {
+    if (tryExtractLaneRoi(frame, fw, fh, fmt, adj(cfg.laneDashboard), &out->img, &isDark)) {
         out->active = true;
-        out->roiName = "laneDashboard";
+        out->roiName = rhd ? "laneDashboard_rhd" : "laneDashboard";
         out->lanes = classifyLaneArrows(out->img, isDark);
         return true;
     }
@@ -754,14 +811,23 @@ bool extractJunction3d(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     out->img = ImageRgba();
     if (!frame || !cfg.junctionEnabled) return false;
 
-    if (tryExtractJunctionRoi(frame, fw, fh, fmt, cfg.junction3d, &out->img)) {
+    const int side = detectCardSide(frame, fw, fh, fmt);
+    const bool rhd = (side == 2);
+    auto adj = [&](const RoiPct &r) -> RoiPct { return rhd ? mirrorRoiX(r) : r; };
+
+    if (tryExtractJunctionRoi(frame, fw, fh, fmt, adj(cfg.junction3d), rhd, &out->img)) {
         out->active = true;
-        out->roiName = "junction3d";
+        out->roiName = rhd ? "junction3d_rhd" : "junction3d";
         return true;
     }
-    if (tryExtractJunctionRoi(frame, fw, fh, fmt, cfg.junction3dDashboard, &out->img)) {
+    if (tryExtractJunctionRoi(frame, fw, fh, fmt, adj(cfg.junction3dShifted), rhd, &out->img)) {
         out->active = true;
-        out->roiName = "junction3dDashboard";
+        out->roiName = rhd ? "junction3dShifted_rhd" : "junction3dShifted";
+        return true;
+    }
+    if (tryExtractJunctionRoi(frame, fw, fh, fmt, adj(cfg.junction3dDashboard), rhd, &out->img)) {
+        out->active = true;
+        out->roiName = rhd ? "junction3dDashboard_rhd" : "junction3dDashboard";
         return true;
     }
     return false;

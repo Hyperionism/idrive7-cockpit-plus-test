@@ -6,10 +6,9 @@ After=multi-user.target
 Type=simple
 Environment=XDG_RUNTIME_DIR=/run/wayland
 Environment=WAYLAND_DISPLAY=wayland-0
+ExecStartPre=/bin/sh -c 'mkdir -p /dev/shm/cockpit-vision && chmod 0777 /dev/shm/cockpit-vision'
 ExecStart=/var/opt/cockpit-fullview/current/cockpit-cid-vision
 SupplementaryGroups=video mgu_wayland
-RuntimeDirectory=cockpit-vision
-RuntimeDirectoryMode=0755
 Nice=10
 LimitCORE=1
 Restart=on-failure

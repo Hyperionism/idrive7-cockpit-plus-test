@@ -23,13 +23,15 @@ struct RoiPct {
 };
 
 struct VisionConfig {
-    // Calibrated defaults for 1920x720 (8:3) CarPlay Amap/Baidu layouts
-    RoiPct laneUpper = {10.0f, 31.5f, 30.5f, 11.0f};
-    RoiPct laneUpperShifted = {10.0f, 46.5f, 30.5f, 11.0f};   // +108px when top button bar pops out
-    RoiPct laneLower = {10.0f, 66.0f, 30.5f, 10.5f};
+    // Calibrated defaults for 1920x720 (8:3) LHD CarPlay Amap/Baidu layouts (auto-mirrored for RHD!)
+    RoiPct laneUpper = {9.5f, 32.0f, 31.5f, 10.8f};           // Regular turn card lane bar (below y=31% divider)
+    RoiPct laneUpperShifted = {9.5f, 45.0f, 31.5f, 10.8f};    // +100px when top CarPlay button bar pops out
+    RoiPct laneLower = {9.5f, 84.0f, 31.5f, 12.0f};           // Bottom lane bar inside Amap 3D/schematic junction card
+    RoiPct laneLowerMid = {9.5f, 66.0f, 31.5f, 11.0f};        // Baidu / split lower lane fallback
     RoiPct laneDashboard = {71.0f, 26.0f, 22.0f, 11.0f};
-    RoiPct junction3d = {8.5f, 24.0f, 33.5f, 51.0f};
-    RoiPct junction3dDashboard = {68.5f, 11.5f, 30.5f, 48.0f}; // CarPlay Dashboard split-screen right tile
+    RoiPct junction3d = {8.2f, 25.5f, 33.8f, 58.5f};          // Full Amap 2D/3D junction graphic
+    RoiPct junction3dShifted = {8.2f, 28.0f, 33.8f, 62.0f};   // When top CarPlay button bar pops out
+    RoiPct junction3dDashboard = {68.5f, 11.5f, 30.5f, 48.0f}; // CarPlay Dashboard split-screen tile
     bool laneEnabled = true;
     bool junctionEnabled = true;
 };
@@ -71,7 +73,10 @@ uint64_t fnv1a_64(const uint8_t *data, size_t len);
 // Identify foreground CarPlay navigation app ("amap", "baidu", or "unknown").
 std::string detectNavApp(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt);
 
-// Detect whether the upper-left CarPlay guidance header card is present
+// Detect whether the CarPlay guidance header card sits on the left (1 = LHD), right (2 = RHD), or none (0).
+int detectCardSide(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt);
+
+// Detect whether the CarPlay guidance header card is present on either LHD or RHD side
 // (supports Amap deep-navy, Baidu charcoal-black, and daylight light cards).
 bool detectGuidanceHeader(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt);
 

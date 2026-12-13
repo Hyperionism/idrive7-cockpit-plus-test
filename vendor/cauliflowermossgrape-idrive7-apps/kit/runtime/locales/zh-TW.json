@@ -483,5 +483,9 @@
   "Keep BMW OEM HUD turns (overlay lanes & 3D junction only)": "保留原廠 HUD 轉向 (僅疊加車道與 3D 路口)",
   "HUD height layout": "HUD 高度模式適配",
   "Standard height (balanced)": "標準高度 (均衡比例)",
-  "Reduced height (compact + graceful expand)": "降低高度適配 (緊湊半高 + 路口自適應展開)"
+  "Reduced height (compact + graceful expand)": "降低高度適配 (緊湊半高 + 路口自適應展開)",
+  "Own settings for this driver": "此駕駛員檔案獨立記憶設定 (按車鑰匙區分)",
+  "HUD road & exit banner": "HUD 頂部路口與道路名稱",
+  "HUD turn arrow & distance": "HUD 轉向箭頭與距離提示",
+  "HUD left vitals telemetry": "HUD 左側車況遙測總開關"
 }

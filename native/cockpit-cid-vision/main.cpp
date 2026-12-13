@@ -191,17 +191,19 @@ std::string serializeLanesJson(const std::vector<cockpit_vision::ParsedLane> &la
 void writeStateJson(const std::string &shmDir, uint64_t rev, bool grabberAlive,
                     const cockpit_vision::LaneResult &lane,
                     const cockpit_vision::JunctionResult &junc,
-                    int64_t previewTs) {
+                    int64_t previewTs, uint64_t framesRead, const char *sideName) {
     const std::string appName = lane.appName.empty() ? "unknown" : lane.appName;
     const std::string lanesJson = lane.active ? serializeLanesJson(lane.lanes) : "[]";
     char head[1024];
     std::snprintf(
         head, sizeof(head),
-        "{\"rev\":%llu,\"ts\":%lld,\"grabberAlive\":%s,\"app\":\"%s\","
+        "{\"rev\":%llu,\"ts\":%lld,\"grabberAlive\":%s,\"frames\":%llu,\"side\":\"%s\",\"app\":\"%s\","
         "\"lane\":{\"active\":%s,\"w\":%u,\"h\":%u,\"hash\":\"%016llx\",\"roi\":\"%s\",\"lanes\":",
         (unsigned long long)rev,
         (long long)wallMs(),
         grabberAlive ? "true" : "false",
+        (unsigned long long)framesRead,
+        sideName ? sideName : "unknown",
         appName.c_str(),
         lane.active ? "true" : "false",
         lane.img.w, lane.img.h,
@@ -344,13 +346,14 @@ int main(int argc, char **argv) {
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
     std::signal(SIGPIPE, SIG_IGN);
+    ::umask(0);
 
     std::string shmDir = "/dev/shm/cockpit-vision";
     for (int i = 1; i + 1 < argc; i++) {
         if (std::strcmp(argv[i], "--shm") == 0) shmDir = argv[++i];
     }
-    ::mkdir(shmDir.c_str(), 0755);
-    ::chmod(shmDir.c_str(), 0755);
+    ::mkdir(shmDir.c_str(), 0777);
+    ::chmod(shmDir.c_str(), 0777);
 
     cockpit_vision::VisionConfig cfg;
     time_t cfgMtime = 0;
@@ -365,17 +368,19 @@ int main(int argc, char **argv) {
     size_t frameOff = 0;
 
     uint64_t rev = 0;
+    uint64_t framesRead = 0;
     uint64_t lastLaneHash = 0;
     uint64_t lastJuncHash = 0;
     bool lastLaneActive = false;
     bool lastJuncActive = false;
     int64_t lastCtrlCheck = 0;
+    int64_t lastStateWriteMs = 0;
     int64_t lastPreviewMs = 0;
     int64_t lastPreviewTs = 0;
     int64_t lastRetryMs = 0;
     ControlState ctrl;
 
-    writeStateJson(shmDir, ++rev, false, cockpit_vision::LaneResult(), cockpit_vision::JunctionResult(), 0);
+    writeStateJson(shmDir, ++rev, false, cockpit_vision::LaneResult(), cockpit_vision::JunctionResult(), 0, framesRead, "unknown");
 
     while (!gStop) {
         const int64_t now = nowMs();
@@ -391,13 +396,12 @@ int main(int argc, char **argv) {
                 grabber.stop();
                 pipeline.reset();
                 frameOff = 0;
-                if (lastLaneActive || lastJuncActive) {
-                    lastLaneActive = false;
-                    lastJuncActive = false;
-                    lastLaneHash = 0;
-                    lastJuncHash = 0;
-                    writeStateJson(shmDir, ++rev, false, cockpit_vision::LaneResult(), cockpit_vision::JunctionResult(), lastPreviewTs);
-                }
+                lastLaneActive = false;
+                lastJuncActive = false;
+                lastLaneHash = 0;
+                lastJuncHash = 0;
+                writeStateJson(shmDir, ++rev, false, cockpit_vision::LaneResult(), cockpit_vision::JunctionResult(), lastPreviewTs, framesRead, "unknown");
+                lastStateWriteMs = now;
             }
             ::usleep(120000);
             continue;
@@ -408,7 +412,8 @@ int main(int argc, char **argv) {
                 lastRetryMs = now;
                 frameOff = 0;
                 if (grabber.start(shmDir + "/cid.fifo")) {
-                    writeStateJson(shmDir, ++rev, true, cockpit_vision::LaneResult(), cockpit_vision::JunctionResult(), lastPreviewTs);
+                    writeStateJson(shmDir, ++rev, true, cockpit_vision::LaneResult(), cockpit_vision::JunctionResult(), lastPreviewTs, framesRead, "unknown");
+                    lastStateWriteMs = now;
                 }
             } else {
                 ::usleep(100000);
@@ -434,6 +439,7 @@ int main(int argc, char **argv) {
         frameOff += (size_t)n;
         if (frameOff < kFrameBytesBgra) continue;
         frameOff = 0;
+        framesRead++;
 
         // Complete 1920x720 BGRA32 frame received
         cockpit_vision::LaneResult lane;
@@ -441,6 +447,8 @@ int main(int argc, char **argv) {
         pipeline.processFrame(frameBuf.data(), kCidW, kCidH, cockpit_vision::PixelFormat::BGRA32,
                               cfg, ctrl.active && ctrl.needLane, ctrl.active && ctrl.needJunction,
                               &lane, &junc);
+        const int detectedSide = cockpit_vision::detectCardSide(frameBuf.data(), kCidW, kCidH, cockpit_vision::PixelFormat::BGRA32);
+        const char *sideName = detectedSide == 2 ? "right" : (detectedSide == 1 ? "left" : "unknown");
 
         bool stateDirty = false;
         if (lane.active != lastLaneActive || (lane.active && lane.img.hash != lastLaneHash)) {
@@ -475,8 +483,10 @@ int main(int argc, char **argv) {
             }
         }
 
-        if (stateDirty) {
-            writeStateJson(shmDir, ++rev, true, lane, junc, lastPreviewTs);
+        // Write immediately on change, or heartbeat every 3s while active so OEM lane injector never expires
+        if (stateDirty || (now - lastStateWriteMs >= 3000)) {
+            writeStateJson(shmDir, ++rev, true, lane, junc, lastPreviewTs, framesRead, sideName);
+            lastStateWriteMs = now;
         }
     }
 

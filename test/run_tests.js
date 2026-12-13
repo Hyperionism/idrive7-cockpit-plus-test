@@ -397,7 +397,7 @@ function inBox(x, y, box) {
                         if (a === 0) continue;
                         paintedCount++;
                         if (py < h / 2) topHalfPixels++; else bottomHalfPixels++;
-                        if (name === 'corner_right' && py < 26 && a > 180) {
+                        if (name === 'corner_right' && py >= 33 && px < 38 && a > 180) {
                             const blueness = d[off + 2] - d[off];
                             if (blueness > maxTagBlueness) maxTagBlueness = blueness;
                         }
@@ -413,9 +413,14 @@ function inBox(x, y, box) {
                     assert(maxTagBlueness <= 22, 'corner_right SOC label must stay neutral gray matching battery icon (not blue), got B-R=' + maxTagBlueness);
                 }
                 assert(paintedCount > 30, scenarios[si].name + ' ' + name + ' expected painted pixels');
-                if (name === 'corner_left' || name === 'corner_right') {
+                if (name === 'corner_left') {
                     assert(topHalfPixels > 25 && bottomHalfPixels > 40,
                         scenarios[si].name + ' ' + name + ' must render large two-line readout');
+                } else if (name === 'corner_right') {
+                    assert.strictEqual(topHalfPixels, 0,
+                        scenarios[si].name + ' corner_right must keep upper half (py<33, OEM cold label) 100% transparent');
+                    assert(bottomHalfPixels > 50,
+                        scenarios[si].name + ' corner_right must render horizontal single-row bottom readout');
                 }
                 if (name === 'brake_rail' && scenarios[si].telemetry.frictionG === 0) {
                     assert.strictEqual(topHalfPixels, 0, scenarios[si].name + ' idle brake_rail must omit text above segments');
@@ -3327,7 +3332,7 @@ function inBox(x, y, box) {
         assert.strictEqual(appSpec.loggingId, 'OA7C');
         assert.strictEqual(appSpec.requires && appSpec.requires['cluster-render'], '2.9.11');
         assert.strictEqual(appSpec.requires && appSpec.requires['waze-on-cluster'], '2.9.9');
-        assert.strictEqual(appSpec.requires && appSpec.requires['cockpit-fullview'], '1.2.0');
+        assert.strictEqual(appSpec.requires && appSpec.requires['cockpit-fullview'], '1.2.1');
         assert(!appSpec.npmFiles, 'jpeg_decoder.js must be bundled directly without npmFiles');
         assert(fs.existsSync(path.join(APP_DIR, 'jpeg_decoder.js')));
 
@@ -5246,23 +5251,24 @@ function inBox(x, y, box) {
         assert.strictEqual(rectsOverlap(r.layers.hud_road.rect, r.layers.hud_nav.rect), false, 'Reduced-Height turn+lane: hud_road and hud_nav must have 0 overlap');
         assert.strictEqual(rectsOverlap(r.layers.hud_nav.rect, r.layers.hud_cid_lane.rect), false, 'Reduced-Height: hud_nav and hud_cid_lane must have 0 overlap');
 
-        // 7d. Reduced-Height mode: 3D junction + hud_cid_lane -> keeps hud_road visible above 188x148 junction with 0 overlap
+        // 7d. Reduced-Height mode: 3D junction + hud_cid_lane -> keeps hud_road AND compact hud_nav strip visible above junction with 0 overlap!
         r.render(mkModel(), Object.assign({}, baseSettings, { hudLayoutProfile: 'reduced' }), 5900);
         assert.strictEqual(r.layers.hud_road.visible, true, 'Reduced-Height 3D junction must keep hud_road visible');
+        assert.strictEqual(r.layers.hud_nav.visible, true, 'HUD junction view must keep turn arrow & distance strip visible');
+        assert.strictEqual(r.layers.hud_nav.rect.h, 44, 'HUD junction turn strip must be 44px compact strip');
         assert.strictEqual(r.layers.hud_junction.visible, true);
         assert.strictEqual(r.layers.hud_cid_lane.visible, true);
-        assert.strictEqual(r.layers.hud_nav.visible, false);
-        assert.strictEqual(r.layers.hud_junction.rect.w, 188);
-        assert.strictEqual(r.layers.hud_junction.rect.h, 148);
-        assert.strictEqual(rectsOverlap(r.layers.hud_road.rect, r.layers.hud_junction.rect), false, 'Reduced-Height: hud_road and hud_junction must have 0 overlap');
+        assert.strictEqual(rectsOverlap(r.layers.hud_road.rect, r.layers.hud_nav.rect), false, 'Reduced-Height: hud_road and hud_nav strip must have 0 overlap');
+        assert.strictEqual(rectsOverlap(r.layers.hud_nav.rect, r.layers.hud_junction.rect), false, 'Reduced-Height: hud_nav strip and hud_junction must have 0 overlap');
         assert.strictEqual(rectsOverlap(r.layers.hud_junction.rect, r.layers.hud_cid_lane.rect), false, 'Reduced-Height: hud_junction and hud_cid_lane must have 0 overlap');
 
-        // 7d2. Reduced-Height mode with left telemetry (showHudMain=true): hud_road anchors at y=100 (shared top row of hud_main) with 0 overlap against hud_junction
+        // 7d2. Reduced-Height mode with left telemetry (showHudMain=true): hud_road anchors at y=100 (shared top row of hud_main) with 0 overlap against hud_nav & hud_junction
         r.render(mkModel(), Object.assign({}, baseSettings, { hudLayoutProfile: 'reduced', hudLine1: 'efficiency_gear' }), 5950);
         assert.strictEqual(r.layers.hud_road.visible, true);
         assert.strictEqual(r.layers.hud_main.visible, true);
         assert.strictEqual(r.layers.hud_road.rect.y, 100, 'When hud_main is active in Reduced-Height, hud_road must anchor at hudTopY=100');
-        assert.strictEqual(rectsOverlap(r.layers.hud_road.rect, r.layers.hud_junction.rect), false, 'Reduced-Height + hud_main: hud_road and hud_junction must have 0 overlap');
+        assert.strictEqual(rectsOverlap(r.layers.hud_road.rect, r.layers.hud_nav.rect), false, 'Reduced-Height + hud_main: hud_road and hud_nav strip must have 0 overlap');
+        assert.strictEqual(rectsOverlap(r.layers.hud_nav.rect, r.layers.hud_junction.rect), false, 'Reduced-Height + hud_main: hud_nav strip and hud_junction must have 0 overlap');
 
         // 7e. hudNavMode === 'oem_nav_vision' hides hud_nav & hud_road while keeping hud_cid_lane & hud_junction
         r.render(mkModel({
@@ -5282,12 +5288,184 @@ function inBox(x, y, box) {
 
         // 7f. Unlocked hudNudgeY shifts right-side HUD nav/junction/lane layers freely while keeping left telemetry above ACC (y<=201)
         r.render(mkModel(), Object.assign({}, baseSettings, { hudLayoutProfile: 'reduced', hudLine1: 'efficiency_gear', hudNudgeY: 28 }), 6300);
-        assert.strictEqual(r.layers.hud_junction.rect.y, 176, 'hudNudgeY=28 must move Reduced-Height hud_junction from y=148 to y=176');
+        assert(r.layers.hud_junction.rect.y >= 176, 'hudNudgeY=28 must shift Reduced-Height hud_junction downward cleanly, got y=' + r.layers.hud_junction.rect.y);
+        assert.strictEqual(rectsOverlap(r.layers.hud_nav.rect, r.layers.hud_junction.rect), false, 'hudNudgeY=28: hud_nav strip and hud_junction must have 0 overlap');
         assert(r.layers.hud_main.rect.y + r.layers.hud_main.rect.h <= 202, 'hud_main must still stay safely above BMW ACC (y<=202)');
 
         vc.shutdown();
         r.close();
         fs.rmSync(tmpV, { recursive: true, force: true });
+    });
+
+    await test('v0.9.31 fixes: FM radio artwork, driver profiles, horizontal IAT, full CJK font, HUD toggles & CarPlay BC fallback', () => {
+        const { MediaTracker } = require(path.join(APP_DIR, 'media_tracker'));
+        const { DriverProfileStore } = require(path.join(APP_DIR, 'driver_profile'));
+        const { CidVisionClient, buildDemoJunctionRgba } = require(path.join(APP_DIR, 'cid_vision_client'));
+        const bmwFont = require(path.join(APP_DIR, 'bmw_font'));
+        const zlib = require('zlib');
+
+        // 1. FM/HD/DAB radio station artwork from TunerFmAmDab (Issue #21)
+        const mt = new MediaTracker();
+        const tinyPng = fs.readFileSync(path.join(APP_DIR, 'icon.png'));
+        mt.feedHmiMenu({ selectedEntryId: '42', menuEntries: [{ id: '42', iconKind: 'FM' }] });
+        mt.feedHmiMetadata({ firstLineText: 'BBC Radio 1', secondLineText: '98.8 FM' }, 1000);
+        const applied = mt.feedTunerStation({
+            stationListEntry: {
+                stationLongName: 'BBC Radio 1',
+                stationIconPicture: { format: 'PNG', data: tinyPng },
+            },
+        }, true);
+        assert.strictEqual(applied, true, 'TunerFmAmDab stationIconPicture must decode and apply for FM radio');
+        assert(mt.cover && mt.cover.w === 176 && mt.cover.h === 176, 'FM radio station artwork must produce 176x176 cover');
+        // CarPlay playback must NOT be overwritten by background tuner updates
+        mt.feedMediaPlayerState({ playerState: 'PLAYING' }, 2000, 'CarPlayMedia');
+        mt.feedMediaPlayerMetadata([
+            { key: 'TITLE', value: { stringValue: 'CarPlay Song' } },
+            { key: 'ARTIST', value: { stringValue: 'CarPlay Artist' } },
+        ], 2000, 'CarPlayMedia');
+        const prevRev = mt.coverRev;
+        mt.feedTunerStation({ stationListEntry: { stationLongName: 'FM 99', stationIconPicture: { format: 'PNG', data: Buffer.concat([tinyPng, Buffer.from([0])]) } } }, true);
+        assert.strictEqual(mt.coverRev, prevRev, 'Active CarPlay playback must not be overwritten by background FM tuner updates');
+        mt.stop();
+
+        // 2. BMW Driver Profile (car key) per-driver settings memory (Issue #2)
+        const tmpDp = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-dp-test-'));
+        const mockSettings = {
+            file: path.join(tmpDp, 'settings.json'),
+            schema: [
+                { key: 'enabled', default: true },
+                { key: 'displayTarget', default: 'both' },
+                { key: 'mapHostMode', default: 'fullview_dials' },
+                { key: 'driverProfileOwn', default: false },
+            ],
+            values: { enabled: true, displayTarget: 'both', mapHostMode: 'fullview_dials', driverProfileOwn: false },
+        };
+        const dp = new DriverProfileStore({ settings: mockSettings, dataDir: tmpDp });
+        dp.feedProfileEvent({ currentUserAccountReference: 'driver_key_A' });
+        assert.strictEqual(dp.getStatus().profileId, 'driver_key_A');
+        assert.strictEqual(dp.isOwnActive(), false);
+        // Key A enables own settings and sets cluster-only + center_panel
+        dp.onSettingChanged('driverProfileOwn', true);
+        mockSettings.values.displayTarget = 'cluster';
+        mockSettings.values.mapHostMode = 'center_panel';
+        dp.onSettingChanged('displayTarget', 'cluster');
+        // Switch to Key B (uses shared -> both + fullview_dials)
+        dp.feedProfileEvent({ currentUserAccountReference: 'driver_key_B' });
+        assert.strictEqual(mockSettings.values.driverProfileOwn, false);
+        assert.strictEqual(mockSettings.values.displayTarget, 'both');
+        assert.strictEqual(mockSettings.values.mapHostMode, 'fullview_dials');
+        // Switch back to Key A -> restores Key A's own settings!
+        dp.feedProfileEvent({ currentUserAccountReference: 'driver_key_A' });
+        assert.strictEqual(mockSettings.values.driverProfileOwn, true);
+        assert.strictEqual(mockSettings.values.displayTarget, 'cluster');
+        assert.strictEqual(mockSettings.values.mapHostMode, 'center_panel');
+        dp.stop();
+        fs.rmSync(tmpDp, { recursive: true, force: true });
+
+        // 3. ALL bottom-right corner modes (soc12, soc, batt, gbx, v12, iat) use horizontal bottom layout,
+        // leaving upper half (py<33, OEM "cold" zone) 100% transparent and staying strictly inside KOMBI4 safe pocket
+        const rIat = new OverlayRenderer({ allowPanel: true });
+        const crKeepouts = [
+            ['EV_RANGE', visible.EV_RANGE],
+            ['SOC_GAUGE_LOWER_RIGHT', visible.SOC_GAUGE_LOWER_RIGHT],
+            ['AMBIENT_TEMP', visible.AMBIENT_TEMP],
+            ['GEAR_WIN', visible.GEAR_WIN],
+            ['BLACK_BOX', visible.BLACK_BOX],
+        ];
+        const crModes = ['soc12', 'soc', 'batt', 'gbx', 'v12', 'iat'];
+        const crUnitPresets = [unitsMod.METRIC_PRESET, unitsMod.US_PRESET];
+        for (let ui = 0; ui < crUnitPresets.length; ui++) {
+            for (let mi = 0; mi < crModes.length; mi++) {
+                const cmode = crModes[mi];
+                rIat.render({
+                    units: crUnitPresets[ui],
+                    profile: { vehicleType: 'phev', engineOn: true, mode: 'gas_cold', isEv: false, isCold: true },
+                    telemetry: {
+                        speedKmh: 0, rpm: 800, stage: 'P',
+                        soc12: 100, soc: 100, v12: 14.4, battTempC: -15, gearboxOilC: 105, iatC: 24, oilTempC: 35, coolantTempC: 32,
+                    },
+                    efficiency: { evKmPerKwh: null, fuelLPer100km: null },
+                }, { enabled: true, cornerRightDisplay: cmode }, 1000 + ui * 10 + mi);
+                const crL = rIat.layers.corner_right;
+                assert(crL.rect.x >= 1816 && crL.rect.y >= 646 && (crL.rect.x + crL.rect.w) <= 1920 && (crL.rect.y + crL.rect.h) <= 720,
+                    'corner_right (' + cmode + ') rect must stay inside safe pocket, got ' + JSON.stringify(crL.rect));
+                const crCv = crL.cv;
+                let topPx = 0, botPx = 0, leftEdgeClip = 0;
+                for (let py = 0; py < crCv.h; py++) {
+                    const wy = crL.rect.y + py;
+                    for (let px = 0; px < crCv.w; px++) {
+                        const a = crCv.d[(py * crCv.w + px) * 4 + 3];
+                        if (a === 0) continue;
+                        const wx = crL.rect.x + px;
+                        if (py < 33) topPx++; else botPx++;
+                        if (px === 0 && a > 120) leftEdgeClip++;
+                        for (let ki = 0; ki < crKeepouts.length; ki++) {
+                            const kb = crKeepouts[ki][1];
+                            assert(!(wx >= kb[0] && wx <= kb[2] && wy >= kb[1] && wy <= kb[3]),
+                                'corner_right (' + cmode + ') pixel hits ' + crKeepouts[ki][0] + ' at (' + wx + ',' + wy + ')');
+                        }
+                    }
+                }
+                assert.strictEqual(topPx, 0, 'Horizontal corner_right (' + cmode + ') must leave py<33 transparent, got ' + topPx);
+                assert(botPx > 50, 'Horizontal corner_right (' + cmode + ') must paint value+tag cleanly, got ' + botPx);
+                assert.strictEqual(leftEdgeClip, 0, 'Horizontal corner_right (' + cmode + ') must not clip at left edge px=0, got ' + leftEdgeClip);
+            }
+        }
+
+        // 4. Individual HUD component toggles (hudShowRoad, hudShowTurn, hudShowVitals)
+        const hudModel = {
+            units: unitsMod.METRIC_PRESET,
+            profile: { vehicleType: 'ice', engineOn: true, mode: 'gas_warm', isEv: false },
+            telemetry: {
+                speedKmh: 60, rpm: 2000, stage: 'D', driveMode: 'comfort',
+                hudNav: {
+                    routeActive: true, guide: 'CAR_PLAY', hasLanes: false, junctionTrigger: true, turnDistMeters: 120,
+                    show: { kind: 'turn', dir: 'LEFT', dist: '120', unit: 'm', road: '青衣鄉事會路' },
+                },
+            },
+            efficiency: { evKmPerKwh: null, fuelLPer100km: 7.5 },
+            cidVision: { daemonAlive: true, app: 'amap', junction: Object.assign({ active: true }, buildDemoJunctionRgba()) },
+        };
+        rIat.render(hudModel, {
+            enabled: true, hudNavMode: 'own_nav_minimap', hudLine1: 'efficiency_gear',
+            hudShowRoad: true, hudShowTurn: true, hudShowVitals: true, hudJunctionMode: 'auto',
+        }, 1500);
+        assert.strictEqual(Boolean(rIat.layers.hud_road && rIat.layers.hud_road.visible), true, 'hudShowRoad=true must show hud_road');
+        assert.strictEqual(Boolean(rIat.layers.hud_nav && rIat.layers.hud_nav.visible), true, 'hudShowTurn=true must show hud_nav');
+        assert.strictEqual(Boolean(rIat.layers.hud_main && rIat.layers.hud_main.visible), true, 'hudShowVitals=true must show hud_main');
+        rIat.render(hudModel, {
+            enabled: true, hudNavMode: 'own_nav_minimap', hudLine1: 'efficiency_gear',
+            hudShowRoad: false, hudShowTurn: false, hudShowVitals: false, hudJunctionMode: 'auto',
+        }, 2000);
+        assert.strictEqual(Boolean(rIat.layers.hud_road && rIat.layers.hud_road.visible), false, 'hudShowRoad=false must hide hud_road');
+        assert.strictEqual(Boolean(rIat.layers.hud_nav && rIat.layers.hud_nav.visible), false, 'hudShowTurn=false must hide hud_nav');
+        assert.strictEqual(Boolean(rIat.layers.hud_main && rIat.layers.hud_main.visible), false, 'hudShowVitals=false must hide hud_main');
+        assert.strictEqual(Boolean(rIat.layers.hud_junction && rIat.layers.hud_junction.visible), true, 'hud_junction stays independent of hudShowRoad/Turn/Vitals');
+
+        // 5. Priority-2 CarPlay preview crop (/dev/shm/cockpit-vision/carplay_preview.rgb) feeds Right-BC when CID 3D absent
+        const tmpCp = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-cp-prev-'));
+        const vcCp = new CidVisionClient({ shmDir: tmpCp, hudJunctionPath: path.join(tmpCp, 'hj'), cfgPaths: [path.join(tmpCp, 'c.json')] });
+        fs.writeFileSync(path.join(tmpCp, 'state.json'), JSON.stringify({ rev: 1, ts: Date.now(), grabberAlive: false, lane: { active: false }, junction: { active: false } }));
+        fs.writeFileSync(path.join(tmpCp, 'carplay_preview.rgb'), Buffer.alloc(408 * 180 * 3, 128));
+        const cpSt = vcCp.pollState(Date.now());
+        assert.strictEqual(cpSt.carplayJunction.active, true, 'Fresh 408x180 carplay_preview.rgb must produce active Priority-2 carplayJunction');
+        assert(cpSt.carplayJunction.rgba && cpSt.carplayJunction.w > 32 && cpSt.carplayJunction.h > 32);
+        vcCp.shutdown();
+        fs.rmSync(tmpCp, { recursive: true, force: true });
+        rIat.close();
+
+        // 6. Expanded cjk_gothic.pack covers rare HK/Mainland road-name characters (zero '?' fallback)
+        const packRaw = fs.readFileSync(path.join(APP_DIR, 'cjk_gothic.pack'));
+        const cjkTtf = bmwFont.parseTtf(zlib.inflateSync(packRaw.slice(12)));
+        assert(cjkTtf && cjkTtf.numGlyphs >= 25000, 'cjk_gothic.pack must contain full BMP+ExtA CJK glyphs');
+        ['深', '水', '埗', '紅', '磡', '鰂', '魚', '涌', '鲗', '滘', '邨', '匯', '灣', '鄉', '會'].forEach((ch) => {
+            const gid = cjkTtf.cmapLookup(ch.codePointAt(0));
+            assert(gid !== 0, 'Expanded cjk_gothic.pack must cover rare CJK character: ' + ch);
+        });
+
+        // 7. cockpit-cid-vision.service ensures world-writable /dev/shm/cockpit-vision (fixes EACCES for non-root app!)
+        const svcText = fs.readFileSync(path.join(ROOT, 'tools', 'cockpit-fullview', 'units', 'cockpit-cid-vision.service'), 'utf8');
+        assert(svcText.indexOf('chmod 0777 /dev/shm/cockpit-vision') >= 0, 'cockpit-cid-vision.service must chmod 0777 /dev/shm/cockpit-vision');
     });
 
     console.log('\nAll ' + passed + ' tests passed.');

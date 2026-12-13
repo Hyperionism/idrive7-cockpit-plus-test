@@ -322,7 +322,15 @@ function runService(shmDir) {
                 publishStatus('unsupported', 0);
                 return;
             }
-            const someip = require('/usr/lib/someip.node');
+            const someipPaths = ['/usr/lib/someip.node', '/usr/lib/node_modules/someip.node', '/opt/oap/lib/someip.node'];
+            let someip = null;
+            for (let si = 0; si < someipPaths.length; si++) {
+                if (fs.existsSync(someipPaths[si])) {
+                    someip = require(someipPaths[si]);
+                    break;
+                }
+            }
+            if (!someip) someip = require('/usr/lib/someip.node');
             pmgProxy = someip.buildProxy(pmgSchema, 'Main_Instance');
             if (pmgProxy && typeof pmgProxy.subscribeField === 'function') {
                 try {
@@ -374,6 +382,8 @@ function runService(shmDir) {
         }
     }
 
+    let lastStatusWriteAt = 0;
+    let lastLaneCount = 0;
     publishStatus('idle', 0);
     const timer = setInterval(() => {
         const ctrl = readJsonSafe(path.join(dir, 'control.json'), 15000);
@@ -381,8 +391,10 @@ function runService(shmDir) {
             if (state.injected) {
                 state.injected = false;
                 state.lastKey = '';
+                lastLaneCount = 0;
                 sendLanes([], ++state.uid);
                 publishStatus('idle', 0);
+                lastStatusWriteAt = Date.now();
             }
             return;
         }
@@ -391,14 +403,24 @@ function runService(shmDir) {
         const vst = readJsonSafe(path.join(dir, 'state.json'), 10000);
         const foreign = foreignBmw || foreignLanes;
         const dec = decideLaneAction(state, ctrl, vst, foreign);
+        const now = Date.now();
         if (dec.action === 'send') {
             sendLanes(dec.lanes, dec.uid);
-            publishStatus('active', dec.lanes.length);
+            lastLaneCount = dec.lanes.length;
+            publishStatus('active', lastLaneCount);
+            lastStatusWriteAt = now;
         } else if (dec.action === 'clear') {
             sendLanes([], dec.uid);
+            lastLaneCount = 0;
             publishStatus('idle', 0);
+            lastStatusWriteAt = now;
         } else if (dec.action === 'yield') {
             publishStatus('yielded', 0);
+            lastStatusWriteAt = now;
+        } else if (state.injected && (now - lastStatusWriteAt >= 3000)) {
+            // Keep oem_lane_status.json fresh so cid_vision_client never expires active OEM mode
+            publishStatus('active', lastLaneCount);
+            lastStatusWriteAt = now;
         }
     }, 300);
 

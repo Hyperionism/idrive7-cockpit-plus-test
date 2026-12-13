@@ -18,6 +18,7 @@ const { EfficiencyTracker } = require('./efficiency');
 const { VehicleProfile } = require('./vehicle_profile');
 const { OverlayRenderer } = require('./overlay_renderer');
 const { CidVisionClient } = require('./cid_vision_client');
+const { DriverProfileStore } = require('./driver_profile');
 const { formatTemp, formatSpeed } = require('./units');
 
 function asciiOnly(str) {
@@ -173,6 +174,19 @@ function createBackgroundRuntime(bg) {
     const profileEval = new VehicleProfile();
     const renderer = new OverlayRenderer({ log, dataDir });
     const visionClient = new CidVisionClient();
+    let onProfileApplied = null;
+    const driverProfiles = new DriverProfileStore({
+        settings,
+        dataDir,
+        log,
+        onApplied: (st) => {
+            setLanguage(settings.get('uiLanguage') || 'auto');
+            hub.syncDemand(settings.values, { diagVisible: state.diagVisible });
+            state.tick(Date.now(), true);
+            if (typeof onProfileApplied === 'function') onProfileApplied(st);
+        },
+    });
+    if (bg && bg.signals) driverProfiles.attach(bg.signals, log);
     let prevEnabled = settings.get('enabled') !== false;
 
     const state = {
@@ -181,6 +195,8 @@ function createBackgroundRuntime(bg) {
         profileEval,
         renderer,
         visionClient,
+        driverProfiles,
+        setOnProfileApplied(fn) { onProfileApplied = fn; },
         diagVisible: false,
         alertPreviewKey: null,
         alertPreviewSeq: 0,
@@ -240,14 +256,15 @@ function createBackgroundRuntime(bg) {
 
             const hn = telemetry.hudNav || null;
             const isProjNav = Boolean(hn && hn.routeActive && hn.guide !== 'BMW' && hn.guide !== 'NONE');
-            const isParkedNow = telemetry.stage === 'P';
             const appOn = settings.get('enabled') !== false;
             const jMode = settings.get('hudJunctionMode') || 'auto';
             const lMode = settings.get('cidLaneMode') || 'hud';
-            const wantCidJunc = (jMode === 'auto' || jMode === 'cid_only') || (settings.get('cidJunctionCluster') !== false);
-            const wantCidLane = lMode !== 'off' && !(hn && hn.hasLanes);
-            const wantDaemon = Boolean(appOn && !isParkedNow && isProjNav && (wantCidJunc || wantCidLane));
             const laneOutputMode = settings.get('amapLaneOutput') === 'oem' ? 'oem' : 'cutout';
+            const wantCidJunc = (jMode === 'auto' || jMode === 'cid_only') || (settings.get('cidJunctionCluster') !== false);
+            // In OEM lane mode keep wantCidLane active so our own injected lanes don't feedback-disable capture
+            const wantCidLane = lMode !== 'off' && (!(hn && hn.hasLanes) || laneOutputMode === 'oem');
+            // Allow active CarPlay/AA route capture even while parked in P (0% CPU whenever no route is active)
+            const wantDaemon = Boolean(appOn && isProjNav && (wantCidJunc || wantCidLane));
             visionClient.updateControl({
                 active: wantDaemon,
                 needLane: wantCidLane,
@@ -259,19 +276,25 @@ function createBackgroundRuntime(bg) {
                 ? {
                     daemonAlive: liveVision.daemonAlive,
                     grabberAlive: liveVision.grabberAlive,
+                    frames: liveVision.frames || 0,
+                    side: liveVision.side || 'unknown',
                     app: 'amap',
                     oemLane: { active: false, mode: 'demo', endpoint: 'none', laneCount: 0, lastError: '' },
                     lane: Object.assign({ active: true, roi: 'demo', lanes: [] }, visionClient.getDemoState().lane),
                     junction: Object.assign({ active: true }, visionClient.getDemoState().junction),
+                    carplayJunction: { active: false, w: 0, h: 0, hash: '', rgba: null },
                     layout: visionClient.layout,
                 }
                 : {
                     daemonAlive: liveVision.daemonAlive,
                     grabberAlive: liveVision.grabberAlive,
+                    frames: liveVision.frames || 0,
+                    side: liveVision.side || 'unknown',
                     app: liveVision.app,
                     oemLane: liveVision.oemLane,
                     lane: liveVision.lane,
                     junction: liveVision.junction,
+                    carplayJunction: liveVision.carplayJunction,
                     layout: visionClient.layout,
                 };
             return {
@@ -446,7 +469,7 @@ mgu.run({
     async start(ctx) {
         const { ui, settings, log } = ctx;
         const runtime = ctx.background || createBackgroundRuntime(ctx);
-        const { hub, renderer, visionClient, computeModel, tick } = runtime;
+        const { hub, renderer, visionClient, driverProfiles, computeModel, tick } = runtime;
 
         let mainVisible = true;
         let clusterVisible = false;
@@ -477,11 +500,16 @@ mgu.run({
             }
         };
         syncUiLanguage(true);
-        settings.onChange((key) => {
+        settings.onChange((key, value) => {
+            driverProfiles.onSettingChanged(key, value);
             if (key === 'uiLanguage') {
                 syncUiLanguage(true);
                 tick(Date.now(), true);
             }
+        });
+        runtime.setOnProfileApplied(() => {
+            syncUiLanguage(true);
+            tick(Date.now(), true);
         });
         if (typeof ctx.onSystemLanguageChange === 'function') {
             ctx.onSystemLanguageChange(() => {
@@ -712,8 +740,10 @@ mgu.run({
             const oemTag = (vObj.oemLane && vObj.oemLane.active)
                 ? (' | Lane:OEM(' + (vObj.oemLane.laneCount || 0) + ')')
                 : (sum.hudCidLaneActive ? ' | Lane:Cutout' : '');
-            const visionTag = ' | CID:' + (vObj.daemonAlive ? ('OK(' + (vObj.app || '?') + ')') : 'Standby') +
-                oemTag +
+            const dpSt = driverProfiles.getStatus();
+            const dpTag = dpSt.profileId ? (' | Key:' + dpSt.shortId + (dpSt.own ? '(Own)' : '(Shared)')) : '';
+            const visionTag = ' | CID:' + (vObj.daemonAlive ? ('OK(' + (vObj.app || '?') + '/' + (vObj.side || '?') + ' f=' + (vObj.frames || 0) + ')') : 'Standby') +
+                oemTag + dpTag +
                 (sum.hudCidJuncActive ? ' [P1-3D]' : (sum.hudCarplayJuncActive ? ' [P2-CarPlay]' : ''));
             const navDetail = (hn.summary || 'No active route') +
                 cockpitNavNote +
@@ -1120,7 +1150,10 @@ mgu.run({
 
         tick(Date.now(), true);
 
-        ctx.stop = runtime.cleanup;
-        return runtime.cleanup;
+        ctx.stop = () => {
+            driverProfiles.stop();
+            runtime.cleanup();
+        };
+        return ctx.stop;
     },
 });

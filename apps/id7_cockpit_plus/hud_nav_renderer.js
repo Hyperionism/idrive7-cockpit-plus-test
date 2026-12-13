@@ -653,6 +653,31 @@ function drawHudNav(cv, m, opts) {
         }
     }
 
+    const strip = Boolean(o.strip);
+    if (strip) {
+        // Ultra-compact single-row HUD turn strip ([Arrow] [Distance + Unit]) shown above HUD junction view
+        const midCy = Math.round(cv.h / 2);
+        const arrowCx = 28;
+        drawArrow(cv, m, arrowCx, midCy, 0.58, col, dim);
+        const rx = 60;
+        const rMax = Math.max(40, cv.w - rx - 6);
+        if (rawDist) {
+            let dSz = 28, uSz = 16;
+            let uW = unit ? cv.textWidth(unit, uSz, UOPTS) : 0;
+            let dW = cv.textWidth(rawDist, dSz, DOPTS);
+            if (dW + (uW ? 4 + uW : 0) > rMax) {
+                dSz = 24; uSz = 14;
+                uW = unit ? cv.textWidth(unit, uSz, UOPTS) : 0;
+                dW = cv.textWidth(rawDist, dSz, DOPTS);
+            }
+            const dStr = fitAscii(cv, rawDist, dSz, Math.max(24, rMax - (uW ? 4 + uW : 0)), DOPTS);
+            const dy = midCy + Math.round(dSz * 0.36);
+            const drawnW = textOutline(cv, dStr, rx, dy, dSz, col, DOPTS);
+            if (unit) textOutline(cv, unit, rx + drawnW + 4, dy - 1, uSz, unitCol, UOPTS);
+        }
+        return true;
+    }
+
     const compact = Boolean(o.compact);
     const reserveBottomPx = (typeof o.reserveBottomPx === 'number' && o.reserveBottomPx > 0) ? Math.round(o.reserveBottomPx) : 0;
     const effH = Math.max(88, cv.h - reserveBottomPx);
