@@ -691,14 +691,38 @@ CardBox detectGuidanceCard(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixel
     const int side = probes[hitIdx].side;
     const int centerX = (pr.x0 + pr.x1) / 2;
 
-    // Sample 5 rows in the header to trace exact horizontal card edges [cardX0, cardX1]
-    // Tight L1<=20 stops cleanly at dark night maps (L1>=24) while 2-of-5 skips dense header text
+    // First locate top edge cardY0 above the probe so we can sample the clean top card padding strip
+    // (above the big white turn arrow and text!) when tracing exact horizontal edges [cardX0, cardX1].
+    auto probeRowMatchesBg = [&](int y) -> bool {
+        if (y < 0 || y >= (int)fh) return false;
+        int hits = 0, tot = 0;
+        for (int x = pr.x0; x < pr.x1; x += 6) {
+            uint8_t r, g, b;
+            readRgb(frame, fw, fmt, x, y, r, g, b);
+            if (colorDistL1(r, g, b, bgR, bgG, bgB) <= 24) hits++;
+            tot++;
+        }
+        return tot > 0 && ((float)hits / (float)tot >= 0.45f);
+    };
+    int cardY0 = pr.y0;
+    int miss = 0;
+    for (int y = pr.y0; y >= 0; y--) {
+        if (probeRowMatchesBg(y)) {
+            cardY0 = y;
+            miss = 0;
+        } else if (++miss >= 3) {
+            break;
+        }
+    }
+
+    // Sample 5 rows including the clean top card padding (cardY0+4, cardY0+10) so scanning left
+    // across the big white turn arrow never stops early, while tight L1<=20 stops cleanly at dark night maps!
     const int sampleYs[5] = {
-        std::min((int)fh - 1, pr.y0 + pr.h() / 8),
-        std::min((int)fh - 1, pr.y0 + (pr.h() * 3) / 10),
+        std::min((int)fh - 1, cardY0 + 4),
+        std::min((int)fh - 1, cardY0 + 10),
         std::min((int)fh - 1, pr.y0 + pr.h() / 2),
-        std::min((int)fh - 1, pr.y0 + (pr.h() * 7) / 10),
-        std::min((int)fh - 1, pr.y0 + (pr.h() * 7) / 8),
+        std::min((int)fh - 1, pr.y1 - 12),
+        std::min((int)fh - 1, pr.y1 - 4),
     };
     auto colOnCard = [&](int x) -> bool {
         if (x < 0 || x >= (int)fw) return false;
@@ -714,7 +738,7 @@ CardBox detectGuidanceCard(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixel
     const int minX = (side == 1) ? (int)(fw * 0.04f) : (int)(fw * 0.48f);
     const int maxX = (side == 1) ? (int)(fw * 0.52f) : (int)(fw * 0.96f);
     int cardX0 = centerX;
-    int miss = 0;
+    miss = 0;
     for (int x = centerX; x >= minX; x--) {
         if (colOnCard(x)) {
             cardX0 = x;
@@ -775,16 +799,6 @@ CardBox detectGuidanceCard(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixel
         return tot > 0 && ((float)bgHits / (float)tot >= 0.45f);
     };
 
-    int cardY0 = pr.y0;
-    miss = 0;
-    for (int y = pr.y0; y >= 0; y--) {
-        if (rowMatchesBg(y)) {
-            cardY0 = y;
-            miss = 0;
-        } else if (++miss >= 3) {
-            break;
-        }
-    }
     int cardBot = pr.y1;
     miss = 0;
     const int botLimit = (int)(fh * 0.96f);
