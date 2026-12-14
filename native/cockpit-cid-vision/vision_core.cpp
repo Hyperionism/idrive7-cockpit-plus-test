@@ -629,16 +629,12 @@ bool checkHeaderRoiWithBg(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelF
     }
     const float bgRatio = (float)nearBg / (float)total;
     const float fgRatio = (float)highContrast / (float)total;
-    if (!(bgRatio >= 0.48f && fgRatio >= 0.020f && fgRatio <= 0.48f) || nearBg == 0) return false;
+    if (!(bgRatio >= 0.36f && fgRatio >= 0.020f && fgRatio <= 0.62f) || nearBg == 0) return false;
     if (medROut) *medROut = (uint8_t)(sumR / nearBg);
     if (medGOut) *medGOut = (uint8_t)(sumG / nearBg);
     if (medBOut) *medBOut = (uint8_t)(sumB / nearBg);
     if (isDarkOut) *isDarkOut = darkMode;
     return true;
-}
-
-bool checkHeaderRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt, const RoiPct &roi) {
-    return checkHeaderRoiWithBg(frame, fw, fh, fmt, roi, nullptr, nullptr, nullptr, nullptr);
 }
 
 }  // namespace
