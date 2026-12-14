@@ -50,10 +50,10 @@ inline int colorDistL1(uint8_t r1, uint8_t g1, uint8_t b1,
 
 inline bool isJunctionDiagramColor(uint8_t r, uint8_t g, uint8_t b) {
     // Reject daylight pastel parks (R~173) and pastel water (R~170) by requiring R < 145.
-    // Accepts both daylight grass-green AND nighttime teal/cyan junction diagrams.
+    // Accepts both daylight grass-green AND nighttime bright/dark teal/cyan junction diagrams.
     return r < 145 && (
         ((int)g > 95 && (int)g > (int)r + 15 && (int)g > (int)b + 8) ||
-        ((int)b > 120 && (int)b > (int)r + 25 && (int)g > (int)r + 15)
+        ((int)b > 95 && (int)b > (int)r + 20 && (int)g > (int)r + 15)
     );
 }
 
@@ -138,23 +138,28 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     const int rh = r.h();
     if (rw < 32 || rh < 20) return false;
 
-    // 1. Sample upper & side perimeter pixels to establish card background color & uniformity
+    // 1. Sample 2px-inset perimeter pixels to establish card background color & uniformity
+    //    (avoids 1-2px cyan junction seams or rounded bottom corners falsely failing uniformity)
+    const int px0 = (rw >= 36) ? (r.x0 + 2) : r.x0;
+    const int px1 = (rw >= 36) ? (r.x1 - 3) : (r.x1 - 1);
+    const int py0 = (rh >= 24) ? (r.y0 + 2) : r.y0;
+    const int py1 = (rh >= 24) ? (r.y1 - 3) : (r.y1 - 1);
     std::vector<int> br, bg, bb;
     br.reserve((size_t)(rw + rh) * 2);
     bg.reserve((size_t)(rw + rh) * 2);
     bb.reserve((size_t)(rw + rh) * 2);
-    for (int x = r.x0; x < r.x1; x += 2) {
+    for (int x = px0; x <= px1; x += 2) {
         uint8_t cR, cG, cB;
-        readRgb(frame, fw, fmt, x, r.y0, cR, cG, cB);
+        readRgb(frame, fw, fmt, x, py0, cR, cG, cB);
         br.push_back(cR); bg.push_back(cG); bb.push_back(cB);
-        readRgb(frame, fw, fmt, x, r.y1 - 1, cR, cG, cB);
+        readRgb(frame, fw, fmt, x, py1, cR, cG, cB);
         br.push_back(cR); bg.push_back(cG); bb.push_back(cB);
     }
-    for (int y = r.y0 + 1; y < r.y1 - 1; y += 2) {
+    for (int y = py0 + 1; y < py1; y += 2) {
         uint8_t cR, cG, cB;
-        readRgb(frame, fw, fmt, r.x0, y, cR, cG, cB);
+        readRgb(frame, fw, fmt, px0, y, cR, cG, cB);
         br.push_back(cR); bg.push_back(cG); bb.push_back(cB);
-        readRgb(frame, fw, fmt, r.x1 - 1, y, cR, cG, cB);
+        readRgb(frame, fw, fmt, px1, y, cR, cG, cB);
         br.push_back(cR); bg.push_back(cG); bb.push_back(cB);
     }
     if (br.size() < 16) return false;
@@ -177,7 +182,7 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
         if (colorDistL1((uint8_t)br[i], (uint8_t)bg[i], (uint8_t)bb[i], medR, medG, medB) <= 38)
             perimMatch++;
     }
-    if ((float)perimMatch / (float)br.size() < 0.68f) return false;
+    if ((float)perimMatch / (float)br.size() < 0.58f) return false;
 
     // 2. Top-down row median check: stop scanning if we cross >=4 consecutive rows outside card
     //    (prevents bleeding across card bottom seam into CarPlay media/lyric tiles!)
@@ -453,21 +458,20 @@ bool tryExtractJunctionRect(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixe
     const float upperMean = upperCount > 0 ? (float)upperLumaSum / (float)upperCount : 0.0f;
     const float lowerMean = lowerCount > 0 ? (float)lowerLumaSum / (float)lowerCount : 0.0f;
 
-    int borderContrast = 0;
-    int borderSamples = 0;
-    const int edgeX = mirroredRhd
-        ? (r.x0 >= 4 ? r.x0 : r.x1)
-        : ((r.x1 + 4 < (int)fw) ? r.x1 : r.x0);
-    if (edgeX + 4 < (int)fw && edgeX - 4 >= 0) {
+    (void)mirroredRhd;
+    auto edgeContrastRatio = [&](int edgeX) -> float {
+        if (edgeX - 5 < 0 || edgeX + 5 >= (int)fw) return 0.0f;
+        int contrast = 0, samples = 0;
         for (int y = r.y0 + 12; y < r.y1 - 12; y += 6) {
             uint8_t rIn, gIn, bIn, rOut, gOut, bOut;
-            readRgb(frame, fw, fmt, edgeX - 4, y, rIn, gIn, bIn);
-            readRgb(frame, fw, fmt, edgeX + 4, y, rOut, gOut, bOut);
-            if (colorDistL1(rIn, gIn, bIn, rOut, gOut, bOut) >= 40) borderContrast++;
-            borderSamples++;
+            readRgb(frame, fw, fmt, edgeX - 5, y, rIn, gIn, bIn);
+            readRgb(frame, fw, fmt, edgeX + 5, y, rOut, gOut, bOut);
+            if (colorDistL1(rIn, gIn, bIn, rOut, gOut, bOut) >= 40) contrast++;
+            samples++;
         }
-    }
-    const float borderRatio = borderSamples > 0 ? (float)borderContrast / (float)borderSamples : 0.0f;
+        return samples > 0 ? (float)contrast / (float)samples : 0.0f;
+    };
+    const float borderRatio = std::max(edgeContrastRatio(r.x0), edgeContrastRatio(r.x1));
     const bool hasSeam = !requireTopSeam || (topSeamSamples == 0) || (topSeamHits >= 6);
 
     // Path A: Amap 2D/2.5D schematic junction (day grass green OR night teal/cyan + dark asphalt + yellow/white arrow)
@@ -1064,8 +1068,10 @@ bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     if (juncPtr && juncPtr->active && juncPtr->box.w >= 10.0f) {
         const float jBot = juncPtr->box.y + juncPtr->box.h;
         if (jBot < 94.0f) {
-            RoiPct subJ{juncPtr->box.x, jBot + 0.2f, juncPtr->box.w, std::min(11.5f, 96.5f - (jBot + 0.2f))};
+            RoiPct subJ{juncPtr->box.x + 1.0f, jBot + 0.6f, std::max(8.0f, juncPtr->box.w - 2.0f), std::min(12.5f, 97.5f - (jBot + 0.6f))};
             if (acceptLane(subJ, rhd ? "laneSubJunction_rhd" : "laneSubJunction")) return true;
+            RoiPct subJWide{juncPtr->box.x, jBot + 0.2f, juncPtr->box.w, std::min(11.5f, 96.5f - (jBot + 0.2f))};
+            if (acceptLane(subJWide, rhd ? "laneSubJunction_rhd" : "laneSubJunction")) return true;
         }
         if (card && card->valid) {
             const float cY = std::min(85.0f, jBot);

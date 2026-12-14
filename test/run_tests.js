@@ -1256,7 +1256,7 @@ function inBox(x, y, box) {
             telemetry: { speedKmh: 45, rpm: 0, hvKw: 10.2, soc: 70, stage: 'D', program: 'D', gear: 4, hudNav: nt.snapshot(wNow, mNow) },
         };
         assert.strictEqual(baseModel.telemetry.hudNav.show.exitBadge, '14B', 'DescriptionElement.icon.text must extract highway exit number 14B');
-        const hudNavCfg = { enabled: true, hudNavMode: 'own_nav_minimap', hudLine1: 'efficiency_gear', hudLine2: 'power', hudLine3: 'brake' };
+        const hudNavCfg = { enabled: true, hudNavMode: 'own_nav_minimap', hudNativeLaneStyle: 'redraw', hudLine1: 'efficiency_gear', hudLine2: 'power', hudLine3: 'brake' };
         r.render(baseModel, hudNavCfg, wNow);
         assert.strictEqual(r.lastSummary.hudYieldedToNav, false, '40 ft turn without mini-map must NOT hide HUD');
         assert.strictEqual(r.lastSummary.showHudRoad, true, 'active road + exitBadge must enable full-width top hud_road banner');
@@ -3200,7 +3200,7 @@ function inBox(x, y, box) {
                 hudNav: hn,
             },
         };
-        const settings = { enabled: true, hudNavMode: 'own_nav_minimap', turnCardTriggerM: '350', clusterSpeedOverlay: 'on' };
+        const settings = { enabled: true, hudNavMode: 'own_nav_minimap', hudNativeLaneStyle: 'redraw', turnCardTriggerM: '350', clusterSpeedOverlay: 'on' };
         r.render(model, settings, 1200);
 
         // Verify cluster lane_guidance is removed (stock OEM cluster lanes used) while ETA pill & speed work cleanly
@@ -3330,9 +3330,11 @@ function inBox(x, y, box) {
         assert.strictEqual(appSpec.id, 'id7_cockpit_plus');
         assert.strictEqual(appSpec.title, 'Cockpit+');
         assert.strictEqual(appSpec.loggingId, 'OA7C');
-        assert.strictEqual(appSpec.requires && appSpec.requires['cluster-render'], '2.9.12');
-        assert.strictEqual(appSpec.requires && appSpec.requires['waze-on-cluster'], '2.9.11');
-        assert.strictEqual(appSpec.requires && appSpec.requires['cockpit-fullview'], '1.2.3');
+        const { UPSTREAM_PINS: pinsReq } = require(path.join(ROOT, 'native', 'fullview-patch'));
+        const compReq = JSON.parse(fs.readFileSync(path.join(ROOT, 'tools', 'cockpit-fullview', 'component.json'), 'utf8'));
+        assert.strictEqual(appSpec.requires && appSpec.requires['cluster-render'], pinsReq.clusterRenderVersion);
+        assert.strictEqual(appSpec.requires && appSpec.requires['waze-on-cluster'], pinsReq.wazeOnClusterVersion);
+        assert.strictEqual(appSpec.requires && appSpec.requires['cockpit-fullview'], compReq.version);
         assert(!appSpec.npmFiles, 'jpeg_decoder.js must be bundled directly without npmFiles');
         assert(fs.existsSync(path.join(APP_DIR, 'jpeg_decoder.js')));
 
@@ -5124,7 +5126,7 @@ function inBox(x, y, box) {
         r.render(mkModel({ telemetry: { speedKmh: 55, stage: 'D', driveMode: 'comfort', media: { bcStep: 1, active: false }, hudNav: { routeActive: true, guide: 'CAR_PLAY', hasLanes: false, junctionTrigger: true, turnDistMeters: 110, show: { kind: 'turn', dir: 'RIGHT', dist: '110', unit: 'm', road: 'Main St' } } } }), baseSettings, 3200);
         assert.notStrictEqual(r.lastSummary.rightWidgetPage, 'junction3d', 'BC button must dismiss Right-BC 3D junction');
 
-        // Priority 2 fallback: CID 3D junction absent + protocol lanes present -> CarPlay crop on=1, hud_cid_lane hidden (protocol-first!)
+        // Priority 2 fallback: CID 3D junction absent + protocol lanes present (in redraw mode) -> CarPlay crop on=1, hud_cid_lane hidden (protocol-first!)
         r.render(mkModel({
             telemetry: {
                 speedKmh: 55, stage: 'D', driveMode: 'comfort', media: { bcStep: 1, active: false },
@@ -5140,7 +5142,7 @@ function inBox(x, y, box) {
                 junction: { active: false, rgba: null },
                 layout: vc.layout,
             },
-        }), baseSettings, 3500);
+        }), Object.assign({}, baseSettings, { hudNativeLaneStyle: 'redraw' }), 3500);
         assert.strictEqual(r.lastSummary.hudCidJuncActive, false);
         assert.strictEqual(r.lastSummary.hudCarplayJuncActive, true, 'HUD Priority 2 must activate when CID 3D absent & <=150m');
         assert.strictEqual(r.lastSummary.hudCidLaneActive, false, 'Protocol-first: hud_cid_lane must stay hidden when hasLanes=true');
@@ -5505,9 +5507,10 @@ function inBox(x, y, box) {
         const jiInkAvg = jiInk / Math.max(1, probeJi.w * probeJi.h);
         assert(jiInkAvg >= 68 && jiInkAvg <= 115, 'cjk_gothic.pack must use static Regular/Medium weight (not Thin 100 VF master), got inkAvg=' + jiInkAvg.toFixed(1));
 
-        // 7. cockpit-cid-vision.service ensures world-writable sticky /dev/shm/cockpit-vision (fixes EACCES for non-root app!)
+        // 7. cockpit-cid-vision.service ensures world-writable /dev/shm/cockpit-vision owned by hmi_5000:tm_oap_app (fixes EACCES/EPERM!)
         const svcText = fs.readFileSync(path.join(ROOT, 'tools', 'cockpit-fullview', 'units', 'cockpit-cid-vision.service'), 'utf8');
-        assert(svcText.indexOf('chmod 01777 /dev/shm/cockpit-vision') >= 0, 'cockpit-cid-vision.service must chmod 01777 /dev/shm/cockpit-vision');
+        assert(svcText.indexOf('chmod 0777 /dev/shm/cockpit-vision') >= 0 && svcText.indexOf('chown hmi_5000:tm_oap_app /dev/shm/cockpit-vision') >= 0,
+            'cockpit-cid-vision.service must chown hmi_5000:tm_oap_app and chmod 0777 /dev/shm/cockpit-vision');
 
         // 8. Chinese green exit badge & China G/S expressway shield extraction + rendering
         const { decodeDescription } = require(path.join(APP_DIR, 'nav_tracker'));
@@ -5630,10 +5633,10 @@ function inBox(x, y, box) {
         assert(webSrc.indexOf('history.replaceState') >= 0, 'CALIB_HTML must scrub token from URL');
         assert(webSrc.indexOf('document.hidden') >= 0, 'CALIB_HTML must pause polling when hidden');
 
-        // 9. C++ cockpit-cid-vision hardening: sticky 01777, CLOCK_MONOTONIC, dormant buffer release, single detectCardSide
+        // 9. C++ cockpit-cid-vision hardening: 0777 shm dir, CLOCK_MONOTONIC, dormant buffer release, single detectGuidanceCard
         const cppMain = fs.readFileSync(path.join(ROOT, 'native', 'cockpit-cid-vision', 'main.cpp'), 'utf8');
         const cppCore = fs.readFileSync(path.join(ROOT, 'native', 'cockpit-cid-vision', 'vision_core.cpp'), 'utf8');
-        assert(cppMain.indexOf('01777') >= 0, 'main.cpp must use sticky 01777 on /dev/shm/cockpit-vision');
+        assert(cppMain.indexOf('::mkdir(shmDir.c_str(), 0777)') >= 0, 'main.cpp must create /dev/shm/cockpit-vision with 0777 (no sticky bit)');
         assert(cppMain.indexOf('CLOCK_MONOTONIC') >= 0 && cppMain.indexOf('dead-man') >= 0, 'ControlTracker must use CLOCK_MONOTONIC');
         assert(cppMain.indexOf('std::vector<uint8_t>().swap(frameBuf)') >= 0, 'main.cpp must release 5.53MiB frameBuf when dormant');
         assert(cppCore.indexOf('detectGuidanceCard(frame, fw, fh, fmt)') >= 0, 'VisionPipeline::processFrame must compute detectGuidanceCard once');
@@ -5642,8 +5645,8 @@ function inBox(x, y, box) {
     await test('v0.9.33 upstream 0.9.7/0.16.6 FullView MapUpload + PR #315 sleep guard', async () => {
         const { UPSTREAM_PINS } = require(path.join(ROOT, 'native', 'fullview-patch'));
         assert.strictEqual(UPSTREAM_PINS.idriveAppsCommit, '2cafdd61153b2b285aa34c2ba6c79347f2b53926');
-        assert.strictEqual(UPSTREAM_PINS.clusterRenderVersion, '2.9.12');
-        assert.strictEqual(UPSTREAM_PINS.wazeOnClusterVersion, '2.9.11');
+        assert(/^\d+\.\d+\.\d+$/.test(UPSTREAM_PINS.clusterRenderVersion), 'clusterRenderVersion must be semver');
+        assert(/^\d+\.\d+\.\d+$/.test(UPSTREAM_PINS.wazeOnClusterVersion), 'wazeOnClusterVersion must be semver');
 
         // PR #315: unavailable VehicleCondition (15 / SIGNAL_UNBEFUELLT) expires ignition exception after 3001ms
         const { Diag } = require(path.join(KIT_RT, 'diag'));
@@ -5752,15 +5755,66 @@ function inBox(x, y, box) {
             enabled: true, hudNavMode: 'own_nav_minimap', hudJunctionMode: 'auto',
             hudShowRoad: true, hudShowTurn: true, hudShowVitals: true, cidLaneMode: 'hud',
         }, 2000);
+        assert.strictEqual(r.lastSummary.hudNativeLaneStyle, 'redraw', 'Default hudNativeLaneStyle must be redraw');
+        assert.strictEqual(r.lastSummary.hudYieldedToNav, false, 'Default hudNativeLaneStyle=redraw must keep HUD active');
         assert.strictEqual(Boolean(r.layers.hud_nav && r.layers.hud_nav.visible), true, 'HUD turn strip must stay visible during junction');
         assert.strictEqual(Boolean(r.layers.hud_junction && r.layers.hud_junction.visible), true, 'HUD junction must be visible');
         assert.strictEqual(Boolean(r.layers.hud_cid_lane && r.layers.hud_cid_lane.visible), true, 'Native SOME/IP lanes must render in hud_cid_lane below junction');
         assert(r.layers.hud_junction.rect.y + r.layers.hud_junction.rect.h <= r.layers.hud_cid_lane.rect.y,
             'hud_junction must not overlap native lane bar below it');
-        let laneInk = 0;
+        let laneInk = 0, brightWhiteInk = 0, blueUnderlineInk = 0;
         const lCv = r.layers.hud_cid_lane.cv;
-        for (let i = 3; i < lCv.d.length; i += 4) if (lCv.d[i] > 80) laneInk++;
+        for (let i = 0; i < lCv.d.length; i += 4) {
+            const rr = lCv.d[i], gg = lCv.d[i + 1], bb = lCv.d[i + 2], aa = lCv.d[i + 3];
+            if (aa > 80) laneInk++;
+            if (aa > 200 && rr > 220 && gg > 220 && bb > 220) brightWhiteInk++;
+            if (aa > 200 && bb > 220 && gg > 170 && rr < 90) blueUnderlineInk++;
+        }
         assert(laneInk > 80, 'Native lane bar canvas must contain rendered lane arrows, got ' + laneInk);
+        assert(brightWhiteInk >= 40, 'Recommended (hi=true) lane arrow must render in bright white, got ' + brightWhiteInk);
+        assert(blueUnderlineInk >= 20, 'Recommended (hi=true) lane must render cyan/blue highlight underline, got ' + blueUnderlineInk);
+
+        // 1b. Explicit hudNativeLaneStyle='oem' yields HUD to BMW OEM native lanes when hasLanes=true,
+        //     but keeps HUD active when hasLanes=false (Amap).
+        r.render(juncWithNativeLanesModel, {
+            enabled: true, hudNavMode: 'own_nav_minimap', hudNativeLaneStyle: 'oem', hudJunctionMode: 'auto',
+            hudShowRoad: true, hudShowTurn: true, hudShowVitals: true, cidLaneMode: 'hud',
+        }, 2100);
+        assert.strictEqual(r.lastSummary.hudNativeLaneStyle, 'oem');
+        assert.strictEqual(r.lastSummary.hudYieldedToNav, true, 'Explicit hudNativeLaneStyle=oem must yield HUD to BMW OEM lanes when hasLanes=true');
+        assert.strictEqual(r.lastSummary.hudYieldReason, 'lanes');
+
+        const amapNoNativeLanesModel = Object.assign({}, juncWithNativeLanesModel, {
+            telemetry: Object.assign({}, juncWithNativeLanesModel.telemetry, {
+                hudNav: {
+                    routeActive: true, guide: 'CAR_PLAY', hasLanes: false, junctionTrigger: true, turnDistMeters: 140,
+                    show: { kind: 'turn', dir: 'RIGHT', dist: '140', unit: 'm', road: '青衣鄉事會路', lanes: null },
+                },
+            }),
+        });
+        r.render(amapNoNativeLanesModel, {
+            enabled: true, hudNavMode: 'own_nav_minimap', hudNativeLaneStyle: 'oem', hudJunctionMode: 'auto',
+            hudShowRoad: true, hudShowTurn: true, hudShowVitals: true, cidLaneMode: 'hud',
+        }, 2200);
+        assert.strictEqual(r.lastSummary.hudYieldedToNav, false, 'Amap (hasLanes=false) must NOT yield HUD under hudNativeLaneStyle=oem');
+
+        // Verify all-highlighted lane row & hex string color safety in drawLaneRow
+        const { drawLaneRow: drawLaneRowFn } = require(path.join(APP_DIR, 'hud_nav_renderer'));
+        const allHiCv = new Canvas(240, 56);
+        drawLaneRowFn(allHiCv, {
+            lanes: [
+                { hi: true, follow: 'LEFT', follows: ['LEFT'], others: [], info: 'NONE' },
+                { hi: true, follow: 'LEFT', follows: ['LEFT'], others: [], info: 'NONE' },
+            ],
+            markers: ['DASHED', 'DASHED', 'DASHED'],
+            rec: 0,
+        }, 120, 28, '#f2f5fa', [130, 142, 158, 210], '#38c7ff', { maxW: 220, cellMaxW: 36, h: 40 });
+        let hexWhitePx = 0, hexBluePx = 0;
+        for (let i = 0; i < allHiCv.d.length; i += 4) {
+            if (allHiCv.d[i + 3] > 200 && allHiCv.d[i] > 220 && allHiCv.d[i + 1] > 220 && allHiCv.d[i + 2] > 220) hexWhitePx++;
+            if (allHiCv.d[i + 3] > 200 && allHiCv.d[i + 2] > 220 && allHiCv.d[i + 1] > 170 && allHiCv.d[i] < 90) hexBluePx++;
+        }
+        assert(hexWhitePx >= 60 && hexBluePx >= 20, 'drawLaneRow must safely parse hex colors without NaN alpha');
         r.close();
 
         // 2. Configurable junction trigger distance (default 350m, custom 150m / 500m)
@@ -5863,12 +5917,17 @@ function inBox(x, y, box) {
         const resGood = await laneInject.sendLanesToProxy(goodProxy, ep, [{ hi: true, follows: ['STRAIGHT_ON'], others: [] }], 2);
         assert.strictEqual(resGood.ok, true, 'Resolved setField must resolve ok=true');
 
-        // 7. cockpit-cid-vision single-frame grabber + inotify sleep + hmi_5000 permissions
+        // 7. cockpit-cid-vision single-frame .rgb grabber + fallback + multi-res + inotify sleep + valid MGU groups
         const cppMain2 = fs.readFileSync(path.join(ROOT, 'native', 'cockpit-cid-vision', 'main.cpp'), 'utf8');
         assert(cppMain2.indexOf('inotify_init1') >= 0, 'cockpit-cid-vision must use inotify when dormant');
-        assert(cppMain2.indexOf('frame.raw') >= 0 && cppMain2.indexOf('"-n"') >= 0, 'cockpit-cid-vision must use single-frame capture');
+        assert(cppMain2.indexOf('center.rgb') >= 0 && cppMain2.indexOf('"-n"') >= 0 && cppMain2.indexOf('--pipeline=rgb,file') >= 0,
+            'cockpit-cid-vision must use single-frame center.rgb capture with --pipeline=rgb,file fallback');
+        assert(cppMain2.indexOf('1440, 540') >= 0 && cppMain2.indexOf('1920, 720') >= 0,
+            'cockpit-cid-vision must support 1920x720 and 1440x540 CID resolutions');
         const svc2 = fs.readFileSync(path.join(ROOT, 'tools', 'cockpit-fullview', 'units', 'cockpit-cid-vision.service'), 'utf8');
         assert(svc2.indexOf('User=hmi_5000') >= 0 && svc2.indexOf('PermissionsStartOnly=true') >= 0, 'cockpit-cid-vision.service must run as hmi_5000 with PermissionsStartOnly=true');
+        assert(svc2.indexOf('mgu_wayland') < 0 && svc2.indexOf('SupplementaryGroups=tm_oap_app video') >= 0,
+            'cockpit-cid-vision.service must NOT reference nonexistent mgu_wayland group');
     });
 
     console.log('\nAll ' + passed + ' tests passed.');

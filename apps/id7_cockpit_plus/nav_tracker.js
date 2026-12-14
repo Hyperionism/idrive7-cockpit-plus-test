@@ -419,13 +419,17 @@ function decodeLaneRow(row) {
     });
     const rawRec = row.recommendedCarPositionLaneIndex !== undefined ? row.recommendedCarPositionLaneIndex : row.recommendedLaneIndex;
     const rec = Number(rawRec);
+    const validRec = isFinite(rec) && rec >= 0 && rec < lanes.length ? rec : null;
+    if (validRec !== null && lanes[validRec] && !lanes[validRec].hi && lanes[validRec].follows.length > 0) {
+        lanes[validRec].hi = true;
+    }
     const dtd = Number(row.distanceToDestination);
     const len = Number(row.length);
     const uid = (row.uid !== undefined && row.uid !== null && String(row.uid) !== '') ? String(row.uid) : null;
     return {
         uid,
         lanes,
-        rec: isFinite(rec) && rec >= 0 && rec < lanes.length ? rec : null,
+        rec: validRec,
         markers: Array.isArray(row.laneMarkers) ? row.laneMarkers.map((x) => enumOf('LaneMarker', x)) : [],
         dtd: isFinite(dtd) && dtd >= 0 ? dtd : null,
         len: isFinite(len) && len >= 0 ? len : null,

@@ -160,9 +160,11 @@ function testActivateNoOpWhenWazeAbsent() {
 
 function testAppRequiresAndSchema2Catalog() {
   const appJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'apps', 'id7_cockpit_plus', 'app.json'), 'utf8'));
-  assert.strictEqual(appJson.requires['cluster-render'], '2.9.12');
-  assert.strictEqual(appJson.requires['waze-on-cluster'], '2.9.11');
-  assert.strictEqual(appJson.requires['cockpit-fullview'], '1.2.3');
+  const compJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'tools', 'cockpit-fullview', 'component.json'), 'utf8'));
+  const { UPSTREAM_PINS } = require(path.join(ROOT, 'native', 'fullview-patch.js'));
+  assert.strictEqual(appJson.requires['cluster-render'], UPSTREAM_PINS.clusterRenderVersion);
+  assert.strictEqual(appJson.requires['waze-on-cluster'], UPSTREAM_PINS.wazeOnClusterVersion);
+  assert.strictEqual(appJson.requires['cockpit-fullview'], compJson.version);
 
   const dryRes = childProcess.execFileSync(
     process.execPath,
@@ -555,9 +557,10 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
     'utf8'
   );
 
+  const { UPSTREAM_PINS: pins } = require(path.join(ROOT, 'native', 'fullview-patch.js'));
   const res = patchIdriveApps(idriveRoot);
-  assert.strictEqual(res.clusterRenderVersion, '2.9.12');
-  assert.strictEqual(res.wazeOnClusterVersion, '2.9.11');
+  assert.strictEqual(res.clusterRenderVersion, pins.clusterRenderVersion);
+  assert.strictEqual(res.wazeOnClusterVersion, pins.wazeOnClusterVersion);
   assert.strictEqual(res.robertnWazeAppVersion, '0.7.1');
   assert.strictEqual(fs.readFileSync(path.join(crDir, 'kit', 'yuv_atlas.cpp'), 'utf8'), origAtlas, 'kit/yuv_atlas.cpp must stay untouched for upstream TraceGpu shader hash parity');
   assert.strictEqual(fs.readFileSync(path.join(crDir, 'kit', 'block_pack.cpp'), 'utf8'), origBlock, 'kit/block_pack.cpp must stay untouched for upstream TraceGpu shader hash parity');
@@ -1067,6 +1070,12 @@ function testAmapOemLaneInjectorLogic() {
   assert.strictEqual(decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes } }, false).action, 'noop', 'Identical lanes must not re-send');
   assert.strictEqual(decideLaneAction(st, ctrlCutout, { app: 'amap', lane: { active: true, lanes } }, false).action, 'clear', 'Switching to cutout must clear OEM lanes');
   assert.strictEqual(decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes } }, true).action, 'yield', 'Foreign active guidance must yield');
+
+  // Verify cockpit-cid-vision.service uses real MGU groups (no nonexistent mgu_wayland) & main.cpp uses center.rgb + multi-res
+  const cidSvc = fs.readFileSync(path.join(ROOT, 'tools', 'cockpit-fullview', 'units', 'cockpit-cid-vision.service'), 'utf8');
+  assert.ok(cidSvc.includes('User=hmi_5000') && cidSvc.includes('SupplementaryGroups=tm_oap_app video') && !cidSvc.includes('mgu_wayland'));
+  const cidMain = fs.readFileSync(path.join(ROOT, 'native', 'cockpit-cid-vision', 'main.cpp'), 'utf8');
+  assert.ok(cidMain.includes('center.rgb') && cidMain.includes('1920, 720') && cidMain.includes('1440, 540'));
 }
 
 async function main() {

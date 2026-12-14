@@ -29,13 +29,32 @@ extern char **environ;
 
 namespace {
 
-constexpr uint32_t kCidW = 1920;
-constexpr uint32_t kCidH = 720;
-constexpr size_t kFrameBytesBgra = (size_t)kCidW * kCidH * 4;
-constexpr size_t kFrameBytesRgb24 = (size_t)kCidW * kCidH * 3;
 constexpr int64_t kDeadmanMs = 15000;
 constexpr int64_t kActiveGrabIntervalMs = 500;
 constexpr int64_t kGrabTimeoutMs = 2500;
+
+bool matchFrameDims(size_t fsize, uint32_t *fwOut, uint32_t *fhOut,
+                    cockpit_vision::PixelFormat *fmtOut, std::string *fmtNameOut) {
+    struct Mode { uint32_t w; uint32_t h; size_t bpp; cockpit_vision::PixelFormat fmt; const char *name; };
+    static const Mode kModes[] = {
+        {1920, 720, 4, cockpit_vision::PixelFormat::BGRA32, "bgra32"},
+        {1920, 720, 3, cockpit_vision::PixelFormat::RGB24,  "rgb24"},
+        {1440, 540, 4, cockpit_vision::PixelFormat::BGRA32, "bgra32"},
+        {1440, 540, 3, cockpit_vision::PixelFormat::RGB24,  "rgb24"},
+        {1280, 480, 4, cockpit_vision::PixelFormat::BGRA32, "bgra32"},
+        {1280, 480, 3, cockpit_vision::PixelFormat::RGB24,  "rgb24"},
+    };
+    for (size_t i = 0; i < sizeof(kModes) / sizeof(kModes[0]); i++) {
+        if (fsize == (size_t)kModes[i].w * (size_t)kModes[i].h * kModes[i].bpp) {
+            if (fwOut) *fwOut = kModes[i].w;
+            if (fhOut) *fhOut = kModes[i].h;
+            if (fmtOut) *fmtOut = kModes[i].fmt;
+            if (fmtNameOut) *fmtNameOut = kModes[i].name;
+            return true;
+        }
+    }
+    return false;
+}
 
 volatile sig_atomic_t gStop = 0;
 
@@ -286,11 +305,7 @@ void writeStateJson(const std::string &shmDir, uint64_t rev, bool grabberAlive,
     writeAtomic(shmDir + "/state.json", payload.data(), payload.size());
 }
 
-bool captureSingleFrame(const std::string &shmDir, std::vector<uint8_t> *frameBuf,
-                        cockpit_vision::PixelFormat *fmtOut, GrabDiag *diagOut) {
-    const std::string rawPath = shmDir + "/frame.raw";
-    ::unlink(rawPath.c_str());
-
+bool runGrabberOnce(char *const argv[], int *exitCodeOut, std::string *stderrOut) {
     int errPipe[2] = {-1, -1};
     const bool hasPipe = (::pipe(errPipe) == 0);
     if (hasPipe) {
@@ -312,17 +327,6 @@ bool captureSingleFrame(const std::string &shmDir, std::vector<uint8_t> *frameBu
     envp.push_back(const_cast<char *>(wdisp.c_str()));
     envp.push_back(nullptr);
 
-    const char *bin = "/usr/bin/winston-grabber";
-    char *argv[] = {
-        const_cast<char *>(bin),
-        const_cast<char *>("-s"),
-        const_cast<char *>("center"),
-        const_cast<char *>("-n"),
-        const_cast<char *>("1"),
-        const_cast<char *>(rawPath.c_str()),
-        nullptr
-    };
-
     posix_spawn_file_actions_t fa;
     posix_spawnattr_t at;
     posix_spawn_file_actions_init(&fa);
@@ -342,16 +346,15 @@ bool captureSingleFrame(const std::string &shmDir, std::vector<uint8_t> *frameBu
     posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSIGMASK);
 
     pid_t pid = -1;
-    const int spErr = ::posix_spawn(&pid, bin, &fa, &at, argv, envp.data());
+    const int spErr = ::posix_spawn(&pid, argv[0], &fa, &at, argv, envp.data());
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&at);
     if (hasPipe) ::close(errPipe[1]);
 
     if (spErr != 0 || pid <= 0) {
         if (hasPipe) ::close(errPipe[0]);
-        diagOut->exitCode = -1;
-        diagOut->frameBytes = 0;
-        diagOut->lastError = std::string("posix_spawn failed: ") + std::strerror(spErr);
+        if (exitCodeOut) *exitCodeOut = -1;
+        if (stderrOut) *stderrOut = std::string("posix_spawn failed: ") + std::strerror(spErr);
         return false;
     }
 
@@ -395,54 +398,96 @@ bool captureSingleFrame(const std::string &shmDir, std::vector<uint8_t> *frameBu
     if (hasPipe) ::close(errPipe[0]);
 
     if (!exited) {
-        ::unlink(rawPath.c_str());
-        diagOut->exitCode = -2;
-        diagOut->frameBytes = 0;
-        diagOut->lastError = stderrText.empty() ? "winston-grabber timeout" : ("timeout: " + stderrText);
+        if (exitCodeOut) *exitCodeOut = -2;
+        if (stderrOut) *stderrOut = stderrText.empty() ? "winston-grabber timeout" : ("timeout: " + stderrText);
         return false;
     }
 
     const int code = WIFEXITED(st) ? WEXITSTATUS(st) : (WIFSIGNALED(st) ? (128 + WTERMSIG(st)) : -1);
-    diagOut->exitCode = code;
+    if (exitCodeOut) *exitCodeOut = code;
+    if (stderrOut) *stderrOut = stderrText;
+    return true;
+}
 
-    struct stat fst;
-    if (::stat(rawPath.c_str(), &fst) != 0 || fst.st_size <= 0) {
+bool captureSingleFrame(const std::string &shmDir, std::vector<uint8_t> *frameBuf,
+                        uint32_t *fwOut, uint32_t *fhOut,
+                        cockpit_vision::PixelFormat *fmtOut, GrabDiag *diagOut) {
+    const std::string rawPath = shmDir + "/center.rgb";
+    const char *bin = "/usr/bin/winston-grabber";
+
+    char *primaryArgv[] = {
+        const_cast<char *>(bin),
+        const_cast<char *>("-s"),
+        const_cast<char *>("center"),
+        const_cast<char *>("-n"),
+        const_cast<char *>("1"),
+        const_cast<char *>(rawPath.c_str()),
+        nullptr
+    };
+    char *fallbackArgv[] = {
+        const_cast<char *>(bin),
+        const_cast<char *>("--screen=center"),
+        const_cast<char *>("--geometry=1920x720"),
+        const_cast<char *>("--num-frames=1"),
+        const_cast<char *>("--pipeline=rgb,file"),
+        const_cast<char *>(rawPath.c_str()),
+        nullptr
+    };
+    char *const *attempts[2] = {primaryArgv, fallbackArgv};
+
+    std::string combinedErr;
+    size_t matchedSize = 0;
+    for (int a = 0; a < 2; a++) {
         ::unlink(rawPath.c_str());
-        diagOut->frameBytes = 0;
-        char msg[64];
-        std::snprintf(msg, sizeof(msg), "exit=%d no frame.raw", code);
-        diagOut->lastError = stderrText.empty() ? std::string(msg) : (std::string(msg) + ": " + stderrText);
-        return false;
-    }
-
-    const size_t fsize = (size_t)fst.st_size;
-    diagOut->frameBytes = fsize;
-    if (fsize == kFrameBytesBgra) {
-        *fmtOut = cockpit_vision::PixelFormat::BGRA32;
-        diagOut->pixelFormat = "bgra32";
-    } else if (fsize == kFrameBytesRgb24) {
-        *fmtOut = cockpit_vision::PixelFormat::RGB24;
-        diagOut->pixelFormat = "rgb24";
-    } else {
+        int code = 0;
+        std::string stderrText;
+        const bool okRun = runGrabberOnce(attempts[a], &code, &stderrText);
+        diagOut->exitCode = code;
+        if (!okRun) {
+            if (!combinedErr.empty()) combinedErr += " | ";
+            combinedErr += stderrText;
+            continue;
+        }
+        struct stat fst;
+        if (::stat(rawPath.c_str(), &fst) != 0 || fst.st_size <= 0) {
+            ::unlink(rawPath.c_str());
+            diagOut->frameBytes = 0;
+            char msg[64];
+            std::snprintf(msg, sizeof(msg), "exit=%d no center.rgb", code);
+            if (!combinedErr.empty()) combinedErr += " | ";
+            combinedErr += stderrText.empty() ? std::string(msg) : (std::string(msg) + ": " + stderrText);
+            continue;
+        }
+        const size_t fsize = (size_t)fst.st_size;
+        diagOut->frameBytes = fsize;
+        if (matchFrameDims(fsize, fwOut, fhOut, fmtOut, &diagOut->pixelFormat)) {
+            matchedSize = fsize;
+            break;
+        }
         ::unlink(rawPath.c_str());
         char msg[96];
         std::snprintf(msg, sizeof(msg), "exit=%d unexpected size=%llu", code, (unsigned long long)fsize);
-        diagOut->lastError = stderrText.empty() ? std::string(msg) : (std::string(msg) + ": " + stderrText);
+        if (!combinedErr.empty()) combinedErr += " | ";
+        combinedErr += stderrText.empty() ? std::string(msg) : (std::string(msg) + ": " + stderrText);
+    }
+
+    if (matchedSize == 0) {
+        diagOut->lastError = combinedErr.empty() ? "capture failed" : combinedErr;
         return false;
     }
 
     FILE *fp = std::fopen(rawPath.c_str(), "rb");
     if (!fp) {
         ::unlink(rawPath.c_str());
-        diagOut->lastError = "open frame.raw failed";
+        diagOut->lastError = "open center.rgb failed";
         return false;
     }
-    if (frameBuf->size() != fsize) frameBuf->resize(fsize);
-    const size_t nread = std::fread(frameBuf->data(), 1, fsize, fp);
+    if (frameBuf->size() != matchedSize) frameBuf->resize(matchedSize);
+    const size_t nread = std::fread(frameBuf->data(), 1, matchedSize, fp);
     std::fclose(fp);
     ::unlink(rawPath.c_str());
-    if (nread != fsize) {
-        diagOut->lastError = "short read on frame.raw";
+    if (nread != matchedSize) {
+        diagOut->lastError = "short read on center.rgb";
         return false;
     }
 
@@ -493,8 +538,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i + 1 < argc; i++) {
         if (std::strcmp(argv[i], "--shm") == 0) shmDir = argv[++i];
     }
-    ::mkdir(shmDir.c_str(), 01777);
-    ::chmod(shmDir.c_str(), 01777);
+    ::mkdir(shmDir.c_str(), 0777);
 
     cockpit_vision::VisionConfig cfg;
     time_t cfgMtime = 0;
@@ -560,7 +604,9 @@ int main(int argc, char **argv) {
         }
 
         cockpit_vision::PixelFormat pixFmt = cockpit_vision::PixelFormat::BGRA32;
-        if (!captureSingleFrame(shmDir, &frameBuf, &pixFmt, &diag)) {
+        uint32_t frameW = 1920;
+        uint32_t frameH = 720;
+        if (!captureSingleFrame(shmDir, &frameBuf, &frameW, &frameH, &pixFmt, &diag)) {
             failStreak++;
             static const int64_t kBackoffsMs[4] = {3000, 10000, 30000, 60000};
             const int64_t delay = kBackoffsMs[std::min(3, failStreak - 1)];
@@ -580,7 +626,7 @@ int main(int argc, char **argv) {
         cockpit_vision::JunctionResult junc;
         cockpit_vision::CardBox card;
         int detectedSide = 0;
-        pipeline.processFrame(frameBuf.data(), kCidW, kCidH, pixFmt,
+        pipeline.processFrame(frameBuf.data(), frameW, frameH, pixFmt,
                               cfg, ctrl.active && ctrl.needLane, ctrl.active && ctrl.needJunction,
                               &lane, &junc, &detectedSide, &card);
         const char *sideName = detectedSide == 2 ? "right" : (detectedSide == 1 ? "left" : "unknown");
@@ -609,7 +655,7 @@ int main(int argc, char **argv) {
 
         if (ctrl.calibrate && afterGrab - lastPreviewMs >= 1000) {
             lastPreviewMs = afterGrab;
-            cockpit_vision::makePreviewRgb24(frameBuf.data(), kCidW, kCidH, pixFmt,
+            cockpit_vision::makePreviewRgb24(frameBuf.data(), frameW, frameH, pixFmt,
                                              640, 240, &previewBuf);
             if (writeAtomic(shmDir + "/cid_preview.rgb", previewBuf.data(), previewBuf.size())) {
                 lastPreviewTs = wallMs();
@@ -624,6 +670,6 @@ int main(int argc, char **argv) {
         }
     }
 
-    ::unlink((shmDir + "/frame.raw").c_str());
+    ::unlink((shmDir + "/center.rgb").c_str());
     return 0;
 }

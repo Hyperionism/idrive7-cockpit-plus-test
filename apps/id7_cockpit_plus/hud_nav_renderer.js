@@ -288,9 +288,26 @@ function wrapDisplayText(cv, s, size, w, opts, lines) {
     return out;
 }
 
+function parseRgbaColor(rgba) {
+    if (Array.isArray(rgba) && rgba.length >= 3) {
+        return [Number(rgba[0]) || 0, Number(rgba[1]) || 0, Number(rgba[2]) || 0, rgba[3] !== undefined ? Number(rgba[3]) : 255];
+    }
+    if (typeof rgba === 'string') {
+        const s = rgba.trim();
+        if (/^#[0-9a-fA-F]{6}$/.test(s)) {
+            return [parseInt(s.slice(1, 3), 16), parseInt(s.slice(3, 5), 16), parseInt(s.slice(5, 7), 16), 255];
+        }
+        if (/^#[0-9a-fA-F]{3}$/.test(s)) {
+            return [parseInt(s[1] + s[1], 16), parseInt(s[2] + s[2], 16), parseInt(s[3] + s[3], 16), 255];
+        }
+    }
+    return [242, 245, 250, 255];
+}
+
 function scaleAlpha(rgba, a) {
     const k = Math.max(0, Math.min(1, a));
-    return [rgba[0], rgba[1], rgba[2], Math.round((rgba[3] !== undefined ? rgba[3] : 255) * k)];
+    const c = parseRgbaColor(rgba);
+    return [c[0], c[1], c[2], Math.round(c[3] * k)];
 }
 
 function drawHovDiamond(cv, cx, cy, s, col) {

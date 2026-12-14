@@ -796,7 +796,10 @@ mgu.run({
                 : (sum.hudCidLaneActive ? ' | Lane:Cutout' : '');
             const dpSt = driverProfiles.getStatus();
             const dpTag = dpSt.profileId ? (' | Key:' + dpSt.shortId + (dpSt.own ? '(Own)' : '(Shared)')) : '';
-            const visionTag = ' | CID:' + (vObj.daemonAlive ? ('OK(' + (vObj.app || '?') + '/' + (vObj.side || '?') + ' f=' + (vObj.frames || 0) + ')') : 'Standby') +
+            const visionTag = ' | CID:' + (vObj.daemonAlive
+                ? ('OK(' + (vObj.app || '?') + '/' + (vObj.side || '?') + ' f=' + (vObj.frames || 0) + (vObj.pixelFormat ? ' ' + vObj.pixelFormat : '') + ')')
+                : 'Standby') +
+                (vObj.lastError ? (' err=' + String(vObj.lastError).slice(0, 48)) : '') +
                 oemTag + dpTag +
                 (sum.hudCidJuncActive ? ' [P1-3D]' : (sum.hudCarplayJuncActive ? ' [P2-CarPlay]' : ''));
             const navDetail = (hn.summary || 'No active route') +

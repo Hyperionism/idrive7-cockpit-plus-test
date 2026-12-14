@@ -41,6 +41,7 @@ function writeAtomic(filePath, content) {
         }
         const tmp = filePath + '.tmp';
         fs.writeFileSync(tmp, content, 'utf8');
+        try { fs.chmodSync(tmp, 0o666); } catch (e) { /* ignore */ }
         fs.renameSync(tmp, filePath);
         return true;
     } catch (e) {

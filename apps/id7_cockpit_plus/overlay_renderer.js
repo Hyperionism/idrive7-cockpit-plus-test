@@ -1549,6 +1549,7 @@ class OverlayRenderer {
         );
         const visionLayout = (cidVision && cidVision.layout) ? cidVision.layout : null;
 
+        const hudNativeLaneStyle = s.hudNativeLaneStyle === 'oem' ? 'oem' : 'redraw';
         let hudYieldedToNav = false;
         let hudYieldReason = '';
         if (hudCallYield) {
@@ -1561,8 +1562,9 @@ class OverlayRenderer {
             hudYieldedToNav = routeOn || wocHudOn;
             hudYieldReason = wocHudOn ? 'waze_hud' : (routeOn ? 'route' : '');
         } else if (!wocHudOn && hudNavMode === 'own_nav_minimap') {
-            hudYieldedToNav = miniMapOn || fallbackNavOn;
-            hudYieldReason = miniMapOn ? (hn.miniMapReason || 'minimap') : (fallbackNavOn ? 'bmw_nav_fallback' : '');
+            const yieldNativeLanes = Boolean(lanesOn && hudNativeLaneStyle === 'oem');
+            hudYieldedToNav = yieldNativeLanes || miniMapOn || fallbackNavOn;
+            hudYieldReason = miniMapOn ? (hn.miniMapReason || 'minimap') : (yieldNativeLanes ? 'lanes' : (fallbackNavOn ? 'bmw_nav_fallback' : ''));
         } else if (!wocHudOn && hudNavMode === 'yield_lanes') {
             hudYieldedToNav = lanesOn || miniMapOn || fallbackNavOn;
             hudYieldReason = miniMapOn ? (hn.miniMapReason || 'minimap') : (lanesOn ? 'lanes' : (fallbackNavOn ? 'bmw_nav_fallback' : ''));
@@ -1935,7 +1937,7 @@ class OverlayRenderer {
             hostingReason: this.hostingReason,
             mapHostedInto: this.mapHostedInto,
             wazeStatus: this.wazeStatus,
-            wocHudOverlay, hudYieldedToNav, hudYieldReason,
+            wocHudOverlay, hudYieldedToNav, hudYieldReason, hudNativeLaneStyle, showHudNativeLane,
             showFallbackMap: showMapOverlay, showMapOverlay, clusterSlotMode,
             rightWidgetMode, rightWidgetPage,
             rightBcJunctionActive: rightWidgetPage === 'junction3d',
@@ -2559,11 +2561,13 @@ class OverlayRenderer {
             const lk = 'nat|' + hudNavKey({ lanes: hn.show.lanes }) + '|' + hudLaneRect.w + 'x' + hudLaneRect.h;
             if (lk !== this.lastHudCidLaneKey || !lHudL.prevBuf) {
                 lHudL.cv.clear(COL.clear);
-                drawLaneRow(lHudL.cv, hn.show.lanes, Math.round(hudLaneRect.w / 2), Math.round(hudLaneRect.h / 2) + 2,
-                    COL.white, [130, 142, 158, 210], COL.blue, {
+                const laneRowH = Math.max(24, Math.min(38, hudLaneRect.h - 10));
+                const laneCy = Math.round((hudLaneRect.h - 6) / 2);
+                drawLaneRow(lHudL.cv, hn.show.lanes, Math.round(hudLaneRect.w / 2), laneCy,
+                    [242, 245, 250, 255], [130, 142, 158, 210], [56, 199, 255, 255], {
                         maxW: hudLaneRect.w - 12,
                         cellMaxW: 36,
-                        h: Math.min(44, hudLaneRect.h - 6),
+                        h: laneRowH,
                         alpha: 1,
                         underlineAlpha: 1,
                     });
@@ -3247,11 +3251,13 @@ class OverlayRenderer {
                 const lk = 'nat|' + hudNavKey({ lanes: hudNavSnap.show.lanes }) + '|' + lr.w + 'x' + lr.h;
                 if (lk !== this.lastHudCidLaneKey || (this.cr && !lHudL.prevBuf)) {
                     lHudL.cv.clear(COL.clear);
-                    drawLaneRow(lHudL.cv, hudNavSnap.show.lanes, Math.round(lr.w / 2), Math.round(lr.h / 2) + 2,
-                        COL.white, [130, 142, 158, 210], COL.blue, {
+                    const laneRowH = Math.max(24, Math.min(38, lr.h - 10));
+                    const laneCy = Math.round((lr.h - 6) / 2);
+                    drawLaneRow(lHudL.cv, hudNavSnap.show.lanes, Math.round(lr.w / 2), laneCy,
+                        [242, 245, 250, 255], [130, 142, 158, 210], [56, 199, 255, 255], {
                             maxW: lr.w - 12,
                             cellMaxW: 36,
-                            h: Math.min(44, lr.h - 6),
+                            h: laneRowH,
                             alpha: 1,
                             underlineAlpha: 1,
                         });

@@ -268,6 +268,41 @@ int main() {
         assert(side2 == 2 && jr2.active && lr2.active && lr2.lanes.size() == 1);
     }
 
+    // 9. 1440x540 RHD night Amap 2D junction with darker teal RGB(18, 114, 110) + 2px cyan seam at top of bottom 1-lane bar
+    {
+        const uint32_t fw9 = 1440, fh9 = 540;
+        std::vector<uint8_t> img((size_t)fw9 * fh9 * 4, 255);
+        fillRectBgra(img, fw9, fh9, 0, 0, fw9, fh9, 14, 24, 34);
+        fillRectBgra(img, fw9, fh9, 1238, 0, fw9, fh9, 230, 234, 238); // wide bright RHD Dock
+        // Double-row dark header (x=820..1224, y=12..172) with green exit badge
+        fillRectBgra(img, fw9, fh9, 820, 12, 1224, 172, 10, 14, 24);
+        fillRectBgra(img, fw9, fh9, 848, 32, 892, 90, 250, 250, 250);
+        fillRectBgra(img, fw9, fh9, 915, 38, 1095, 72, 245, 245, 245);
+        fillRectBgra(img, fw9, fh9, 848, 108, 922, 146, 18, 152, 74); // green exit badge
+        fillRectBgra(img, fw9, fh9, 938, 114, 1185, 144, 235, 240, 245);
+        // Darker night TEAL 2D junction diagram (y=172..456): RGB(18, 114, 110) where G~B < 120!
+        fillRectBgra(img, fw9, fh9, 820, 172, 1224, 456, 18, 114, 110);
+        fillRectBgra(img, fw9, fh9, 972, 172, 1076, 456, 30, 34, 40);   // dark asphalt
+        fillRectBgra(img, fw9, fh9, 968, 172, 972, 456, 245, 245, 245);
+        fillRectBgra(img, fw9, fh9, 1076, 172, 1080, 456, 245, 245, 245);
+        fillRectBgra(img, fw9, fh9, 1014, 182, 1034, 448, 252, 208, 20); // yellow route arrow
+        // Bottom 1-lane bar (y=456..522) with 2px teal seam at top (y=456..458)
+        fillRectBgra(img, fw9, fh9, 820, 456, 1224, 522, 10, 14, 24);
+        fillRectBgra(img, fw9, fh9, 820, 456, 1224, 458, 18, 114, 110);
+        drawUpArrowBgra(img, fw9, fh9, 1022, 466, 255, 255, 255);
+
+        VisionPipeline pipe9;
+        LaneResult lr9;
+        JunctionResult jr9;
+        int side9 = 0;
+        CardBox card9;
+        pipe9.processFrame(img.data(), fw9, fh9, PixelFormat::BGRA32, cfg, true, true, &lr9, &jr9, &side9, &card9);
+        pipe9.processFrame(img.data(), fw9, fh9, PixelFormat::BGRA32, cfg, true, true, &lr9, &jr9, &side9, &card9);
+        assert(side9 == 2 && card9.valid);
+        assert(jr9.active && jr9.img.w == 320 && jr9.img.h == 280);
+        assert(lr9.active && lr9.lanes.size() == 1 && lr9.lanes[0].hi);
+    }
+
     std::printf("cockpit-cid-vision BGRA32 & Amap/Baidu LHD/RHD tests: ALL PASSED\n");
     return 0;
 }
