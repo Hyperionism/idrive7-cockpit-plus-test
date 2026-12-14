@@ -160,8 +160,8 @@ function testActivateNoOpWhenWazeAbsent() {
 
 function testAppRequiresAndSchema2Catalog() {
   const appJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'apps', 'id7_cockpit_plus', 'app.json'), 'utf8'));
-  assert.strictEqual(appJson.requires['cluster-render'], '2.9.11');
-  assert.strictEqual(appJson.requires['waze-on-cluster'], '2.9.9');
+  assert.strictEqual(appJson.requires['cluster-render'], '2.9.12');
+  assert.strictEqual(appJson.requires['waze-on-cluster'], '2.9.10');
   assert.strictEqual(appJson.requires['cockpit-fullview'], '1.2.2');
 
   const dryRes = childProcess.execFileSync(
@@ -216,9 +216,104 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
   fs.writeFileSync(path.join(crDir, 'kit', 'map_geometry.h'), 'constexpr uint32_t kMapAreaWidth = 1088;\nconstexpr uint32_t kMapAreaHeight = 480;\n', 'utf8');
   fs.writeFileSync(path.join(crDir, 'kit', 'map_geometry.cpp'), 'if (tex_w > kMapAreaWidth || tex_h > kMapAreaHeight)\n        return "texture larger than the 1088x480 map area";\n', 'utf8');
   const origAtlas = 'const char *const kAtlasFragmentShader = R"(#version 100\nvoid main() { gl_FragColor = vec4(1.0); })";\n';
-  const origBlock = 'const char *const kBlockFragmentShader = R"(#version 100\nvoid main() { gl_FragColor = vec4(1.0); })";\n';
+  const origBlock = [
+    'const char *const kMapLookup = R"(',
+    'uniform float u_indexed;',
+    'vec2 map_block(vec2 blk) {',
+    '    if (u_indexed < 0.5) return blk;',
+    '    float x = mod(blk.y, 4.0) * 136.0 + floor(blk.x * 0.5);',
+    '    vec2 uv = (vec2(x, floor(blk.y * 0.25)) + 0.5) / vec2(544.0, 120.0);',
+    '    vec4 ids = texture2D(u_image, uv);',
+    '    vec2 id = mod(blk.x, 2.0) < 0.5 ? ids.rg : ids.ba;',
+    '    float ix = byte_of(id.x) + 256.0 * byte_of(id.y);',
+    '    float row = floor((ix + 0.5) / 272.0);',
+    '    return vec2(ix - row * 272.0, 30.0 + row);',
+    '}',
+    ')";',
+    'const char *const kBlockFragmentShader = R"(#version 100\nvoid main() { gl_FragColor = vec4(1.0); })";'
+  ].join('\n') + '\n';
   fs.writeFileSync(path.join(crDir, 'kit', 'yuv_atlas.cpp'), origAtlas, 'utf8');
   fs.writeFileSync(path.join(crDir, 'kit', 'block_pack.cpp'), origBlock, 'utf8');
+  fs.writeFileSync(path.join(crDir, 'src', 'map_upload.h'), [
+    'class MapUpload {',
+    'public:',
+    '    static constexpr size_t kTable = 65536;',
+    '    static constexpr size_t kRow = 544 * 4;',
+    '    static constexpr size_t kIndices = 30 * kRow;',
+    '    static constexpr size_t kBytes = 120 * kRow;',
+    'private:',
+    '    size_t encode(const Bytes &blocks, size_t limit);',
+    '};'
+  ].join('\n'), 'utf8');
+  fs.writeFileSync(path.join(crDir, 'src', 'map_upload.cpp'), [
+    'size_t MapUpload::encode(const Bytes &blocks, size_t limit)',
+    '{',
+    '    dictionary_.resize(kBytes);',
+    '    lookup_.assign(kTable, 0);',
+    '    size_t end = kIndices;',
+    '    for (size_t i = 0; i < kBytes; i += 8) {',
+    '        uint64_t key;',
+    '        std::memcpy(&key, &blocks[i], 8);',
+    '        uint16_t pos = (uint16_t)(((key ^ (key >> 31)) * 11400714819323198485ull) >> 48);',
+    '        unsigned probes = 0;',
+    '        while (lookup_[pos] && std::memcmp(&dictionary_[kIndices + (lookup_[pos] - 1) * 8], &blocks[i], 8)) {',
+    '            if (++probes == 32)',
+    '                return 0;',
+    '            ++pos;',
+    '        }',
+    '        if (!lookup_[pos]) {',
+    '            if (end + 8 > limit)',
+    '                return 0;',
+    '            lookup_[pos] = (uint16_t)((end - kIndices) / 8 + 1);',
+    '            std::memcpy(&dictionary_[end], &blocks[i], 8);',
+    '            end += 8;',
+    '        }',
+    '        const unsigned id = lookup_[pos] - 1;',
+    '        dictionary_[i / 4] = (uint8_t)id;',
+    '        dictionary_[i / 4 + 1] = (uint8_t)(id >> 8);',
+    '    }',
+    '    const size_t padded = (end + kRow - 1) / kRow * kRow;',
+    '    std::fill(dictionary_.begin() + end, dictionary_.begin() + padded, 0);',
+    '    return padded;',
+    '}',
+    '',
+    '// A partial write addresses 8-byte blocks in the destination bank. An',
+    '// indexed image can use a shorter prefix than its predecessor.',
+    'static UploadPlan changes(const MapUpload::Bytes &before, const MapUpload::Bytes &after, size_t bytes)',
+    '{',
+    '    const uint32_t rows = (uint32_t)(bytes / MapUpload::kRow);',
+    '    if (before.size() >= bytes) {',
+    '        for (unsigned tile : {4u, 8u, 16u, 32u}) {',
+    '            crk::UploadPlanner planner(272, rows, 8, tile, tile);',
+    '            UploadPlan delta = planner.plan(before.data(), after.data(), 0, nullptr, nullptr, false);',
+    '            if (delta.rects.size() > kMaxWrites)',
+    '                continue;',
+    '            for (PixelRect &r : delta.rects) {',
+    '                r.x *= 2;',
+    '                r.w *= 2;',
+    '            }',
+    '            if (delta.bytes + delta.rects.size() * kRectCost < bytes)',
+    '                return delta;',
+    '            break;',
+    '        }',
+    '    }',
+    '    UploadPlan p;',
+    '    p.bytes = bytes;',
+    '    p.rects.push_back({0, 0, 544, rows});',
+    '    return p;',
+    '}',
+    '',
+    'UploadPlan MapUpload::plan(Bytes &blocks, unsigned bank, bool index)',
+    '{',
+    '    Bank &dst = banks_[bank];',
+    '    UploadPlan p = changes(dst.bytes, blocks, kBytes);',
+    '    const size_t cost = p.bytes + kRectCost * p.rects.size();',
+    '    const size_t limit = std::min(cost - cost / 16, kBytes - kRow);',
+    '    const size_t n = index && limit > kIndices ? encode(blocks, limit) : 0;',
+    '    dst.indexed = n && n <= limit;',
+    '    if (dst.indexed) {',
+    '        p = changes(dst.bytes, dictionary_, n);'
+  ].join('\n'), 'utf8');
   fs.writeFileSync(path.join(crDir, 'src', 'video_layer.h'), [
     'struct VideoEdge {',
     '    uint32_t top = 0, bottom = 0, fade = 0, dim = 0, blur = 0;',
@@ -230,13 +325,15 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
     '    bool operator!=(const VideoEdge &o) const { return !(*this == o); }',
     '};',
     'extern const char *const kEdgeAtlasFragmentShader;',
-    'extern const char *const kEdgeBlockFragmentShader;',
+    'std::string edge_block_shader(bool indexed);',
     'bool set_edge(const VideoEdge &e, int atlas_effect, int block_effect);',
     '    void make_edge_quads();',
-    '    void drop_edge_quads();'
+    '    void drop_edge_quads();',
+    '    bool map_banks() const { return p_.map_updates && p_.w == 1088 && p_.h == 480; }'
   ].join('\n'), 'utf8');
   fs.writeFileSync(path.join(crDir, 'src', 'video_layer.cpp'), [
     'VideoLayer::VideoLayer(uint32_t id, int target, uint64_t seq, crk::UploadPacer &pacer, int atlas_effect,',
+    '    dictionary_(dictionary)',
     'if (g_ && s.drawn && opaque_ && s.opacity * s.fade >= 1.0f && !s.turned)',
     'bool VideoLayer::make_atlas_quads(Graph *g)',
     '{',
@@ -252,6 +349,7 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
     '    const float size[2] = {(float)p_.w, (float)p_.h}, zero = 0.0f;',
     '    block_quad_ = g->quad(block_effect_, drawn_params().rect);',
     '    return block_quad_ && g->turn(block_quad_, drawn_params().turn()) && g->texture(block_quad_, "u_image", block_buf_[0]) &&',
+    '           (!dictionary_ || g->uniform(block_quad_, "u_indexed", &zero, 1)) &&',
     '           g->uniform(block_quad_, "u_size", size, 2) && g->uniform(block_quad_, "u_opacity", &zero, 1) &&',
     '           g->show(block_quad_, false) && g->order(block_quad_, order_ + 1);',
     '}',
@@ -281,10 +379,12 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
     '        drop_edge_quads();',
     '        make_edge_quads();',
     '    }',
-    '    set_opacity();'
+    '    set_opacity();',
+    '    map_.pixels(staged_.next_bank).data(), 544, 4, plan.rects,'
   ].join('\n'), 'utf8');
   fs.writeFileSync(path.join(crDir, 'src', 'compositor.h'), [
-    '    int edge_fx_[2] = {0, 0};   /* kEdgeAtlasFragmentShader, kEdgeBlockFragmentShader; 0: no edges */',
+    '    uint64_t pixel_bytes = 16u << 20;',
+    '    int edge_fx_[3] = {};   /* atlas, direct blocks, indexed blocks */',
     '    bool edge_tried_ = false;',
     '    bool edge_effects();'
   ].join('\n'), 'utf8');
@@ -293,9 +393,13 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
     '        if (fx) gpu_->drop_effect(fx);',
     '    return edge_fx_[0] != 0;',
     '}',
+    '    const bool map = vp.map_updates && pan && !packed_only && vp.w == 1088 && vp.h == 480;',
+    '    const size_t bytes = atlas * (packed_only ? 3 : 4) + (pan ? crk::block_bytes(vp.w, vp.h) : 0) +',
+    '                         (map ? 3 * MapUpload::kBytes + 2 * MapUpload::kTable : 0);',
     '                if (ed.on() && !edge_effects())',
     '                    ed = VideoEdge();',
-    '                if (static_cast<VideoLayer *>(e.layer.get())->set_edge(ed, edge_fx_[0], edge_fx_[1])) {',
+    '                auto *video = static_cast<VideoLayer *>(e.layer.get());',
+    '                if (video->set_edge(ed, edge_fx_[0], edge_fx_[video->dictionary() ? 2 : 1])) {',
     'if (!h.shown || !h.edge.on() || x0 < h.rect.x',
     'return lh && lh->host.edge.on() ? clamped(lh->host.edge) : VideoEdge();'
   ].join('\n'), 'utf8');
@@ -432,12 +536,16 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
   );
 
   const res = patchIdriveApps(idriveRoot);
-  assert.strictEqual(res.clusterRenderVersion, '2.9.11');
-  assert.strictEqual(res.wazeOnClusterVersion, '2.9.9');
+  assert.strictEqual(res.clusterRenderVersion, '2.9.12');
+  assert.strictEqual(res.wazeOnClusterVersion, '2.9.10');
   assert.strictEqual(res.robertnWazeAppVersion, '0.7.1');
   assert.strictEqual(fs.readFileSync(path.join(crDir, 'kit', 'yuv_atlas.cpp'), 'utf8'), origAtlas, 'kit/yuv_atlas.cpp must stay untouched for upstream TraceGpu shader hash parity');
-  assert.strictEqual(fs.readFileSync(path.join(crDir, 'kit', 'block_pack.cpp'), 'utf8'), origBlock, 'kit/block_pack.cpp must stay untouched for upstream TraceGpu shader hash parity');
-  assert.ok(fs.readFileSync(path.join(crDir, 'src', 'video_layer.h'), 'utf8').includes('kMaskAtlasFragmentShader'));
+  const bpOut = fs.readFileSync(path.join(crDir, 'kit', 'block_pack.cpp'), 'utf8');
+  assert.ok(bpOut.includes('vec2 grid = u_size * 0.25;') && bpOut.includes('const char *const kBlockFragmentShader = R"(#version 100\nvoid main() { gl_FragColor = vec4(1.0); })";'), 'kit/block_pack.cpp must generalize kMapLookup while keeping kBlockFragmentShader untouched');
+  assert.ok(fs.readFileSync(path.join(crDir, 'src', 'map_upload.h'), 'utf8').includes('frame_bytes(uint32_t w, uint32_t h)'));
+  assert.ok(fs.readFileSync(path.join(crDir, 'src', 'map_upload.cpp'), 'utf8').includes('MapUpload::MapUpload(uint32_t w, uint32_t h)'));
+  assert.ok(fs.readFileSync(path.join(crDir, 'src', 'compositor.h'), 'utf8').includes('pixel_bytes = 24u << 20;') && fs.readFileSync(path.join(crDir, 'src', 'compositor.h'), 'utf8').includes('mask_fx_[3]'));
+  assert.ok(fs.readFileSync(path.join(crDir, 'src', 'video_layer.h'), 'utf8').includes('kMaskAtlasFragmentShader') && fs.readFileSync(path.join(crDir, 'src', 'video_layer.h'), 'utf8').includes('mask_block_shader(bool indexed)'));
   assert.ok(fs.readFileSync(path.join(crDir, 'src', 'video_layer.h'), 'utf8').includes('masked_quads_'));
   const vlCppOut = fs.readFileSync(path.join(crDir, 'src', 'video_layer.cpp'), 'utf8');
   assert.ok(vlCppOut.includes('if (ma <= 0.002) discard;'));

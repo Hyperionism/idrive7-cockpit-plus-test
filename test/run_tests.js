@@ -3330,8 +3330,8 @@ function inBox(x, y, box) {
         assert.strictEqual(appSpec.id, 'id7_cockpit_plus');
         assert.strictEqual(appSpec.title, 'Cockpit+');
         assert.strictEqual(appSpec.loggingId, 'OA7C');
-        assert.strictEqual(appSpec.requires && appSpec.requires['cluster-render'], '2.9.11');
-        assert.strictEqual(appSpec.requires && appSpec.requires['waze-on-cluster'], '2.9.9');
+        assert.strictEqual(appSpec.requires && appSpec.requires['cluster-render'], '2.9.12');
+        assert.strictEqual(appSpec.requires && appSpec.requires['waze-on-cluster'], '2.9.10');
         assert.strictEqual(appSpec.requires && appSpec.requires['cockpit-fullview'], '1.2.2');
         assert(!appSpec.npmFiles, 'jpeg_decoder.js must be bundled directly without npmFiles');
         assert(fs.existsSync(path.join(APP_DIR, 'jpeg_decoder.js')));
@@ -5637,6 +5637,56 @@ function inBox(x, y, box) {
         assert(cppMain.indexOf('CLOCK_MONOTONIC') >= 0 && cppMain.indexOf('dead-man') >= 0, 'ControlTracker must use CLOCK_MONOTONIC');
         assert(cppMain.indexOf('std::vector<uint8_t>().swap(frameBuf)') >= 0, 'main.cpp must release 5.53MiB frameBuf when dormant');
         assert(cppCore.indexOf('const int side = (needLane || needJunc) ? detectCardSide(frame, fw, fh, fmt) : 0;') >= 0, 'VisionPipeline::processFrame must compute detectCardSide once');
+    });
+
+    await test('v0.9.33 upstream 0.9.7/0.16.6 FullView MapUpload + PR #315 sleep guard', async () => {
+        const { UPSTREAM_PINS } = require(path.join(ROOT, 'native', 'fullview-patch'));
+        assert.strictEqual(UPSTREAM_PINS.idriveAppsCommit, '2cafdd61153b2b285aa34c2ba6c79347f2b53926');
+        assert.strictEqual(UPSTREAM_PINS.clusterRenderVersion, '2.9.12');
+        assert.strictEqual(UPSTREAM_PINS.wazeOnClusterVersion, '2.9.10');
+
+        // PR #315: unavailable VehicleCondition (15 / SIGNAL_UNBEFUELLT) expires ignition exception after 3001ms
+        const { Diag } = require(path.join(KIT_RT, 'diag'));
+        const handlers = {};
+        let powerCb = null;
+        const fakeSignals = {
+            watch(iface, inst, map) {
+                if (iface.indexOf('VehicleCondition') >= 0) Object.assign(handlers, map);
+                if (iface.indexOf('Lifecycle') >= 0) powerCb = map.powerStateDetailed;
+                return Promise.resolve({ stop() {} });
+            },
+            proxy() { return Promise.resolve(null); },
+            on() { return Promise.resolve(); },
+            onAvailable() { return Promise.resolve(); },
+        };
+        const fakeLog = { info() {}, warn() {}, error() {} };
+        const realNow = Date.now;
+        let now = 1000000;
+        Date.now = () => now;
+        try {
+            const d = new Diag(fakeSignals, fakeLog);
+            await d.init();
+            powerCb('POWERDOWN_MODE_USER_OFF');
+            now += 65000;
+            handlers.VehicleCondition({ statusConditionVehicle: 12 });
+            handlers.vehicleConditionNoCrc({ statusConditionVehicle: 12 });
+            assert.strictEqual(d.parked(), false, 'Ignition state 12 keeps diagnostics awake');
+            handlers.VehicleCondition({ statusConditionVehicle: 15 });
+            now += 5000;
+            assert.strictEqual(d.parked(), false, 'Other copy still reporting 12 keeps diagnostics awake');
+            handlers.vehicleConditionNoCrc({ statusConditionVehicle: 'SIGNAL_UNBEFUELLT' });
+            now += 2000;
+            assert.strictEqual(d.parked(), false, 'Within 3001ms invalid grace stays awake');
+            handlers.vehicleConditionNoCrc({ statusConditionVehicle: 15 });
+            now += 1100;
+            assert.strictEqual(d.parked(), true, 'Repeated unavailable signals must NOT extend ignition grace (PR #315)');
+            handlers.VehicleCondition({ statusConditionVehicle: 2 });
+            now += 65000;
+            handlers.VehicleCondition({ statusConditionVehicle: 15 });
+            assert.strictEqual(d.parked(), true, 'Unavailable signal must NOT clear parked state');
+        } finally {
+            Date.now = realNow;
+        }
     });
 
     console.log('\nAll ' + passed + ' tests passed.');
