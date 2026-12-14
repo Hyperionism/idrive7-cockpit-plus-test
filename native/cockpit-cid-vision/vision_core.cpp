@@ -585,7 +585,23 @@ bool findAdaptiveJunctionInCard(const uint8_t *frame, uint32_t fw, uint32_t fh, 
     while (jy0 > scanY0 && rowNonBg(jy0 - 1)) jy0--;
     while (jy1 < scanY1 && rowNonBg(jy1)) jy1++;
 
-    RectPx cand{card.x0 + 2, jy0, card.x1 - 2, jy1};
+    // Trim horizontal bounds tightly to diagram columns inside [card.x0 .. card.x1]
+    int jx0 = card.x0 + 2;
+    int jx1 = card.x1 - 2;
+    auto colIsDiagram = [&](int x) -> bool {
+        int hits = 0, tot = 0;
+        for (int y = jy0 + 8; y < jy1 - 8; y += 6) {
+            uint8_t r, g, b;
+            readRgb(frame, fw, fmt, x, y, r, g, b);
+            if (isJunctionDiagramColor(r, g, b) || colorDistL1(r, g, b, card.bgR, card.bgG, card.bgB) > 48) hits++;
+            tot++;
+        }
+        return tot > 0 && ((float)hits / (float)tot >= 0.35f);
+    };
+    while (jx0 < jx1 - 80 && !colIsDiagram(jx0)) jx0 += 2;
+    while (jx1 > jx0 + 80 && !colIsDiagram(jx1 - 1)) jx1 -= 2;
+
+    RectPx cand{jx0, jy0, jx1, jy1};
     return tryExtractJunctionRect(frame, fw, fh, fmt, cand, card.side == 2, false, out, boxOut);
 }
 
@@ -675,19 +691,22 @@ CardBox detectGuidanceCard(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixel
     const int side = probes[hitIdx].side;
     const int centerX = (pr.x0 + pr.x1) / 2;
 
-    // Sample 3 rows in the header to trace exact horizontal card edges [cardX0, cardX1]
-    const int sampleYs[3] = {
-        std::min((int)fh - 1, pr.y0 + pr.h() / 5),
+    // Sample 5 rows in the header to trace exact horizontal card edges [cardX0, cardX1]
+    // Tight L1<=20 stops cleanly at dark night maps (L1>=24) while 2-of-5 skips dense header text
+    const int sampleYs[5] = {
+        std::min((int)fh - 1, pr.y0 + pr.h() / 8),
+        std::min((int)fh - 1, pr.y0 + (pr.h() * 3) / 10),
         std::min((int)fh - 1, pr.y0 + pr.h() / 2),
-        std::min((int)fh - 1, pr.y0 + (pr.h() * 4) / 5),
+        std::min((int)fh - 1, pr.y0 + (pr.h() * 7) / 10),
+        std::min((int)fh - 1, pr.y0 + (pr.h() * 7) / 8),
     };
     auto colOnCard = [&](int x) -> bool {
         if (x < 0 || x >= (int)fw) return false;
         int hits = 0;
-        for (int k = 0; k < 3; k++) {
+        for (int k = 0; k < 5; k++) {
             uint8_t r, g, b;
             readRgb(frame, fw, fmt, x, sampleYs[k], r, g, b);
-            if (colorDistL1(r, g, b, bgR, bgG, bgB) <= 44) hits++;
+            if (colorDistL1(r, g, b, bgR, bgG, bgB) <= 20) hits++;
         }
         return hits >= 2;
     };
@@ -723,13 +742,34 @@ CardBox detectGuidanceCard(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixel
 
     auto rowMatchesBg = [&](int y) -> bool {
         if (y < 0 || y >= (int)fh) return false;
+        // Check left & right inner card margins first so wide bold street names / exit badges
+        // never prematurely terminate cardBottomY, while full-bleed junction diagrams & maps stop cleanly!
+        int mHits = 0, mTot = 0;
+        const int ml0 = std::min((int)fw - 1, cardX0 + 3);
+        const int ml1 = std::min(cardX1, cardX0 + 15);
+        const int mr0 = std::max(cardX0, cardX1 - 15);
+        const int mr1 = std::max(cardX0, cardX1 - 3);
+        for (int x = ml0; x < ml1; x += 2) {
+            uint8_t r, g, b;
+            readRgb(frame, fw, fmt, x, y, r, g, b);
+            if (colorDistL1(r, g, b, bgR, bgG, bgB) <= 24) mHits++;
+            mTot++;
+        }
+        for (int x = mr0; x < mr1; x += 2) {
+            uint8_t r, g, b;
+            readRgb(frame, fw, fmt, x, y, r, g, b);
+            if (colorDistL1(r, g, b, bgR, bgG, bgB) <= 24) mHits++;
+            mTot++;
+        }
+        if (mTot >= 6 && ((float)mHits / (float)mTot >= 0.65f)) return true;
+
         const int ix0 = cardX0 + std::min(12, (cardX1 - cardX0) / 6);
         const int ix1 = cardX1 - std::min(12, (cardX1 - cardX0) / 6);
         int bgHits = 0, tot = 0;
         for (int x = ix0; x < ix1; x += 4) {
             uint8_t r, g, b;
             readRgb(frame, fw, fmt, x, y, r, g, b);
-            if (colorDistL1(r, g, b, bgR, bgG, bgB) <= 44) bgHits++;
+            if (colorDistL1(r, g, b, bgR, bgG, bgB) <= 24) bgHits++;
             tot++;
         }
         return tot > 0 && ((float)bgHits / (float)tot >= 0.45f);
@@ -1010,7 +1050,7 @@ bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     if (juncPtr && juncPtr->active && juncPtr->box.w >= 10.0f) {
         const float jBot = juncPtr->box.y + juncPtr->box.h;
         if (jBot < 94.0f) {
-            RoiPct subJ{juncPtr->box.x, jBot + 0.2f, juncPtr->box.w, std::min(13.5f, 99.0f - (jBot + 0.2f))};
+            RoiPct subJ{juncPtr->box.x, jBot + 0.2f, juncPtr->box.w, std::min(11.5f, 96.5f - (jBot + 0.2f))};
             if (acceptLane(subJ, rhd ? "laneSubJunction_rhd" : "laneSubJunction")) return true;
         }
         if (card && card->valid) {
