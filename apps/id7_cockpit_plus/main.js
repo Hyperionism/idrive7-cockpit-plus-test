@@ -268,13 +268,19 @@ function createBackgroundRuntime(bg) {
             const wantCidJunc = (jMode === 'auto' || jMode === 'cid_only') || (settings.get('cidJunctionCluster') !== false);
             // In OEM lane mode keep wantCidLane active so our own injected lanes don't feedback-disable capture
             const wantCidLane = lMode !== 'off' && (!(hn && hn.hasLanes) || laneOutputMode === 'oem');
-            // Allow active CarPlay/AA route capture even while parked in P (0% CPU whenever no route is active)
-            const wantDaemon = Boolean(appOn && isProjNav && (wantCidJunc || wantCidLane));
+            const sleeping = Boolean(telemetry && (telemetry.carLocked || telemetry.huPowerOff));
+            if (sleeping) {
+                const ph = visionClient.getPhoneCalibrationStatus(now);
+                if (ph && ph.active) visionClient.stopPhoneCalibration();
+            }
+            // Allow active CarPlay/AA route capture even while parked in P (0% CPU whenever no route is active or car is sleeping)
+            const wantDaemon = Boolean(appOn && isProjNav && !sleeping && (wantCidJunc || wantCidLane));
             visionClient.updateControl({
                 active: wantDaemon,
-                needLane: wantCidLane,
-                needJunction: wantCidJunc,
-                laneOutputMode,
+                needLane: wantDaemon && wantCidLane,
+                needJunction: wantDaemon && wantCidJunc,
+                calibrate: !sleeping && undefined,
+                laneOutputMode: sleeping ? 'cutout' : laneOutputMode,
             }, now);
             const liveVision = visionClient.pollState(now);
             const cidVision = hudReplayActive
@@ -284,6 +290,8 @@ function createBackgroundRuntime(bg) {
                     frames: liveVision.frames || 0,
                     side: liveVision.side || 'unknown',
                     app: 'amap',
+                    pixelFormat: liveVision.pixelFormat || '',
+                    lastError: liveVision.lastError || '',
                     oemLane: { active: false, mode: 'demo', endpoint: 'none', laneCount: 0, lastError: '' },
                     lane: Object.assign({ active: true, roi: 'demo', lanes: [] }, visionClient.getDemoState().lane),
                     junction: Object.assign({ active: true }, visionClient.getDemoState().junction),
@@ -296,6 +304,8 @@ function createBackgroundRuntime(bg) {
                     frames: liveVision.frames || 0,
                     side: liveVision.side || 'unknown',
                     app: liveVision.app,
+                    pixelFormat: liveVision.pixelFormat || '',
+                    lastError: liveVision.lastError || '',
                     oemLane: liveVision.oemLane,
                     lane: liveVision.lane,
                     junction: liveVision.junction,
@@ -318,6 +328,17 @@ function createBackgroundRuntime(bg) {
         tick(nowMs, forceUi) {
             const now = typeof nowMs === 'number' ? nowMs : Date.now();
             const model = state.computeModel(now);
+            const huOff = Boolean(model.telemetry && model.telemetry.huPowerOff);
+            if (huOff) {
+                if (!state._huPowerOffSent) {
+                    state._huPowerOffSent = true;
+                    renderer.render(model, Object.assign({}, settings.values, { enabled: false }), now);
+                }
+                syncLaneAnimTimer(false);
+                syncMediaMarqueeTimer(false);
+                return model;
+            }
+            state._huPowerOffSent = false;
             renderer.render(model, settings.values, now);
             const animating = Boolean(model.telemetry && model.telemetry.hudNav && model.telemetry.hudNav.laneAnimating);
             syncLaneAnimTimer(animating);
@@ -428,8 +449,20 @@ function createBackgroundRuntime(bg) {
         } catch (e) { log.warn('media fast: ' + (e.message || e)); }
     };
 
-    hub.onCallStateChange = () => {
+    let callRecoverTimer = null;
+    hub.onCallStateChange = (st, prev) => {
+        if (callRecoverTimer) {
+            clearTimeout(callRecoverTimer);
+            callRecoverTimer = null;
+        }
         try { state.tick(Date.now(), false); } catch (e) { log.warn('call tick: ' + (e.message || e)); }
+        if (st === 0 && prev > 0) {
+            callRecoverTimer = setTimeout(() => {
+                callRecoverTimer = null;
+                try { state.tick(Date.now(), false); } catch (e) { log.warn('call recover tick: ' + (e.message || e)); }
+            }, 2100);
+            if (callRecoverTimer && typeof callRecoverTimer.unref === 'function') callRecoverTimer.unref();
+        }
     };
     hub.start();
     if (hub.mediaTracker) {
@@ -1036,8 +1069,11 @@ mgu.run({
             if (model && model.hudReplayActive) {
                 parts.push(tr('Demo Replay') + ' ' + Math.ceil((runtime.hudReplayUntilMs - now) / 1000) + 's');
             }
-            const vAlive = Boolean(model && model.cidVision && model.cidVision.daemonAlive);
-            parts.push('CID Vision: ' + (vAlive ? 'OK' : 'Standby'));
+            const cv = model && model.cidVision ? model.cidVision : null;
+            const vAlive = Boolean(cv && cv.daemonAlive);
+            let vTag = 'CID: ' + (vAlive ? ('OK(' + (cv.frames || 0) + 'f ' + (cv.side || '?') + (cv.pixelFormat ? ' ' + cv.pixelFormat : '') + ')') : 'Standby');
+            if (cv && cv.lastError) vTag += ' [' + String(cv.lastError).slice(0, 36) + ']';
+            parts.push(vTag);
             setTwoRow('HUD_CALIB_INFO', tr('Calibration Status'), parts.join(' | '));
             try {
                 ui.text('BTN_HUD_PHONE_QR', phone.active ? tr('Stop Phone QR Calibration') : tr('Start Phone QR Calibration (10 min)'));

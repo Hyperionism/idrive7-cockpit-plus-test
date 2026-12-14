@@ -2,9 +2,9 @@
 // Copyright (C) 2026 Hyperionism (ID7 Cockpit+ Contributors)
 //
 // On-demand CID screen vision daemon for BMW iDrive 7.
-// Captures raw 1920x720 BGRA32 frames from winston-grabber (--pipeline=rgb,file)
-// via FIFO using posix_spawn with XDG_RUNTIME_DIR=/run/wayland and clean signal
-// mask. Stays completely dormant (0% CPU) until control.json requests capture.
+// Captures single raw 1920x720 frames on demand via winston-grabber (-s center -n 1)
+// to tmpfs, auto-detecting BGRA32 vs RGB24 by byte length, capturing stderr diagnostics,
+// and sleeping with 0% CPU / 0 wakeups (Linux inotify) whenever dormant.
 
 #include "vision_core.h"
 
@@ -18,6 +18,7 @@
 #include <poll.h>
 #include <spawn.h>
 #include <string>
+#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -30,9 +31,11 @@ namespace {
 
 constexpr uint32_t kCidW = 1920;
 constexpr uint32_t kCidH = 720;
-// BMW MGU winston-grabber --pipeline=rgb,file outputs 4-byte BGRA frames!
 constexpr size_t kFrameBytesBgra = (size_t)kCidW * kCidH * 4;
+constexpr size_t kFrameBytesRgb24 = (size_t)kCidW * kCidH * 3;
 constexpr int64_t kDeadmanMs = 15000;
+constexpr int64_t kActiveGrabIntervalMs = 500;
+constexpr int64_t kGrabTimeoutMs = 2500;
 
 volatile sig_atomic_t gStop = 0;
 
@@ -205,16 +208,52 @@ std::string serializeLanesJson(const std::vector<cockpit_vision::ParsedLane> &la
     return out;
 }
 
+std::string jsonEscape(const std::string &s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (size_t i = 0; i < s.size() && out.size() < 240; i++) {
+        const unsigned char c = (unsigned char)s[i];
+        if (c == '"' || c == '\\') { out.push_back('\\'); out.push_back((char)c); }
+        else if (c == '\n' || c == '\r' || c == '\t') { out.push_back(' '); }
+        else if (c >= 0x20 && c < 0x7f) { out.push_back((char)c); }
+    }
+    return out;
+}
+
+std::string serializeBoxJson(const cockpit_vision::RoiPct &b, bool valid) {
+    if (!valid || b.w <= 0.0f || b.h <= 0.0f) return "null";
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "{\"x\":%.1f,\"y\":%.1f,\"w\":%.1f,\"h\":%.1f}",
+                  (double)b.x, (double)b.y, (double)b.w, (double)b.h);
+    return std::string(buf);
+}
+
+struct GrabDiag {
+    std::string lastError;
+    std::string pixelFormat;
+    int exitCode = 0;
+    size_t frameBytes = 0;
+};
+
 void writeStateJson(const std::string &shmDir, uint64_t rev, bool grabberAlive,
                     const cockpit_vision::LaneResult &lane,
                     const cockpit_vision::JunctionResult &junc,
+                    const cockpit_vision::CardBox &card,
+                    const GrabDiag &diag,
                     int64_t previewTs, uint64_t framesRead, const char *sideName) {
     const std::string appName = lane.appName.empty() ? "unknown" : lane.appName;
     const std::string lanesJson = lane.active ? serializeLanesJson(lane.lanes) : "[]";
-    char head[1024];
+    const std::string escErr = jsonEscape(diag.lastError);
+    const std::string escFmt = jsonEscape(diag.pixelFormat);
+    const std::string detJson = std::string("{\"card\":") + serializeBoxJson(card.pct, card.valid) +
+                                ",\"junction\":" + serializeBoxJson(junc.box, junc.active) +
+                                ",\"lane\":" + serializeBoxJson(lane.box, lane.active) + "}";
+    char head[1536];
     std::snprintf(
         head, sizeof(head),
         "{\"rev\":%llu,\"ts\":%lld,\"grabberAlive\":%s,\"frames\":%llu,\"side\":\"%s\",\"app\":\"%s\","
+        "\"pixelFormat\":\"%s\",\"frameBytes\":%llu,\"exitCode\":%d,\"lastError\":\"%s\","
+        "\"detected\":%s,"
         "\"lane\":{\"active\":%s,\"w\":%u,\"h\":%u,\"hash\":\"%016llx\",\"roi\":\"%s\",\"lanes\":",
         (unsigned long long)rev,
         (long long)wallMs(),
@@ -222,6 +261,11 @@ void writeStateJson(const std::string &shmDir, uint64_t rev, bool grabberAlive,
         (unsigned long long)framesRead,
         sideName ? sideName : "unknown",
         appName.c_str(),
+        escFmt.c_str(),
+        (unsigned long long)diag.frameBytes,
+        diag.exitCode,
+        escErr.c_str(),
+        detJson.c_str(),
         lane.active ? "true" : "false",
         lane.img.w, lane.img.h,
         (unsigned long long)lane.img.hash,
@@ -242,119 +286,199 @@ void writeStateJson(const std::string &shmDir, uint64_t rev, bool grabberAlive,
     writeAtomic(shmDir + "/state.json", payload.data(), payload.size());
 }
 
-class GrabberProc {
+bool captureSingleFrame(const std::string &shmDir, std::vector<uint8_t> *frameBuf,
+                        cockpit_vision::PixelFormat *fmtOut, GrabDiag *diagOut) {
+    const std::string rawPath = shmDir + "/frame.raw";
+    ::unlink(rawPath.c_str());
+
+    int errPipe[2] = {-1, -1};
+    const bool hasPipe = (::pipe(errPipe) == 0);
+    if (hasPipe) {
+        ::fcntl(errPipe[0], F_SETFL, O_NONBLOCK);
+        ::fcntl(errPipe[0], F_SETFD, FD_CLOEXEC);
+        ::fcntl(errPipe[1], F_SETFD, FD_CLOEXEC);
+    }
+
+    std::string xdg = "XDG_RUNTIME_DIR=/run/wayland";
+    std::string wdisp = "WAYLAND_DISPLAY=wayland-0";
+    std::vector<char *> envp;
+    for (char **e = environ; e && *e; e++) {
+        if (std::strncmp(*e, "XDG_RUNTIME_DIR=", 16) != 0 &&
+            std::strncmp(*e, "WAYLAND_DISPLAY=", 16) != 0) {
+            envp.push_back(*e);
+        }
+    }
+    envp.push_back(const_cast<char *>(xdg.c_str()));
+    envp.push_back(const_cast<char *>(wdisp.c_str()));
+    envp.push_back(nullptr);
+
+    const char *bin = "/usr/bin/winston-grabber";
+    char *argv[] = {
+        const_cast<char *>(bin),
+        const_cast<char *>("-s"),
+        const_cast<char *>("center"),
+        const_cast<char *>("-n"),
+        const_cast<char *>("1"),
+        const_cast<char *>(rawPath.c_str()),
+        nullptr
+    };
+
+    posix_spawn_file_actions_t fa;
+    posix_spawnattr_t at;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawnattr_init(&at);
+    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+    if (hasPipe) {
+        posix_spawn_file_actions_adddup2(&fa, errPipe[1], 2);
+        posix_spawn_file_actions_addclose(&fa, errPipe[0]);
+        posix_spawn_file_actions_addclose(&fa, errPipe[1]);
+    } else {
+        posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+    }
+    sigset_t emptyMask;
+    sigemptyset(&emptyMask);
+    posix_spawnattr_setsigmask(&at, &emptyMask);
+    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSIGMASK);
+
+    pid_t pid = -1;
+    const int spErr = ::posix_spawn(&pid, bin, &fa, &at, argv, envp.data());
+    posix_spawn_file_actions_destroy(&fa);
+    posix_spawnattr_destroy(&at);
+    if (hasPipe) ::close(errPipe[1]);
+
+    if (spErr != 0 || pid <= 0) {
+        if (hasPipe) ::close(errPipe[0]);
+        diagOut->exitCode = -1;
+        diagOut->frameBytes = 0;
+        diagOut->lastError = std::string("posix_spawn failed: ") + std::strerror(spErr);
+        return false;
+    }
+
+    std::string stderrText;
+    auto drainErr = [&]() {
+        if (!hasPipe) return;
+        char buf[256];
+        for (;;) {
+            const ssize_t n = ::read(errPipe[0], buf, sizeof(buf));
+            if (n > 0) {
+                if (stderrText.size() < 240) stderrText.append(buf, (size_t)n);
+            } else {
+                break;
+            }
+        }
+    };
+
+    const int64_t t0 = nowMs();
+    int st = 0;
+    bool exited = false;
+    while (!gStop) {
+        drainErr();
+        const pid_t r = ::waitpid(pid, &st, WNOHANG);
+        if (r == pid) {
+            exited = true;
+            break;
+        }
+        if (nowMs() - t0 >= kGrabTimeoutMs) {
+            ::kill(pid, SIGKILL);
+            ::waitpid(pid, &st, 0);
+            break;
+        }
+        if (hasPipe) {
+            struct pollfd pfd{errPipe[0], POLLIN, 0};
+            ::poll(&pfd, 1, 25);
+        } else {
+            ::usleep(25000);
+        }
+    }
+    drainErr();
+    if (hasPipe) ::close(errPipe[0]);
+
+    if (!exited) {
+        ::unlink(rawPath.c_str());
+        diagOut->exitCode = -2;
+        diagOut->frameBytes = 0;
+        diagOut->lastError = stderrText.empty() ? "winston-grabber timeout" : ("timeout: " + stderrText);
+        return false;
+    }
+
+    const int code = WIFEXITED(st) ? WEXITSTATUS(st) : (WIFSIGNALED(st) ? (128 + WTERMSIG(st)) : -1);
+    diagOut->exitCode = code;
+
+    struct stat fst;
+    if (::stat(rawPath.c_str(), &fst) != 0 || fst.st_size <= 0) {
+        ::unlink(rawPath.c_str());
+        diagOut->frameBytes = 0;
+        char msg[64];
+        std::snprintf(msg, sizeof(msg), "exit=%d no frame.raw", code);
+        diagOut->lastError = stderrText.empty() ? std::string(msg) : (std::string(msg) + ": " + stderrText);
+        return false;
+    }
+
+    const size_t fsize = (size_t)fst.st_size;
+    diagOut->frameBytes = fsize;
+    if (fsize == kFrameBytesBgra) {
+        *fmtOut = cockpit_vision::PixelFormat::BGRA32;
+        diagOut->pixelFormat = "bgra32";
+    } else if (fsize == kFrameBytesRgb24) {
+        *fmtOut = cockpit_vision::PixelFormat::RGB24;
+        diagOut->pixelFormat = "rgb24";
+    } else {
+        ::unlink(rawPath.c_str());
+        char msg[96];
+        std::snprintf(msg, sizeof(msg), "exit=%d unexpected size=%llu", code, (unsigned long long)fsize);
+        diagOut->lastError = stderrText.empty() ? std::string(msg) : (std::string(msg) + ": " + stderrText);
+        return false;
+    }
+
+    FILE *fp = std::fopen(rawPath.c_str(), "rb");
+    if (!fp) {
+        ::unlink(rawPath.c_str());
+        diagOut->lastError = "open frame.raw failed";
+        return false;
+    }
+    if (frameBuf->size() != fsize) frameBuf->resize(fsize);
+    const size_t nread = std::fread(frameBuf->data(), 1, fsize, fp);
+    std::fclose(fp);
+    ::unlink(rawPath.c_str());
+    if (nread != fsize) {
+        diagOut->lastError = "short read on frame.raw";
+        return false;
+    }
+
+    diagOut->lastError.clear();
+    return true;
+}
+
+class DormantWatcher {
 public:
-    GrabberProc() = default;
-    ~GrabberProc() { stop(); }
-
-    bool running() const { return pid_ > 0 && fd_ >= 0; }
-    int fd() const { return fd_; }
-
-    bool start(const std::string &fifoPath) {
-        stop();
-        fifoPath_ = fifoPath;
-        ::unlink(fifoPath_.c_str());
-        if (::mkfifo(fifoPath_.c_str(), 0600) != 0 && errno != EEXIST) {
-            return false;
-        }
-        // Hold O_RDWR so open() never blocks and child crash is detected by waitpid
-        fd_ = ::open(fifoPath_.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
-        if (fd_ < 0) return false;
-
-        std::string xdg = "XDG_RUNTIME_DIR=/run/wayland";
-        std::string wdisp = "WAYLAND_DISPLAY=wayland-0";
-        std::vector<char *> envp;
-        for (char **e = environ; e && *e; e++) {
-            if (std::strncmp(*e, "XDG_RUNTIME_DIR=", 16) != 0 &&
-                std::strncmp(*e, "WAYLAND_DISPLAY=", 16) != 0) {
-                envp.push_back(*e);
-            }
-        }
-        envp.push_back(const_cast<char *>(xdg.c_str()));
-        envp.push_back(const_cast<char *>(wdisp.c_str()));
-        envp.push_back(nullptr);
-
-        const char *bin = "/usr/bin/winston-grabber";
-        char *argv[] = {
-            const_cast<char *>(bin),
-            const_cast<char *>("--screen=center"),
-            const_cast<char *>("--geometry=1920x720"),
-            const_cast<char *>("--fps=2"),
-            const_cast<char *>("--num-frames=0"),
-            const_cast<char *>("--pipeline=rgb,file"),
-            const_cast<char *>(fifoPath_.c_str()),
-            nullptr
-        };
-
-        posix_spawn_file_actions_t fa;
-        posix_spawnattr_t at;
-        posix_spawn_file_actions_init(&fa);
-        posix_spawnattr_init(&at);
-        // Suppress per-frame libdrm output on stdout/stderr
-        for (int i = 0; i < 3; i++) {
-            posix_spawn_file_actions_addopen(&fa, i, "/dev/null", O_RDWR, 0);
-        }
-        sigset_t emptyMask;
-        sigemptyset(&emptyMask);
-        posix_spawnattr_setsigmask(&at, &emptyMask);
-        posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSIGMASK);
-
-        pid_t pid = -1;
-        const int err = ::posix_spawn(&pid, bin, &fa, &at, argv, envp.data());
-        posix_spawn_file_actions_destroy(&fa);
-        posix_spawnattr_destroy(&at);
-        if (err != 0 || pid <= 0) {
-            ::close(fd_);
-            fd_ = -1;
-            return false;
-        }
-        pid_ = pid;
-        return true;
-    }
-
-    void stop() {
-        if (fd_ >= 0) {
-            ::close(fd_);
-            fd_ = -1;
-        }
-        if (pid_ > 0) {
-            ::kill(pid_, SIGTERM);
-            for (int i = 0; i < 15; i++) {
-                int st = 0;
-                if (::waitpid(pid_, &st, WNOHANG) == pid_) {
-                    pid_ = -1;
-                    break;
-                }
-                ::usleep(30000);
-            }
-            if (pid_ > 0) {
-                ::kill(pid_, SIGKILL);
-                int st = 0;
-                ::waitpid(pid_, &st, 0);
-                pid_ = -1;
-            }
-        }
-        if (!fifoPath_.empty()) {
-            ::unlink(fifoPath_.c_str());
+    explicit DormantWatcher(const std::string &dir) {
+        inFd_ = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (inFd_ >= 0) {
+            wd_ = ::inotify_add_watch(inFd_, dir.c_str(), IN_MOVED_TO | IN_CLOSE_WRITE | IN_CREATE);
         }
     }
+    ~DormantWatcher() {
+        if (inFd_ >= 0) ::close(inFd_);
+    }
 
-    bool checkAlive() {
-        if (pid_ <= 0) return false;
-        int st = 0;
-        const pid_t r = ::waitpid(pid_, &st, WNOHANG);
-        if (r == pid_) {
-            pid_ = -1;
-            if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
-            return false;
+    // Blocks with 0% CPU / 0 wakeups until control.json or another file in shmDir changes, or SIGTERM arrives.
+    void waitForChange() {
+        if (inFd_ < 0 || wd_ < 0) {
+            ::usleep(2000000);
+            return;
         }
-        return true;
+        struct pollfd pfd{inFd_, POLLIN, 0};
+        const int pr = ::poll(&pfd, 1, -1);
+        if (pr > 0 && (pfd.revents & POLLIN)) {
+            char buf[512];
+            while (::read(inFd_, buf, sizeof(buf)) > 0) { /* drain events */ }
+        }
     }
 
 private:
-    pid_t pid_ = -1;
-    int fd_ = -1;
-    std::string fifoPath_;
+    int inFd_ = -1;
+    int wd_ = -1;
 };
 
 }  // namespace
@@ -377,15 +501,13 @@ int main(int argc, char **argv) {
     reloadConfigIfChanged(&cfg, &cfgMtime);
 
     cockpit_vision::VisionPipeline pipeline;
-    GrabberProc grabber;
     ControlTracker ctrlTracker;
+    DormantWatcher dormantWatcher(shmDir);
 
-    // On-demand 1920x720 BGRA32 frame buffer: allocated only while grabbing, released (0 B) when dormant
+    // On-demand frame buffer: allocated only while actively grabbing, freed (0 B) when dormant
     std::vector<uint8_t> frameBuf;
     std::vector<uint8_t> previewBuf;
-    size_t frameOff = 0;
-    int64_t partialFrameStartMs = 0;
-    int64_t lastHealthCheckMs = 0;
+    GrabDiag diag;
 
     uint64_t rev = 0;
     uint64_t framesRead = 0;
@@ -393,104 +515,74 @@ int main(int argc, char **argv) {
     uint64_t lastJuncHash = 0;
     bool lastLaneActive = false;
     bool lastJuncActive = false;
-    int64_t lastCtrlCheck = 0;
+    bool wasActive = false;
     int64_t lastStateWriteMs = 0;
     int64_t lastPreviewMs = 0;
     int64_t lastPreviewTs = 0;
-    int64_t lastRetryMs = 0;
-    ControlState ctrl;
+    int64_t nextGrabAtMs = 0;
+    int failStreak = 0;
 
-    writeStateJson(shmDir, ++rev, false, cockpit_vision::LaneResult(), cockpit_vision::JunctionResult(), 0, framesRead, "unknown");
+    writeStateJson(shmDir, ++rev, false, cockpit_vision::LaneResult(), cockpit_vision::JunctionResult(),
+                   cockpit_vision::CardBox(), diag, 0, framesRead, "unknown");
 
     while (!gStop) {
         const int64_t now = nowMs();
-        if (now - lastCtrlCheck >= 250) {
-            lastCtrlCheck = now;
-            ctrl = readControl(shmDir, now, &ctrlTracker);
-            reloadConfigIfChanged(&cfg, &cfgMtime);
-        }
+        const ControlState ctrl = readControl(shmDir, now, &ctrlTracker);
+        reloadConfigIfChanged(&cfg, &cfgMtime);
 
         const bool wantGrab = ctrl.active || ctrl.calibrate;
         if (!wantGrab) {
-            if (grabber.running() || !frameBuf.empty()) {
-                grabber.stop();
+            if (wasActive || !frameBuf.empty()) {
+                wasActive = false;
+                failStreak = 0;
+                nextGrabAtMs = 0;
                 pipeline.reset();
-                frameOff = 0;
-                partialFrameStartMs = 0;
                 std::vector<uint8_t>().swap(frameBuf);
                 std::vector<uint8_t>().swap(previewBuf);
                 lastLaneActive = false;
                 lastJuncActive = false;
                 lastLaneHash = 0;
                 lastJuncHash = 0;
-                writeStateJson(shmDir, ++rev, false, cockpit_vision::LaneResult(), cockpit_vision::JunctionResult(), lastPreviewTs, framesRead, "unknown");
+                writeStateJson(shmDir, ++rev, false, cockpit_vision::LaneResult(), cockpit_vision::JunctionResult(),
+                               cockpit_vision::CardBox(), diag, lastPreviewTs, framesRead, "unknown");
                 lastStateWriteMs = now;
             }
-            ::usleep(120000);
+            // Zero-polling kernel inotify sleep: 0 wakeups/hour, 0% CPU, never blocks MGU deep sleep!
+            dormantWatcher.waitForChange();
             continue;
         }
 
-        if (!grabber.running() || !grabber.checkAlive()) {
-            if (now - lastRetryMs >= 3000) {
-                lastRetryMs = now;
-                frameOff = 0;
-                partialFrameStartMs = 0;
-                if (frameBuf.size() != kFrameBytesBgra) {
-                    frameBuf.resize(kFrameBytesBgra);
-                }
-                if (grabber.start(shmDir + "/cid.fifo")) {
-                    writeStateJson(shmDir, ++rev, true, cockpit_vision::LaneResult(), cockpit_vision::JunctionResult(), lastPreviewTs, framesRead, "unknown");
-                    lastStateWriteMs = now;
-                }
-            } else {
-                ::usleep(100000);
-            }
+        wasActive = true;
+        if (now < nextGrabAtMs) {
+            const int64_t waitMs = std::min<int64_t>(200, nextGrabAtMs - now);
+            ::usleep((useconds_t)(waitMs * 1000));
             continue;
         }
 
-        struct pollfd pfd;
-        pfd.fd = grabber.fd();
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        const int pr = ::poll(&pfd, 1, 250);
-        if (pr <= 0 || !(pfd.revents & POLLIN)) {
-            if (now - lastHealthCheckMs >= 1000) {
-                lastHealthCheckMs = now;
-                if (!grabber.checkAlive()) {
-                    frameOff = 0;
-                    partialFrameStartMs = 0;
-                } else if (frameOff > 0 && partialFrameStartMs > 0 && (now - partialFrameStartMs > 3000)) {
-                    // Partial frame stalled >3s: reset frame alignment and restart grabber
-                    frameOff = 0;
-                    partialFrameStartMs = 0;
-                    grabber.stop();
-                }
-            }
+        cockpit_vision::PixelFormat pixFmt = cockpit_vision::PixelFormat::BGRA32;
+        if (!captureSingleFrame(shmDir, &frameBuf, &pixFmt, &diag)) {
+            failStreak++;
+            static const int64_t kBackoffsMs[4] = {3000, 10000, 30000, 60000};
+            const int64_t delay = kBackoffsMs[std::min(3, failStreak - 1)];
+            nextGrabAtMs = nowMs() + delay;
+            writeStateJson(shmDir, ++rev, false, cockpit_vision::LaneResult(), cockpit_vision::JunctionResult(),
+                           cockpit_vision::CardBox(), diag, lastPreviewTs, framesRead, "unknown");
+            lastStateWriteMs = nowMs();
             continue;
         }
 
-        const ssize_t n = ::read(grabber.fd(), frameBuf.data() + frameOff, kFrameBytesBgra - frameOff);
-        if (n <= 0) {
-            if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
-            frameOff = 0;
-            partialFrameStartMs = 0;
-            grabber.stop();
-            continue;
-        }
-        if (frameOff == 0) partialFrameStartMs = now;
-        frameOff += (size_t)n;
-        if (frameOff < kFrameBytesBgra) continue;
-        frameOff = 0;
-        partialFrameStartMs = 0;
+        failStreak = 0;
         framesRead++;
+        const int64_t afterGrab = nowMs();
+        nextGrabAtMs = afterGrab + kActiveGrabIntervalMs;
 
-        // Complete 1920x720 BGRA32 frame received
         cockpit_vision::LaneResult lane;
         cockpit_vision::JunctionResult junc;
+        cockpit_vision::CardBox card;
         int detectedSide = 0;
-        pipeline.processFrame(frameBuf.data(), kCidW, kCidH, cockpit_vision::PixelFormat::BGRA32,
+        pipeline.processFrame(frameBuf.data(), kCidW, kCidH, pixFmt,
                               cfg, ctrl.active && ctrl.needLane, ctrl.active && ctrl.needJunction,
-                              &lane, &junc, &detectedSide);
+                              &lane, &junc, &detectedSide, &card);
         const char *sideName = detectedSide == 2 ? "right" : (detectedSide == 1 ? "left" : "unknown");
 
         bool stateDirty = false;
@@ -515,10 +607,9 @@ int main(int argc, char **argv) {
             stateDirty = true;
         }
 
-        if (ctrl.calibrate && now - lastPreviewMs >= 1000) {
-            lastPreviewMs = now;
-            cockpit_vision::makePreviewRgb24(frameBuf.data(), kCidW, kCidH,
-                                             cockpit_vision::PixelFormat::BGRA32,
+        if (ctrl.calibrate && afterGrab - lastPreviewMs >= 1000) {
+            lastPreviewMs = afterGrab;
+            cockpit_vision::makePreviewRgb24(frameBuf.data(), kCidW, kCidH, pixFmt,
                                              640, 240, &previewBuf);
             if (writeAtomic(shmDir + "/cid_preview.rgb", previewBuf.data(), previewBuf.size())) {
                 lastPreviewTs = wallMs();
@@ -526,13 +617,13 @@ int main(int argc, char **argv) {
             }
         }
 
-        // Write immediately on change, or heartbeat every 3s while active so OEM lane injector never expires
-        if (stateDirty || (now - lastStateWriteMs >= 3000)) {
-            writeStateJson(shmDir, ++rev, true, lane, junc, lastPreviewTs, framesRead, sideName);
-            lastStateWriteMs = now;
+        // Write immediately on change, or heartbeat every 3s while active
+        if (stateDirty || (afterGrab - lastStateWriteMs >= 3000)) {
+            writeStateJson(shmDir, ++rev, true, lane, junc, card, diag, lastPreviewTs, framesRead, sideName);
+            lastStateWriteMs = afterGrab;
         }
     }
 
-    grabber.stop();
+    ::unlink((shmDir + "/frame.raw").c_str());
     return 0;
 }

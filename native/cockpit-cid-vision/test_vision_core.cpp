@@ -130,7 +130,7 @@ int main() {
         assert(detectGuidanceHeader(img.data(), fw, fh, PixelFormat::BGRA32));
         LaneResult lr;
         assert(extractLaneCutout(img.data(), fw, fh, PixelFormat::BGRA32, cfg, &lr));
-        assert(lr.active && lr.roiName == "laneUpper" && lr.appName == "amap");
+        assert(lr.active && (lr.roiName == "laneCardBottom" || lr.roiName == "laneUpper") && lr.appName == "amap");
         assert(lr.img.rgba[3] == 0);
         assert(lr.lanes.size() == 4);
         assert(!lr.lanes[0].hi && !lr.lanes[1].hi);
@@ -144,7 +144,7 @@ int main() {
         auto shifted = makeNightAmapBgra(true, false, 108);
         LaneResult lr;
         assert(extractLaneCutout(shifted.data(), fw, fh, PixelFormat::BGRA32, cfg, &lr));
-        assert(lr.active && lr.roiName == "laneUpperShifted");
+        assert(lr.active && (lr.roiName == "laneCardBottom" || lr.roiName == "laneUpperShifted"));
     }
 
     // 3. Left-aligned music lyric line inside lane ROI -> rejected by horizontal center check!
@@ -175,7 +175,7 @@ int main() {
         pipe.processFrame(jImg.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr, &jr);
         assert(!jr.active);
         pipe.processFrame(jImg.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr, &jr);
-        assert(jr.active && jr.roiName == "junction3d");
+        assert(jr.active && (jr.roiName == "junctionAdaptive" || jr.roiName == "junction3d"));
         assert(jr.img.w == 320 && jr.img.h == 280);
         pipe.processFrame(plainImg.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr, &jr);
         assert(jr.active);
@@ -190,11 +190,82 @@ int main() {
         assert(detectNavApp(rhdImg.data(), fw, fh, PixelFormat::BGRA32) == "amap");
         JunctionResult jr;
         assert(extractJunction3d(rhdImg.data(), fw, fh, PixelFormat::BGRA32, cfg, &jr));
-        assert(jr.active && jr.roiName == "junction3d_rhd");
+        assert(jr.active && (jr.roiName == "junctionAdaptive_rhd" || jr.roiName == "junction3d_rhd"));
         LaneResult lr;
-        assert(extractLaneCutout(rhdImg.data(), fw, fh, PixelFormat::BGRA32, cfg, &lr));
-        assert(lr.active && lr.roiName == "laneLower_rhd");
+        assert(extractLaneCutout(rhdImg.data(), fw, fh, PixelFormat::BGRA32, cfg, &lr, 2, nullptr, &jr));
+        assert(lr.active && (lr.roiName == "laneSubJunction_rhd" || lr.roiName == "laneLower_rhd"));
         assert(lr.lanes.size() == 1 && lr.lanes[0].hi);
+    }
+
+    // 7. RHD 10.25" G20 night Amap regular guidance card (wide right Dock 86%..100%, card 57%..85%, 2 lanes at y=47%..55%)
+    {
+        std::vector<uint8_t> img((size_t)fw * fh * 4, 255);
+        fillRectBgra(img, fw, fh, 0, 0, fw, fh, 18, 34, 46);
+        fillRectBgra(img, fw, fh, 1650, 0, fw, fh, 232, 236, 240); // wide bright RHD CarPlay Dock (86%..100%)
+        // RHD card: x=1094..1632 (57%..85%), y=16..406 (2.2%..56.4%)
+        fillRectBgra(img, fw, fh, 1094, 16, 1632, 406, 10, 14, 24);
+        fillRectBgra(img, fw, fh, 1130, 44, 1190, 128, 250, 250, 250);
+        fillRectBgra(img, fw, fh, 1220, 56, 1520, 98, 245, 245, 245);
+        fillRectBgra(img, fw, fh, 1140, 146, 1560, 182, 230, 235, 240);
+        // 2 centered lane arrows inside card bottom (y=340..392)
+        drawUpArrowBgra(img, fw, fh, 1326, 342, 255, 255, 255);
+        drawRightArrowBgra(img, fw, fh, 1398, 342, 255, 255, 255);
+
+        CardBox card = detectGuidanceCard(img.data(), fw, fh, PixelFormat::BGRA32);
+        assert(card.valid && card.side == 2);
+        assert(card.x1 <= 1648 && card.x0 >= 1080); // Must NOT clip into right Dock!
+        LaneResult lr;
+        assert(extractLaneCutout(img.data(), fw, fh, PixelFormat::BGRA32, cfg, &lr, card.side, &card, nullptr));
+        assert(lr.active && lr.lanes.size() == 2);
+    }
+
+    // 8. RHD 10.25" night Amap 2D junction (wide right Dock 86%..100%, double-row dark header + green exit badge,
+    //    nighttime TEAL/CYAN junction diagram + bottom single white lane arrow) in BOTH BGRA32 and RGB24!
+    {
+        std::vector<uint8_t> img((size_t)fw * fh * 4, 255);
+        fillRectBgra(img, fw, fh, 0, 0, fw, fh, 14, 24, 34);
+        fillRectBgra(img, fw, fh, 1650, 0, fw, fh, 230, 234, 238); // wide bright RHD Dock
+        // Double-row dark header (y=16..230, shifted lower than 25.5%!) with green exit badge
+        fillRectBgra(img, fw, fh, 1094, 16, 1632, 230, 10, 14, 24);
+        fillRectBgra(img, fw, fh, 1130, 42, 1190, 120, 250, 250, 250);
+        fillRectBgra(img, fw, fh, 1220, 50, 1460, 95, 245, 245, 245);
+        fillRectBgra(img, fw, fh, 1130, 145, 1230, 195, 18, 152, 74); // green exit badge
+        fillRectBgra(img, fw, fh, 1250, 152, 1580, 192, 235, 240, 245);
+        // Nighttime TEAL/CYAN 2D junction diagram (y=230..608): RGB(28, 158, 152) where B ~ G!
+        fillRectBgra(img, fw, fh, 1094, 230, 1632, 608, 28, 158, 152);
+        fillRectBgra(img, fw, fh, 1295, 230, 1435, 608, 30, 34, 40);   // dark asphalt
+        fillRectBgra(img, fw, fh, 1289, 230, 1295, 608, 245, 245, 245);
+        fillRectBgra(img, fw, fh, 1435, 230, 1441, 608, 245, 245, 245);
+        fillRectBgra(img, fw, fh, 1352, 242, 1378, 598, 252, 208, 20); // yellow route arrow
+        // Bottom 1-lane bar (y=608..694)
+        fillRectBgra(img, fw, fh, 1094, 608, 1632, 694, 10, 14, 24);
+        drawUpArrowBgra(img, fw, fh, 1363, 626, 255, 255, 255);
+
+        VisionPipeline pipe;
+        LaneResult lr;
+        JunctionResult jr;
+        int side = 0;
+        CardBox card;
+        pipe.processFrame(img.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr, &jr, &side, &card);
+        pipe.processFrame(img.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr, &jr, &side, &card);
+        assert(side == 2 && card.valid);
+        assert(jr.active && jr.img.w == 320 && jr.img.h == 280);
+        assert(lr.active && lr.lanes.size() == 1 && lr.lanes[0].hi);
+
+        // Convert to RGB24 and verify identical detection
+        std::vector<uint8_t> rgb24((size_t)fw * fh * 3, 0);
+        for (size_t i = 0; i < (size_t)fw * fh; i++) {
+            rgb24[i * 3 + 0] = img[i * 4 + 2];
+            rgb24[i * 3 + 1] = img[i * 4 + 1];
+            rgb24[i * 3 + 2] = img[i * 4 + 0];
+        }
+        VisionPipeline pipeRgb;
+        LaneResult lr2;
+        JunctionResult jr2;
+        int side2 = 0;
+        pipeRgb.processFrame(rgb24.data(), fw, fh, PixelFormat::RGB24, cfg, true, true, &lr2, &jr2, &side2);
+        pipeRgb.processFrame(rgb24.data(), fw, fh, PixelFormat::RGB24, cfg, true, true, &lr2, &jr2, &side2);
+        assert(side2 == 2 && jr2.active && lr2.active && lr2.lanes.size() == 1);
     }
 
     std::printf("cockpit-cid-vision BGRA32 & Amap/Baidu LHD/RHD tests: ALL PASSED\n");

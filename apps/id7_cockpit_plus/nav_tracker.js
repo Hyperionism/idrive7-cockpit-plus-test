@@ -990,7 +990,7 @@ class NavTracker {
         }
     }
 
-    snapshot(nowWallMs, nowMonoMs, localClockOffsetMin) {
+    snapshot(nowWallMs, nowMonoMs, localClockOffsetMin, junctionTriggerM) {
         const wall = typeof nowWallMs === 'number' ? nowWallMs : Date.now();
         const mNow = typeof nowMonoMs === 'number' ? nowMonoMs : mono();
         this._pollStatusFiles(wall);
@@ -1102,9 +1102,11 @@ class NavTracker {
                 this.lastTurnKeyForJunc = curJuncKey;
             }
         }
+        const rawTrigM = typeof junctionTriggerM === 'number' && isFinite(junctionTriggerM) ? junctionTriggerM : 350;
+        const triggerM = Math.max(50, Math.min(1500, rawTrigM));
         const junctionTrigger = Boolean(
             isProjected && (
-                (maneuverNeedsJunction && turnDistMeters !== null && turnDistMeters <= 150) ||
+                (maneuverNeedsJunction && turnDistMeters !== null && turnDistMeters <= triggerM) ||
                 (this.junctionHoldUntilMs > 0 && mNow < this.junctionHoldUntilMs)
             )
         );

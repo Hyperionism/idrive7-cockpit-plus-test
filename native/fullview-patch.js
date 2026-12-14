@@ -17,7 +17,7 @@ const UPSTREAM_PINS = {
   idriveAppsRepo: 'robertnisipeanu/idrive-apps',
   idriveAppsCommit: '2cafdd61153b2b285aa34c2ba6c79347f2b53926',
   clusterRenderVersion: '2.9.12',
-  wazeOnClusterVersion: '2.9.10',
+  wazeOnClusterVersion: '2.9.11',
   robertnWazeAppVersion: '0.7.1'
 };
 
@@ -1612,7 +1612,7 @@ function patchIdriveApps(rootDir) {
   const wocConfPath = path.join(wocDir, 'waze-on-cluster.conf');
   let wocConf = fs.readFileSync(wocConfPath, 'utf8');
   wocConf = setIniLine(wocConf, 'tex_size', '1632x720');
-  wocConf = setIniLine(wocConf, 'idle_ms', '600000');
+  wocConf = setIniLine(wocConf, 'idle_ms', '120000');
   wocConf = setIniLine(wocConf, 'stall_ms', '60000');
   fs.writeFileSync(wocConfPath, wocConf, 'utf8');
 

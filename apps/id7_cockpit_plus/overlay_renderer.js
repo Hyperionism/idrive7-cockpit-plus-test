@@ -35,7 +35,7 @@ const {
 } = require('./units');
 const {
     NW: HUD_NAV_W, NH: HUD_NAV_H, ROAD_W: HUD_ROAD_W, ROAD_H: HUD_ROAD_H,
-    drawHudNav, drawHudRoadBanner, drawExitBadge, measureExitBadge, hudNavKey, hudRoadKey,
+    drawHudNav, drawHudRoadBanner, drawExitBadge, measureExitBadge, drawLaneRow, hudNavKey, hudRoadKey,
 } = require('./hud_nav_renderer');
 const { drawArrow } = require('./redline_hud_nav');
 const { metres } = require('./redline_nav');
@@ -1577,9 +1577,14 @@ class OverlayRenderer {
             Boolean(hn && hn.junctionTrigger)
         );
         const hudJunctionActive = showHudCidJunc || wantCarplayHudJunc;
+        const showHudNativeLane = Boolean(
+            showHud && !hudPauseInSport && !wocHudOn && hudJunctionActive && lanesOn &&
+            hn && hn.show && hn.show.lanes && Array.isArray(hn.show.lanes.lanes) && hn.show.lanes.lanes.length > 0
+        );
         const showHudCidLane = Boolean(
             showHud && !hudPauseInSport && cidLaneMode !== 'off' && !lanesOn && !oemAmapLaneActive && cidLaneObj
         );
+        const showAnyHudLane = showHudNativeLane || showHudCidLane;
         const hudLayoutProfile = s.hudLayoutProfile === 'reduced' ? 'reduced' : 'standard';
         const isReducedHud = hudLayoutProfile === 'reduced';
         const hudShowVitals = s.hudShowVitals !== false;
@@ -2426,12 +2431,12 @@ class OverlayRenderer {
         const jCfg = (!isReducedHud && visionLayout && visionLayout.hudJunction) ? visionLayout.hudJunction : defaultJuncBase;
         const juncMinY = hudNavStripMode ? (navY + navH + 4) : minRightTopY;
         const hudJuncW = clamp(Math.round(hudNavStripMode ? (isReducedHud ? 184 : 204) : jCfg.w) & ~3, 120, 320);
-        const maxJuncH = showHudCidLane ? Math.max(96, (hudLaneRect.y - 6) - juncMinY) : (hudNavStripMode ? 180 : 240);
+        const maxJuncH = showAnyHudLane ? Math.max(96, (hudLaneRect.y - 6) - juncMinY) : (hudNavStripMode ? 180 : 240);
         const rawJuncH = hudNavStripMode
-            ? (showHudCidLane ? (isReducedHud ? 148 : 152) : (isReducedHud ? 156 : 164))
+            ? (showAnyHudLane ? (isReducedHud ? 148 : 152) : (isReducedHud ? 156 : 164))
             : jCfg.h;
         const hudJuncH = clamp(Math.round(rawJuncH) & ~3, 96, Math.max(96, maxJuncH & ~3));
-        const maxJuncY = showHudCidLane ? Math.max(juncMinY, hudLaneRect.y - hudJuncH - 6) : Math.max(juncMinY, 400 - hudJuncH);
+        const maxJuncY = showAnyHudLane ? Math.max(juncMinY, hudLaneRect.y - hudJuncH - 6) : Math.max(juncMinY, 400 - hudJuncH);
         const baseJuncY = hudNavStripMode ? juncMinY : (Math.round(jCfg.y) + hy);
         const hudJuncRect = {
             x: clamp(Math.round(jCfg.x) + hx, 120, 800 - hudJuncW),
@@ -2502,7 +2507,7 @@ class OverlayRenderer {
 
         // 2c. HUD NAVIGATION LAYER (zero-overlap with hud_road & hud_cid_lane; sleek compact mode in Reduced-Height)
         this._lastHudNavCtx = showOwnHudNav
-            ? { navX, navY, navW, navH, showHudRoad, stripWithRoad, navCompact, hudNavStripMode }
+            ? { navX, navY, navW, navH, showHudRoad, stripWithRoad, navCompact, hudNavStripMode, showHudNativeLane, hudLaneRect }
             : null;
         if (showOwnHudNav) {
             const lHudNav = this._ensureOrLocal('hud_nav', {
@@ -2546,8 +2551,27 @@ class OverlayRenderer {
             });
         }
 
-        // 2e. HUD TRANSPARENT CID LANE BAR CUTOUT (below junction box / hud_nav, protocol-first)
-        if (showHudCidLane && cidLaneObj) {
+        // 2e. HUD LANE BAR (below junction box / hud_nav): Priority 1 = Native SOME/IP lanes during junction view; Priority 2 = CID cutout
+        if (showHudNativeLane) {
+            const lHudL = this._ensureOrLocal('hud_cid_lane', Object.assign({
+                target: 'hud', klass: 'overlay', contend: false, visible: true, z: 15,
+            }, hudLaneRect));
+            const lk = 'nat|' + hudNavKey({ lanes: hn.show.lanes }) + '|' + hudLaneRect.w + 'x' + hudLaneRect.h;
+            if (lk !== this.lastHudCidLaneKey || !lHudL.prevBuf) {
+                lHudL.cv.clear(COL.clear);
+                drawLaneRow(lHudL.cv, hn.show.lanes, Math.round(hudLaneRect.w / 2), Math.round(hudLaneRect.h / 2) + 2,
+                    COL.white, [130, 142, 158, 210], COL.blue, {
+                        maxW: hudLaneRect.w - 12,
+                        cellMaxW: 36,
+                        h: Math.min(44, hudLaneRect.h - 6),
+                        alpha: 1,
+                        underlineAlpha: 1,
+                    });
+                this.lastHudCidLaneKey = lk;
+            }
+            this._setVisible('hud_cid_lane', true);
+            this._upload('hud_cid_lane');
+        } else if (showHudCidLane && cidLaneObj) {
             const lHudL = this._ensureOrLocal('hud_cid_lane', Object.assign({
                 target: 'hud', klass: 'overlay', contend: false, visible: true, z: 15,
             }, hudLaneRect));
@@ -3206,14 +3230,36 @@ class OverlayRenderer {
         if (!lHudNav || !lHudNav.visible) return false;
         const nk = hudNavKey(hudNavSnap.show) + '|hr=' + (ctx.showHudRoad ? 1 : 0) + '|sr=' + (ctx.stripWithRoad ? 1 : 0) +
             '|c=' + (ctx.navCompact ? 1 : 0) + '|st=' + (ctx.hudNavStripMode ? 1 : 0) + '|s=' + ctx.navW + 'x' + ctx.navH;
-        if (nk === this.lastHudNavKey && (!this.cr || lHudNav.prevBuf)) return true;
-        drawHudNav(lHudNav.cv, hudNavSnap.show, {
-            hideRoad: ctx.hudNavStripMode ? !ctx.stripWithRoad : ctx.showHudRoad,
-            compact: ctx.navCompact,
-            strip: ctx.hudNavStripMode,
-        });
-        this.lastHudNavKey = nk;
-        this._upload('hud_nav');
+        if (nk !== this.lastHudNavKey || (this.cr && !lHudNav.prevBuf)) {
+            drawHudNav(lHudNav.cv, hudNavSnap.show, {
+                hideRoad: ctx.hudNavStripMode ? !ctx.stripWithRoad : ctx.showHudRoad,
+                compact: ctx.navCompact,
+                strip: ctx.hudNavStripMode,
+            });
+            this.lastHudNavKey = nk;
+            this._upload('hud_nav');
+        }
+        if (ctx.showHudNativeLane && ctx.hudLaneRect && hudNavSnap.show.lanes &&
+            Array.isArray(hudNavSnap.show.lanes.lanes) && hudNavSnap.show.lanes.lanes.length > 0) {
+            const lHudL = this.layers.hud_cid_lane;
+            if (lHudL && lHudL.visible) {
+                const lr = ctx.hudLaneRect;
+                const lk = 'nat|' + hudNavKey({ lanes: hudNavSnap.show.lanes }) + '|' + lr.w + 'x' + lr.h;
+                if (lk !== this.lastHudCidLaneKey || (this.cr && !lHudL.prevBuf)) {
+                    lHudL.cv.clear(COL.clear);
+                    drawLaneRow(lHudL.cv, hudNavSnap.show.lanes, Math.round(lr.w / 2), Math.round(lr.h / 2) + 2,
+                        COL.white, [130, 142, 158, 210], COL.blue, {
+                            maxW: lr.w - 12,
+                            cellMaxW: 36,
+                            h: Math.min(44, lr.h - 6),
+                            alpha: 1,
+                            underlineAlpha: 1,
+                        });
+                    this.lastHudCidLaneKey = lk;
+                    this._upload('hud_cid_lane');
+                }
+            }
+        }
         return true;
     }
 

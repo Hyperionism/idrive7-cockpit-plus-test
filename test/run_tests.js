@@ -3331,8 +3331,8 @@ function inBox(x, y, box) {
         assert.strictEqual(appSpec.title, 'Cockpit+');
         assert.strictEqual(appSpec.loggingId, 'OA7C');
         assert.strictEqual(appSpec.requires && appSpec.requires['cluster-render'], '2.9.12');
-        assert.strictEqual(appSpec.requires && appSpec.requires['waze-on-cluster'], '2.9.10');
-        assert.strictEqual(appSpec.requires && appSpec.requires['cockpit-fullview'], '1.2.2');
+        assert.strictEqual(appSpec.requires && appSpec.requires['waze-on-cluster'], '2.9.11');
+        assert.strictEqual(appSpec.requires && appSpec.requires['cockpit-fullview'], '1.2.3');
         assert(!appSpec.npmFiles, 'jpeg_decoder.js must be bundled directly without npmFiles');
         assert(fs.existsSync(path.join(APP_DIR, 'jpeg_decoder.js')));
 
@@ -5617,9 +5617,9 @@ function inBox(x, y, box) {
         assert(mainSrc.indexOf('renderer.renderHudNavFast(') >= 0, 'laneAnimTimer must use lightweight renderHudNavFast');
         assert(mainSrc.indexOf('warmupCjkAsync') >= 0, 'main.js must schedule async CJK warmup');
 
-        // 7. cockpit_lane_inject.js adaptive polling, backoff & async shutdown
+        // 7. cockpit_lane_inject.js zero-polling fs.watch supervisor, backoff & async shutdown
         const laneSrc = fs.readFileSync(path.join(ROOT, 'tools', 'cockpit-fullview', 'files', 'cockpit_lane_inject.js'), 'utf8');
-        assert(laneSrc.indexOf('scheduleTick(1500)') >= 0, 'cockpit_lane_inject must relax idle poll to 1500ms');
+        assert(laneSrc.indexOf('fs.watch(dir') >= 0, 'cockpit_lane_inject must use zero-polling fs.watch when dormant');
         assert(laneSrc.indexOf('cachedPmgSchema') >= 0 && laneSrc.indexOf('initBackoffMs') >= 0, 'cockpit_lane_inject must cache schema and backoff on error');
         assert(laneSrc.indexOf('clearPromise = sendLanes([], ++state.uid)') >= 0, 'cockpit_lane_inject shutdown must await lane clear promise');
         assert.strictEqual(typeof laneInject.buildLanePayload, 'function');
@@ -5636,14 +5636,14 @@ function inBox(x, y, box) {
         assert(cppMain.indexOf('01777') >= 0, 'main.cpp must use sticky 01777 on /dev/shm/cockpit-vision');
         assert(cppMain.indexOf('CLOCK_MONOTONIC') >= 0 && cppMain.indexOf('dead-man') >= 0, 'ControlTracker must use CLOCK_MONOTONIC');
         assert(cppMain.indexOf('std::vector<uint8_t>().swap(frameBuf)') >= 0, 'main.cpp must release 5.53MiB frameBuf when dormant');
-        assert(cppCore.indexOf('const int side = (needLane || needJunc) ? detectCardSide(frame, fw, fh, fmt) : 0;') >= 0, 'VisionPipeline::processFrame must compute detectCardSide once');
+        assert(cppCore.indexOf('detectGuidanceCard(frame, fw, fh, fmt)') >= 0, 'VisionPipeline::processFrame must compute detectGuidanceCard once');
     });
 
     await test('v0.9.33 upstream 0.9.7/0.16.6 FullView MapUpload + PR #315 sleep guard', async () => {
         const { UPSTREAM_PINS } = require(path.join(ROOT, 'native', 'fullview-patch'));
         assert.strictEqual(UPSTREAM_PINS.idriveAppsCommit, '2cafdd61153b2b285aa34c2ba6c79347f2b53926');
         assert.strictEqual(UPSTREAM_PINS.clusterRenderVersion, '2.9.12');
-        assert.strictEqual(UPSTREAM_PINS.wazeOnClusterVersion, '2.9.10');
+        assert.strictEqual(UPSTREAM_PINS.wazeOnClusterVersion, '2.9.11');
 
         // PR #315: unavailable VehicleCondition (15 / SIGNAL_UNBEFUELLT) expires ignition exception after 3001ms
         const { Diag } = require(path.join(KIT_RT, 'diag'));
@@ -5712,6 +5712,163 @@ function inBox(x, y, box) {
         rLane.close();
         const mainCode = fs.readFileSync(path.join(APP_DIR, 'main.js'), 'utf8');
         assert(mainCode.indexOf('cluster_cid_lane:') >= 0 && mainCode.indexOf('clusterCidLaneNudgeX') >= 0, 'Position Studio must include cluster_cid_lane');
+    });
+
+    await test('v0.9.35 fixes: native HUD lanes under junction, 350m trigger, Issue #31 callState, 65533 sentinels, MGU sleep guard & OEM confirm', async () => {
+        const { OverlayRenderer } = require(path.join(APP_DIR, 'overlay_renderer'));
+        const { NavTracker } = require(path.join(APP_DIR, 'nav_tracker'));
+        const {
+            SignalHub, decodeCallState, decodeHuPowerOff, decodeVehicleLocked,
+            isValidU12, isValidU16,
+        } = require(path.join(APP_DIR, 'signals'));
+        const { buildDemoJunctionRgba } = require(path.join(APP_DIR, 'cid_vision_client'));
+        const laneInject = require(path.join(ROOT, 'tools', 'cockpit-fullview', 'files', 'cockpit_lane_inject'));
+
+        // 1. Native SOME/IP lane bar persists below HUD junction view (Google/Baidu) with 0 overlap against hud_junction
+        const r = new OverlayRenderer({ allowPanel: true });
+        const nativeLanes = {
+            lanes: [
+                { hi: false, follow: 'STRAIGHT_ON', follows: ['STRAIGHT_ON'], others: [], info: 'NONE' },
+                { hi: true, follow: 'RIGHT', follows: ['RIGHT'], others: [], info: 'NONE' },
+                { hi: true, follow: 'RIGHT', follows: ['RIGHT'], others: [], info: 'NONE' },
+            ],
+            markers: ['SOLID', 'DASHED', 'DASHED', 'SOLID'],
+            rec: 1,
+        };
+        const juncWithNativeLanesModel = {
+            units: unitsMod.METRIC_PRESET,
+            profile: { vehicleType: 'ice', engineOn: true, mode: 'gas_warm', isEv: false },
+            telemetry: {
+                speedKmh: 58, rpm: 1900, stage: 'D', driveMode: 'comfort',
+                hudNav: {
+                    routeActive: true, guide: 'CAR_PLAY', hasLanes: true, junctionTrigger: true, turnDistMeters: 140,
+                    show: { kind: 'turn', dir: 'RIGHT', dist: '140', unit: 'm', road: '青衣鄉事會路', lanes: nativeLanes },
+                },
+            },
+            efficiency: { evKmPerKwh: null, fuelLPer100km: 7.4 },
+            cidVision: { daemonAlive: true, app: 'unknown', junction: Object.assign({ active: true }, buildDemoJunctionRgba()) },
+        };
+        r.render(juncWithNativeLanesModel, {
+            enabled: true, hudNavMode: 'own_nav_minimap', hudJunctionMode: 'auto',
+            hudShowRoad: true, hudShowTurn: true, hudShowVitals: true, cidLaneMode: 'hud',
+        }, 2000);
+        assert.strictEqual(Boolean(r.layers.hud_nav && r.layers.hud_nav.visible), true, 'HUD turn strip must stay visible during junction');
+        assert.strictEqual(Boolean(r.layers.hud_junction && r.layers.hud_junction.visible), true, 'HUD junction must be visible');
+        assert.strictEqual(Boolean(r.layers.hud_cid_lane && r.layers.hud_cid_lane.visible), true, 'Native SOME/IP lanes must render in hud_cid_lane below junction');
+        assert(r.layers.hud_junction.rect.y + r.layers.hud_junction.rect.h <= r.layers.hud_cid_lane.rect.y,
+            'hud_junction must not overlap native lane bar below it');
+        let laneInk = 0;
+        const lCv = r.layers.hud_cid_lane.cv;
+        for (let i = 3; i < lCv.d.length; i += 4) if (lCv.d[i] > 80) laneInk++;
+        assert(laneInk > 80, 'Native lane bar canvas must contain rendered lane arrows, got ' + laneInk);
+        r.close();
+
+        // 2. Configurable junction trigger distance (default 350m, custom 150m / 500m)
+        const nt = new NavTracker();
+        nt.feedField('carplay', 'projectedGuidanceActive', { projectedGuidanceActive: true }, 1000);
+        nt.feedField('guidance', 'guidingProvider', 'CAR_PLAY', 1000);
+        nt.feedEvents({
+            viewContent: [{
+                eventsInView: [{
+                    maneuver: {
+                        intersection: {
+                            direction: 'RIGHT',
+                            formattedDistance: { distance: '340', unit: 'METER' },
+                            description: { elements: [{ text: 'Test Rd' }] },
+                        },
+                    },
+                }],
+            }],
+        }, 10000, 1000);
+        const sDefIn = nt.snapshot(10000, 1000, null);
+        assert.strictEqual(sDefIn.junctionTrigger, true, 'Default 350m threshold must trigger at 340m');
+        const s150Out = nt.snapshot(10000, 1000, null, 150);
+        assert.strictEqual(s150Out.junctionTrigger, false, 'Custom 150m threshold must NOT trigger at 340m');
+        nt.feedEvents({
+            viewContent: [{
+                eventsInView: [{
+                    maneuver: {
+                        intersection: {
+                            direction: 'RIGHT',
+                            formattedDistance: { distance: '420', unit: 'METER' },
+                            description: { elements: [{ text: 'Test Rd' }] },
+                        },
+                    },
+                }],
+            }],
+        }, 10200, 1200);
+        const sDefOut = nt.snapshot(10200, 1200, null);
+        assert.strictEqual(sDefOut.junctionTrigger, false, 'Default 350m threshold must NOT trigger at 420m');
+        const s500In = nt.snapshot(10200, 1200, null, 500);
+        assert.strictEqual(s500In.junctionTrigger, true, 'Custom 500m threshold must trigger at 420m');
+
+        // 3. Issue #31: decodeCallState must never stay stuck on NO_ACTIVE_CALL / INACTIVE / NOT_CONNECTED / ENDED / 5 / 255
+        ['NO_ACTIVE_CALL', 'INACTIVE', 'NOT_ACTIVE', 'NOT_CONNECTED', 'CALL_STATE_IDLE', 'ENDED', 'TERMINATED', 'DISCONNECTED', 'OFF', 'INVALID', 0, 5, 255, false, {}, []].forEach((v) => {
+            assert.strictEqual(decodeCallState(v), 0, 'decodeCallState(' + JSON.stringify(v) + ') must return 0 (idle)');
+        });
+        assert.strictEqual(decodeCallState('INCOMING'), 1);
+        assert.strictEqual(decodeCallState('CALL_ACTIVE'), 2);
+        assert.strictEqual(decodeCallState('DIALING'), 3);
+        assert.strictEqual(decodeCallState('HELD'), 4);
+
+        // 4. Startup 65533.0 km / 409.3 / 409 km/h / 160h 7m BMW sentinel rejection
+        assert.strictEqual(isValidU12(4093), false);
+        assert.strictEqual(isValidU12(4095), false);
+        assert.strictEqual(isValidU12(4089), true);
+        assert.strictEqual(isValidU16(65533), false);
+        assert.strictEqual(isValidU16(65535), false);
+        assert.strictEqual(isValidU16(65529), true);
+        const watchMap = {};
+        const mockHub = new SignalHub({
+            log: { info() {}, warn() {}, error() {} },
+            settings: { values: { demo: 'off' }, get(k) { return this.values[k]; } },
+            signals: {
+                watch(iface, inst, map) {
+                    watchMap[iface] = Object.assign(watchMap[iface] || {}, map);
+                    return Promise.resolve({ stop() {} });
+                },
+            },
+        }, { noDiag: true });
+        mockHub.start();
+        mockHub.lastRealSignalT = Date.now();
+        watchMap['de.bmw.infotainment.KombiIF'].statusBordcomputerTravelData({ wayPassed: 65533, rideDurationHours: 4093, rideDurationMinutes: 0 });
+        watchMap['de.bmw.infotainment.KombiIF'].statusBordcomputerAverage({ consumptionAverage1BC1: 4093, speedAverage1BC1: 4093 });
+        const snapSent = mockHub.snapshot(Date.now());
+        assert.strictEqual(snapSent.tripDistKm, null, 'wayPassed=65533 (0xFFFD) must be rejected');
+        assert.strictEqual(snapSent.bcFuelLPer100km, null, 'consumptionAverage1BC1=4093 (0xFFD) must be rejected');
+        assert.strictEqual(snapSent.bcAvgSpeedKmh, null, 'speedAverage1BC1=4093 (0xFFD) must be rejected');
+        assert.strictEqual(snapSent.tripMinutes, null, 'Sentinel trip data must not derive bogus 160h 7m');
+
+        // 5. MGU deep-sleep guard: STANDFUNKTIONEN_KUNDE_NICHT_IM_FZG + Lifecycle POWERDOWN_MODE_USER_OFF
+        assert.strictEqual(decodeVehicleLocked({ statusConditionVehicle: 'STANDFUNKTIONEN_KUNDE_NICHT_IM_FZG' }, false, 0), true);
+        assert.strictEqual(decodeVehicleLocked({ statusConditionVehicle: 'FAHREN' }, true, 900), false);
+        assert.strictEqual(decodeHuPowerOff('POWERDOWN_MODE_USER_OFF'), true);
+        assert.strictEqual(decodeHuPowerOff('SLEEPDELAY_MODE_USER_OFF'), true);
+        assert.strictEqual(decodeHuPowerOff('FULL_ON_USER_ON'), false);
+        watchMap['de.bmw.infrastructure.VehicleCondition'].VehicleCondition({ statusConditionVehicle: 'STANDFUNKTIONEN_KUNDE_NICHT_IM_FZG' });
+        assert.strictEqual(mockHub.isSleeping(), true, 'STANDFUNKTIONEN_KUNDE_NICHT_IM_FZG must put SignalHub into sleep');
+        watchMap['de.bmw.infrastructure.VehicleCondition'].VehicleCondition({ statusConditionVehicle: 'FAHREN' });
+        assert.strictEqual(mockHub.isSleeping(), false);
+        watchMap['de.bmw.infotainment.lifecycle.lifecycle.Lifecycle'].powerStateDetailed('POWERDOWN_MODE_USER_OFF');
+        assert.strictEqual(mockHub.isSleeping(), true, 'Lifecycle POWERDOWN_MODE_USER_OFF must put SignalHub into sleep');
+        mockHub.stop();
+
+        // 6. cockpit_lane_inject.js sendLanesToProxy must return ok=false when setField rejects (never hides HUD!)
+        const ep = { kind: 'setter', name: 'currentLaneGuiding', argSchema: { t: 'Struct', e: [{ n: 'rows', t: 'ArrayD', e: { t: 'Struct', e: [] } }] } };
+        const badProxy = { setField() { return Promise.reject(new Error('read_only_field')); } };
+        const resBad = await laneInject.sendLanesToProxy(badProxy, ep, [{ hi: true, follows: ['STRAIGHT_ON'], others: [] }], 1);
+        assert.strictEqual(resBad.ok, false, 'Rejected setField must resolve ok=false');
+        assert(resBad.error.indexOf('read_only_field') >= 0);
+        const goodProxy = { setField() { return Promise.resolve(); } };
+        const resGood = await laneInject.sendLanesToProxy(goodProxy, ep, [{ hi: true, follows: ['STRAIGHT_ON'], others: [] }], 2);
+        assert.strictEqual(resGood.ok, true, 'Resolved setField must resolve ok=true');
+
+        // 7. cockpit-cid-vision single-frame grabber + inotify sleep + hmi_5000 permissions
+        const cppMain2 = fs.readFileSync(path.join(ROOT, 'native', 'cockpit-cid-vision', 'main.cpp'), 'utf8');
+        assert(cppMain2.indexOf('inotify_init1') >= 0, 'cockpit-cid-vision must use inotify when dormant');
+        assert(cppMain2.indexOf('frame.raw') >= 0 && cppMain2.indexOf('"-n"') >= 0, 'cockpit-cid-vision must use single-frame capture');
+        const svc2 = fs.readFileSync(path.join(ROOT, 'tools', 'cockpit-fullview', 'units', 'cockpit-cid-vision.service'), 'utf8');
+        assert(svc2.indexOf('User=hmi_5000') >= 0 && svc2.indexOf('PermissionsStartOnly=true') >= 0, 'cockpit-cid-vision.service must run as hmi_5000 with PermissionsStartOnly=true');
     });
 
     console.log('\nAll ' + passed + ' tests passed.');

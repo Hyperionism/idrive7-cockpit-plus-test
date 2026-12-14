@@ -2,7 +2,7 @@
   "id": "id7_cockpit_plus",
   "title": "Cockpit+",
   "description": "Cockpit+ for BMW iDrive 7 (KOMBI4 + HUD): calibrated KOMBI4 bezel SDF FullView with 340/7 halo & custom fade width, symmetric Center Small Map (0x203), Pure Stock 0x100+0x200 mode, smooth BC card cycling, raised 5AU turn card & ETA pill, and bold HUD navigation",
-  "version": "0.9.34",
+  "version": "0.9.35",
   "autostart": true,
   "license": "GPL-3.0-only",
   "vendor": "idrive7-cockpit-plus",
@@ -29,8 +29,8 @@
   "mguHmi": ["ID7"],
   "requires": {
     "cluster-render": "2.9.12",
-    "waze-on-cluster": "2.9.10",
-    "cockpit-fullview": "1.2.2"
+    "waze-on-cluster": "2.9.11",
+    "cockpit-fullview": "1.2.3"
   },
   "signals": {
     "de.bmw.infotainment.vehicle.CDS": {
@@ -524,6 +524,7 @@
         "hudShowRoad",
         "hudShowTurn",
         "hudJunctionMode",
+        "hudJunctionTriggerM",
         "cidJunctionCluster",
         "cidLaneMode",
         "clusterCidLaneScale",
@@ -815,7 +816,7 @@
       "options": [
         [
           "auto",
-          "Auto (CID 3D + 150m CarPlay fallback)"
+          "Auto (CID 3D + CarPlay map fallback)"
         ],
         [
           "cid_only",
@@ -823,11 +824,39 @@
         ],
         [
           "carplay_only",
-          "150m CarPlay map crop only"
+          "CarPlay map crop only"
         ],
         [
           "off",
           "Off"
+        ]
+      ]
+    },
+    {
+      "key": "hudJunctionTriggerM",
+      "label": "Junction view trigger distance",
+      "type": "choice",
+      "default": "350",
+      "options": [
+        [
+          "150",
+          "150 m before turn"
+        ],
+        [
+          "250",
+          "250 m before turn"
+        ],
+        [
+          "350",
+          "350 m before turn (default)"
+        ],
+        [
+          "500",
+          "500 m before turn"
+        ],
+        [
+          "700",
+          "700 m before turn"
         ]
       ]
     },

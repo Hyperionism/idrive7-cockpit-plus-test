@@ -12,6 +12,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const childProcess = require('child_process');
 
 const DEFAULT_SHM_DIR = '/dev/shm/cockpit-vision';
 const IFACES_PATH = '/etc/oap/someip/someip-interfaces.json';
@@ -289,12 +290,33 @@ function readJsonSafe(filePath, maxAgeMs) {
     }
 }
 
-function runService(shmDir) {
+function sendLanesToProxy(pmgProxy, endpoint, parsedLanes, uid) {
+    if (!pmgProxy || !endpoint) return Promise.resolve({ ok: false, error: 'not_ready' });
+    const payload = buildLanePayload(endpoint, parsedLanes, uid);
+    try {
+        if (endpoint.kind === 'setter' && typeof pmgProxy.setField === 'function') {
+            return Promise.resolve(pmgProxy.setField(endpoint.name, payload, 2000))
+                .then(() => ({ ok: true, error: '' }))
+                .catch((e) => ({ ok: false, error: String((e && e.message) || e).slice(0, 120) }));
+        }
+        if (endpoint.kind === 'method' && typeof pmgProxy.callMethod === 'function') {
+            return Promise.resolve(pmgProxy.callMethod(endpoint.name, payload, 2000))
+                .then(() => ({ ok: true, error: '' }))
+                .catch((e) => ({ ok: false, error: String((e && e.message) || e).slice(0, 120) }));
+        }
+    } catch (e) {
+        return Promise.resolve({ ok: false, error: String((e && e.message) || e).slice(0, 120) });
+    }
+    return Promise.resolve({ ok: false, error: 'no_transport_fn' });
+}
+
+function runWorker(shmDir) {
     const dir = shmDir || DEFAULT_SHM_DIR;
     const state = { injected: false, lastKey: '', uid: 100 };
     let pmgProxy = null;
     let endpoint = null;
     let someipReady = false;
+    let oemConfirmed = false;
     let foreignBmw = false;
     let foreignLanes = false;
     let lastSelfSendAt = 0;
@@ -302,7 +324,7 @@ function runService(shmDir) {
 
     function publishStatus(mode, laneCount) {
         writeStatusAtomic(dir, {
-            active: Boolean(state.injected && someipReady && endpoint),
+            active: Boolean(oemConfirmed && state.injected && someipReady && endpoint),
             mode: mode || 'idle',
             endpoint: endpoint ? (endpoint.kind + ':' + endpoint.name) : 'none',
             laneCount: laneCount || 0,
@@ -351,7 +373,6 @@ function runService(shmDir) {
                 try {
                     pmgProxy.subscribeField('currentLaneGuiding', (v) => {
                         const hasRows = Boolean(v && Array.isArray(v.rows) && v.rows.length > 0);
-                        // Ignore our own echo within 1.5s of sending
                         if (Date.now() - lastSelfSendAt > 1500) {
                             foreignLanes = hasRows && !state.injected;
                         }
@@ -385,28 +406,14 @@ function runService(shmDir) {
     }
 
     function sendLanes(lanes, uid) {
-        if (!someipReady || !pmgProxy || !endpoint) return Promise.resolve();
-        const payload = buildLanePayload(endpoint, lanes, uid);
+        if (!someipReady || !pmgProxy || !endpoint) return Promise.resolve({ ok: false, error: 'not_ready' });
         lastSelfSendAt = Date.now();
-        try {
-            if (endpoint.kind === 'setter' && typeof pmgProxy.setField === 'function') {
-                return Promise.resolve(pmgProxy.setField(endpoint.name, payload, 2000)).catch((e) => {
-                    lastError = String((e && e.message) || e).slice(0, 120);
-                });
-            }
-            if (endpoint.kind === 'method' && typeof pmgProxy.callMethod === 'function') {
-                return Promise.resolve(pmgProxy.callMethod(endpoint.name, payload, 2000)).catch((e) => {
-                    lastError = String((e && e.message) || e).slice(0, 120);
-                });
-            }
-        } catch (e) {
-            lastError = String((e && e.message) || e).slice(0, 120);
-        }
-        return Promise.resolve();
+        return sendLanesToProxy(pmgProxy, endpoint, lanes, uid);
     }
 
     let lastStatusWriteAt = 0;
     let lastLaneCount = 0;
+    let sendSeq = 0;
     let stopped = false;
     let timer = null;
     publishStatus('idle', 0);
@@ -421,20 +428,12 @@ function runService(shmDir) {
         if (stopped) return;
         const ctrl = readJsonSafe(path.join(dir, 'control.json'), 15000);
         if (!ctrl || !ctrl.active || ctrl.laneOutputMode !== 'oem') {
-            if (state.injected) {
-                state.injected = false;
-                state.lastKey = '';
-                lastLaneCount = 0;
-                sendLanes([], ++state.uid);
-                publishStatus('idle', 0);
-                lastStatusWriteAt = Date.now();
-            }
-            scheduleTick(1500);
+            shutdown();
             return;
         }
         initSomeipIfNeeded();
         if (!someipReady || !endpoint) {
-            scheduleTick(300);
+            scheduleTick(500);
             return;
         }
         const vst = readJsonSafe(path.join(dir, 'state.json'), 10000);
@@ -442,37 +441,57 @@ function runService(shmDir) {
         const dec = decideLaneAction(state, ctrl, vst, foreign);
         const now = Date.now();
         if (dec.action === 'send') {
-            sendLanes(dec.lanes, dec.uid);
-            lastLaneCount = dec.lanes.length;
-            publishStatus('active', lastLaneCount);
-            lastStatusWriteAt = now;
+            const seq = ++sendSeq;
+            const laneCount = dec.lanes.length;
+            // Only publish active=true AFTER SOME/IP write actually succeeds so HUD never goes blank!
+            sendLanes(dec.lanes, dec.uid).then((res) => {
+                if (stopped || seq !== sendSeq) return;
+                if (res && res.ok) {
+                    oemConfirmed = true;
+                    lastError = '';
+                    lastLaneCount = laneCount;
+                    publishStatus('active', lastLaneCount);
+                } else {
+                    oemConfirmed = false;
+                    state.injected = false;
+                    state.lastKey = '';
+                    lastLaneCount = 0;
+                    lastError = (res && res.error) ? res.error : 'write_failed';
+                    publishStatus('error', 0);
+                }
+                lastStatusWriteAt = Date.now();
+            });
         } else if (dec.action === 'clear') {
+            sendSeq++;
+            oemConfirmed = false;
             sendLanes([], dec.uid);
             lastLaneCount = 0;
             publishStatus('idle', 0);
             lastStatusWriteAt = now;
         } else if (dec.action === 'yield') {
+            sendSeq++;
+            oemConfirmed = false;
             publishStatus('yielded', 0);
             lastStatusWriteAt = now;
-        } else if (state.injected && (now - lastStatusWriteAt >= 3000)) {
-            // Keep oem_lane_status.json fresh so cid_vision_client never expires active OEM mode
+        } else if (oemConfirmed && state.injected && (now - lastStatusWriteAt >= 3000)) {
             publishStatus('active', lastLaneCount);
             lastStatusWriteAt = now;
         }
         scheduleTick(300);
     }
-    scheduleTick(300);
+    scheduleTick(100);
 
     function shutdown() {
         if (stopped) return;
         stopped = true;
         if (timer) { clearTimeout(timer); timer = null; }
+        oemConfirmed = false;
         let clearPromise = Promise.resolve();
         if (state.injected) {
             state.injected = false;
             clearPromise = sendLanes([], ++state.uid);
         }
-        publishStatus('stopped', 0);
+        publishStatus('idle', 0);
         const guard = setTimeout(() => { process.exit(0); }, 500);
         if (guard && typeof guard.unref === 'function') guard.unref();
         clearPromise.then(() => { clearTimeout(guard); process.exit(0); }, () => { clearTimeout(guard); process.exit(0); });
@@ -481,8 +500,83 @@ function runService(shmDir) {
     process.on('SIGINT', shutdown);
 }
 
+// Zero-polling dormant supervisor: uses kernel fs.watch (0 timers, 0 SOME/IP connections when idle/parked)
+// and spawns the SOME/IP worker child ONLY when control.json explicitly activates laneOutputMode="oem".
+function runService(shmDir) {
+    const dir = shmDir || DEFAULT_SHM_DIR;
+    try { if (!fs.existsSync(dir)) fs.mkdirSync(dir); } catch (e) { /* ignore */ }
+    let worker = null;
+    let watcher = null;
+    let stopped = false;
+    let checkScheduled = false;
+
+    writeStatusAtomic(dir, { active: false, mode: 'idle', endpoint: 'none', laneCount: 0, lastError: '', ts: Date.now() });
+
+    function stopWorker() {
+        if (!worker) return;
+        const w = worker;
+        worker = null;
+        try { w.kill('SIGTERM'); } catch (e) { /* ignore */ }
+    }
+
+    function reconcile() {
+        checkScheduled = false;
+        if (stopped) return;
+        const ctrl = readJsonSafe(path.join(dir, 'control.json'), 15000);
+        const wantWorker = Boolean(ctrl && ctrl.active && ctrl.laneOutputMode === 'oem');
+        if (wantWorker && !worker) {
+            try {
+                const child = childProcess.fork(__filename, ['--worker', dir], { stdio: 'ignore' });
+                worker = child;
+                child.on('exit', () => {
+                    if (worker === child) worker = null;
+                });
+            } catch (e) {
+                worker = null;
+            }
+        } else if (!wantWorker && worker) {
+            stopWorker();
+        }
+    }
+
+    function scheduleReconcile() {
+        if (stopped || checkScheduled) return;
+        checkScheduled = true;
+        setTimeout(reconcile, 60);
+    }
+
+    reconcile();
+    try {
+        watcher = fs.watch(dir, (evt, fname) => {
+            if (!fname || String(fname).indexOf('control.json') === 0) {
+                scheduleReconcile();
+            }
+        });
+        watcher.on('error', () => { /* ignore transient shm errors */ });
+    } catch (e) {
+        // Fallback only if fs.watch unsupported
+        const fb = setInterval(reconcile, 5000);
+        if (fb && typeof fb.unref === 'function') fb.unref();
+    }
+
+    function shutdown() {
+        if (stopped) return;
+        stopped = true;
+        if (watcher) { try { watcher.close(); } catch (e) { /* ignore */ } watcher = null; }
+        stopWorker();
+        writeStatusAtomic(dir, { active: false, mode: 'stopped', endpoint: 'none', laneCount: 0, lastError: '', ts: Date.now() });
+        setTimeout(() => { process.exit(0); }, 150);
+    }
+    process.on('SIGTERM', shutdown);
+    process.on('SIGINT', shutdown);
+}
+
 if (require.main === module) {
-    runService(process.argv[2] || DEFAULT_SHM_DIR);
+    if (process.argv[2] === '--worker') {
+        runWorker(process.argv[3] || DEFAULT_SHM_DIR);
+    } else {
+        runService(process.argv[2] || DEFAULT_SHM_DIR);
+    }
 }
 
 module.exports = {
@@ -491,4 +585,5 @@ module.exports = {
     findLaneEndpoint,
     buildLanePayload,
     decideLaneAction,
+    sendLanesToProxy,
 };

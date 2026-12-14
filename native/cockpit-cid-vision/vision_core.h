@@ -22,6 +22,21 @@ struct RoiPct {
     float h = 0.0f;
 };
 
+struct CardBox {
+    bool valid = false;
+    int side = 0;  // 1 = LHD, 2 = RHD
+    bool isDark = true;
+    int x0 = 0;
+    int y0 = 0;
+    int x1 = 0;
+    int y1 = 0;
+    int cardBottomY = 0;
+    uint8_t bgR = 0;
+    uint8_t bgG = 0;
+    uint8_t bgB = 0;
+    RoiPct pct;
+};
+
 struct VisionConfig {
     // Calibrated defaults for 1920x720 (8:3) LHD CarPlay Amap/Baidu layouts (auto-mirrored for RHD!)
     RoiPct laneUpper = {9.5f, 32.0f, 31.5f, 10.8f};           // Regular turn card lane bar (below y=31% divider)
@@ -53,6 +68,7 @@ struct LaneResult {
     bool active = false;
     std::string appName;              // "amap", "baidu", or "unknown"
     std::string roiName;
+    RoiPct box;                       // Frame-% bounding box of detected lane arrows
     ImageRgba img;
     std::vector<ParsedLane> lanes;
 };
@@ -60,6 +76,7 @@ struct LaneResult {
 struct JunctionResult {
     bool active = false;
     std::string roiName;
+    RoiPct box;                       // Frame-% bounding box of detected junction diagram
     ImageRgba img;
 };
 
@@ -73,6 +90,10 @@ uint64_t fnv1a_64(const uint8_t *data, size_t len);
 // Identify foreground CarPlay navigation app ("amap", "baidu", or "unknown").
 std::string detectNavApp(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt);
 
+// Dynamically locate the active CarPlay guidance card (exact left/right/bottom edges,
+// automatically adapting to 10.25" & 12.3" screens, LHD & RHD, and CarPlay Dock width).
+CardBox detectGuidanceCard(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt);
+
 // Detect whether the CarPlay guidance header card sits on the left (1 = LHD), right (2 = RHD), or none (0).
 int detectCardSide(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt);
 
@@ -84,14 +105,16 @@ bool detectGuidanceHeader(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelF
 // into BMW TurnDirection enum names for OEM native lane injection.
 std::vector<ParsedLane> classifyLaneArrows(const ImageRgba &cutout, bool isDarkCard);
 
-// Extract transparent RGBA lane cutout + structured lane list from configured ROIs.
+// Extract transparent RGBA lane cutout + structured lane list (dynamic card/junction anchor + ROI fallback).
 bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
-                       const VisionConfig &cfg, LaneResult *out, int precomputedSide = -1);
+                       const VisionConfig &cfg, LaneResult *out, int precomputedSide = -1,
+                       const CardBox *card = nullptr, const JunctionResult *junc = nullptr);
 
-// Detect and bilinearly downscale 3D photorealistic junction view (320x280 RGBA),
-// rejecting daylight pastel parks/water and supporting full-screen & split-screen.
+// Detect and bilinearly downscale 2D/3D junction view (320x280 RGBA), supporting daylight green
+// & nighttime teal/cyan diagrams, adaptive vertical search, and split-screen fallback.
 bool extractJunction3d(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
-                       const VisionConfig &cfg, JunctionResult *out, int precomputedSide = -1);
+                       const VisionConfig &cfg, JunctionResult *out, int precomputedSide = -1,
+                       const CardBox *card = nullptr);
 
 // Downscale full frame to 640x240 RGB24 for on-demand phone calibration preview.
 void makePreviewRgb24(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
@@ -103,7 +126,8 @@ public:
     void reset();
     void processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
                       const VisionConfig &cfg, bool wantLane, bool wantJunction,
-                      LaneResult *laneOut, JunctionResult *juncOut, int *sideOut = nullptr);
+                      LaneResult *laneOut, JunctionResult *juncOut, int *sideOut = nullptr,
+                      CardBox *cardOut = nullptr);
 
 private:
     int laneHitStreak_ = 0;

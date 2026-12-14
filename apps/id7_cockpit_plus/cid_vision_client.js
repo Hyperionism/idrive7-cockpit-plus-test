@@ -203,6 +203,11 @@ class CidVisionClient {
             frames: 0,
             side: 'unknown',
             app: 'unknown',
+            pixelFormat: '',
+            frameBytes: 0,
+            exitCode: 0,
+            lastError: '',
+            detected: null,
             rev: 0,
             lane: { active: false, w: 0, h: 0, hash: '', roi: '', lanes: [], rgba: null },
             junction: { active: false, w: 0, h: 0, hash: '', roi: '', rgba: null },
@@ -299,6 +304,11 @@ class CidVisionClient {
         this.state.frames = Number(raw.frames) || 0;
         this.state.side = typeof raw.side === 'string' && raw.side ? raw.side : 'unknown';
         this.state.app = typeof raw.app === 'string' && raw.app ? raw.app : 'unknown';
+        this.state.pixelFormat = typeof raw.pixelFormat === 'string' ? raw.pixelFormat : '';
+        this.state.frameBytes = Number(raw.frameBytes) || 0;
+        this.state.exitCode = typeof raw.exitCode === 'number' ? raw.exitCode : 0;
+        this.state.lastError = typeof raw.lastError === 'string' ? raw.lastError : '';
+        this.state.detected = (raw.detected && typeof raw.detected === 'object') ? raw.detected : null;
 
         // Read optional OEM lane injector status written by cockpit-lane-inject.service
         try {

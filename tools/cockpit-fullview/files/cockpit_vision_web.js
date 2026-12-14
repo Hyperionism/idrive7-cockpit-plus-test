@@ -95,6 +95,7 @@ function saveConfig(cfgPath, cfg) {
     }
     const tmp = cfgPath + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify(clean, null, 2) + '\n', 'utf8');
+    try { fs.chmodSync(tmp, 0o644); } catch (e) { /* ignore */ }
     fs.renameSync(tmp, cfgPath);
     return clean;
 }
@@ -257,6 +258,7 @@ const CALIB_HTML = [
     '</style></head><body>',
     '<h1>Cockpit+ 视觉与 HUD 标定</h1>',
     '<div class="sub">拖动框体或右下角圆点调整高德车道条 / 3D 路口图 / CarPlay 路口裁剪区域</div>',
+    '<div id="stat" style="font-size:12px;color:#9ed0ff;background:#101a28;border:1px solid #22354f;border-radius:8px;padding:7px 10px;margin-bottom:8px;max-width:700px">状态加载中...</div>',
     '<div class="tabs"><button class="tab on" id="tCid">中控屏 CID (1920×720)</button><button class="tab" id="tCp">CarPlay 地图 (1632×720)</button></div>',
     '<div class="bar" id="roiPills"></div>',
     '<div class="stage"><canvas id="cv" width="640" height="240"></canvas></div>',
@@ -283,7 +285,7 @@ const CALIB_HTML = [
     '<script>',
     'var tok=(new URLSearchParams(location.search)).get("t")||"";',
     'if(tok&&history.replaceState){try{history.replaceState(null,"",location.pathname);}catch(e){}}',
-    'var cfg=null, tab="cid", sel="laneUpper", drag=null, img=new Image(), imgOk=false, pollTimer=null;',
+    'var cfg=null, liveSt=null, tab="cid", sel="laneUpper", drag=null, img=new Image(), imgOk=false, pollTimer=null;',
     'var ROIS_CID=[["laneUpper","上车道条","#39e68c"],["laneUpperShifted","下移车道","#7ee0a2"],["laneLower","下车道条","#ffd166"],["laneDashboard","分屏车道","#c792ea"],["junction3d","全屏3D路口","#4ea8ff"],["junction3dDashboard","分屏3D路口","#5bd6ff"]];',
     'var ROIS_CP=[["carplayJunction","CarPlay 路口裁剪","#ff8a4c"]];',
     'var cv=document.getElementById("cv"), ctx=cv.getContext("2d");',
@@ -291,9 +293,10 @@ const CALIB_HTML = [
     'function msg(s){document.getElementById("msg").textContent=s;}',
     'function activeList(){return tab==="cid"?ROIS_CID:ROIS_CP;}',
     'function renderPills(){var el=document.getElementById("roiPills");el.innerHTML="";activeList().forEach(function(it){var s=document.createElement("span");s.className="pill"+(sel===it[0]?" sel":"");s.textContent=it[1];s.style.borderColor=it[2];s.onclick=function(){sel=it[0];renderPills();draw();};el.appendChild(s);});}',
-    'function draw(){ctx.clearRect(0,0,cv.width,cv.height);if(imgOk)ctx.drawImage(img,0,0,cv.width,cv.height);else{ctx.fillStyle="#0d1724";ctx.fillRect(0,0,cv.width,cv.height);}if(!cfg)return;activeList().forEach(function(it){var k=it[0],col=it[2],r=cfg[k];var x=r.x/100*cv.width,y=r.y/100*cv.height,w=r.w/100*cv.width,h=r.h/100*cv.height;ctx.strokeStyle=col;ctx.lineWidth=(sel===k)?3:1.5;ctx.strokeRect(x,y,w,h);ctx.fillStyle=col+"28";ctx.fillRect(x,y,w,h);ctx.fillStyle=col;ctx.font="bold 12px sans-serif";ctx.fillText(it[1]+" ("+r.x+"%,"+r.y+"% "+r.w+"×"+r.h+"%)",x+4,y>16?y-4:y+14);if(sel===k){ctx.beginPath();ctx.arc(x+w,y+h,7,0,Math.PI*2);ctx.fill();}});}',
+    'function draw(){ctx.clearRect(0,0,cv.width,cv.height);if(imgOk)ctx.drawImage(img,0,0,cv.width,cv.height);else{ctx.fillStyle="#0d1724";ctx.fillRect(0,0,cv.width,cv.height);}if(!cfg)return;activeList().forEach(function(it){var k=it[0],col=it[2],r=cfg[k];var x=r.x/100*cv.width,y=r.y/100*cv.height,w=r.w/100*cv.width,h=r.h/100*cv.height;ctx.strokeStyle=col;ctx.lineWidth=(sel===k)?3:1.5;ctx.strokeRect(x,y,w,h);ctx.fillStyle=col+"28";ctx.fillRect(x,y,w,h);ctx.fillStyle=col;ctx.font="bold 12px sans-serif";ctx.fillText(it[1]+" ("+r.x+"%,"+r.y+"% "+r.w+"×"+r.h+"%)",x+4,y>16?y-4:y+14);if(sel===k){ctx.beginPath();ctx.arc(x+w,y+h,7,0,Math.PI*2);ctx.fill();}});if(tab==="cid"&&liveSt&&liveSt.state&&liveSt.state.detected){var det=liveSt.state.detected;[["card","检出卡片","#00e5ff"],["junction","检出路口","#ff9f43"],["lane","检出车道","#7bed9f"]].forEach(function(d){var b=det[d[0]];if(!b||!(b.w>0))return;ctx.save();ctx.setLineDash([5,4]);ctx.strokeStyle=d[2];ctx.lineWidth=2;var x=b.x/100*cv.width,y=b.y/100*cv.height,w=b.w/100*cv.width,h=b.h/100*cv.height;ctx.strokeRect(x,y,w,h);ctx.fillStyle=d[2];ctx.font="bold 11px sans-serif";ctx.fillText(d[1],x+3,y+12);ctx.restore();});}}',
     'function syncSliders(){if(!cfg)return;[["Jx","hudJunction","x"],["Jy","hudJunction","y"],["Jw","hudJunction","w"],["Jh","hudJunction","h"],["Lx","hudLane","x"],["Ly","hudLane","y"],["Lw","hudLane","w"],["Lh","hudLane","h"]].forEach(function(a){var r=document.getElementById("r"+a[0]);var v=document.getElementById("v"+a[0]);r.value=cfg[a[1]][a[2]];v.textContent=cfg[a[1]][a[2]];r.oninput=function(){cfg[a[1]][a[2]]=Number(r.value);v.textContent=r.value;};});}',
-    'function loadImg(){var u=(tab==="cid"?"/api/preview/cid.png":"/api/preview/carplay.png")+"?t="+encodeURIComponent(tok)+"&ts="+Date.now();img.onload=function(){imgOk=true;draw();};img.onerror=function(){imgOk=false;draw();};img.src=u;}',
+    'function loadStatus(){api("/api/status").then(function(r){return r.json();}).then(function(d){liveSt=d;var st=(d&&d.state)||{},om=(d&&d.oem)||{};var txt="帧数: "+(st.frames||0)+" | 方向: "+(st.side||"?")+" | 应用: "+(st.app||"?")+" | 格式: "+(st.pixelFormat||"-")+" | 车道: "+(st.lane&&st.lane.active?st.lane.roi:"无")+" | 路口: "+(st.junction&&st.junction.active?st.junction.roi:"无");if(om.mode&&om.mode!=="idle")txt+=" | OEM: "+om.mode+(om.lastError?("("+om.lastError+")"):"");if(st.lastError)txt+=" | 错误: "+st.lastError;var el=document.getElementById("stat");if(el){el.textContent=txt;el.style.color=st.lastError?"#ff8080":"#9ed0ff";}draw();}).catch(function(){});}',
+    'function loadImg(){var u=(tab==="cid"?"/api/preview/cid.png":"/api/preview/carplay.png")+"?t="+encodeURIComponent(tok)+"&ts="+Date.now();img.onload=function(){imgOk=true;draw();};img.onerror=function(){imgOk=false;draw();};img.src=u;loadStatus();}',
     'function pt(e){var b=cv.getBoundingClientRect();var t=e.touches?e.touches[0]:e;return {x:(t.clientX-b.left)/b.width*100,y:(t.clientY-b.top)/b.height*100};}',
     'cv.addEventListener("pointerdown",function(e){if(!cfg)return;cv.setPointerCapture(e.pointerId);var p=pt(e),r=cfg[sel];var corner=Math.abs(p.x-(r.x+r.w))<5&&Math.abs(p.y-(r.y+r.h))<7;drag={mode:corner?"resize":"move",sx:p.x,sy:p.y,ox:r.x,oy:r.y,ow:r.w,oh:r.h};});',
     'cv.addEventListener("pointermove",function(e){if(!drag||!cfg)return;var p=pt(e),r=cfg[sel];if(drag.mode==="resize"){r.w=Math.round(Math.max(4,Math.min(100-r.x,drag.ow+(p.x-drag.sx)))*10)/10;r.h=Math.round(Math.max(4,Math.min(100-r.y,drag.oh+(p.y-drag.sy)))*10)/10;}else{r.x=Math.round(Math.max(0,Math.min(100-r.w,drag.ox+(p.x-drag.sx)))*10)/10;r.y=Math.round(Math.max(0,Math.min(100-r.h,drag.oy+(p.y-drag.sy)))*10)/10;}draw();});',
@@ -354,6 +357,16 @@ function createCalibrationServer(opts) {
         if (!isAuthed(req, parsed)) {
             res.writeHead(401, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'unauthorized' }));
+            return;
+        }
+
+        if (req.method === 'GET' && pathname === '/api/status') {
+            let stObj = null;
+            let oemObj = null;
+            try { stObj = JSON.parse(fs.readFileSync(path.join(shmDir, 'state.json'), 'utf8')); } catch (e) { /* ignore */ }
+            try { oemObj = JSON.parse(fs.readFileSync(path.join(shmDir, 'oem_lane_status.json'), 'utf8')); } catch (e) { /* ignore */ }
+            res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify({ state: stObj, oem: oemObj }));
             return;
         }
 
