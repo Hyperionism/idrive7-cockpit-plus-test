@@ -141,6 +141,57 @@ const MASK_VIDEO_SHADERS_CPP = [
   '})";',
   ''
 ].join('\n') + `
+static const char *const kFullviewMapLookup = R"(
+uniform float u_indexed;
+vec2 map_block(vec2 blk) {
+    if (u_indexed < 0.5) return blk;
+    vec2 grid = u_size * 0.25;
+    float x = mod(blk.y, 4.0) * (grid.x * 0.5) + floor(blk.x * 0.5);
+    vec2 uv = (vec2(x, floor(blk.y * 0.25)) + 0.5) / vec2(grid.x * 2.0, grid.y);
+    vec4 ids = texture2D(u_image, uv);
+    vec2 id = mod(blk.x, 2.0) < 0.5 ? ids.rg : ids.ba;
+    float ix = byte_of(id.x) + 256.0 * byte_of(id.y);
+    float row = floor((ix + 0.5) / grid.x);
+    return vec2(ix - row * grid.x, grid.y * 0.25 + row);
+}
+)";
+
+std::string fullview_map_block_shader()
+{
+    return std::string(R"(#version 100
+precision highp float;
+uniform sampler2D u_image;
+uniform vec2 u_size;
+uniform float u_opacity;
+varying vec2 v_uv;
+float byte_of(float s) { return floor(s * 255.0 + 0.5); }
+vec3 rgb565(float lo, float hi) {
+    float v = hi * 256.0 + lo;
+    float r = floor(v / 2048.0);
+    float g = floor(mod(v, 2048.0) / 32.0);
+    float b = mod(v, 32.0);
+    return vec3(r / 31.0, g / 63.0, b / 31.0);
+}
+)") + kFullviewMapLookup + R"(
+void main() {
+    vec2 p = clamp(floor(v_uv * u_size), vec2(0.0), u_size - 1.0);
+    vec2 blk = floor(p * 0.25);
+    vec2 q = p - blk * 4.0;
+    blk = map_block(blk);
+    vec2 inv_tex = vec2(2.0, 4.0) / u_size;
+    float ty = (blk.y + 0.5) * inv_tex.y;
+    vec4 e = texture2D(u_image, vec2((blk.x * 2.0 + 0.5) * inv_tex.x, ty));
+    vec4 s = texture2D(u_image, vec2((blk.x * 2.0 + 1.5) * inv_tex.x, ty));
+    vec3 c0 = rgb565(byte_of(e.r), byte_of(e.g));
+    vec3 c1 = rgb565(byte_of(e.b), byte_of(e.a));
+    float row = byte_of(q.y < 1.0 ? s.r : q.y < 2.0 ? s.g : q.y < 3.0 ? s.b : s.a);
+    float div = q.x < 1.0 ? 1.0 : q.x < 2.0 ? 4.0 : q.x < 3.0 ? 16.0 : 64.0;
+    float sel = mod(floor(row / div), 4.0);
+    vec3 c = sel < 0.5 ? c0 : sel < 1.5 ? c1 : sel < 2.5 ? (2.0 * c0 + c1) / 3.0 : (c0 + 2.0 * c1) / 3.0;
+    gl_FragColor = vec4(c, u_opacity);
+})";
+}
+
 std::string mask_block_shader(bool indexed)
 {
     return std::string(R"(#version 100
@@ -163,7 +214,7 @@ vec3 rgb565(float lo, float hi) {
     float b = mod(v, 32.0);
     return vec3(r / 31.0, g / 63.0, b / 31.0);
 }
-)") + (indexed ? crk::kMapLookup : "vec2 map_block(vec2 b) { return b; }") + R"(
+)") + (indexed ? kFullviewMapLookup : "vec2 map_block(vec2 b) { return b; }") + R"(
 void main() {
     vec2 p = clamp(floor(v_uv * u_size), vec2(0.0), u_size - 1.0);
     vec2 blk = floor(p * 0.25);
@@ -240,41 +291,9 @@ void main() {
 function patchFullviewMapUpload(crDir) {
   // Generalize upstream #385 MapUpload (block dictionary deduplication + bank-to-bank delta)
   // to support both 1088x480 and 1632x720 (408x180 blocks = 45 index rows + 135 dict rows = 55,080 < 65,535),
-  // while keeping kBlockFragmentShader byte-for-byte untouched.
+  // while keeping kit/block_pack.cpp 100% untouched so upstream TraceGpu golden shader hashes match byte-for-byte!
 
-  // 1. kit/block_pack.cpp: dynamic u_size-derived kMapLookup (exact for both 1088x480 & 1632x720)
-  const bpPath = path.join(crDir, 'kit', 'block_pack.cpp');
-  if (fs.existsSync(bpPath)) {
-    let bp = fs.readFileSync(bpPath, 'utf8');
-    if (bp.indexOf('kMapLookup') !== -1 && bp.indexOf('vec2 grid = u_size * 0.25;') === -1) {
-      bp = replaceExactOrThrow(
-        bp,
-        [
-          '    float x = mod(blk.y, 4.0) * 136.0 + floor(blk.x * 0.5);',
-          '    vec2 uv = (vec2(x, floor(blk.y * 0.25)) + 0.5) / vec2(544.0, 120.0);',
-          '    vec4 ids = texture2D(u_image, uv);',
-          '    vec2 id = mod(blk.x, 2.0) < 0.5 ? ids.rg : ids.ba;',
-          '    float ix = byte_of(id.x) + 256.0 * byte_of(id.y);',
-          '    float row = floor((ix + 0.5) / 272.0);',
-          '    return vec2(ix - row * 272.0, 30.0 + row);'
-        ].join('\n'),
-        [
-          '    vec2 grid = u_size * 0.25;',
-          '    float x = mod(blk.y, 4.0) * (grid.x * 0.5) + floor(blk.x * 0.5);',
-          '    vec2 uv = (vec2(x, floor(blk.y * 0.25)) + 0.5) / vec2(grid.x * 2.0, grid.y);',
-          '    vec4 ids = texture2D(u_image, uv);',
-          '    vec2 id = mod(blk.x, 2.0) < 0.5 ? ids.rg : ids.ba;',
-          '    float ix = byte_of(id.x) + 256.0 * byte_of(id.y);',
-          '    float row = floor((ix + 0.5) / grid.x);',
-          '    return vec2(ix - row * grid.x, grid.y * 0.25 + row);'
-        ].join('\n'),
-        'kit/block_pack.cpp kMapLookup'
-      );
-      fs.writeFileSync(bpPath, bp, 'utf8');
-    }
-  }
-
-  // 2. src/map_upload.h: parameterized MapUpload(w, h) keeping 1088x480 static constants intact
+  // 1. src/map_upload.h: parameterized MapUpload(w, h) keeping 1088x480 static constants intact
   const muhPath = path.join(crDir, 'src', 'map_upload.h');
   if (fs.existsSync(muhPath)) {
     let muh = fs.readFileSync(muhPath, 'utf8');
@@ -495,34 +514,95 @@ function patchFullviewMapUpload(crDir) {
     fs.writeFileSync(vlCPath, vlC, 'utf8');
   }
 
-  // 6. src/compositor.h: raise default pixel_bytes cap 16 MiB -> 24 MiB for 1632x720 FullView + MapUpload + overlays
+  // 5. src/service.cpp: raise daemon pixel_bytes cap 16 MiB -> 24 MiB (leaving CompositorLimits default 16 MiB intact for upstream unit tests)
+  const svcPath = path.join(crDir, 'src', 'service.cpp');
+  if (fs.existsSync(svcPath)) {
+    let svc = fs.readFileSync(svcPath, 'utf8');
+    if (svc.indexOf('lim.pixel_bytes = 24u << 20;') === -1 && svc.indexOf('new Compositor(gpu, &slots_, budget, cfg_.upload_burst_ms)') !== -1) {
+      svc = replaceExactOrThrow(
+        svc,
+        '    comp_.reset(new Compositor(gpu, &slots_, budget, cfg_.upload_burst_ms));',
+        '    CompositorLimits lim;\n    lim.pixel_bytes = 24u << 20;\n    comp_.reset(new Compositor(gpu, &slots_, budget, cfg_.upload_burst_ms, lim));',
+        'src/service.cpp pixel_bytes'
+      );
+      fs.writeFileSync(svcPath, svc, 'utf8');
+    }
+  }
+
+  // 6. src/compositor.h: add dedicated fv_map_fx_ for 1632x720 dictionary shader
   const compHPath = path.join(crDir, 'src', 'compositor.h');
   let compH = fs.readFileSync(compHPath, 'utf8');
-  if (compH.indexOf('pixel_bytes = 16u << 20;') !== -1) {
+  if (compH.indexOf('fv_map_fx_') === -1 && compH.indexOf('int map_fx_ = 0;') !== -1) {
     compH = replaceExactOrThrow(
       compH,
-      'uint64_t pixel_bytes = 16u << 20;',
-      'uint64_t pixel_bytes = 24u << 20;',
-      'src/compositor.h pixel_bytes'
+      '    int map_fx_ = 0;\n    bool map_tried_ = false;',
+      '    int map_fx_ = 0;\n    bool map_tried_ = false;\n    int fv_map_fx_ = 0;\n    bool fv_map_tried_ = false;',
+      'src/compositor.h fv_map_fx'
     );
     fs.writeFileSync(compHPath, compH, 'utf8');
   }
 
-  // 7. src/compositor.cpp: admit MapUpload for both 1088x480 and 1632x720
+  // 7. src/compositor.cpp: admit MapUpload for both 1088x480 (untouched upstream shaders) and 1632x720 (fv_map_fx_)
   const compCPath = path.join(crDir, 'src', 'compositor.cpp');
   let compC = fs.readFileSync(compCPath, 'utf8');
   if (compC.indexOf('MapUpload::frame_bytes(') === -1 && compC.indexOf('MapUpload::kBytes') !== -1) {
     compC = replaceExactOrThrow(
       compC,
+      '    if (map_fx_) gpu_->drop_effect(map_fx_);',
+      '    if (map_fx_) gpu_->drop_effect(map_fx_);\n    if (fv_map_fx_) gpu_->drop_effect(fv_map_fx_);',
+      'src/compositor.cpp dtor fv_map_fx'
+    );
+    compC = replaceExactOrThrow(
+      compC,
       [
         '    const bool map = vp.map_updates && pan && !packed_only && vp.w == 1088 && vp.h == 480;',
         '    const size_t bytes = atlas * (packed_only ? 3 : 4) + (pan ? crk::block_bytes(vp.w, vp.h) : 0) +',
-        '                         (map ? 3 * MapUpload::kBytes + 2 * MapUpload::kTable : 0);'
+        '                         (map ? 3 * MapUpload::kBytes + 2 * MapUpload::kTable : 0);',
+        '    const uint32_t id = admit(owner, target, (int64_t)bytes + (int64_t)composites - (int64_t)now_composites, err);',
+        '    if (!id)',
+        '        return 0;',
+        '    Entry &e = layers_[id];',
+        '    if (map && !map_tried_) {',
+        '        map_tried_ = true;',
+        '        std::string why;',
+        '        map_fx_ = gpu_->effect(kQuadVertexShader, crk::map_block_shader().c_str(), &why);',
+        '        if (map_fx_)',
+        '            edge_fx_[2] = gpu_->effect(kQuadVertexShader, edge_block_shader(true).c_str(), &why);',
+        '        if (!edge_fx_[2])',
+        '            log_warn("map dictionary unavailable: %s", why.c_str());',
+        '    }',
+        '    const bool indexed = map && map_fx_ && edge_fx_[2];',
+        '    e.layer.reset(new VideoLayer(id, target, ++seq_, pacer_for(target), atlas_fx_, indexed ? map_fx_ : block_fx_,',
+        '                                 vp, now_ms, indexed));'
       ].join('\n'),
       [
-        '    const bool map = vp.map_updates && pan && !packed_only && ((vp.w == 1088 && vp.h == 480) || (vp.w == 1632 && vp.h == 720));',
+        '    const bool is_fv = (vp.w == 1632 && vp.h == 720);',
+        '    const bool map = vp.map_updates && pan && !packed_only && ((vp.w == 1088 && vp.h == 480) || is_fv);',
         '    const size_t bytes = atlas * (packed_only ? 3 : 4) + (pan ? crk::block_bytes(vp.w, vp.h) : 0) +',
-        '                         (map ? 3 * MapUpload::frame_bytes(vp.w, vp.h) + 2 * MapUpload::table_size(vp.w, vp.h) : 0);'
+        '                         (map ? 3 * MapUpload::frame_bytes(vp.w, vp.h) + 2 * MapUpload::table_size(vp.w, vp.h) : 0);',
+        '    const uint32_t id = admit(owner, target, (int64_t)bytes + (int64_t)composites - (int64_t)now_composites, err);',
+        '    if (!id)',
+        '        return 0;',
+        '    Entry &e = layers_[id];',
+        '    if (map && !is_fv && !map_tried_) {',
+        '        map_tried_ = true;',
+        '        std::string why;',
+        '        map_fx_ = gpu_->effect(kQuadVertexShader, crk::map_block_shader().c_str(), &why);',
+        '        if (map_fx_)',
+        '            edge_fx_[2] = gpu_->effect(kQuadVertexShader, edge_block_shader(true).c_str(), &why);',
+        '        if (!edge_fx_[2])',
+        '            log_warn("map dictionary unavailable: %s", why.c_str());',
+        '    }',
+        '    if (map && is_fv && !fv_map_tried_) {',
+        '        fv_map_tried_ = true;',
+        '        std::string why;',
+        '        if (!(fv_map_fx_ = gpu_->effect(kQuadVertexShader, fullview_map_block_shader().c_str(), &why)))',
+        '            log_warn("fullview map dictionary unavailable: %s", why.c_str());',
+        '    }',
+        '    const bool indexed = map && (is_fv ? (fv_map_fx_ != 0) : (map_fx_ != 0 && edge_fx_[2] != 0));',
+        '    const int blk_fx = indexed ? (is_fv ? fv_map_fx_ : map_fx_) : block_fx_;',
+        '    e.layer.reset(new VideoLayer(id, target, ++seq_, pacer_for(target), atlas_fx_, blk_fx,',
+        '                                 vp, now_ms, indexed));'
       ].join('\n'),
       'src/compositor.cpp add_video map'
     );
@@ -571,7 +651,7 @@ function patchHostVideoMask(crDir) {
     vlH = replaceExactOrThrow(
       vlH,
       'extern const char *const kEdgeAtlasFragmentShader;\nstd::string edge_block_shader(bool indexed);',
-      'extern const char *const kEdgeAtlasFragmentShader;\nstd::string edge_block_shader(bool indexed);\nextern const char *const kMaskAtlasFragmentShader;\nstd::string mask_block_shader(bool indexed);',
+      'extern const char *const kEdgeAtlasFragmentShader;\nstd::string edge_block_shader(bool indexed);\nextern const char *const kMaskAtlasFragmentShader;\nstd::string fullview_map_block_shader();\nstd::string mask_block_shader(bool indexed);',
       'src/video_layer.h mask shader decls'
     );
     vlH = replaceExactOrThrow(
@@ -1434,7 +1514,9 @@ function patchCompositorFullviewTests(crDir) {
       '    ok("1632x720 GLSL highp float map_block math exact for all 55,080 indices", glslOk);',
       '',
       '    for (const char *failure : {"", "u_indexed"}) {',
-      '        Rig r(2000 * 1024);',
+      '        CompositorLimits lim;',
+      '        lim.pixel_bytes = 24u << 20;',
+      '        Rig r(2000 * 1024, lim);',
       '        const bool reject = *failure != 0;',
       '        r.gpu.reject = failure;',
       '        VideoParams vp;',
@@ -1449,6 +1531,7 @@ function patchCompositorFullviewTests(crDir) {
       '        static_cast<ImageLayer *>(r.comp->layer(2, img))->update({}, px.data(), px.size(), &err);',
       '        Host h;',
       '        h.rect = R(144, 76, 1632, 540);',
+      '        h.src = R(0, 50, W, 360);',
       '        h.shown = true;',
       '        h.edge.mask_mode = 1;',
       '        h.edge.mask_feather = 52;',
@@ -1456,10 +1539,20 @@ function patchCompositorFullviewTests(crDir) {
       '        Bytes a(FW * FAH, 120), b(FW * FAH, 180);',
       '        v->offer(a.data(), r.now);',
       '        r.step(10);',
+      '        r.slots.on_shown(0x01000400, r.now);',
+      '        r.step(10);',
       '        v->offer(b.data(), r.now);',
-      '        for (int i = 0; i < 50; ++i) r.step(10);',
-      '        auto *g = r.g("panel");',
-      '        VideoView view = g ? video_view(g) : VideoView();',
+      '        FakeGraph *g = nullptr;',
+      '        VideoView view;',
+      '        for (int i = 0; i < 100; ++i) {',
+      '            r.step(10);',
+      '            g = r.g("panel");',
+      '            if (g) {',
+      '                view = video_view(g);',
+      '                if (view.block_quad && g->shown.quads.count(view.block_quad) && g->shown.quads.at(view.block_quad).visible)',
+      '                    break;',
+      '            }',
+      '        }',
       '        const bool hasMaskOnAtlas = g && view.atlas_quad && g->shown.quads.count(view.atlas_quad) && g->shown.quads.at(view.atlas_quad).uniforms.count("u_mask");',
       '        const bool hasMaskOnBlk = g && view.block_quad && g->shown.quads.count(view.block_quad) && g->shown.quads.at(view.block_quad).uniforms.count("u_mask");',
       '        ok(reject ? "1632x720 host_mask stays active on fallback direct blocks" : "1632x720 host_mask active on both atlas and indexed dictionary blocks",',

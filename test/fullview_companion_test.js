@@ -382,13 +382,17 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
     '    set_opacity();',
     '    map_.pixels(staged_.next_bank).data(), 544, 4, plan.rects,'
   ].join('\n'), 'utf8');
+  fs.writeFileSync(path.join(crDir, 'src', 'service.cpp'), '    comp_.reset(new Compositor(gpu, &slots_, budget, cfg_.upload_burst_ms));\n', 'utf8');
   fs.writeFileSync(path.join(crDir, 'src', 'compositor.h'), [
     '    uint64_t pixel_bytes = 16u << 20;',
+    '    int map_fx_ = 0;',
+    '    bool map_tried_ = false;',
     '    int edge_fx_[3] = {};   /* atlas, direct blocks, indexed blocks */',
     '    bool edge_tried_ = false;',
     '    bool edge_effects();'
   ].join('\n'), 'utf8');
   fs.writeFileSync(path.join(crDir, 'src', 'compositor.cpp'), [
+    '    if (map_fx_) gpu_->drop_effect(map_fx_);',
     '    for (int fx : edge_fx_)',
     '        if (fx) gpu_->drop_effect(fx);',
     '    return edge_fx_[0] != 0;',
@@ -396,6 +400,22 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
     '    const bool map = vp.map_updates && pan && !packed_only && vp.w == 1088 && vp.h == 480;',
     '    const size_t bytes = atlas * (packed_only ? 3 : 4) + (pan ? crk::block_bytes(vp.w, vp.h) : 0) +',
     '                         (map ? 3 * MapUpload::kBytes + 2 * MapUpload::kTable : 0);',
+    '    const uint32_t id = admit(owner, target, (int64_t)bytes + (int64_t)composites - (int64_t)now_composites, err);',
+    '    if (!id)',
+    '        return 0;',
+    '    Entry &e = layers_[id];',
+    '    if (map && !map_tried_) {',
+    '        map_tried_ = true;',
+    '        std::string why;',
+    '        map_fx_ = gpu_->effect(kQuadVertexShader, crk::map_block_shader().c_str(), &why);',
+    '        if (map_fx_)',
+    '            edge_fx_[2] = gpu_->effect(kQuadVertexShader, edge_block_shader(true).c_str(), &why);',
+    '        if (!edge_fx_[2])',
+    '            log_warn("map dictionary unavailable: %s", why.c_str());',
+    '    }',
+    '    const bool indexed = map && map_fx_ && edge_fx_[2];',
+    '    e.layer.reset(new VideoLayer(id, target, ++seq_, pacer_for(target), atlas_fx_, indexed ? map_fx_ : block_fx_,',
+    '                                 vp, now_ms, indexed));',
     '                if (ed.on() && !edge_effects())',
     '                    ed = VideoEdge();',
     '                auto *video = static_cast<VideoLayer *>(e.layer.get());',
@@ -540,12 +560,12 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
   assert.strictEqual(res.wazeOnClusterVersion, '2.9.10');
   assert.strictEqual(res.robertnWazeAppVersion, '0.7.1');
   assert.strictEqual(fs.readFileSync(path.join(crDir, 'kit', 'yuv_atlas.cpp'), 'utf8'), origAtlas, 'kit/yuv_atlas.cpp must stay untouched for upstream TraceGpu shader hash parity');
-  const bpOut = fs.readFileSync(path.join(crDir, 'kit', 'block_pack.cpp'), 'utf8');
-  assert.ok(bpOut.includes('vec2 grid = u_size * 0.25;') && bpOut.includes('const char *const kBlockFragmentShader = R"(#version 100\nvoid main() { gl_FragColor = vec4(1.0); })";'), 'kit/block_pack.cpp must generalize kMapLookup while keeping kBlockFragmentShader untouched');
+  assert.strictEqual(fs.readFileSync(path.join(crDir, 'kit', 'block_pack.cpp'), 'utf8'), origBlock, 'kit/block_pack.cpp must stay untouched for upstream TraceGpu shader hash parity');
   assert.ok(fs.readFileSync(path.join(crDir, 'src', 'map_upload.h'), 'utf8').includes('frame_bytes(uint32_t w, uint32_t h)'));
   assert.ok(fs.readFileSync(path.join(crDir, 'src', 'map_upload.cpp'), 'utf8').includes('MapUpload::MapUpload(uint32_t w, uint32_t h)'));
-  assert.ok(fs.readFileSync(path.join(crDir, 'src', 'compositor.h'), 'utf8').includes('pixel_bytes = 24u << 20;') && fs.readFileSync(path.join(crDir, 'src', 'compositor.h'), 'utf8').includes('mask_fx_[3]'));
-  assert.ok(fs.readFileSync(path.join(crDir, 'src', 'video_layer.h'), 'utf8').includes('kMaskAtlasFragmentShader') && fs.readFileSync(path.join(crDir, 'src', 'video_layer.h'), 'utf8').includes('mask_block_shader(bool indexed)'));
+  assert.ok(fs.readFileSync(path.join(crDir, 'src', 'service.cpp'), 'utf8').includes('lim.pixel_bytes = 24u << 20;'));
+  assert.ok(fs.readFileSync(path.join(crDir, 'src', 'compositor.h'), 'utf8').includes('pixel_bytes = 16u << 20;') && fs.readFileSync(path.join(crDir, 'src', 'compositor.h'), 'utf8').includes('fv_map_fx_') && fs.readFileSync(path.join(crDir, 'src', 'compositor.h'), 'utf8').includes('mask_fx_[3]'));
+  assert.ok(fs.readFileSync(path.join(crDir, 'src', 'video_layer.h'), 'utf8').includes('kMaskAtlasFragmentShader') && fs.readFileSync(path.join(crDir, 'src', 'video_layer.h'), 'utf8').includes('fullview_map_block_shader()') && fs.readFileSync(path.join(crDir, 'src', 'video_layer.h'), 'utf8').includes('mask_block_shader(bool indexed)'));
   assert.ok(fs.readFileSync(path.join(crDir, 'src', 'video_layer.h'), 'utf8').includes('masked_quads_'));
   const vlCppOut = fs.readFileSync(path.join(crDir, 'src', 'video_layer.cpp'), 'utf8');
   assert.ok(vlCppOut.includes('if (ma <= 0.002) discard;'));
