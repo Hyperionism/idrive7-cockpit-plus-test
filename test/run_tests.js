@@ -5687,6 +5687,31 @@ function inBox(x, y, box) {
         } finally {
             Date.now = realNow;
         }
+
+        // Bottom-center cluster CID lane default placement (above ETA pill, clear of top 5AU camera/turn card) + free size & X/Y
+        const { OverlayRenderer, CLUSTER_CID_LANE_BASE, ETA_PILL_BASE } = require(path.join(APP_DIR, 'overlay_renderer'));
+        const { buildDemoLaneRgba } = require(path.join(APP_DIR, 'cid_vision_client'));
+        assert.deepStrictEqual(CLUSTER_CID_LANE_BASE, { x: 828, y: 558, w: 264, h: 60 }, 'Cluster CID lane must default to bottom-center OEM lane slot');
+        assert(CLUSTER_CID_LANE_BASE.y + CLUSTER_CID_LANE_BASE.h <= ETA_PILL_BASE.y - 8, 'Default cluster CID lane must clear ETA pill');
+        const rLane = new OverlayRenderer({ allowPanel: true });
+        const laneModel = {
+            units: unitsMod.METRIC_PRESET,
+            profile: { vehicleType: 'ice', engineOn: true, mode: 'gas_warm', isEv: false },
+            telemetry: { speedKmh: 55, rpm: 1800, stage: 'D', driveMode: 'comfort' },
+            efficiency: { evKmPerKwh: null, fuelLPer100km: 7.2 },
+            cidVision: { daemonAlive: true, app: 'amap', lane: Object.assign({ active: true }, buildDemoLaneRgba()) },
+        };
+        rLane.render(laneModel, { enabled: true, cidLaneMode: 'both' }, 1000);
+        assert.strictEqual(rLane.layers.cluster_cid_lane.visible, true);
+        assert.deepStrictEqual(rLane.layers.cluster_cid_lane.rect, { x: 828, y: 558, w: 264, h: 60 });
+        rLane.render(laneModel, { enabled: true, cidLaneMode: 'both', clusterCidLaneScale: 'xlarge', clusterCidLaneNudgeX: -30, clusterCidLaneNudgeY: -40 }, 1300);
+        assert.strictEqual(rLane.layers.cluster_cid_lane.rect.w, Math.round(264 * 1.3));
+        assert.strictEqual(rLane.layers.cluster_cid_lane.rect.h, Math.round(60 * 1.3));
+        assert.strictEqual(rLane.layers.cluster_cid_lane.rect.x, 960 - Math.round((264 * 1.3) / 2) - 30);
+        assert.strictEqual(rLane.layers.cluster_cid_lane.rect.y, 558 - Math.round((Math.round(60 * 1.3) - 60) / 2) - 40);
+        rLane.close();
+        const mainCode = fs.readFileSync(path.join(APP_DIR, 'main.js'), 'utf8');
+        assert(mainCode.indexOf('cluster_cid_lane:') >= 0 && mainCode.indexOf('clusterCidLaneNudgeX') >= 0, 'Position Studio must include cluster_cid_lane');
     });
 
     console.log('\nAll ' + passed + ' tests passed.');

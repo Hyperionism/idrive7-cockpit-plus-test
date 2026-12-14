@@ -271,8 +271,8 @@ const HUD_CID_LANE_BASE = { x: 426, y: 332, w: 248, h: 48 };
 // Reduced-Height (Half-Height) HUD profile with harmonious upward expansion for 3D junction / lanes
 const HUD_JUNCTION_REDUCED = { x: 456, y: 148, w: 188, h: 148 };
 const HUD_CID_LANE_REDUCED = { x: 430, y: 332, w: 236, h: 46 };
-// Optional Cluster transparent CID lane bar (top center below turn card)
-const CLUSTER_CID_LANE_BASE = { x: 828, y: 118, w: 264, h: 60 };
+// Optional Cluster transparent CID lane bar (bottom center OEM lane slot, above ETA pill)
+const CLUSTER_CID_LANE_BASE = { x: 828, y: 558, w: 264, h: 60 };
 
 // Slot 0x100 (1088x480 at world 416,120): borderless side-bottom readouts leaving center route x=368..680 100% clear
 const MAP_SPEED_RECT = { x: 16, y: 325, w: 204, h: 84 };
@@ -1656,6 +1656,7 @@ class OverlayRenderer {
         const turnCardAlign = (s.turnCardAlign === 'center' || s.turnCardAlign === 'left') ? s.turnCardAlign : 'auto_fit';
         const turnCardTextOffsetX = clamp(Math.round(Number(s.turnCardTextOffsetX) || 0), -80, 80);
         const etaPillScale = scaleFactorOf(s.etaPillScale);
+        const clusterCidLaneScale = scaleFactorOf(s.clusterCidLaneScale);
         const speedPlate = resolvePlateStyle(s.speedPlate, 'none');
         const belowSpeedPlate = resolvePlateStyle(s.belowSpeedPlate, 'none');
         const turnCardPlate = resolvePlateStyle(s.turnCardPlate, 'glass_light');
@@ -2357,16 +2358,20 @@ class OverlayRenderer {
 
             // 1g. Optional Cluster Transparent CID Lane Cutout (only when protocol lanes & Amap OEM lane injection absent)
             if (cidLaneMode === 'both' && !lanesOn && !oemAmapLaneActive && cidLaneObj) {
+                const clNx = clamp(Number(s.clusterCidLaneNudgeX) || 0, -520, 520);
+                const clNy = clamp(Number(s.clusterCidLaneNudgeY) || 0, -500, 120);
+                const clW = Math.round(CLUSTER_CID_LANE_BASE.w * clusterCidLaneScale);
+                const clH = Math.round(CLUSTER_CID_LANE_BASE.h * clusterCidLaneScale);
                 const clRect = {
-                    x: clamp(CLUSTER_CID_LANE_BASE.x + cx, 780, 920),
-                    y: clamp(CLUSTER_CID_LANE_BASE.y + cy, 108, 150),
-                    w: CLUSTER_CID_LANE_BASE.w,
-                    h: CLUSTER_CID_LANE_BASE.h,
+                    x: clamp(960 - Math.round(clW / 2) + cx + clNx, 220, 1740 - clW),
+                    y: clamp(CLUSTER_CID_LANE_BASE.y - Math.round((clH - CLUSTER_CID_LANE_BASE.h) / 2) + cy + clNy, 30, 716 - clH),
+                    w: clW,
+                    h: clH,
                 };
                 const lCl = this._ensureOrLocal('cluster_cid_lane', Object.assign({ target: 'panel', visible: true, z: 16 }, clRect));
-                const clk = String(cidLaneObj.hash || '') + '|' + cidLaneObj.w + 'x' + cidLaneObj.h;
-                if (clk !== this.lastClusterCidLaneKey || !lCl.prevBuf) {
-                    this._blitRgbaCentered(lCl.cv, cidLaneObj.rgba, cidLaneObj.w, cidLaneObj.h);
+                const clk = String(cidLaneObj.hash || '') + '|' + cidLaneObj.w + 'x' + cidLaneObj.h + '|' + clW + 'x' + clH;
+                if (clk !== this.lastClusterCidLaneKey || (this.cr && !lCl.prevBuf)) {
+                    this._blitRgbaCentered(lCl.cv, cidLaneObj.rgba, cidLaneObj.w, cidLaneObj.h, true);
                     this.lastClusterCidLaneKey = clk;
                 }
                 this._setVisible('cluster_cid_lane', true);
@@ -4567,11 +4572,11 @@ class OverlayRenderer {
         this.layers = {};
     }
 
-    _blitRgbaCentered(cv, rgba, sw, sh) {
+    _blitRgbaCentered(cv, rgba, sw, sh, allowUpscale) {
         cv.clear(COL.clear);
         if (!rgba || !sw || !sh) return;
         const dw = cv.w, dh = cv.h;
-        const scale = Math.min(1.0, dw / sw, dh / sh);
+        const scale = allowUpscale ? Math.min(dw / sw, dh / sh) : Math.min(1.0, dw / sw, dh / sh);
         const tw = Math.max(1, Math.round(sw * scale));
         const th = Math.max(1, Math.round(sh * scale));
         const ox = Math.floor((dw - tw) / 2);
@@ -4805,6 +4810,7 @@ module.exports = {
     SPEED_BASE,
     TURN_CARD_BASE,
     ETA_PILL_BASE,
+    CLUSTER_CID_LANE_BASE,
     HUD_BASE,
     HUD_HEADWAY_BASE,
     HUD_ROAD_BASE,

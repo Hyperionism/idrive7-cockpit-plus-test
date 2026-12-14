@@ -558,7 +558,8 @@ mgu.run({
         const POS_TARGETS = {
             turn_card:      { label: 'Top-center iOS turn card', xKey: 'turnCardNudgeX',      yKey: 'turnCardNudgeY',     minX: -520, maxX: 520, minY: -18,  maxY: 500 },
             turn_card_text: { label: 'Turn card text offset',    xKey: 'turnCardTextOffsetX', yKey: null,                 minX: -80,  maxX: 80,  minY: 0,    maxY: 0   },
-            eta_pill:       { label: 'Bottom ETA capsule',       xKey: 'etaPillNudgeX',       yKey: 'etaPillNudgeY',      minX: -520, maxX: 520, minY: -560, maxY: 60  },
+            eta_pill:         { label: 'Bottom ETA capsule',        xKey: 'etaPillNudgeX',       yKey: 'etaPillNudgeY',      minX: -520, maxX: 520, minY: -560, maxY: 60  },
+            cluster_cid_lane: { label: 'Bottom-center CID lane bar', xKey: 'clusterCidLaneNudgeX', yKey: 'clusterCidLaneNudgeY', minX: -520, maxX: 520, minY: -500, maxY: 120 },
             speed_overlay:  { label: 'Digital speed overlay',    xKey: 'speedOverlayNudgeX',  yKey: 'speedOverlayNudgeY', minX: -300, maxX: 960, minY: -300, maxY: 220 },
             gear_d:         { label: 'Gear display',             xKey: 'gearNudgeX',          yKey: 'gearNudgeY',         minX: -300, maxX: 960, minY: -360, maxY: 220 },
             cluster_all:    { label: 'Cluster outer readouts',   xKey: 'clusterNudgeX',       yKey: 'clusterNudgeY',      minX: -12,  maxX: 12,  minY: -12,  maxY: 12  },
