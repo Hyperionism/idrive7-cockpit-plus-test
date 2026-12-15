@@ -19,6 +19,7 @@ const { VehicleProfile } = require('./vehicle_profile');
 const { OverlayRenderer } = require('./overlay_renderer');
 const { CidVisionClient } = require('./cid_vision_client');
 const { DriverProfileStore } = require('./driver_profile');
+const { DiagRecorder } = require('./diag_recorder');
 const { formatTemp, formatSpeed } = require('./units');
 
 function asciiOnly(str) {
@@ -171,7 +172,7 @@ function createBackgroundRuntime(bg) {
 
     const cjkWarmupTimer = setTimeout(() => {
         try { warmupCjkAsync(log); } catch (e) { /* non-fatal */ }
-    }, 1500);
+    }, 250);
     if (cjkWarmupTimer && typeof cjkWarmupTimer.unref === 'function') cjkWarmupTimer.unref();
 
     const hub = new SignalHub(bg);
@@ -179,6 +180,11 @@ function createBackgroundRuntime(bg) {
     const profileEval = new VehicleProfile();
     const renderer = new OverlayRenderer({ log, dataDir });
     const visionClient = new CidVisionClient();
+    const diagRecorder = new DiagRecorder({
+        log,
+        dataDir,
+        appVersion: (bg && bg.spec && bg.spec.version) || '',
+    });
     let onProfileApplied = null;
     const driverProfiles = new DriverProfileStore({
         settings,
@@ -201,6 +207,7 @@ function createBackgroundRuntime(bg) {
         renderer,
         visionClient,
         driverProfiles,
+        diagRecorder,
         setOnProfileApplied(fn) { onProfileApplied = fn; },
         diagVisible: false,
         alertPreviewKey: null,
@@ -263,7 +270,7 @@ function createBackgroundRuntime(bg) {
             const isProjNav = Boolean(hn && hn.routeActive && hn.guide !== 'BMW' && hn.guide !== 'NONE');
             const appOn = settings.get('enabled') !== false;
             const jMode = settings.get('hudJunctionMode') || 'auto';
-            const lMode = settings.get('cidLaneMode') || 'hud';
+            const lMode = settings.get('cidLaneMode') || 'both';
             const laneOutputMode = settings.get('amapLaneOutput') === 'oem' ? 'oem' : 'cutout';
             const wantCidJunc = (jMode === 'auto' || jMode === 'cid_only') || (settings.get('cidJunctionCluster') !== false);
             // In OEM lane mode keep wantCidLane active so our own injected lanes don't feedback-disable capture
@@ -272,6 +279,7 @@ function createBackgroundRuntime(bg) {
             if (sleeping) {
                 const ph = visionClient.getPhoneCalibrationStatus(now);
                 if (ph && ph.active) visionClient.stopPhoneCalibration();
+                if (diagRecorder.active) diagRecorder.stop('vehicle_sleep', now);
             }
             // Allow active CarPlay/AA route capture even while parked in P (0% CPU whenever no route is active or car is sleeping)
             const wantDaemon = Boolean(appOn && isProjNav && !sleeping && (wantCidJunc || wantCidLane));
@@ -281,6 +289,7 @@ function createBackgroundRuntime(bg) {
                 needJunction: wantDaemon && wantCidJunc,
                 calibrate: !sleeping && undefined,
                 laneOutputMode: sleeping ? 'cutout' : laneOutputMode,
+                recordFrames: Boolean(wantDaemon && diagRecorder.active),
             }, now);
             const liveVision = visionClient.pollState(now);
             const cidVision = hudReplayActive
@@ -340,6 +349,7 @@ function createBackgroundRuntime(bg) {
             }
             state._huPowerOffSent = false;
             renderer.render(model, settings.values, now);
+            try { diagRecorder.tick(model, renderer.lastSummary, now); } catch (e) { /* non-fatal */ }
             const animating = Boolean(model.telemetry && model.telemetry.hudNav && model.telemetry.hudNav.laneAnimating);
             syncLaneAnimTimer(animating);
             syncMediaMarqueeTimer(Boolean(renderer.mediaMarqueeActive));
@@ -361,6 +371,7 @@ function createBackgroundRuntime(bg) {
             }
             syncLaneAnimTimer(false);
             syncMediaMarqueeTimer(false);
+            diagRecorder.shutdown();
             visionClient.shutdown();
             hub.stop();
             renderer.close();
@@ -519,19 +530,16 @@ mgu.run({
     async start(ctx) {
         const { ui, settings, log } = ctx;
         const runtime = ctx.background || createBackgroundRuntime(ctx);
-        const { hub, renderer, visionClient, driverProfiles, computeModel, tick } = runtime;
+        const { hub, renderer, visionClient, driverProfiles, diagRecorder, computeModel, tick } = runtime;
 
         let mainVisible = true;
-        let clusterVisible = false;
         let alertsVisible = false;
         let layoutPosVisible = false;
         let hudCalibVisible = false;
         let diagVisible = false;
-        let lastProbeActive = false;
         let lastMainUpdate = 0;
         let lastHudCalibUpdate = 0;
         let lastDiagUpdate = 0;
-        let lastChargingActive = null;
         const lastRowCache = Object.create(null);
 
         let lastAppliedLangPref = null;
@@ -546,9 +554,7 @@ mgu.run({
                 setLanguage(pref);
             }
             try { ui.text('BTN_READ_NOW', tr('Read UDS Sensors Now')); } catch (e) { /* ignore */ }
-            if (!lastProbeActive) {
-                try { ui.text('BTN_PROBE_BRAKE', tr('Record 30s Brake Probe')); } catch (e) { /* ignore */ }
-            }
+            try { syncDiagRecordStatus(Date.now()); } catch (e) { /* ignore */ }
         };
         syncUiLanguage(true);
         settings.onChange((key, value) => {
@@ -580,23 +586,15 @@ mgu.run({
             ui.cells(name, 0, { Text1stRow: r1, Text2ndRow: r2 });
         }
 
-        function syncChargingWidgetCheckbox(model, force) {
-            const active = Boolean(model && model.telemetry && model.telemetry.charging && model.telemetry.charging.active);
-            if (!force && lastChargingActive === active) return;
-            lastChargingActive = active;
-            ui.enabled('WIDGET_CHARGING', false);
-            ui.checked('WIDGET_CHARGING', active);
-        }
-
         const POS_TARGETS = {
-            turn_card:      { label: 'Top-center iOS turn card', xKey: 'turnCardNudgeX',      yKey: 'turnCardNudgeY',     minX: -520, maxX: 520, minY: -18,  maxY: 500 },
-            turn_card_text: { label: 'Turn card text offset',    xKey: 'turnCardTextOffsetX', yKey: null,                 minX: -80,  maxX: 80,  minY: 0,    maxY: 0   },
-            eta_pill:         { label: 'Bottom ETA capsule',        xKey: 'etaPillNudgeX',       yKey: 'etaPillNudgeY',      minX: -520, maxX: 520, minY: -560, maxY: 60  },
-            cluster_cid_lane: { label: 'Bottom-center CID lane bar', xKey: 'clusterCidLaneNudgeX', yKey: 'clusterCidLaneNudgeY', minX: -520, maxX: 520, minY: -500, maxY: 120 },
-            speed_overlay:  { label: 'Digital speed overlay',    xKey: 'speedOverlayNudgeX',  yKey: 'speedOverlayNudgeY', minX: -300, maxX: 960, minY: -300, maxY: 220 },
-            gear_d:         { label: 'Gear display',             xKey: 'gearNudgeX',          yKey: 'gearNudgeY',         minX: -300, maxX: 960, minY: -360, maxY: 220 },
-            cluster_all:    { label: 'Cluster outer readouts',   xKey: 'clusterNudgeX',       yKey: 'clusterNudgeY',      minX: -12,  maxX: 12,  minY: -12,  maxY: 12  },
-            hud_all:        { label: 'HUD telemetry & nav',      xKey: 'hudNudgeX',           yKey: 'hudNudgeY',          minX: -40,  maxX: 40,  minY: -40,  maxY: 80  },
+            turn_card:        { label: 'Turn card',        xKey: 'turnCardNudgeX',       yKey: 'turnCardNudgeY',      minX: -520, maxX: 520,  minY: -18,  maxY: 500 },
+            turn_card_text:   { label: 'Turn card text',   xKey: 'turnCardTextOffsetX',  yKey: null,                  minX: -80,  maxX: 80,   minY: 0,    maxY: 0   },
+            eta_pill:         { label: 'ETA capsule',      xKey: 'etaPillNudgeX',        yKey: 'etaPillNudgeY',       minX: -520, maxX: 520,  minY: -560, maxY: 60  },
+            cluster_cid_lane: { label: 'Cluster lane bar', xKey: 'clusterCidLaneNudgeX', yKey: 'clusterCidLaneNudgeY',minX: -520, maxX: 520,  minY: -500, maxY: 120 },
+            speed_overlay:    { label: 'Digital speed',    xKey: 'speedOverlayNudgeX',   yKey: 'speedOverlayNudgeY',  minX: -300, maxX: 960,  minY: -300, maxY: 220 },
+            gear_d:           { label: 'Gear display',     xKey: 'gearNudgeX',           yKey: 'gearNudgeY',          minX: -300, maxX: 1220, minY: -360, maxY: 230 },
+            cluster_all:      { label: 'Cluster outer UI', xKey: 'clusterNudgeX',        yKey: 'clusterNudgeY',       minX: -12,  maxX: 12,   minY: -12,  maxY: 12  },
+            hud_all:          { label: 'HUD overall',      xKey: 'hudNudgeX',            yKey: 'hudNudgeY',           minX: -40,  maxX: 40,   minY: -40,  maxY: 80  },
         };
 
         function currentPosTarget() {
@@ -724,7 +722,7 @@ mgu.run({
             const clusLine = mapModeLbl +
                 '  |  ' + tr('Widgets') + ': ' + (rwParts.length ? rwParts.join('+') : tr('Off')) +
                 (clusExtras.length ? ('  |  +' + clusExtras.join('/')) : '') +
-                '  |  ' + tr('Gear') + ': ' + (settings.get('gearDisplay') || 'below_speed');
+                '  |  ' + tr('Gear') + ': ' + (settings.get('gearDisplay') || 'off');
             setTwoRow('TAB_CLUSTER', tr('Cluster'), clusLine);
 
             const hwMode = settings.get('hudHeadway') || 'full';
@@ -734,6 +732,36 @@ mgu.run({
                 '/' + (settings.get('hudLine2') || 'power') +
                 '/' + (settings.get('hudLine3') || 'brake');
             setTwoRow('TAB_HUD', tr('HUD'), hudLine);
+        }
+
+        function syncDiagRecordStatus(nowMs) {
+            const now = typeof nowMs === 'number' ? nowMs : Date.now();
+            const st = diagRecorder.getStatus(now);
+            const exp = st.exportState || {};
+            try {
+                if (st.active) {
+                    ui.text('BTN_REC_LOGS', tr('Stop Log Recording') + ' (' + st.events + '/' + st.frames + ')');
+                } else {
+                    ui.text('BTN_REC_LOGS', tr('Record Debug Logs (30 min)'));
+                }
+            } catch (e) { /* ignore */ }
+            try {
+                if (exp.busy) {
+                    ui.text('BTN_EXPORT_LOGS', tr('Packing & Starting Log Server...'));
+                } else if (exp.active) {
+                    ui.text('BTN_EXPORT_LOGS', tr('Stop Log Download') + ' (' + exp.url + ')');
+                } else {
+                    ui.text('BTN_EXPORT_LOGS', tr('Export Logs via Phone QR'));
+                }
+            } catch (e) { /* ignore */ }
+            const recDesc = st.active
+                ? (tr('Recording') + ' (' + Math.ceil(st.remainSec / 60) + 'm | ' + st.events + ' ev / ' + st.frames + ' img)')
+                : tr('Recording Idle');
+            let expDesc = tr('Phone QR idle');
+            if (exp.busy) expDesc = tr('Packing logs...');
+            else if (exp.active) expDesc = exp.url + (exp.archiveSize ? (' (' + Math.round(exp.archiveSize / 1024) + ' KB)') : '');
+            else if (exp.error) expDesc = tr('Export Error') + ': ' + exp.error;
+            setTwoRow('DIAG_LOG_STATUS', tr('Diagnostic Log Recording & Export'), recDesc + ' | ' + expDesc);
         }
 
         function updateDiagRows(model) {
@@ -888,13 +916,6 @@ mgu.run({
                     (dsc.nrc ? (' | NRC ' + dsc.nrc) : ''));
             setTwoRow('DIAG_BRAKE_ECU', dscTitle, dscLine);
 
-            if (t.probeRemainingSec > 0) {
-                ui.text('BTN_PROBE_BRAKE', 'Recording Probe (' + t.probeRemainingSec + 's)...');
-            } else if (lastProbeActive) {
-                lastProbeActive = false;
-                ui.text('BTN_PROBE_BRAKE', 'Saved ' + asciiOnly(t.probeSavedPath || '/tmp/cluster-metrics-probe.log'));
-            }
-
             const tripDiag = (typeof t.tripDistKm === 'number' && isFinite(t.tripDistKm))
                 ? (' | Trip: ' + (units.distUnit === 'mi' ? (t.tripDistKm * 0.621371).toFixed(1) + ' mi' : t.tripDistKm.toFixed(1) + ' km') +
                     (typeof t.rawWayPassed === 'number' ? ' (raw=' + t.rawWayPassed + ')' : ''))
@@ -981,7 +1002,6 @@ mgu.run({
                 try { ui.text('STATUS', asciiOnly(statusLine)); } catch (e) { /* optional bench hook */ }
             }
 
-            syncChargingWidgetCheckbox(model, clusterVisible || forceUi);
             if (alertsVisible || forceUi) syncAlertPreviewStatus(model);
             if (layoutPosVisible || forceUi) syncLayoutPosStatus();
             if (hudCalibVisible && (forceUi || now - lastHudCalibUpdate >= 1000)) {
@@ -995,7 +1015,10 @@ mgu.run({
             }
             if ((diagVisible || forceUi) && (forceUi || now - lastDiagUpdate >= 240)) {
                 lastDiagUpdate = now;
-                try { updateDiagRows(model); } catch (e) { log.warn('diag update: ' + (e.message || e)); }
+                try {
+                    updateDiagRows(model);
+                    syncDiagRecordStatus(now);
+                } catch (e) { log.warn('diag update: ' + (e.message || e)); }
             }
         };
 
@@ -1031,8 +1054,6 @@ mgu.run({
         });
 
         ui.onClick('TAB_CLUSTER', () => {
-            clusterVisible = true;
-            syncChargingWidgetCheckbox(computeModel(Date.now()), true);
             ui.open('CLUSTER');
         });
 
@@ -1050,10 +1071,6 @@ mgu.run({
         }
 
         ui.onClick('BTN_LAYOUT_POS', () => {
-            openLayoutPos(null);
-        });
-
-        ui.onClick('BTN_NAV_TO_POS', () => {
             openLayoutPos(null);
         });
 
@@ -1147,17 +1164,12 @@ mgu.run({
             ui.open('HUD');
         });
 
-        ui.onClick('WIDGET_CHARGING', () => {
-            // Auto-managed read-only status indicator: cannot be turned off while charging or enabled when not charging
-            ui.enabled('WIDGET_CHARGING', false);
-            ui.checked('WIDGET_CHARGING', Boolean(lastChargingActive));
-        });
-
         ui.onClick('BTN_DIAG', () => {
             diagVisible = true;
             runtime.diagVisible = true;
             hub.syncDemand(settings.values, { diagVisible: true });
             tick(Date.now(), true);
+            syncDiagRecordStatus(Date.now());
             ui.open('DIAG');
         });
 
@@ -1171,23 +1183,47 @@ mgu.run({
             });
         });
 
-        ui.onClick('BTN_PROBE_BRAKE', () => {
-            lastProbeActive = true;
-            ui.text('BTN_PROBE_BRAKE', tr('Recording Probe (30s)...'));
-            hub.startProbe(30000).then(() => {
-                tick(Date.now(), true);
-            }).catch(() => {});
+        ui.onClick('BTN_REC_LOGS', () => {
+            const now = Date.now();
+            if (diagRecorder.active) {
+                diagRecorder.stop('manual', now);
+            } else {
+                diagRecorder.start(now);
+            }
+            syncDiagRecordStatus(now);
+            tick(now, true);
+        });
+
+        ui.onClick('BTN_EXPORT_LOGS', () => {
+            const now = Date.now();
+            const cur = diagRecorder.getStatus(now).exportState;
+            if (cur.active || cur.busy) {
+                diagRecorder.stopExportServer();
+                syncDiagRecordStatus(now);
+                return;
+            }
+            const m = computeModel(now);
+            const snap = {
+                version: (ctx.spec && ctx.spec.version) || '',
+                driverProfile: driverProfiles.getStatus(),
+                settings: settings.values,
+                summary: renderer.lastSummary || null,
+                cidVision: m ? m.cidVision : null,
+                telemetry: m ? m.telemetry : null,
+            };
+            diagRecorder.requestExport(snap, (expSt) => {
+                if (expSt && expSt.qrPng && typeof ui.image === 'function') {
+                    ui.image('DIAG_LOG_QR', expSt.qrPng);
+                }
+                syncDiagRecordStatus(Date.now());
+            });
+            syncDiagRecordStatus(now);
         });
 
         ui.onVisible((name, shown) => {
             if (name === 'MAIN') {
                 mainVisible = shown;
                 if (shown) tick(Date.now(), true);
-            } else if (name === 'CLUSTER') {
-                clusterVisible = shown;
-                if (shown) {
-                    syncChargingWidgetCheckbox(computeModel(Date.now()), true);
-                }
             } else if (name === 'ALERTS') {
                 alertsVisible = shown;
                 if (shown) syncAlertPreviewStatus(computeModel(Date.now()));
@@ -1208,7 +1244,15 @@ mgu.run({
                 diagVisible = shown;
                 runtime.diagVisible = shown;
                 hub.syncDemand(settings.values, { diagVisible: shown });
-                if (shown) tick(Date.now(), true);
+                if (shown) {
+                    const now = Date.now();
+                    tick(now, true);
+                    syncDiagRecordStatus(now);
+                    const st = diagRecorder.getStatus(now).exportState;
+                    if (st && st.active && st.qrPng && typeof ui.image === 'function') {
+                        ui.image('DIAG_LOG_QR', st.qrPng);
+                    }
+                }
             }
         });
 

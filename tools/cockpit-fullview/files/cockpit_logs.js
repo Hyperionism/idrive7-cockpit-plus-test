@@ -1,0 +1,590 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Hyperionism (ID7 Cockpit+ Contributors)
+//
+// Socket-activated diagnostic log collector, privacy scrubber, and hotspot
+// QR download HTTP server (runs ONLY on demand; zero idle/sleep footprint).
+// Strict Node 8.16.2 / ES2017, zero external dependencies.
+'use strict';
+
+const fs = require('fs');
+const os = require('os');
+const net = require('net');
+const path = require('path');
+const http = require('http');
+const crypto = require('crypto');
+const childProcess = require('child_process');
+
+const DEFAULT_LOGS_DIR = '/var/opt/cockpit-fullview/logs';
+const DEFAULT_SHM_DIR = '/dev/shm/cockpit-vision';
+const DEFAULT_PORT = 18778;
+const NFT_COMMENT = 'cockpit-logs';
+const TTL_MS = 15 * 60 * 1000;
+const MAX_ARCHIVES = 5;
+const TOTAL_MAX_BYTES = 16 * 1024 * 1024;
+const MIN_FREE_BYTES = 64 * 1024 * 1024;
+
+function detectHotspotInfo() {
+    const ifaces = os.networkInterfaces();
+    const preferred = ['wlan_bridge', 'ap0', 'wlan0', 'uap0'];
+    for (let i = 0; i < preferred.length; i++) {
+        const list = ifaces[preferred[i]];
+        if (!Array.isArray(list)) continue;
+        for (let j = 0; j < list.length; j++) {
+            if ((list[j].family === 'IPv4' || list[j].family === 4) && !list[j].internal) {
+                return { ip: list[j].address, iface: preferred[i] };
+            }
+        }
+    }
+    const keys = Object.keys(ifaces);
+    const patterns = [/^172\.16\./, /^172\.20\.10\./, /^192\.168\./];
+    for (let p = 0; p < patterns.length; p++) {
+        for (let i = 0; i < keys.length; i++) {
+            const list = ifaces[keys[i]];
+            if (!Array.isArray(list)) continue;
+            for (let j = 0; j < list.length; j++) {
+                if ((list[j].family === 'IPv4' || list[j].family === 4) && !list[j].internal && patterns[p].test(list[j].address)) {
+                    return { ip: list[j].address, iface: keys[i] };
+                }
+            }
+        }
+    }
+    return { ip: '172.16.222.1', iface: 'wlan_bridge' };
+}
+
+function buildNftInsertArgs(port, iface) {
+    return [
+        'insert', 'rule', 'ip', 'filter', 'input',
+        'iifname', String(iface || 'wlan_bridge'),
+        'tcp', 'dport', String(port),
+        'accept', 'comment', NFT_COMMENT,
+    ];
+}
+
+function manageFirewall(port, open, iface) {
+    if (process.platform !== 'linux') return;
+    try {
+        const list = childProcess.spawnSync('nft', ['-a', 'list', 'chain', 'ip', 'filter', 'input'], {
+            encoding: 'utf8',
+            timeout: 2000,
+        });
+        if (list.status === 0) {
+            const lines = String(list.stdout || '').split('\n');
+            for (let i = 0; i < lines.length; i++) {
+                if (lines[i].indexOf('comment "' + NFT_COMMENT + '"') >= 0) {
+                    const m = /# handle (\d+)\s*$/.exec(lines[i]);
+                    if (m) {
+                        childProcess.spawnSync('nft', ['delete', 'rule', 'ip', 'filter', 'input', 'handle', m[1]], { timeout: 1500 });
+                    }
+                }
+            }
+            if (open) {
+                childProcess.spawnSync('nft', buildNftInsertArgs(port, iface), { timeout: 1500 });
+            }
+            return;
+        }
+    } catch (e) { /* fall back to iptables */ }
+    try {
+        const flag = open ? '-I' : '-D';
+        childProcess.spawnSync('iptables', [flag, 'INPUT', '-p', 'tcp', '--dport', String(port), '-j', 'ACCEPT'], { timeout: 1500 });
+    } catch (e) { /* best-effort */ }
+}
+
+function scrubText(text) {
+    return String(text || '')
+        // BMW 17-char VINs (WBA/WBS/WBY/etc.)
+        .replace(/\bW[A-Z0-9]{2}[A-HJ-NPR-Z0-9]{14}\b/g, '[VIN_REDACTED]')
+        // MAC addresses
+        .replace(/\b([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b/g, '[MAC_REDACTED]')
+        // Private LAN / hotspot / carrier IPv4 (preserve 127.0.0.1 & 0.0.0.0 & 172.16.222.1)
+        .replace(/\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b/g, (ip) => {
+            return ip === '172.16.222.1' ? ip : '[IP_REDACTED]';
+        })
+        // Tokens in URLs/JSON (query ?t=, JSON "token", or URL path-segment 16+ hex)
+        .replace(/([?&]t=|"token"\s*:\s*")[0-9a-f]{12,}/gi, '$1[TOKEN]')
+        .replace(/(https?:\/\/[^/\s]+\/)[0-9a-f]{16,}(\/|\b)/gi, '$1[TOKEN]$2');
+}
+
+function mkdirp(dirPath) {
+    if (!dirPath || fs.existsSync(dirPath)) return;
+    const parent = path.dirname(dirPath);
+    if (parent && parent !== dirPath) mkdirp(parent);
+    try {
+        fs.mkdirSync(dirPath, 0o755);
+    } catch (e) {
+        if (!e || e.code !== 'EEXIST') throw e;
+    }
+}
+
+function listArchives(dir) {
+    try {
+        const names = fs.readdirSync(dir).filter((n) => /^cockpit-logs-\d{8}-\d{6}\.tar\.gz$/.test(n)).sort().reverse();
+        const out = [];
+        for (let i = 0; i < names.length; i++) {
+            try {
+                const st = fs.lstatSync(path.join(dir, names[i]));
+                if (st.isFile()) out.push({ name: names[i], size: st.size, mtime: st.mtime.getTime() });
+            } catch (e) { /* ignore */ }
+        }
+        return out;
+    } catch (e) {
+        return [];
+    }
+}
+
+function pruneArchives(dir, keepName) {
+    const list = listArchives(dir);
+    let total = 0;
+    for (let i = 0; i < list.length; i++) total += list[i].size;
+    while (list.length && (list.length > MAX_ARCHIVES || total > TOTAL_MAX_BYTES)) {
+        const tail = list[list.length - 1];
+        if (tail.name === keepName && list.length === 1) break;
+        list.pop();
+        if (tail.name === keepName) continue;
+        total -= tail.size;
+        try { fs.unlinkSync(path.join(dir, tail.name)); } catch (e) { /* ignore */ }
+    }
+}
+
+function checkFreeBytes(dir) {
+    try {
+        const res = childProcess.spawnSync('df', ['-kP', dir], { encoding: 'utf8', timeout: 3000 });
+        if (res.status === 0) {
+            const cols = String(res.stdout || '').trim().split('\n').pop().trim().split(/\s+/);
+            const kb = cols && cols.length >= 4 ? Number(cols[3]) : NaN;
+            if (isFinite(kb)) return kb * 1024;
+        }
+    } catch (e) { /* ignore */ }
+    return null;
+}
+
+function safeCopyScrubbed(srcPath, destPath) {
+    try {
+        const st = fs.lstatSync(srcPath);
+        if (!st.isFile() || st.size > 4 * 1024 * 1024) return;
+        const data = fs.readFileSync(srcPath, 'utf8');
+        fs.writeFileSync(destPath, scrubText(data), 'utf8');
+    } catch (e) { /* ignore missing/unreadable */ }
+}
+
+function safeCopyBinary(srcPath, destPath, maxBytes) {
+    try {
+        const st = fs.lstatSync(srcPath);
+        if (!st.isFile() || st.size > (maxBytes || 2 * 1024 * 1024)) return;
+        fs.copyFileSync(srcPath, destPath);
+    } catch (e) { /* ignore */ }
+}
+
+function rmDirSync(dirPath) {
+    try {
+        if (!fs.existsSync(dirPath)) return;
+        const ents = fs.readdirSync(dirPath);
+        for (let i = 0; i < ents.length; i++) {
+            const fp = path.join(dirPath, ents[i]);
+            if (fs.lstatSync(fp).isDirectory()) rmDirSync(fp);
+            else fs.unlinkSync(fp);
+        }
+        fs.rmdirSync(dirPath);
+    } catch (e) { /* ignore */ }
+}
+
+function collectAndPack(opts) {
+    const o = opts || {};
+    const logsDir = o.logsDir || DEFAULT_LOGS_DIR;
+    const shmDir = o.shmDir || DEFAULT_SHM_DIR;
+    const tracePath = o.tracePath || '/tmp/cockpit-plus-trace.jsonl';
+    const framesDir = o.framesDir || '/tmp/cockpit-plus-frames';
+    const diagDir = o.diagDir || '/tmp/cockpit-plus-diag';
+
+    try { mkdirp(logsDir); } catch (e) { /* ignore */ }
+
+    const free = checkFreeBytes(logsDir);
+    if (free !== null && free < MIN_FREE_BYTES) {
+        return { error: 'no-space', saved: null, savedSize: 0 };
+    }
+
+    const d = new Date();
+    const pad = (n) => (n < 10 ? '0' + n : String(n));
+    const stamp = d.getUTCFullYear() + pad(d.getUTCMonth() + 1) + pad(d.getUTCDate()) + '-' +
+        pad(d.getUTCHours()) + pad(d.getUTCMinutes()) + pad(d.getUTCSeconds());
+    const bundleName = 'cockpit-logs-' + stamp;
+    const archiveName = bundleName + '.tar.gz';
+    const stageRoot = path.join(o.stageRoot || os.tmpdir(), '.cockpit-log-stage-' + process.pid + '-' + Date.now());
+    const stageDir = path.join(stageRoot, bundleName);
+
+    try {
+        mkdirp(path.join(stageDir, 'frames'));
+
+        safeCopyScrubbed(tracePath, path.join(stageDir, 'trace.jsonl'));
+        safeCopyScrubbed(tracePath + '.1', path.join(stageDir, 'trace.1.jsonl'));
+        safeCopyScrubbed(path.join(diagDir, 'app_snapshot.json'), path.join(stageDir, 'app_snapshot.json'));
+        safeCopyScrubbed(path.join(diagDir, 'id7_cockpit_plus.log'), path.join(stageDir, 'id7_cockpit_plus.log'));
+        safeCopyScrubbed(path.join(diagDir, 'id7_cockpit_plus.log.1'), path.join(stageDir, 'id7_cockpit_plus.log.1'));
+        safeCopyScrubbed(path.join(diagDir, 'app_settings.json'), path.join(stageDir, 'app_settings.json'));
+        safeCopyScrubbed(path.join(diagDir, 'driver_profiles.json'), path.join(stageDir, 'driver_profiles.json'));
+        safeCopyScrubbed(path.join(shmDir, 'state.json'), path.join(stageDir, 'cid_vision_state.json'));
+        safeCopyScrubbed(path.join(shmDir, 'control.json'), path.join(stageDir, 'cid_vision_control.json'));
+        safeCopyScrubbed(path.join(shmDir, 'oem_lane_status.json'), path.join(stageDir, 'oem_lane_status.json'));
+        safeCopyScrubbed('/var/opt/cockpit-fullview/vision_config.json', path.join(stageDir, 'vision_config.json'));
+        safeCopyScrubbed('/run/cluster-render/status.txt', path.join(stageDir, 'cluster_render_status.txt'));
+        safeCopyScrubbed('/run/cluster-render/counters.txt', path.join(stageDir, 'cluster_render_counters.txt'));
+        safeCopyScrubbed('/run/waze-on-cluster/status.json', path.join(stageDir, 'waze_on_cluster_status.json'));
+
+        // App settings & profile (scrubbed)
+        const appDataCandidates = ['/var/opt/id7_cockpit_plus', '/data/id7_cockpit_plus', '/var/opt/oap/apps/id7_cockpit_plus'];
+        for (let i = 0; i < appDataCandidates.length; i++) {
+            safeCopyScrubbed(path.join(appDataCandidates[i], 'settings.json'), path.join(stageDir, 'app_settings_' + i + '.json'));
+            safeCopyScrubbed(path.join(appDataCandidates[i], 'driver_profiles.json'), path.join(stageDir, 'driver_profiles_' + i + '.json'));
+            safeCopyScrubbed(path.join(appDataCandidates[i], 'layout.json'), path.join(stageDir, 'layout_' + i + '.json'));
+        }
+
+        // Visual thumbnails
+        try {
+            if (fs.existsSync(framesDir)) {
+                const imgs = fs.readdirSync(framesDir).filter((n) => /\.png$/i.test(n)).sort();
+                for (let i = 0; i < imgs.length; i++) {
+                    safeCopyBinary(path.join(framesDir, imgs[i]), path.join(stageDir, 'frames', imgs[i]), 512 * 1024);
+                }
+            }
+        } catch (e) { /* ignore */ }
+
+        // System info + journalctl logs (Linux MGU only)
+        if (process.platform === 'linux') {
+            const runCmdOut = (cmd, args, timeout) => {
+                const r = childProcess.spawnSync(cmd, args, { encoding: 'utf8', timeout: timeout || 2000 });
+                return String((r && r.stdout) || '').trim();
+            };
+            try {
+                const sysInfo = [
+                    'date: ' + new Date().toISOString(),
+                    'uptime: ' + runCmdOut('uptime', [], 2000),
+                    'df: ' + runCmdOut('df', ['-h', '/var/opt', '/tmp', '/dev/shm'], 2000),
+                    'units_enabled: ' + runCmdOut('systemctl', ['is-enabled', 'cockpit-cid-vision.service', 'cockpit-lane-inject.service', 'cockpit-logs.socket'], 2000),
+                    'units_active: ' + runCmdOut('systemctl', ['is-active', 'cockpit-cid-vision.service', 'cockpit-lane-inject.service', 'cockpit-logs.socket'], 2000),
+                ].join('\n\n');
+                fs.writeFileSync(path.join(stageDir, 'system.txt'), scrubText(sysInfo), 'utf8');
+            } catch (e) { /* ignore */ }
+
+            const units = ['cockpit-cid-vision', 'cockpit-lane-inject', 'cockpit-logs', 'waze-on-cluster', 'cluster-render'];
+            for (let i = 0; i < units.length; i++) {
+                try {
+                    const out = runCmdOut('journalctl', ['-b', '-n', '500', '--no-pager', '-u', units[i]], 4000);
+                    if (out) {
+                        fs.writeFileSync(path.join(stageDir, 'journal_' + units[i] + '.txt'), scrubText(out), 'utf8');
+                    }
+                } catch (e) { /* ignore */ }
+            }
+            try {
+                const oa7cOut = runCmdOut('journalctl', ['-b', '-n', '500', '--no-pager', '-t', 'OA7C'], 4000);
+                if (oa7cOut) {
+                    fs.writeFileSync(path.join(stageDir, 'journal_OA7C.txt'), scrubText(oa7cOut), 'utf8');
+                }
+            } catch (e) { /* ignore */ }
+        }
+
+        const outPath = path.join(logsDir, archiveName);
+        const partPath = path.join(logsDir, '.' + archiveName + '.part');
+        const tarRes = childProcess.spawnSync('tar', ['-czf', partPath, '-C', stageRoot, bundleName], { encoding: 'utf8', timeout: 15000 });
+        if (tarRes.status !== 0 || !fs.existsSync(partPath)) {
+            return { error: 'failed', saved: null, savedSize: 0 };
+        }
+        fs.chmodSync(partPath, 0o644);
+        fs.renameSync(partPath, outPath);
+        const size = fs.statSync(outPath).size;
+        pruneArchives(logsDir, archiveName);
+        return { error: null, saved: archiveName, savedSize: size };
+    } catch (e) {
+        return { error: 'failed', saved: null, savedSize: 0 };
+    } finally {
+        rmDirSync(stageRoot);
+    }
+}
+
+function escHtml(s) {
+    return String(s || '').replace(/[&<>"']/g, (c) => '&#' + c.charCodeAt(0) + ';');
+}
+
+function createLogExportServer(opts) {
+    const o = opts || {};
+    const logsDir = o.logsDir || DEFAULT_LOGS_DIR;
+    const shmDir = o.shmDir || DEFAULT_SHM_DIR;
+    const hs = detectHotspotInfo();
+    const host = o.host || hs.ip;
+    const iface = o.iface || hs.iface;
+    const port = typeof o.port === 'number' ? o.port : DEFAULT_PORT;
+    const token = o.token || crypto.randomBytes(12).toString('hex');
+    const tokenBuf = Buffer.from(token, 'utf8');
+    const manageFw = o.manageFirewall === true;
+    const onStop = typeof o.onStop === 'function' ? o.onStop : null;
+    const sockets = new Set();
+    let stopped = false;
+
+    function isAuthed(parsed) {
+        const parts = String(parsed.pathname || '/').split('/').filter(Boolean);
+        const seg = parts[0] || '';
+        const qTok = parsed.query && parsed.query.t;
+        const cand = seg.length === token.length ? seg : (typeof qTok === 'string' ? qTok : '');
+        if (!cand) return false;
+        const pBuf = Buffer.from(cand, 'utf8');
+        if (pBuf.length !== tokenBuf.length) return false;
+        return crypto.timingSafeEqual(pBuf, tokenBuf);
+    }
+
+    const server = http.createServer((req, res) => {
+        const parsed = require('url').parse(req.url, true);
+        if (!isAuthed(parsed)) {
+            res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end('Not found');
+            return;
+        }
+        const parts = String(parsed.pathname || '/').split('/').filter(Boolean);
+        const sub = parts[0] === token ? parts.slice(1) : parts;
+
+        if (req.method === 'GET' && sub.length === 0) {
+            const list = listArchives(logsDir);
+            let diagSummary = '';
+            try {
+                const vst = JSON.parse(fs.readFileSync(path.join(shmDir, 'state.json'), 'utf8'));
+                diagSummary = 'CID视觉: ' + (vst.grabberAlive ? '正常' : '离线') +
+                    ' | 帧数=' + (vst.frames || 0) +
+                    ' | 应用=' + (vst.app || '?') +
+                    ' | 方向=' + (vst.side || '?') +
+                    (vst.lastError ? (' | 错误=' + vst.lastError) : '');
+            } catch (e) { diagSummary = 'CID视觉状态未启动'; }
+
+            const rows = list.map((a) => {
+                const kb = Math.max(1, Math.round(a.size / 1024));
+                return '<li><div><a href="/' + escHtml(token) + '/' + escHtml(a.name) + '" download>' + escHtml(a.name) + '</a></div>' +
+                    '<span class="sz">' + kb + ' KB</span></li>';
+            }).join('');
+            const html = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' +
+                '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+                '<title>Cockpit+ 诊断日志下载</title>' +
+                '<style>body{margin:0;padding:18px;font:15px/1.5 -apple-system,sans-serif;background:#0b111b;color:#e6eef8}' +
+                'h1{font-size:18px;color:#7cc4ff;margin:0 0 8px}.st{background:#111c2d;border:1px solid #243854;border-radius:8px;padding:10px;font-size:13px;margin-bottom:14px}' +
+                'ul{list-style:none;padding:0;margin:0}li{display:flex;justify-content:space-between;align-items:center;padding:12px 0;border-bottom:1px solid #1e2d42}' +
+                'a{color:#5cb3ff;text-decoration:none;font-weight:600}.sz{color:#92a6be;font-size:13px;margin-left:10px;white-space:nowrap}' +
+                'button{margin-top:16px;padding:10px 16px;border-radius:8px;border:1px solid #8c3434;background:#541e1e;color:#fff;font-size:14px}</style>' +
+                '</head><body><h1>Cockpit+ 诊断日志导出</h1>' +
+                '<div class="st">' + escHtml(diagSummary) + '</div>' +
+                (rows ? '<ul>' + rows + '</ul>' : '<p>暂无可下载的日志归档</p>') +
+                '<form method="POST" action="/' + escHtml(token) + '/stop"><button type="submit">下载完成，关闭共享</button></form>' +
+                '</body></html>';
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+            res.end(html);
+            return;
+        }
+
+        if (req.method === 'POST' && sub[0] === 'stop') {
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+            res.end('<html><body style="background:#0b111b;color:#e6eef8;font-family:sans-serif;padding:24px"><h3>日志共享已关闭</h3></body></html>');
+            setTimeout(() => stop(), 50);
+            return;
+        }
+
+        if (req.method === 'GET' && sub.length === 1 && /^cockpit-logs-\d{8}-\d{6}\.tar\.gz$/.test(sub[0])) {
+            const fp = path.join(logsDir, sub[0]);
+            if (fs.existsSync(fp)) {
+                const st = fs.statSync(fp);
+                res.writeHead(200, {
+                    'Content-Type': 'application/gzip',
+                    'Content-Length': st.size,
+                    'Content-Disposition': 'attachment; filename="' + sub[0] + '"',
+                    'Cache-Control': 'no-store',
+                });
+                fs.createReadStream(fp).pipe(res);
+                return;
+            }
+        }
+
+        res.writeHead(404, { 'Content-Type': 'text/plain' });
+        res.end('Not found');
+    });
+
+    server.on('connection', (s) => {
+        sockets.add(s);
+        s.on('close', () => sockets.delete(s));
+    });
+
+    function start(cb) {
+        if (manageFw) manageFirewall(port, true, iface);
+        const listenHost = o.listenHost || (host === '172.16.222.1' ? '0.0.0.0' : host);
+        server.listen(port, listenHost, () => {
+            const addr = server.address();
+            const actualPort = addr && addr.port ? addr.port : port;
+            if (typeof cb === 'function') cb(null, { url: 'http://' + host + ':' + actualPort + '/' + token + '/', port: actualPort });
+        });
+    }
+
+    function stop() {
+        if (stopped) return;
+        stopped = true;
+        if (manageFw) manageFirewall(port, false, iface);
+        for (const s of sockets) {
+            try { s.destroy(); } catch (e) { /* ignore */ }
+        }
+        sockets.clear();
+        try { server.close(); } catch (e) { /* ignore */ }
+        if (onStop) onStop();
+    }
+
+    return { start, stop, url: () => 'http://' + host + ':' + port + '/' + token + '/' };
+}
+
+function runDaemon(opts) {
+    const o = opts || {};
+    const logsDir = o.logsDir || DEFAULT_LOGS_DIR;
+    const shmDir = o.shmDir || DEFAULT_SHM_DIR;
+    const diagDir = o.diagDir || '/tmp/cockpit-plus-diag';
+    const framesDir = o.framesDir || '/tmp/cockpit-plus-frames';
+    const tracePath = o.tracePath || '/tmp/cockpit-plus-trace.jsonl';
+    const ttlMs = typeof o.ttlMs === 'number' ? o.ttlMs : TTL_MS;
+    const manageFw = o.manageFirewall !== false;
+    const httpHost = o.httpHost || undefined;
+    const httpPort = typeof o.httpPort === 'number' ? o.httpPort : DEFAULT_PORT;
+    const noProcessExit = o.noProcessExit === true;
+    let web = null;
+    let idleTimer = null;
+    let activeUrl = null;
+    let lastSaved = null;
+    let lastSavedSize = 0;
+    let lastErr = null;
+    let expiresAt = 0;
+    const clients = new Set();
+
+    function resetTimer() {
+        if (idleTimer) clearTimeout(idleTimer);
+        expiresAt = Date.now() + ttlMs;
+        idleTimer = setTimeout(() => shutdown(), ttlMs);
+        if (idleTimer && typeof idleTimer.unref === 'function') idleTimer.unref();
+    }
+
+    function buildStateMsg(saving, reason) {
+        return JSON.stringify({
+            ev: 'state',
+            reason: reason || '',
+            url: activeUrl,
+            saving: Boolean(saving),
+            error: lastErr,
+            saved: lastSaved,
+            savedSize: lastSavedSize,
+            archives: listArchives(logsDir),
+            expiresAt,
+        }) + '\n';
+    }
+
+    function broadcastState(saving, reason) {
+        const msg = buildStateMsg(saving, reason);
+        for (const c of clients) {
+            try { c.write(msg); } catch (e) { /* ignore */ }
+        }
+    }
+
+    function shutdown() {
+        if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+        activeUrl = null;
+        if (web) { const w = web; web = null; w.stop(); }
+        for (const c of clients) {
+            try { c.end(); } catch (e) { /* ignore */ }
+        }
+        clients.clear();
+        try { ipcServer.close(); } catch (e) { /* ignore */ }
+        if (!noProcessExit) {
+            setTimeout(() => process.exit(0), 80);
+        }
+    }
+
+    const ipcServer = net.createServer((sock) => {
+        clients.add(sock);
+        let buf = '';
+        sock.on('close', () => clients.delete(sock));
+        sock.on('error', () => clients.delete(sock));
+        sock.on('data', (chunk) => {
+            buf += chunk.toString('utf8');
+            let nl;
+            while ((nl = buf.indexOf('\n')) >= 0) {
+                const line = buf.slice(0, nl).trim();
+                buf = buf.slice(nl + 1);
+                if (!line) continue;
+                try {
+                    const req = JSON.parse(line);
+                    if (req.cmd === 'state') {
+                        try { sock.write(buildStateMsg(false, 'state')); } catch (e) { /* ignore */ }
+                    } else if (req.cmd === 'stop') {
+                        broadcastState(false, 'stopped');
+                        shutdown();
+                    } else if (req.cmd === 'export') {
+                        resetTimer();
+                        broadcastState(true, 'export_start');
+                        const pk = collectAndPack({ logsDir, shmDir, diagDir, framesDir, tracePath });
+                        lastErr = pk.error;
+                        lastSaved = pk.saved;
+                        lastSavedSize = pk.savedSize;
+                        if (!web && !pk.error) {
+                            web = createLogExportServer({
+                                logsDir,
+                                shmDir,
+                                host: httpHost,
+                                listenHost: httpHost,
+                                port: httpPort,
+                                manageFirewall: manageFw,
+                                onStop: () => {
+                                    web = null;
+                                    activeUrl = null;
+                                    broadcastState(false, 'stopped');
+                                },
+                            });
+                            web.start((err, info) => {
+                                if (!err && info) activeUrl = info.url;
+                                broadcastState(false, 'export_done');
+                            });
+                        } else {
+                            broadcastState(false, 'export_done');
+                        }
+                    }
+                } catch (e) { /* ignore malformed command */ }
+            }
+        });
+        try { sock.write(buildStateMsg(false, 'connect')); } catch (e) { /* ignore */ }
+    });
+
+    resetTimer();
+    if (process.env.LISTEN_FDS === '1' && !o.listenPath) {
+        ipcServer.listen({ fd: 3 });
+    } else {
+        const sockPath = o.listenPath || '/run/cockpit-logs.sock';
+        try { if (fs.existsSync(sockPath)) fs.unlinkSync(sockPath); } catch (e) { /* ignore */ }
+        ipcServer.listen(sockPath, () => {
+            if (process.platform !== 'win32') {
+                try { fs.chmodSync(sockPath, 0o666); } catch (e) { /* ignore */ }
+            }
+        });
+    }
+    if (!noProcessExit) {
+        process.on('SIGTERM', shutdown);
+        process.on('SIGINT', shutdown);
+    }
+    ipcServer.shutdownDaemon = shutdown;
+    return ipcServer;
+}
+
+if (require.main === module) {
+    if (process.argv[2] === '--cleanup-fw') {
+        manageFirewall(DEFAULT_PORT, false, detectHotspotInfo().iface);
+        process.exit(0);
+    } else {
+        runDaemon();
+    }
+}
+
+module.exports = {
+    mkdirp,
+    scrubText,
+    detectHotspotInfo,
+    buildNftInsertArgs,
+    collectAndPack,
+    createLogExportServer,
+    runDaemon,
+    listArchives,
+    pruneArchives,
+};

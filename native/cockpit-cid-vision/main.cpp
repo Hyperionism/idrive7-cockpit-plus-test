@@ -146,6 +146,7 @@ struct ControlState {
     bool needLane = true;
     bool needJunction = true;
     bool calibrate = false;
+    bool recordFrames = false;
 };
 
 struct ControlTracker {
@@ -178,6 +179,7 @@ ControlState readControl(const std::string &shmDir, int64_t monoNowMs, ControlTr
     c.needLane = jsonBool(body, "needLane", true);
     c.needJunction = jsonBool(body, "needJunction", true);
     c.calibrate = jsonBool(body, "calibrate", false);
+    c.recordFrames = jsonBool(body, "recordFrames", false);
     return c;
 }
 
@@ -653,7 +655,8 @@ int main(int argc, char **argv) {
             stateDirty = true;
         }
 
-        if (ctrl.calibrate && afterGrab - lastPreviewMs >= 1000) {
+        const int64_t previewIntervalMs = ctrl.calibrate ? 1000 : 4000;
+        if ((ctrl.calibrate || ctrl.recordFrames) && afterGrab - lastPreviewMs >= previewIntervalMs) {
             lastPreviewMs = afterGrab;
             cockpit_vision::makePreviewRgb24(frameBuf.data(), frameW, frameH, pixFmt,
                                              640, 240, &previewBuf);

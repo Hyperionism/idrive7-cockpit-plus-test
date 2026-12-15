@@ -257,7 +257,8 @@ class CidVisionClient {
         const needJunction = Boolean(req && req.needJunction);
         const laneOutputMode = (req && req.laneOutputMode === 'oem') ? 'oem' : 'cutout';
         const calibrate = Boolean((req && req.calibrate) || (this._webInfo && this._webInfo.active));
-        const key = (active ? '1' : '0') + (needLane ? '1' : '0') + (needJunction ? '1' : '0') + (calibrate ? '1' : '0') + ':' + laneOutputMode;
+        const recordFrames = Boolean(req && req.recordFrames);
+        const key = (active ? '1' : '0') + (needLane ? '1' : '0') + (needJunction ? '1' : '0') + (calibrate ? '1' : '0') + (recordFrames ? '1' : '0') + ':' + laneOutputMode;
         // Write immediately on state transition, or heartbeat every 3s while active/calibrating
         const due = key !== this.lastCtrlKey || ((active || calibrate) && now - this.lastCtrlWriteMs >= 3000);
         if (!due) return;
@@ -270,6 +271,7 @@ class CidVisionClient {
             needJunction,
             laneOutputMode,
             calibrate,
+            recordFrames,
             ts: now,
         }) + '\n';
         writeAtomic(path.join(this.shmDir, 'control.json'), payload);

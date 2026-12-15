@@ -1,12 +1,17 @@
 {
   "id": "cockpit-fullview",
   "kind": "tool",
-  "version": "1.2.4",
+  "version": "1.2.5",
   "title": "Cockpit+ FullView Companion",
-  "description": "Configures waze-on-cluster for pure 1632x720 FullView CarPlay/AMAP/Baidu map projection alongside Cockpit+, and bundles the on-demand C++ CID vision daemon, Amap OEM lane injector & phone calibration web UI",
+  "description": "Configures waze-on-cluster for pure 1632x720 FullView CarPlay/AMAP/Baidu map projection alongside Cockpit+, and bundles the on-demand C++ CID vision daemon, Amap OEM lane injector, phone calibration web UI & QR diagnostic log exporter",
   "author": "Hyperionism",
   "mguHmi": ["ID7"],
   "uninstallable": true,
+  "requires": {
+    "mgu-deploy": "0.7.0",
+    "cluster-render": "0.1.0",
+    "waze-on-cluster": "0.1.0"
+  },
   "files": [
     {
       "path": "cockpit_fullview.js",
@@ -24,6 +29,11 @@
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
     },
     {
+      "path": "cockpit_logs.js",
+      "mode": "0755",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
       "path": "cockpit-cid-vision",
       "mode": "0755",
       "optional": true,
@@ -33,16 +43,45 @@
   "units": [
     {
       "name": "cockpit-cid-vision.service",
-      "from": "cockpit-cid-vision.service",
-      "enable": true
+      "from": "cockpit-cid-vision.service"
     },
     {
       "name": "cockpit-lane-inject.service",
-      "from": "cockpit-lane-inject.service",
-      "enable": true
+      "from": "cockpit-lane-inject.service"
+    },
+    {
+      "name": "cockpit-logs.socket",
+      "from": "cockpit-logs.socket"
+    },
+    {
+      "name": "cockpit-logs.service",
+      "from": "cockpit-logs.service"
     }
   ],
-  "restart": ["cockpit-cid-vision.service", "cockpit-lane-inject.service"],
+  "enable": [
+    {
+      "unit": "cockpit-cid-vision.service",
+      "target": "multi-user.target"
+    },
+    {
+      "unit": "cockpit-lane-inject.service",
+      "target": "multi-user.target"
+    },
+    {
+      "unit": "cockpit-logs.socket",
+      "target": "multi-user.target"
+    }
+  ],
+  "recmgr": [
+    "cockpit-cid-vision",
+    "cockpit-lane-inject",
+    "cockpit-logs"
+  ],
+  "restart": [
+    "cockpit-cid-vision.service",
+    "cockpit-lane-inject.service",
+    "cockpit-logs.socket"
+  ],
   "activate": ["node", "cockpit_fullview.js", "activate"],
   "deactivate": ["node", "cockpit_fullview.js", "deactivate"]
 }

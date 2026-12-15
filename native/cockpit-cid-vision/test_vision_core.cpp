@@ -303,6 +303,112 @@ int main() {
         assert(lr9.active && lr9.lanes.size() == 1 && lr9.lanes[0].hi);
     }
 
+    // 10. RHD 10.25" photorealistic nighttime 3D street-view junction WITHOUT any green/cyan cartoon grass
+    //     (gray concrete overpass, streetlights, dark asphalt, white lane lines + bottom single lane bar)
+    {
+        std::vector<uint8_t> img((size_t)fw * fh * 4, 255);
+        fillRectBgra(img, fw, fh, 0, 0, fw, fh, 14, 22, 34);        // flat night map background
+        fillRectBgra(img, fw, fh, 1650, 0, fw, fh, 230, 234, 238); // wide bright RHD Dock
+        // Header bar (x=1094..1632, y=16..180)
+        fillRectBgra(img, fw, fh, 1094, 16, 1632, 180, 10, 14, 24);
+        fillRectBgra(img, fw, fh, 1130, 42, 1190, 116, 250, 250, 250);
+        fillRectBgra(img, fw, fh, 1220, 50, 1520, 96, 240, 244, 250);
+        // Photorealistic neutral-gray / textured night street-view box (y=182..598, ZERO green/cyan pixels!)
+        for (int y = 182; y < 598; y++) {
+            for (int x = 1094; x < 1632; x++) {
+                const bool upper = y < 340;
+                const uint8_t stripe = (uint8_t)(((x / 8) % 2 == 0) ? 26 : 0);
+                const uint8_t base = (uint8_t)(upper ? 72 : 44);
+                const uint8_t lum = (uint8_t)(base + stripe + ((y / 12) % 3) * 14);
+                const size_t o = ((size_t)y * fw + x) * 4;
+                img[o + 0] = (uint8_t)(lum + 6);
+                img[o + 1] = (uint8_t)(lum + 2);
+                img[o + 2] = lum;
+                img[o + 3] = 255;
+            }
+        }
+        // Bridge deck & concrete pillars (neutral warm/cool grays, still zero cartoon green/cyan)
+        fillRectBgra(img, fw, fh, 1160, 270, 1560, 320, 128, 124, 118);
+        fillRectBgra(img, fw, fh, 1280, 320, 1440, 598, 56, 58, 62);
+        fillRectBgra(img, fw, fh, 1348, 320, 1368, 598, 224, 212, 168);
+        // Bottom 1-lane bar (y=600..692)
+        fillRectBgra(img, fw, fh, 1094, 600, 1632, 692, 10, 14, 24);
+        drawUpArrowBgra(img, fw, fh, 1363, 620, 255, 255, 255);
+
+        VisionPipeline pipe10;
+        LaneResult lr10;
+        JunctionResult jr10;
+        int side10 = 0;
+        CardBox card10;
+        pipe10.processFrame(img.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr10, &jr10, &side10, &card10);
+        pipe10.processFrame(img.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr10, &jr10, &side10, &card10);
+        assert(side10 == 2 && card10.valid);
+        assert(jr10.active && jr10.img.w == 320 && jr10.img.h == 280);
+        assert(lr10.active && lr10.lanes.size() == 1 && lr10.lanes[0].hi);
+    }
+
+    // 11. RHD 10.25" daytime light-mode Amap turn card with short road text above lanes + bottom-left badge
+    {
+        std::vector<uint8_t> img((size_t)fw * fh * 4, 255);
+        fillRectBgra(img, fw, fh, 0, 0, fw, fh, 232, 236, 240); // daylight map
+        fillRectBgra(img, fw, fh, 1650, 0, fw, fh, 244, 246, 248); // bright RHD Dock
+        // Daylight white turn card (x=1094..1632, y=16..270) with road text y=110..150 and dark gray/black lanes y=195..255
+        fillRectBgra(img, fw, fh, 1094, 16, 1632, 270, 248, 250, 252);
+        fillRectBgra(img, fw, fh, 1130, 38, 1190, 102, 24, 30, 38);   // dark arrow
+        fillRectBgra(img, fw, fh, 1215, 44, 1420, 88, 20, 24, 32);    // distance
+        fillRectBgra(img, fw, fh, 1130, 118, 1340, 152, 32, 36, 44);  // short road name above lane bar
+        drawUpArrowBgra(img, fw, fh, 1332, 198, 24, 28, 36);          // dark straight lane arrow
+        drawUpArrowBgra(img, fw, fh, 1398, 198, 178, 184, 192);       // gray inactive lane arrow
+        // Realistic 26x26 daytime RHD Amap blue badge with inner white arrow cutout at x=104..130, y=658..684
+        fillRectBgra(img, fw, fh, 104, 658, 130, 684, 28, 132, 245);
+        fillRectBgra(img, fw, fh, 112, 665, 122, 677, 248, 250, 252);
+
+        VisionPipeline pipe11;
+        LaneResult lr11;
+        JunctionResult jr11;
+        int side11 = 0;
+        pipe11.processFrame(img.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr11, &jr11, &side11);
+        pipe11.processFrame(img.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr11, &jr11, &side11);
+        assert(side11 == 2);
+        assert(!jr11.active);
+        assert(lr11.active && lr11.appName == "amap" && lr11.lanes.size() == 2);
+    }
+
+    // 12. Negative test: RHD normal turn card over textured live city map (NO 3D junction popup) must NOT false-trigger junction
+    {
+        std::vector<uint8_t> img((size_t)fw * fh * 4, 255);
+        // Textured live city map across entire screen (diagonal streets, blocks, green parks, blue water)
+        for (int y = 0; y < fh; y++) {
+            for (int x = 0; x < fw; x++) {
+                const bool road = ((x + y) % 72 < 8) || ((x - y + 2048) % 96 < 6);
+                const int cell = (x / 36 + y / 28) % 3;
+                const uint8_t bR = road ? 205 : (cell == 0 ? 18 : (cell == 1 ? 132 : 34));
+                const uint8_t bG = road ? 210 : (cell == 0 ? 26 : (cell == 1 ? 138 : 118));
+                const uint8_t bB = road ? 216 : (cell == 0 ? 38 : (cell == 1 ? 148 : 158));
+                const size_t o = ((size_t)y * fw + x) * 4;
+                img[o + 0] = bB;
+                img[o + 1] = bG;
+                img[o + 2] = bR;
+                img[o + 3] = 255;
+            }
+        }
+        fillRectBgra(img, fw, fh, 1650, 0, fw, fh, 232, 236, 240); // RHD Dock
+        // Normal dark turn card at top (y=16..270), NO junction box below
+        fillRectBgra(img, fw, fh, 1094, 16, 1632, 270, 12, 16, 26);
+        fillRectBgra(img, fw, fh, 1130, 40, 1190, 108, 250, 250, 250);
+        fillRectBgra(img, fw, fh, 1220, 48, 1500, 92, 240, 244, 248);
+        drawUpArrowBgra(img, fw, fh, 1340, 200, 255, 255, 255);
+
+        VisionPipeline pipe12;
+        LaneResult lr12;
+        JunctionResult jr12;
+        int side12 = 0;
+        pipe12.processFrame(img.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr12, &jr12, &side12);
+        pipe12.processFrame(img.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr12, &jr12, &side12);
+        assert(side12 == 2);
+        assert(!jr12.active);
+    }
+
     std::printf("cockpit-cid-vision BGRA32 & Amap/Baidu LHD/RHD tests: ALL PASSED\n");
     return 0;
 }

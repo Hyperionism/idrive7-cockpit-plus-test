@@ -2166,8 +2166,14 @@ class SignalHub {
             dataDisplayGearbox: (v) => {
                 if (!v || typeof v !== 'object') return;
                 const p = PROGRAMS[v.displayProgramGearbox];
-                this.live.mdriveProgram = p || 'D';
-                this.live.mdriveActive = true;
+                // Only mark genuine BMW M Drivelogic active when displayProgramGearbox is explicitly S or M
+                if (p === 'S' || p === 'M') {
+                    this.live.mdriveProgram = p;
+                    this.live.mdriveActive = true;
+                } else if (v.displayProgramGearbox !== undefined && v.displayProgramGearbox !== null) {
+                    this.live.mdriveProgram = 'D';
+                    this.live.mdriveActive = false;
+                }
                 markReal();
             },
         });

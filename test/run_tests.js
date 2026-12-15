@@ -108,6 +108,20 @@ function inBox(x, y, box) {
                 }
             }
         }
+        const toolDir = path.join(ROOT, 'tools', 'cockpit-fullview', 'files');
+        const toolFiles = fs.readdirSync(toolDir).filter((f) => f.endsWith('.js'));
+        for (let i = 0; i < toolFiles.length; i++) {
+            const p = path.join(toolDir, toolFiles[i]);
+            const code = fs.readFileSync(p, 'utf8');
+            new vm.Script(code.replace(/^#![^\n]*\n/, '\n'), { filename: toolFiles[i] });
+            const stripped = stripCommentsAndStrings(code);
+            assert(!/\?\./.test(stripped), toolFiles[i] + ': forbidden optional chaining ?.');
+            assert(!/\?\?/.test(stripped), toolFiles[i] + ': forbidden nullish coalescing ??');
+            assert(!/Object\.fromEntries/.test(stripped), toolFiles[i] + ': forbidden Object.fromEntries');
+            assert(!/\.flat\s*\(/.test(stripped), toolFiles[i] + ': forbidden Array.prototype.flat');
+            assert(!/mkdirSync\s*\([^)]*recursive\s*:/.test(stripped), toolFiles[i] + ': forbidden Node 10+ mkdirSync({ recursive: true })');
+            assert(!/\brmSync\s*\(/.test(stripped), toolFiles[i] + ': forbidden Node 14+ fs.rmSync');
+        }
     });
 
     /* 2. ReadOnlyDiag Enforcement */
@@ -841,8 +855,11 @@ function inBox(x, y, box) {
         assert(uiDesc.containers && Object.values(uiDesc.containers).some((c) => c.name === 'COCKPIT_NAV'));
         assert(uiDesc.containers && Object.values(uiDesc.containers).some((c) => c.name === 'HUD'));
         const clusterCont = Object.values(uiDesc.containers).find((c) => c.name === 'CLUSTER');
-        const chgComp = Object.values(clusterCont.components).find((c) => c.name === 'WIDGET_CHARGING');
-        assert(chgComp && chgComp.type === 'checkBox', 'CLUSTER must include WIDGET_CHARGING checkbox');
+        const arcThemeComp = Object.values(clusterCont.components).find((c) => c.name === 'SET_TRIPARCTHEME');
+        const cidJuncComp = Object.values(clusterCont.components).find((c) => c.name === 'SET_CIDJUNCTIONCLUSTER');
+        assert(arcThemeComp && arcThemeComp.type === 'dropDownMenu', 'CLUSTER must include SET_TRIPARCTHEME dropdown');
+        assert(cidJuncComp && cidJuncComp.type === 'checkBox', 'CLUSTER must include SET_CIDJUNCTIONCLUSTER checkbox');
+        assert(!Object.values(clusterCont.components).some((c) => c.name === 'WIDGET_CHARGING'), 'WIDGET_CHARGING read-only checkbox must be removed');
 
         const enStrings = fs.readFileSync(path.join(stageDir, 'rhmiData', 'strings', 'en_GB.json'), 'utf8');
         assert(enStrings.indexOf('github.com/') >= 0, 'Settings footer must link to GitHub repository');
@@ -952,12 +969,12 @@ function inBox(x, y, box) {
             hu.ui.comp('TAB_HUD').emit('action', {});
             await wait(20);
             assert(hu.stack.includes('HUD'), 'TAB_HUD must open HUD page');
-            hu.ui.comp('SET_HUDNAVMODE').emit('action', { row: 1 }); // 'own_nav_keep'
+            hu.ui.comp('SET_HUDNAVMODE').emit('action', { row: 1 }); // 'oem_nav_vision'
             await wait(15);
-            assert.strictEqual(hu.settings.get('hudNavMode'), 'own_nav_keep');
-            hu.ui.comp('SET_HUDNAVMODE').emit('action', { row: 2 }); // 'yield_lanes'
+            assert.strictEqual(hu.settings.get('hudNavMode'), 'oem_nav_vision');
+            hu.ui.comp('SET_HUDNAVMODE').emit('action', { row: 2 }); // 'yield_route'
             await wait(15);
-            assert.strictEqual(hu.settings.get('hudNavMode'), 'yield_lanes');
+            assert.strictEqual(hu.settings.get('hudNavMode'), 'yield_route');
             hu.ui.comp('SET_HUDNAVMODE').emit('action', { row: 0 }); // 'own_nav_minimap'
             await wait(15);
             assert.strictEqual(hu.settings.get('hudNavMode'), 'own_nav_minimap');
@@ -969,19 +986,19 @@ function inBox(x, y, box) {
             hu.ui.comp('BTN_DIAG').emit('action', {});
             await wait(80);
             assert(hu.stack.includes('DIAG'), 'BTN_DIAG must open native DIAG screen');
-            ['DIAG_RENDER', 'DIAG_NAV', 'DIAG_HEADWAY', 'DIAG_MEDIA', 'DIAG_CHARGING', 'DIAG_BRAKE_ECU', 'DIAG_POWERTRAIN', 'DIAG_BATTERY', 'DIAG_TEMPS', 'DIAG_CHASSIS', 'DIAG_UDS'].forEach((k) => {
+            ['DIAG_LOG_STATUS', 'DIAG_RENDER', 'DIAG_NAV', 'DIAG_HEADWAY', 'DIAG_MEDIA', 'DIAG_CHARGING', 'DIAG_BRAKE_ECU', 'DIAG_POWERTRAIN', 'DIAG_BATTERY', 'DIAG_TEMPS', 'DIAG_CHASSIS', 'DIAG_UDS'].forEach((k) => {
                 assert(cellsUpdated[k] && cellsUpdated[k].Text2ndRow, 'DIAG must populate ' + k);
             });
 
-            // Trigger on-demand UDS read button & 30s brake+nav probe button
-            const prevProbeLog = process.env.CLUSTER_METRICS_PROBE_LOG;
-            process.env.CLUSTER_METRICS_PROBE_LOG = path.join(tmpDir, 'ui-probe.log');
+            // Trigger on-demand UDS read button & debug log recording toggle
             hu.ui.comp('BTN_READ_NOW').emit('action', {});
             await wait(60);
-            hu.ui.comp('BTN_PROBE_BRAKE').emit('action', {});
-            await wait(80);
-            if (prevProbeLog !== undefined) process.env.CLUSTER_METRICS_PROBE_LOG = prevProbeLog;
-            else delete process.env.CLUSTER_METRICS_PROBE_LOG;
+            hu.ui.comp('BTN_REC_LOGS').emit('action', {});
+            await wait(40);
+            assert(cellsUpdated.DIAG_LOG_STATUS.Text2ndRow.indexOf('Recording') >= 0, 'BTN_REC_LOGS must start recording');
+            hu.ui.comp('BTN_REC_LOGS').emit('action', {});
+            await wait(40);
+            assert(cellsUpdated.DIAG_LOG_STATUS.Text2ndRow.indexOf('Idle') >= 0, 'Second BTN_REC_LOGS click must stop recording');
 
             // Feed live SOME/IP + IPC data
             fs.writeFileSync(path.join(ipcDir, 'edrive.json'), JSON.stringify({
@@ -4016,7 +4033,7 @@ function inBox(x, y, box) {
         const { EfficiencyTracker } = require(path.join(APP_DIR, 'efficiency'));
         const { EventEmitter } = require('events');
 
-        // 1. Clean minimal defaults: belowSpeedLine1/2 & hudLine1/2/3 default to 'off', hud_main hidden, gear_badge still active
+        // 1. Clean minimal defaults: belowSpeedLine1/2, hudLine1/2/3 & gearDisplay default to 'off', cidLaneMode defaults to 'both'
         const appSpec = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'app.json'), 'utf8'));
         const settingDefault = (k) => appSpec.settings.find((x) => x.key === k).default;
         assert.strictEqual(settingDefault('belowSpeedLine1'), 'off');
@@ -4024,7 +4041,8 @@ function inBox(x, y, box) {
         assert.strictEqual(settingDefault('hudLine1'), 'off');
         assert.strictEqual(settingDefault('hudLine2'), 'off');
         assert.strictEqual(settingDefault('hudLine3'), 'off');
-        assert.strictEqual(settingDefault('gearDisplay'), 'below_speed');
+        assert.strictEqual(settingDefault('gearDisplay'), 'off');
+        assert.strictEqual(settingDefault('cidLaneMode'), 'both');
 
         const createdLayers = [];
         class ContendCheckCR extends EventEmitter {
@@ -4060,7 +4078,9 @@ function inBox(x, y, box) {
         assert.strictEqual(rClean.lastSummary.hudLine3, 'off');
         assert.strictEqual(rClean.lastSummary.showHudMain, false, 'hud_main must stay hidden when all 3 HUD lines are off and no alert');
         assert(!rClean.layers.hud_main || !rClean.layers.hud_main.visible);
-        assert.strictEqual(rClean.layers.gear_badge.visible, true, 'D5 gear_badge must remain visible even when below-speed lines are off');
+        assert.strictEqual(Boolean(rClean.layers.gear_badge && rClean.layers.gear_badge.visible), false, 'default gearDisplay=off must keep gear_badge hidden');
+        rClean.render(baseModel, { enabled: true, gearDisplay: 'below_speed' }, 5050);
+        assert.strictEqual(rClean.layers.gear_badge.visible, true, 'D5 gear_badge must render cleanly when gearDisplay=below_speed');
         assert(createdLayers.length > 0 && createdLayers.every((l) => l.contend === false), 'All overlay layers must default to contend:false so stock Phone Menu is never evicted');
 
         // 2. BC Media title uses 3-tier sizing [38, 35, 32] (short -> 38px, long -> 32px)
@@ -5928,6 +5948,278 @@ function inBox(x, y, box) {
         assert(svc2.indexOf('User=hmi_5000') >= 0 && svc2.indexOf('PermissionsStartOnly=true') >= 0, 'cockpit-cid-vision.service must run as hmi_5000 with PermissionsStartOnly=true');
         assert(svc2.indexOf('mgu_wayland') < 0 && svc2.indexOf('SupplementaryGroups=tm_oap_app video') >= 0,
             'cockpit-cid-vision.service must NOT reference nonexistent mgu_wayland group');
+    });
+
+    await test('v0.9.38 optimizations: fast car_schematic, G20 MDrive gear unlock, tripArcTheme palettes & QR log export', async () => {
+        const http = require('http');
+        const { getCarTopSchematic, CAR_SCHEMATIC_W, CAR_SCHEMATIC_H } = require(path.join(APP_DIR, 'car_schematic'));
+        const { DiagRecorder } = require(path.join(APP_DIR, 'diag_recorder'));
+        const cockpitLogs = require(path.join(ROOT, 'tools', 'cockpit-fullview', 'files', 'cockpit_logs'));
+
+        // 1. Pre-baked car_schematic inflates fast (<100ms) with exact dimensions & cached reuse
+        const t0 = Date.now();
+        const car1 = getCarTopSchematic();
+        const dt = Date.now() - t0;
+        const car2 = getCarTopSchematic();
+        assert.strictEqual(car1, car2, 'getCarTopSchematic must return cached singleton');
+        assert.strictEqual(car1.w, CAR_SCHEMATIC_W);
+        assert.strictEqual(car1.h, CAR_SCHEMATIC_H);
+        assert.strictEqual(car1.d.length, CAR_SCHEMATIC_W * CAR_SCHEMATIC_H * 4);
+        assert(dt < 100, 'Pre-baked car_schematic inflate took too long: ' + dt + 'ms');
+        const midO = (Math.floor(CAR_SCHEMATIC_H / 2) * CAR_SCHEMATIC_W + Math.floor(CAR_SCHEMATIC_W / 2)) * 4;
+        assert(car1.d[midO + 3] > 200, 'Vehicle center body pixel must be opaque');
+
+        // 2. G20/non-M MDrive.dataDisplayGearbox guard: empty/0/D must NOT lock out next_to_d, while M/S still activates
+        const watchMap = {};
+        const mockHub = new SignalHub({
+            log: { info() {}, warn() {}, error() {} },
+            settings: { values: { demo: 'off' }, get(k) { return this.values[k]; } },
+            signals: {
+                watch(iface, inst, map) {
+                    watchMap[iface] = Object.assign(watchMap[iface] || {}, map);
+                    return Promise.resolve({ stop() {} });
+                },
+            },
+        }, { noDiag: true });
+        mockHub.start();
+        mockHub.lastRealSignalT = Date.now();
+        watchMap['de.bmw.infotainment.misc.MDrive'].dataDisplayGearbox({ displayProgramGearbox: 0 });
+        assert.strictEqual(mockHub.snapshot(Date.now()).mdriveActive, false, 'displayProgramGearbox=0 must keep mdriveActive=false');
+        watchMap['de.bmw.infotainment.misc.MDrive'].dataDisplayGearbox({ displayProgramGearbox: 'D' });
+        assert.strictEqual(mockHub.snapshot(Date.now()).mdriveActive, false, 'displayProgramGearbox=D must keep mdriveActive=false');
+        watchMap['de.bmw.infotainment.misc.MDrive'].dataDisplayGearbox({ displayProgramGearbox: 'S_MINUS_PROGRAMM' });
+        assert.strictEqual(mockHub.snapshot(Date.now()).mdriveActive, true, 'S_MINUS_PROGRAMM must set mdriveActive=true');
+        mockHub.stop();
+
+        // 3. gearDisplay defaults to 'off', and manual gear_badge nudge can reach bottom D-bar while protecting GEAR_WIN
+        const rGear = new OverlayRenderer({ log: { info() {}, warn() {}, error() {} }, allowPanel: true });
+        const iceModel = {
+            telemetry: {
+                demo: false, stage: 'D', gear: 4, program: 'D', mdriveActive: false,
+                speedKmh: 62, rpm: 2100, oilTempC: 92, coolantTempC: 90,
+                fuelLPer100km: 7.5, instantFuelLPer100km: 7.5, bcFuelLPer100km: 7.5,
+                tripDistKm: 12.4, tripMinutes: 18, frangeKm: 420, v12: 14.2, soc12: 88,
+            },
+            units: { system: 'metric', tempUnit: 'C', distUnit: 'km', speedUnit: 'kmh', fuelEffUnit: 'l_100km', evEffUnit: 'kwh_100km', pressUnit: 'bar' },
+            profile: { vehicleType: 'ice', isEv: false, mode: 'ice', engineOn: true },
+            efficiency: { fuelLPer100km: 7.5, fuelBarLPer100km: 7.5, tripAvgFuelL100: 7.5, isDfco: false },
+        };
+        rGear.render(iceModel, { enabled: true }, 1000);
+        assert.strictEqual(Boolean(rGear.layers.gear_d && rGear.layers.gear_d.visible), false, 'default gearDisplay must be off (gear_d hidden)');
+        assert.strictEqual(Boolean(rGear.layers.gear_badge && rGear.layers.gear_badge.visible), false, 'default gearDisplay must be off (gear_badge hidden)');
+
+        rGear.render(iceModel, { enabled: true, gearDisplay: 'below_speed', gearNudgeX: 1120, gearNudgeY: 220 }, 1100);
+        assert.strictEqual(rGear.layers.gear_badge.visible, true);
+        assert(rGear.layers.gear_badge.rect.y >= 646, 'Manual gear_badge nudge must allow reaching bottom D row, got y=' + rGear.layers.gear_badge.rect.y);
+        assert(rGear.layers.gear_badge.rect.x >= 1461 || (rGear.layers.gear_badge.rect.x + rGear.layers.gear_badge.rect.w) <= 1378,
+            'gear_badge at bottom bar must stay clear of GEAR_WIN (1380..1460)');
+
+        // 3b. M-cluster (autoSafeBottom / mdriveActive) protects wider bottom-right zone (x > 1258, y > 642)
+        const mModel = Object.assign({}, iceModel, { telemetry: Object.assign({}, iceModel.telemetry, { mdriveActive: true }) });
+        rGear.render(mModel, { enabled: true, gearDisplay: 'below_speed', gearNudgeX: 900, gearNudgeY: 220 }, 1140);
+        assert.strictEqual(rGear.layers.gear_badge.visible, true);
+        assert(rGear.layers.gear_badge.rect.y + rGear.layers.gear_badge.rect.h <= 642,
+            'M-cluster autoSafeBottom must keep nudged gear_badge above y=642 when x>1258, got bottom=' + (rGear.layers.gear_badge.rect.y + rGear.layers.gear_badge.rect.h));
+
+        // 3c. overlay_renderer cidLaneMode defaults to 'both' when omitted
+        const laneDefModel = Object.assign({}, iceModel, {
+            telemetry: Object.assign({}, iceModel.telemetry, {
+                hudNav: { routeActive: true, guide: 'CAR_PLAY', hasLanes: false, show: { man: 'STRAIGHT', dist: '300', unit: 'm' } },
+            }),
+            cidVision: {
+                daemonAlive: true, app: 'amap', side: 'left',
+                lane: { active: true, roi: 'laneCardBottom', w: 64, h: 24, hash: 'h1', rgba: Buffer.alloc(64 * 24 * 4, 255) },
+                junction: { active: false },
+                carplayJunction: { active: false },
+            },
+        });
+        rGear.render(laneDefModel, { enabled: true }, 1160);
+        assert.strictEqual(Boolean(rGear.layers.cluster_cid_lane && rGear.layers.cluster_cid_lane.visible), true,
+            'Omitted cidLaneMode must default to both and show cluster_cid_lane');
+
+        // 4. tripArcTheme palettes (gray / orange / blue / red) + regenerated blue bottom slot
+        const sampleRightPixel = (theme) => {
+            rGear.render(iceModel, { enabled: true, rightWidgetMode: 'trip', widgetTrip: true, widgetMedia: false, tripArcTheme: theme }, 1200 + ['gray', 'orange', 'blue', 'red'].indexOf(theme) * 50);
+            const cv = rGear.layers.right_widget.cv;
+            const d = cv.d;
+            let best = null;
+            for (let y = 240; y <= 318; y++) {
+                for (let x = 280; x <= 380; x++) {
+                    const o = (y * cv.w + x) * 4;
+                    if (d[o + 3] === 236) best = [d[o], d[o + 1], d[o + 2]];
+                }
+            }
+            return best;
+        };
+        const pGray = sampleRightPixel('gray');
+        const pOrange = sampleRightPixel('orange');
+        const pBlue = sampleRightPixel('blue');
+        const pRed = sampleRightPixel('red');
+        assert(pGray && Math.abs(pGray[0] - pGray[2]) < 35 && pGray[0] > 140, 'gray theme must render neutral metallic gray: ' + JSON.stringify(pGray));
+        assert(pOrange && pOrange[0] > 185 && pOrange[1] < 120 && pOrange[2] < 35, 'orange theme must render true deep BMW orange (not yellow): ' + JSON.stringify(pOrange));
+        assert(pBlue && pBlue[2] > 210 && pBlue[0] < 90, 'blue theme must render crisp blue: ' + JSON.stringify(pBlue));
+        assert(pRed && pRed[0] > 170 && pRed[1] < 75 && pRed[2] < 80, 'red theme must render crimson red: ' + JSON.stringify(pRed));
+        rGear.close();
+
+        // 5. DiagRecorder + cockpit_logs privacy scrubber + tarball + QR HTTP download server
+        const tmpLogRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-logs-test-'));
+        try {
+            const shmMock = path.join(tmpLogRoot, 'shm');
+            const framesDir = path.join(tmpLogRoot, 'frames');
+            const diagDir = path.join(tmpLogRoot, 'diag');
+            const outDir = path.join(tmpLogRoot, 'out');
+            const traceFile = path.join(tmpLogRoot, 'cockpit-plus-trace.jsonl');
+            fs.mkdirSync(shmMock, { recursive: true });
+            const rawPreview = Buffer.alloc(640 * 240 * 3, 64);
+            fs.writeFileSync(path.join(shmMock, 'cid_preview.rgb'), rawPreview);
+
+            const rec = new DiagRecorder({
+                tracePath: traceFile,
+                framesDir,
+                diagDir,
+                shmDir: shmMock,
+                appVersion: '0.9.38',
+            });
+            rec.start(10000);
+            rec.tick({
+                telemetry: { speedKmh: 48, stage: 'D', gear: 4, hudNav: { routeActive: true, guide: 'CAR_PLAY', turnDistMeters: 300 } },
+                cidVision: {
+                    daemonAlive: true, frames: 5, app: 'amap', side: 'left',
+                    junction: { active: true, roi: 'j', w: 4, h: 4, rgba: Buffer.alloc(64, 128) },
+                    lane: { active: true, roi: 'l', w: 4, h: 4, rgba: Buffer.alloc(64, 255) },
+                },
+            }, { rightWidgetPage: 'tpms' }, 10500);
+            rec.stop('test_done', 11000);
+            assert(fs.existsSync(traceFile) && fs.readFileSync(traceFile, 'utf8').indexOf('CAR_PLAY') >= 0, 'DiagRecorder must write trace jsonl');
+            const savedPngs = fs.readdirSync(framesDir).filter((f) => f.endsWith('.png'));
+            assert(savedPngs.some((f) => f.startsWith('cid_')) && savedPngs.some((f) => f.startsWith('junc_')) && savedPngs.some((f) => f.startsWith('lane_')),
+                'DiagRecorder must capture cid/junc/lane PNG thumbnails: ' + JSON.stringify(savedPngs));
+
+            const scrubbed = cockpitLogs.scrubText('VIN=WBA5P31090F123456 ip=192.168.43.12 gw=172.16.222.1 mac=AA:BB:CC:DD:EE:FF ?t=abcdef0123456789 http://172.16.222.1:18778/0123456789abcdef01234567/');
+            assert(scrubbed.indexOf('WBA5P31090F123456') < 0 && scrubbed.indexOf('[VIN_REDACTED]') >= 0, 'scrubText must redact 17-char BMW VIN');
+            assert(scrubbed.indexOf('192.168.43.12') < 0 && scrubbed.indexOf('172.16.222.1') >= 0, 'scrubText must redact private LAN IP while keeping MGU bridge IP');
+            assert(scrubbed.indexOf('AA:BB:CC:DD:EE:FF') < 0 && scrubbed.indexOf('[MAC_REDACTED]') >= 0, 'scrubText must redact MAC address');
+            assert(scrubbed.indexOf('abcdef0123456789') < 0 && scrubbed.indexOf('[TOKEN]') >= 0, 'scrubText must redact URL query token');
+            assert(scrubbed.indexOf('0123456789abcdef01234567') < 0 && scrubbed.indexOf('http://172.16.222.1:18778/[TOKEN]/') >= 0, 'scrubText must redact URL path-segment token');
+
+            // 6. End-to-end DiagRecorder <-> cockpit_logs.runDaemon IPC handshake, Buffer stripping, OAP log staging & re-export after web stop
+            const dataMock = path.join(tmpLogRoot, 'app_data');
+            fs.mkdirSync(dataMock, { recursive: true });
+            fs.writeFileSync(path.join(dataMock, 'id7_cockpit_plus.log'), '2026-12-16 INFO test OAP app log line\n', 'utf8');
+            const pipePath = process.platform === 'win32'
+                ? ('\\\\.\\pipe\\cockpit-logs-test-' + process.pid + '-' + Date.now())
+                : path.join(tmpLogRoot, 'cockpit-logs.sock');
+            const daemon = cockpitLogs.runDaemon({
+                listenPath: pipePath,
+                logsDir: outDir,
+                shmDir: shmMock,
+                diagDir,
+                framesDir,
+                tracePath: traceFile,
+                manageFirewall: false,
+                httpHost: '127.0.0.1',
+                httpPort: 0,
+                noProcessExit: true,
+            });
+            try {
+                await new Promise((r) => setTimeout(r, 40));
+                const ipcRec = new DiagRecorder({
+                    tracePath: traceFile,
+                    framesDir,
+                    diagDir,
+                    shmDir: shmMock,
+                    dataDir: dataMock,
+                    logsSock: pipePath,
+                    appVersion: '0.9.38',
+                });
+                const snapWithBins = {
+                    version: '0.9.38',
+                    cidVision: { lane: { active: true, rgba: Buffer.alloc(1024, 9) } },
+                    telemetry: { media: { cover: Buffer.alloc(2048, 7) } },
+                };
+                const st1 = await ipcRec.requestExport(snapWithBins);
+                assert.strictEqual(st1.error, '', 'E2E IPC requestExport must succeed without connect-greeting race: ' + st1.error);
+                assert.strictEqual(st1.active, true, 'E2E IPC requestExport must return active=true');
+                assert(st1.url && st1.url.indexOf('http://127.0.0.1:') === 0, 'E2E IPC must return HTTP URL: ' + st1.url);
+                assert(Buffer.isBuffer(st1.qrPng) && st1.qrPng.length > 100, 'E2E IPC must render QR PNG');
+                const stagedSnap = fs.readFileSync(path.join(diagDir, 'app_snapshot.json'), 'utf8');
+                assert(stagedSnap.indexOf('[Binary 1024B]') >= 0 && stagedSnap.indexOf('[Binary 2048B]') >= 0,
+                    'prepareSnapshot must strip raw Buffer arrays to [Binary NB]');
+                assert(fs.existsSync(path.join(diagDir, 'id7_cockpit_plus.log')), 'prepareSnapshot must stage real OAP app log');
+
+                // Trigger web POST /<token>/stop and verify a 2nd export restarts web cleanly (web = null fix)
+                await new Promise((resolve, reject) => {
+                    const u = new URL(st1.url + 'stop');
+                    const reqPost = http.request({ hostname: u.hostname, port: u.port, path: u.pathname, method: 'POST' }, (res) => {
+                        res.resume();
+                        res.on('end', () => setTimeout(resolve, 90));
+                    });
+                    reqPost.on('error', reject);
+                    reqPost.end();
+                });
+                const st2 = await ipcRec.requestExport(snapWithBins);
+                assert.strictEqual(st2.active, true, 'Second requestExport after web stop must restart HTTP server');
+                assert(st2.url && st2.url.indexOf('http://127.0.0.1:') === 0);
+            } finally {
+                if (daemon && typeof daemon.shutdownDaemon === 'function') daemon.shutdownDaemon();
+            }
+
+            const packed = cockpitLogs.collectAndPack({
+                logsDir: outDir,
+                shmDir: shmMock,
+                diagDir,
+                framesDir,
+                tracePath: traceFile,
+            });
+            assert.strictEqual(packed.error, null, 'collectAndPack must succeed without error: ' + packed.error);
+            assert(packed.saved && fs.existsSync(path.join(outDir, packed.saved)) && packed.savedSize > 100,
+                'collectAndPack must emit non-empty .tar.gz');
+
+            await new Promise((resolve, reject) => {
+                const srv = cockpitLogs.createLogExportServer({
+                    logsDir: outDir,
+                    shmDir: shmMock,
+                    host: '127.0.0.1',
+                    listenHost: '127.0.0.1',
+                    port: 0,
+                    manageFirewall: false,
+                });
+                srv.start((err, info) => {
+                    if (err) return reject(err);
+                    http.get(info.url, (res) => {
+                        let html = '';
+                        res.setEncoding('utf8');
+                        res.on('data', (c) => { html += c; });
+                        res.on('end', () => {
+                            try {
+                                assert.strictEqual(res.statusCode, 200);
+                                assert(html.indexOf(packed.saved) >= 0, 'Log index page must list packed archive');
+                                http.get(info.url + packed.saved, (resDl) => {
+                                    const chunks = [];
+                                    resDl.on('data', (c) => chunks.push(c));
+                                    resDl.on('end', () => {
+                                        try {
+                                            assert.strictEqual(resDl.statusCode, 200, 'Archive download must succeed');
+                                            assert.strictEqual(Buffer.concat(chunks).length, packed.savedSize);
+                                            http.get(info.url.replace(/\/[^/]+\/$/, '/wrongtoken/'), (res404) => {
+                                                res404.resume();
+                                                try {
+                                                    assert.strictEqual(res404.statusCode, 404, 'Invalid token must be rejected with 404');
+                                                    srv.stop();
+                                                    resolve();
+                                                } catch (e3) { srv.stop(); reject(e3); }
+                                            });
+                                        } catch (e2) { srv.stop(); reject(e2); }
+                                    });
+                                });
+                            } catch (e) { srv.stop(); reject(e); }
+                        });
+                    }).on('error', (e) => { srv.stop(); reject(e); });
+                });
+            });
+        } finally {
+            fs.rmSync(tmpLogRoot, { recursive: true, force: true });
+        }
     });
 
     console.log('\nAll ' + passed + ' tests passed.');

@@ -1,6 +1,6 @@
 [Unit]
 Description=Cockpit+ Amap OEM Native Lane Injector
-After=multi-user.target
+After=local-fs.target cockpit-cid-vision.service
 
 [Service]
 Type=simple

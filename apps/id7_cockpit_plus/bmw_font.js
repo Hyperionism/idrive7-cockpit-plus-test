@@ -557,10 +557,56 @@ function loadBundledLatinTtf(log) {
     }
 }
 
+const COMMON_CJK_WARMUP_TEXT = '请检查车辆行驶后更新胎压温度偏低偏高偏热偏冷机油波箱高压电池平均车速本次行程行驶时间瞬时油耗纯电驱动动能回收滑行断油燃油驱动无启用的媒体源已暂停請檢查車輛行駛後更新胎壓溫度機油高壓電池平均車速行駛時間瞬時油耗純電驅動動能回收無啟用的媒體源已暫停';
+let cjkGlyphPrewarmStarted = false;
+
+function warmupCommonCjkGlyphs(log) {
+    if (cjkGlyphPrewarmStarted || !cjkTtf) return;
+    cjkGlyphPrewarmStarted = true;
+    const cps = [];
+    const seen = Object.create(null);
+    for (const ch of COMMON_CJK_WARMUP_TEXT) {
+        const cp = ch.codePointAt(0);
+        if (cp > 0x7f && !seen[cp] && cjkTtf.cmapLookup(cp) !== 0) {
+            seen[cp] = true;
+            cps.push(cp);
+        }
+    }
+    const boldSizes = [15, 16, 17, 19, 20, 22];
+    const regSizes = [14, 17];
+    const tasks = [];
+    for (let i = 0; i < cps.length; i++) {
+        for (let j = 0; j < boldSizes.length; j++) {
+            tasks.push(['cjk_b', boldSizes[j], 0.005, cps[i]]);
+        }
+        for (let j = 0; j < regSizes.length; j++) {
+            tasks.push(['cjk', regSizes[j], 0, cps[i]]);
+        }
+    }
+    let idx = 0;
+    const step = () => {
+        if (!cjkTtf) return;
+        const end = Math.min(tasks.length, idx + 8);
+        for (; idx < end; idx++) {
+            const tk = tasks[idx];
+            getOrRasterizeGlyph(cjkTtf, tk[0], tk[1], tk[2], tk[3]);
+        }
+        if (idx < tasks.length) {
+            const t = setTimeout(step, 40);
+            if (t && typeof t.unref === 'function') t.unref();
+        } else if (log && typeof log.info === 'function') {
+            log.info('bmw_font: prewarmed ' + tasks.length + ' common CJK glyphs');
+        }
+    };
+    const t0 = setTimeout(step, 20);
+    if (t0 && typeof t0.unref === 'function') t0.unref();
+}
+
 let cjkWarmupStarted = false;
 
 function warmupCjkAsync(log, cb) {
     if (cjkTtf || cjkTried || cjkWarmupStarted) {
+        if (cjkTtf) warmupCommonCjkGlyphs(log);
         if (typeof cb === 'function') cb(cjkTtf);
         return;
     }
@@ -586,6 +632,7 @@ function warmupCjkAsync(log, cb) {
                     if (log && typeof log.info === 'function') {
                         log.info('bmw_font: async prewarmed vector CJK (' + cjkTtf.numGlyphs + ' glyphs, ' + (Date.now() - t0) + 'ms)');
                     }
+                    warmupCommonCjkGlyphs(log);
                 }
             }
             if (typeof cb === 'function') cb(cjkTtf);
@@ -995,6 +1042,7 @@ module.exports = {
     bakeSizeAtlas,
     installStockBmwFonts,
     warmupCjkAsync,
+    warmupCommonCjkGlyphs,
     getFontSource,
     getFontStatus,
 };

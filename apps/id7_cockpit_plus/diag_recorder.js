@@ -1,0 +1,479 @@
+'use strict';
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Hyperionism (ID7 Cockpit+ Contributors)
+//
+// On-demand ring trace recorder (with periodic visual thumbnail PNG captures)
+// + Unix socket client for cockpit-logs.socket (phone QR log download).
+// Strict Node 8.16.2 / ES2017, zero external dependencies.
+
+const fs = require('fs');
+const net = require('net');
+const path = require('path');
+const zlib = require('zlib');
+const { renderQrPng } = require('./qr_gen');
+
+const DEFAULT_TRACE_PATH = '/tmp/cockpit-plus-trace.jsonl';
+const DEFAULT_FRAMES_DIR = '/tmp/cockpit-plus-frames';
+const DEFAULT_DIAG_DIR = '/tmp/cockpit-plus-diag';
+const DEFAULT_SHM_DIR = '/dev/shm/cockpit-vision';
+const DEFAULT_LOGS_SOCK = '/run/cockpit-logs.sock';
+
+const MAX_TRACE_BYTES = 1024 * 1024; // 1 MiB (+ 1 MiB rotated .1 = 2 MiB max on /tmp)
+const MAX_RECORD_MS = 30 * 60 * 1000; // Auto-stop after 30 minutes
+const MAX_FRAME_SETS = 4;
+
+const CRC_TABLE = (() => {
+    const t = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+        let c = n;
+        for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+        t[n] = c >>> 0;
+    }
+    return t;
+})();
+
+function crc32(buf) {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const tb = Buffer.from(type, 'ascii');
+    const body = Buffer.concat([tb, data]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(body), 0);
+    return Buffer.concat([len, body, crc]);
+}
+
+function encodePng(width, height, rawScanlines, colorType) {
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(width, 0);
+    ihdr.writeUInt32BE(height, 4);
+    ihdr[8] = 8;
+    ihdr[9] = colorType; // 2 = RGB, 6 = RGBA
+    return Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        pngChunk('IHDR', ihdr),
+        pngChunk('IDAT', zlib.deflateSync(rawScanlines, { level: 1 })),
+        pngChunk('IEND', Buffer.alloc(0)),
+    ]);
+}
+
+function encodeRgb24HalfSizePng(rgbBuf, srcW, srcH) {
+    const dw = Math.max(1, Math.floor(srcW / 2));
+    const dh = Math.max(1, Math.floor(srcH / 2));
+    if (!rgbBuf || rgbBuf.length < srcW * srcH * 3) return null;
+    const stride = dw * 3 + 1;
+    const raw = Buffer.allocUnsafe(stride * dh);
+    for (let y = 0; y < dh; y++) {
+        const dstRow = y * stride;
+        raw[dstRow] = 0;
+        const srcRow = (y * 2) * srcW;
+        for (let x = 0; x < dw; x++) {
+            const si = (srcRow + x * 2) * 3;
+            const di = dstRow + 1 + x * 3;
+            raw[di] = rgbBuf[si];
+            raw[di + 1] = rgbBuf[si + 1];
+            raw[di + 2] = rgbBuf[si + 2];
+        }
+    }
+    return encodePng(dw, dh, raw, 2);
+}
+
+function encodeRgbaPng(rgbaBuf, w, h) {
+    if (!rgbaBuf || w <= 0 || h <= 0 || rgbaBuf.length < w * h * 4) return null;
+    const stride = w * 4 + 1;
+    const raw = Buffer.allocUnsafe(stride * h);
+    for (let y = 0; y < h; y++) {
+        const dstRow = y * stride;
+        raw[dstRow] = 0;
+        rgbaBuf.copy(raw, dstRow + 1, y * w * 4, (y + 1) * w * 4);
+    }
+    return encodePng(w, h, raw, 6);
+}
+
+function ensureDir(dir) {
+    try {
+        if (!fs.existsSync(dir)) fs.mkdirSync(dir, { mode: 0o755 });
+    } catch (e) {
+        try {
+            if (!fs.existsSync(dir)) fs.mkdirSync(dir);
+        } catch (e2) { /* ignore */ }
+    }
+}
+
+class DiagRecorder {
+    constructor(opts) {
+        const o = opts || {};
+        this.tracePath = o.tracePath || DEFAULT_TRACE_PATH;
+        this.framesDir = o.framesDir || DEFAULT_FRAMES_DIR;
+        this.diagDir = o.diagDir || DEFAULT_DIAG_DIR;
+        this.shmDir = o.shmDir || DEFAULT_SHM_DIR;
+        this.logsSock = o.logsSock || DEFAULT_LOGS_SOCK;
+        this.dataDir = o.dataDir || '';
+        this.appVersion = o.appVersion || '';
+        this.maxRecordMs = typeof o.maxRecordMs === 'number' ? o.maxRecordMs : MAX_RECORD_MS;
+        this.active = false;
+        this.startedAt = 0;
+        this.expiresAt = 0;
+        this.eventsWritten = 0;
+        this.framesWritten = 0;
+        this._queue = [];
+        this._lastFlushMs = 0;
+        this._lastSnapMs = 0;
+        this._lastFrameMs = 0;
+        this._lastPreviewMtime = 0;
+        this._lastNavSig = '';
+        this._exportState = {
+            busy: false,
+            active: false,
+            url: '',
+            qrPng: null,
+            error: '',
+            archiveName: '',
+            archiveSize: 0,
+            expiresAt: 0,
+        };
+        this._sock = null;
+    }
+
+    start(nowMs) {
+        const now = typeof nowMs === 'number' ? nowMs : Date.now();
+        if (this.active) return true;
+        this.active = true;
+        this.startedAt = now;
+        this.expiresAt = now + this.maxRecordMs;
+        this._lastFlushMs = now;
+        this._lastSnapMs = 0;
+        this._lastFrameMs = 0;
+        ensureDir(this.framesDir);
+        ensureDir(this.diagDir);
+        this.recordEvent('rec_start', { version: this.appVersion || '' }, now);
+        this.flush(now);
+        return true;
+    }
+
+    stop(reason, nowMs) {
+        const now = typeof nowMs === 'number' ? nowMs : Date.now();
+        if (!this.active) return false;
+        this.recordEvent('rec_stop', { reason: reason || 'manual', events: this.eventsWritten, frames: this.framesWritten }, now);
+        this.flush(now);
+        this.active = false;
+        this.expiresAt = 0;
+        return true;
+    }
+
+    getStatus(nowMs) {
+        const now = typeof nowMs === 'number' ? nowMs : Date.now();
+        if (this.active && this.expiresAt > 0 && now >= this.expiresAt) {
+            this.stop('ttl_30m', now);
+        }
+        const remainSec = this.active ? Math.max(0, Math.ceil((this.expiresAt - now) / 1000)) : 0;
+        return {
+            active: this.active,
+            remainSec,
+            events: this.eventsWritten,
+            frames: this.framesWritten,
+            exportState: this._exportState,
+        };
+    }
+
+    recordEvent(kind, data, nowMs) {
+        if (!this.active) return;
+        const now = typeof nowMs === 'number' ? nowMs : Date.now();
+        this._queue.push(JSON.stringify({ ts: now, k: kind, d: data || {} }));
+        if (this._queue.length >= 24) {
+            this.flush(now);
+        }
+    }
+
+    tick(model, sum, nowMs) {
+        const now = typeof nowMs === 'number' ? nowMs : Date.now();
+        if (!this.active) return;
+        if (model && model.telemetry && (model.telemetry.carLocked || model.telemetry.huPowerOff)) {
+            this.stop('vehicle_sleep', now);
+            return;
+        }
+        if (this.expiresAt > 0 && now >= this.expiresAt) {
+            this.stop('ttl_30m', now);
+            return;
+        }
+
+        const t = (model && model.telemetry) || {};
+        const hn = t.hudNav || {};
+        const cv = (model && model.cidVision) || {};
+        const navSig = [
+            hn.routeActive ? 1 : 0,
+            hn.guide || '',
+            hn.hasLanes ? 1 : 0,
+            hn.junctionTrigger ? 1 : 0,
+            cv.daemonAlive ? 1 : 0,
+            cv.app || '',
+            cv.side || '',
+            cv.lane && cv.lane.active ? cv.lane.roi : '-',
+            cv.junction && cv.junction.active ? cv.junction.roi : '-',
+            cv.oemLane && cv.oemLane.active ? ('oem:' + cv.oemLane.laneCount) : '-',
+            sum && sum.rightWidgetPage ? sum.rightWidgetPage : '-',
+        ].join('|');
+
+        if (navSig !== this._lastNavSig || (now - this._lastSnapMs >= 2000)) {
+            this._lastNavSig = navSig;
+            this._lastSnapMs = now;
+            this.recordEvent('snap', {
+                spd: typeof t.speedKmh === 'number' ? Math.round(t.speedKmh) : null,
+                stage: t.stage || null,
+                gear: t.gear !== undefined ? t.gear : null,
+                guide: hn.guide || null,
+                route: Boolean(hn.routeActive),
+                turnM: typeof hn.turnDistMeters === 'number' ? hn.turnDistMeters : null,
+                jTrig: Boolean(hn.junctionTrigger),
+                hasLanes: Boolean(hn.hasLanes),
+                cidAlive: Boolean(cv.daemonAlive),
+                cidFrames: cv.frames || 0,
+                app: cv.app || 'unknown',
+                side: cv.side || 'unknown',
+                laneRoi: cv.lane && cv.lane.active ? cv.lane.roi : null,
+                juncRoi: cv.junction && cv.junction.active ? cv.junction.roi : null,
+                oem: cv.oemLane || null,
+                err: cv.lastError || '',
+                rw: sum ? sum.rightWidgetPage : 'off',
+            }, now);
+        }
+
+        // Capture visual thumbnail PNGs every ~4s while CID vision is active
+        if (cv.daemonAlive && (now - this._lastFrameMs >= 4000)) {
+            this._captureThumbnails(cv, now);
+        }
+
+        if (now - this._lastFlushMs >= 2000) {
+            this.flush(now);
+        }
+    }
+
+    _captureThumbnails(cv, now) {
+        this._lastFrameMs = now;
+        try {
+            const pPath = path.join(this.shmDir, 'cid_preview.rgb');
+            if (!fs.existsSync(pPath)) return;
+            const st = fs.statSync(pPath);
+            if (st.mtimeMs === this._lastPreviewMtime || st.size !== 640 * 240 * 3) return;
+            this._lastPreviewMtime = st.mtimeMs;
+            ensureDir(this.framesDir);
+
+            const stamp = String(now);
+            const rgb = fs.readFileSync(pPath);
+            const png = encodeRgb24HalfSizePng(rgb, 640, 240);
+            if (png) {
+                fs.writeFileSync(path.join(this.framesDir, 'cid_' + stamp + '.png'), png);
+                this.framesWritten++;
+            }
+            if (cv && cv.junction && cv.junction.active && Buffer.isBuffer(cv.junction.rgba)) {
+                const jPng = encodeRgbaPng(cv.junction.rgba, cv.junction.w, cv.junction.h);
+                if (jPng) fs.writeFileSync(path.join(this.framesDir, 'junc_' + stamp + '.png'), jPng);
+            }
+            if (cv && cv.lane && cv.lane.active && Buffer.isBuffer(cv.lane.rgba)) {
+                const lPng = encodeRgbaPng(cv.lane.rgba, cv.lane.w, cv.lane.h);
+                if (lPng) fs.writeFileSync(path.join(this.framesDir, 'lane_' + stamp + '.png'), lPng);
+            }
+
+            // Prune oldest frames so disk use stays bounded
+            for (const pfx of ['cid_', 'junc_', 'lane_']) {
+                const list = fs.readdirSync(this.framesDir).filter((n) => n.indexOf(pfx) === 0).sort();
+                while (list.length > MAX_FRAME_SETS) {
+                    const old = list.shift();
+                    try { fs.unlinkSync(path.join(this.framesDir, old)); } catch (e) { /* ignore */ }
+                }
+            }
+        } catch (e) { /* non-fatal thumbnail capture */ }
+    }
+
+    flush(nowMs) {
+        if (!this._queue.length) return;
+        const now = typeof nowMs === 'number' ? nowMs : Date.now();
+        this._lastFlushMs = now;
+        const lines = this._queue.splice(0, this._queue.length);
+        this.eventsWritten += lines.length;
+        try {
+            if (fs.existsSync(this.tracePath)) {
+                const st = fs.statSync(this.tracePath);
+                if (st.size >= MAX_TRACE_BYTES) {
+                    try { fs.renameSync(this.tracePath, this.tracePath + '.1'); } catch (e) { /* ignore */ }
+                }
+            }
+            fs.appendFileSync(this.tracePath, lines.join('\n') + '\n', 'utf8');
+        } catch (e) { /* ignore write failure */ }
+    }
+
+    prepareSnapshot(info) {
+        ensureDir(this.diagDir);
+        try {
+            const payload = JSON.stringify(info || {}, (k, v) => {
+                if (Buffer.isBuffer(v)) return '[Binary ' + v.length + 'B]';
+                if (ArrayBuffer.isView(v)) return '[Binary ' + v.byteLength + 'B]';
+                if (v && typeof v === 'object' && v.type === 'Buffer' && Array.isArray(v.data)) {
+                    return '[Binary ' + v.data.length + 'B]';
+                }
+                return v;
+            }, 2) + '\n';
+            fs.writeFileSync(path.join(this.diagDir, 'app_snapshot.json'), payload, 'utf8');
+        } catch (e) { /* ignore */ }
+
+        if (this.dataDir) {
+            const stageCopies = [
+                ['id7_cockpit_plus.log', 'id7_cockpit_plus.log'],
+                ['id7_cockpit_plus.log.1', 'id7_cockpit_plus.log.1'],
+                ['settings.json', 'app_settings.json'],
+                ['driver_profiles.json', 'driver_profiles.json'],
+            ];
+            for (let i = 0; i < stageCopies.length; i++) {
+                const src = path.join(this.dataDir, stageCopies[i][0]);
+                const dst = path.join(this.diagDir, stageCopies[i][1]);
+                try {
+                    if (!fs.existsSync(src)) continue;
+                    const st = fs.statSync(src);
+                    if (!st.isFile()) continue;
+                    const maxBytes = 512 * 1024;
+                    if (st.size <= maxBytes) {
+                        fs.writeFileSync(dst, fs.readFileSync(src, 'utf8'), 'utf8');
+                    } else {
+                        const fd = fs.openSync(src, 'r');
+                        try {
+                            const tail = Buffer.allocUnsafe(maxBytes);
+                            fs.readSync(fd, tail, 0, maxBytes, st.size - maxBytes);
+                            fs.writeFileSync(dst, tail.toString('utf8'), 'utf8');
+                        } finally {
+                            fs.closeSync(fd);
+                        }
+                    }
+                } catch (e) { /* ignore unreadable app file */ }
+            }
+        }
+    }
+
+    requestExport(snapshotInfo, onUpdate) {
+        this.flush(Date.now());
+        this.prepareSnapshot(snapshotInfo);
+        this._exportState.busy = true;
+        this._exportState.error = '';
+        if (typeof onUpdate === 'function') onUpdate(this._exportState);
+
+        return new Promise((resolve) => {
+            let done = false;
+            let sawExportStart = false;
+            const finish = (st) => {
+                if (done) return;
+                done = true;
+                resolve(st);
+            };
+            try {
+                const sock = net.createConnection(this.logsSock);
+                let buf = '';
+                const timer = setTimeout(() => {
+                    try { sock.destroy(); } catch (e) { /* ignore */ }
+                    if (this._exportState.busy) {
+                        this._exportState.busy = false;
+                        this._exportState.error = 'timeout';
+                    }
+                    if (typeof onUpdate === 'function') onUpdate(this._exportState);
+                    finish(this._exportState);
+                }, 15000);
+
+                sock.on('connect', () => {
+                    sock.write(JSON.stringify({ cmd: 'export' }) + '\n');
+                });
+                sock.on('data', (chunk) => {
+                    buf += chunk.toString('utf8');
+                    let nl;
+                    while ((nl = buf.indexOf('\n')) >= 0) {
+                        const line = buf.slice(0, nl).trim();
+                        buf = buf.slice(nl + 1);
+                        if (!line) continue;
+                        try {
+                            const msg = JSON.parse(line);
+                            if (msg && msg.ev === 'state') {
+                                if (msg.reason === 'connect') continue;
+                                if (msg.saving || msg.reason === 'export_start') {
+                                    sawExportStart = true;
+                                    this._applyRemoteState(msg);
+                                    if (typeof onUpdate === 'function') onUpdate(this._exportState);
+                                    continue;
+                                }
+                                if (msg.reason === 'export_done' || sawExportStart) {
+                                    this._applyRemoteState(msg);
+                                    clearTimeout(timer);
+                                    try { sock.end(); } catch (e) { /* ignore */ }
+                                    if (typeof onUpdate === 'function') onUpdate(this._exportState);
+                                    finish(this._exportState);
+                                }
+                            }
+                        } catch (e) { /* ignore malformed line */ }
+                    }
+                });
+                sock.on('error', (err) => {
+                    clearTimeout(timer);
+                    this._exportState.busy = false;
+                    this._exportState.error = (err && err.code) ? String(err.code) : 'sock_error';
+                    if (typeof onUpdate === 'function') onUpdate(this._exportState);
+                    finish(this._exportState);
+                });
+            } catch (e) {
+                this._exportState.busy = false;
+                this._exportState.error = String((e && e.message) || e);
+                if (typeof onUpdate === 'function') onUpdate(this._exportState);
+                finish(this._exportState);
+            }
+        });
+    }
+
+    stopExportServer() {
+        this._exportState.active = false;
+        this._exportState.url = '';
+        this._exportState.qrPng = null;
+        this._exportState.expiresAt = 0;
+        try {
+            const sock = net.createConnection(this.logsSock);
+            sock.on('connect', () => {
+                sock.write(JSON.stringify({ cmd: 'stop' }) + '\n');
+                setTimeout(() => { try { sock.end(); } catch (e) { /* ignore */ } }, 100);
+            });
+            sock.on('error', () => { /* ignore */ });
+        } catch (e) { /* ignore */ }
+    }
+
+    _applyRemoteState(msg) {
+        const url = typeof msg.url === 'string' ? msg.url : '';
+        const prevUrl = this._exportState.url;
+        this._exportState.busy = Boolean(msg.saving);
+        this._exportState.active = Boolean(url);
+        this._exportState.url = url;
+        this._exportState.error = msg.error ? String(msg.error) : '';
+        this._exportState.archiveName = msg.saved ? String(msg.saved) : '';
+        this._exportState.archiveSize = typeof msg.savedSize === 'number' ? msg.savedSize : 0;
+        this._exportState.expiresAt = typeof msg.expiresAt === 'number' ? msg.expiresAt : 0;
+        if (url && url !== prevUrl) {
+            this._exportState.qrPng = renderQrPng(url, { size: 280 });
+        } else if (!url) {
+            this._exportState.qrPng = null;
+        }
+    }
+
+    shutdown() {
+        this.stop('shutdown', Date.now());
+        if (this._exportState.active) {
+            this.stopExportServer();
+        }
+    }
+}
+
+module.exports = {
+    DiagRecorder,
+    encodeRgb24HalfSizePng,
+    encodeRgbaPng,
+    DEFAULT_TRACE_PATH,
+    DEFAULT_FRAMES_DIR,
+    DEFAULT_DIAG_DIR,
+    DEFAULT_LOGS_SOCK,
+};

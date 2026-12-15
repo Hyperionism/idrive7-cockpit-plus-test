@@ -1,6 +1,6 @@
 [Unit]
 Description=Cockpit+ On-Demand CID Vision Service
-After=multi-user.target
+After=local-fs.target cluster-render.socket waze-on-cluster.service
 
 [Service]
 Type=simple

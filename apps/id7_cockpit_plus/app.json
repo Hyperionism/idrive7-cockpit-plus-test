@@ -2,7 +2,7 @@
   "id": "id7_cockpit_plus",
   "title": "Cockpit+",
   "description": "Cockpit+ for BMW iDrive 7 (KOMBI4 + HUD): calibrated KOMBI4 bezel SDF FullView with 340/7 halo & custom fade width, symmetric Center Small Map (0x203), Pure Stock 0x100+0x200 mode, smooth BC card cycling, raised 5AU turn card & ETA pill, and bold HUD navigation",
-  "version": "0.9.37",
+  "version": "0.9.38",
   "autostart": true,
   "license": "GPL-3.0-only",
   "vendor": "idrive7-cockpit-plus",
@@ -30,7 +30,7 @@
   "requires": {
     "cluster-render": "2.9.12",
     "waze-on-cluster": "2.9.11",
-    "cockpit-fullview": "1.2.4"
+    "cockpit-fullview": "1.2.5"
   },
   "signals": {
     "de.bmw.infotainment.vehicle.CDS": {
@@ -299,7 +299,7 @@
         [
           "button",
           "BTN_DIAG",
-          "Live Telemetry & Diagnostics"
+          "Diagnostics & Logs"
         ]
       ]
     },
@@ -318,15 +318,9 @@
         [
           "button",
           "BTN_UNITS_MENU",
-          "Fine-tune units & oil threshold..."
+          "Units & thresholds..."
         ],
-        "smartAlerts",
-        [
-          "button",
-          "BTN_ALERTS_MENU",
-          "Preview smart alerts..."
-        ],
-        "demo"
+        "smartAlerts"
       ]
     },
     {
@@ -407,23 +401,20 @@
         [
           "button",
           "BTN_COCKPIT_NAV",
-          "FullView map, nav cards & speed..."
+          "Map & navigation layout..."
         ],
         [
           "button",
           "BTN_LAYOUT_POS",
-          "Adjust widget positions (free X/Y)..."
+          "Widget position studio..."
         ],
         "widgetMedia",
         "mediaBackdrop",
         "mediaShowAlbum",
         "widgetTrip",
+        "tripArcTheme",
         "widgetTpms",
-        [
-          "checkbox",
-          "WIDGET_CHARGING",
-          "Right widget: Charging finish time (auto)"
-        ],
+        "cidJunctionCluster",
         "belowSpeedLine1",
         "belowSpeedLine2",
         "belowSpeedPlate",
@@ -439,7 +430,7 @@
     {
       "name": "COCKPIT_NAV",
       "kind": "menu",
-      "title": "Cluster Nav & Speed Layout",
+      "title": "Map & Navigation Layout",
       "repoLink": false,
       "settings": [
         "mapHostMode",
@@ -450,21 +441,16 @@
         "turnCardTriggerM",
         "turnCardAlign",
         "turnCardScale",
-        "turnCardTextOffsetX",
         "turnCardPlate",
         "clusterEtaPill",
         "etaPillScale",
         "etaPillPlate",
+        "clusterCidLaneScale",
         "clusterSpeedOverlay",
         "speedDisplayOffset",
         "speedFontStyle",
         "speedScale",
-        "speedPlate",
-        [
-          "button",
-          "BTN_NAV_TO_POS",
-          "Adjust widget positions (free X/Y)..."
-        ]
+        "speedPlate"
       ]
     },
     {
@@ -525,11 +511,9 @@
         "hudShowTurn",
         "hudJunctionMode",
         "hudJunctionTriggerM",
-        "cidJunctionCluster",
-        "cidLaneMode",
-        "clusterCidLaneScale",
         "hudNativeLaneStyle",
         "amapLaneOutput",
+        "cidLaneMode",
         "hudHeadway",
         "hudShowVitals",
         "hudLine1",
@@ -538,12 +522,12 @@
         [
           "button",
           "BTN_HUD_TO_POS",
-          "Adjust HUD position (free X/Y)..."
+          "HUD position..."
         ],
         [
           "button",
           "BTN_HUD_TO_CALIB",
-          "HUD & Vision Calibration (Demo / Phone QR)..."
+          "Vision calibration..."
         ]
       ]
     },
@@ -582,7 +566,7 @@
     {
       "name": "DIAG",
       "kind": "menu",
-      "title": "Live Telemetry & Diagnostics",
+      "title": "Diagnostics & Logs",
       "repoLink": false,
       "items": [
         [
@@ -592,8 +576,27 @@
         ],
         [
           "button",
-          "BTN_PROBE_BRAKE",
-          "Record 30s Brake & HUD Nav Probe"
+          "BTN_REC_LOGS",
+          "Record Debug Logs (30 min)"
+        ],
+        [
+          "button",
+          "BTN_EXPORT_LOGS",
+          "Export Logs via Phone QR"
+        ],
+        [
+          "tworow",
+          "DIAG_LOG_STATUS",
+          "Diagnostic Log Recording & Export"
+        ],
+        [
+          "graphic",
+          "DIAG_LOG_QR"
+        ],
+        [
+          "button",
+          "BTN_ALERTS_MENU",
+          "Preview smart alerts..."
         ],
         [
           "tworow",
@@ -650,6 +653,9 @@
           "DIAG_UDS",
           "Read-Only UDS & Aux Telemetry"
         ]
+      ],
+      "settings": [
+        "demo"
       ]
     }
   ],
@@ -662,7 +668,7 @@
     },
     {
       "key": "driverProfileOwn",
-      "label": "Own settings for this driver",
+      "label": "Remember per driver profile",
       "type": "bool",
       "default": false
     },
@@ -735,6 +741,34 @@
       "default": true
     },
     {
+      "key": "tripArcTheme",
+      "label": "Consumption bar theme",
+      "type": "choice",
+      "default": "auto",
+      "options": [
+        [
+          "auto",
+          "Auto (by vehicle)"
+        ],
+        [
+          "gray",
+          "Gradient Gray"
+        ],
+        [
+          "orange",
+          "Vibrant Orange"
+        ],
+        [
+          "blue",
+          "Efficiency Blue"
+        ],
+        [
+          "red",
+          "Racing Red"
+        ]
+      ]
+    },
+    {
       "key": "widgetTpms",
       "label": "Right widget: Vehicle health & tires",
       "type": "bool",
@@ -742,30 +776,22 @@
     },
     {
       "key": "hudNavMode",
-      "label": "HUD during navigation",
+      "label": "HUD nav mode",
       "type": "choice",
       "default": "own_nav_minimap",
       "reset": 2,
       "options": [
         [
           "own_nav_minimap",
-          "Draw HUD nav + yield for intersection mini-map"
-        ],
-        [
-          "own_nav_keep",
-          "Always draw HUD nav + metrics (never yield)"
-        ],
-        [
-          "yield_lanes",
-          "Draw HUD nav + yield during lane / mini-map"
-        ],
-        [
-          "yield_route",
-          "Hide HUD metrics during entire active route"
+          "Cockpit+ Enhanced (yield OEM map)"
         ],
         [
           "oem_nav_vision",
-          "Keep BMW OEM HUD turns (overlay lanes & 3D junction only)"
+          "OEM HUD + Overlay Vision"
+        ],
+        [
+          "yield_route",
+          "Hide Cockpit+ during nav"
         ]
       ]
     },
@@ -869,17 +895,18 @@
     },
     {
       "key": "cidLaneMode",
-      "label": "CID lane cutout (when protocol absent)",
+      "label": "Amap lane position",
       "type": "choice",
-      "default": "hud",
+      "default": "both",
+      "reset": 1,
       "options": [
         [
-          "hud",
-          "HUD only (default)"
+          "both",
+          "HUD + Cluster (default)"
         ],
         [
-          "both",
-          "HUD + Cluster"
+          "hud",
+          "HUD only"
         ],
         [
           "off",
@@ -913,33 +940,33 @@
     },
     {
       "key": "hudNativeLaneStyle",
-      "label": "Native lane display (Apple/Google/Baidu)",
+      "label": "Universal lane style",
       "type": "choice",
       "default": "redraw",
       "options": [
         [
           "redraw",
-          "Cockpit+ redrawn HUD lanes (default)"
+          "Cockpit+ Redrawn (default)"
         ],
         [
           "oem",
-          "BMW OEM native lanes (yield HUD)"
+          "BMW OEM native"
         ]
       ]
     },
     {
       "key": "amapLaneOutput",
-      "label": "Amap lane display style",
+      "label": "Amap lane style",
       "type": "choice",
       "default": "cutout",
       "options": [
         [
           "cutout",
-          "Overlay cutout (default)"
+          "Show redrawn lanes (default)"
         ],
         [
           "oem",
-          "BMW OEM native lanes (Amap only)"
+          "Use OEM lanes"
         ]
       ]
     },
@@ -1231,11 +1258,15 @@
     },
     {
       "key": "gearDisplay",
-      "label": "Current gear (1-8 in D)",
+      "label": "Gear digit position",
       "type": "choice",
-      "default": "below_speed",
-      "reset": 2,
+      "default": "off",
+      "reset": 3,
       "options": [
+        [
+          "off",
+          "Off (default)"
+        ],
         [
           "below_speed",
           "Below speed"
@@ -1243,10 +1274,6 @@
         [
           "next_to_d",
           "Next to D (bottom bar)"
-        ],
-        [
-          "off",
-          "Off"
         ]
       ]
     },
@@ -1607,7 +1634,7 @@
     },
     {
       "key": "mapBezelFeather",
-      "label": "Bezel fade width",
+      "label": "Full-screen map edge fade width",
       "type": "choice",
       "default": "standard",
       "reset": 5,
@@ -1632,7 +1659,7 @@
     },
     {
       "key": "mapBezelFeatherCustomPx",
-      "label": "Custom map fade width",
+      "label": "Custom map edge fade width",
       "type": "number",
       "unit": "px",
       "default": 52,
@@ -2148,23 +2175,23 @@
       "options": [
         [
           "turn_card",
-          "Top-center iOS turn card"
+          "Turn card"
         ],
         [
           "turn_card_text",
-          "Turn card text offset"
+          "Turn card text"
         ],
         [
           "eta_pill",
-          "Bottom ETA capsule"
+          "ETA capsule"
         ],
         [
           "cluster_cid_lane",
-          "Bottom-center CID lane bar"
+          "Cluster lane bar"
         ],
         [
           "speed_overlay",
-          "Digital speed overlay"
+          "Digital speed"
         ],
         [
           "gear_d",
@@ -2172,11 +2199,11 @@
         ],
         [
           "cluster_all",
-          "Cluster outer readouts"
+          "Cluster outer UI"
         ],
         [
           "hud_all",
-          "HUD telemetry & nav"
+          "HUD overall"
         ]
       ]
     },

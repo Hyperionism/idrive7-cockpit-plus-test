@@ -727,8 +727,10 @@ function paintEllipticalGlow(cv, cx, cy, rx, ry, rgb, peakAlpha) {
     }
 }
 
-function paintWingContrastBackdrop(cv, cx, cy, glowRgb, glowAlpha, opts) {
-    const o = opts || {};
+const WING_BG_CACHE = new Map();
+const WING_BG_CACHE_MAX = 12;
+
+function getWingContrastTemplate(w, h, cx, cy, glowRgb, glowAlpha, o) {
     const rx = typeof o.rx === 'number' ? o.rx : 204;
     const ry = typeof o.ry === 'number' ? o.ry : 196;
     const scrimMax = typeof o.scrimAlpha === 'number' ? o.scrimAlpha : 146;
@@ -740,20 +742,27 @@ function paintWingContrastBackdrop(cv, cx, cy, glowRgb, glowAlpha, opts) {
     const r0 = glowRgb && typeof glowRgb[0] === 'number' ? glowRgb[0] : 56;
     const g0 = glowRgb && typeof glowRgb[1] === 'number' ? glowRgb[1] : 178;
     const b0 = glowRgb && typeof glowRgb[2] === 'number' ? glowRgb[2] : 246;
+    const key = [w, h, cx, cy, r0, g0, b0, glowAlpha, rx, ry, scrimMax, glowR, minX, maxX, minY, maxY].join('|');
+    const hit = WING_BG_CACHE.get(key);
+    if (hit) {
+        WING_BG_CACHE.delete(key);
+        WING_BG_CACHE.set(key, hit);
+        return hit;
+    }
+    const tpl = Buffer.alloc(w * h * 4);
     const x0 = Math.max(minX, Math.floor(Math.min(cx - rx, cx - glowR)));
-    const x1 = Math.min(Math.min(cv.w - 1, maxX), Math.ceil(Math.max(cx + rx, cx + glowR)));
+    const x1 = Math.min(Math.min(w - 1, maxX), Math.ceil(Math.max(cx + rx, cx + glowR)));
     const y0 = Math.max(minY, Math.floor(Math.min(cy - ry, cy - glowR)));
-    const y1 = Math.min(Math.min(cv.h - 1, maxY), Math.ceil(Math.max(cy + ry, cy + glowR)));
+    const y1 = Math.min(Math.min(h - 1, maxY), Math.ceil(Math.max(cy + ry, cy + glowR)));
     const invRx = 1 / Math.max(1, rx);
     const invRy = 1 / Math.max(1, ry);
     const invGr = 1 / Math.max(1, glowR);
-    const d = cv.d;
     for (let y = y0; y <= y1; y++) {
         const sy = (y - cy) * invRy;
         const sy2 = sy * sy;
         const gy = (y - cy) * invGr;
         const gy2 = gy * gy;
-        const rowOff = y * cv.w;
+        const rowOff = y * w;
         const botFade = (maxY - y) < 14 ? clamp((maxY - y) / 14, 0, 1) : 1;
         for (let x = x0; x <= x1; x++) {
             const sx = (x - cx) * invRx;
@@ -766,12 +775,24 @@ function paintWingContrastBackdrop(cv, cx, cy, glowRgb, glowAlpha, opts) {
             const oa = sa + da * (1 - sa);
             if (oa <= 0.004) continue;
             const idx = (rowOff + x) * 4;
-            d[idx] = Math.round((r0 * sa + 6 * da * (1 - sa)) / oa);
-            d[idx + 1] = Math.round((g0 * sa + 11 * da * (1 - sa)) / oa);
-            d[idx + 2] = Math.round((b0 * sa + 19 * da * (1 - sa)) / oa);
-            d[idx + 3] = Math.round(oa * 255);
+            tpl[idx] = Math.round((r0 * sa + 6 * da * (1 - sa)) / oa);
+            tpl[idx + 1] = Math.round((g0 * sa + 11 * da * (1 - sa)) / oa);
+            tpl[idx + 2] = Math.round((b0 * sa + 19 * da * (1 - sa)) / oa);
+            tpl[idx + 3] = Math.round(oa * 255);
         }
     }
+    WING_BG_CACHE.set(key, tpl);
+    if (WING_BG_CACHE.size > WING_BG_CACHE_MAX) {
+        WING_BG_CACHE.delete(WING_BG_CACHE.keys().next().value);
+    }
+    return tpl;
+}
+
+function paintWingContrastBackdrop(cv, cx, cy, glowRgb, glowAlpha, opts) {
+    const o = opts || {};
+    const tpl = getWingContrastTemplate(cv.w, cv.h, cx, cy, glowRgb, glowAlpha, o);
+    const dst = Buffer.from(cv.d.buffer, cv.d.byteOffset, cv.d.byteLength);
+    tpl.copy(dst);
 }
 
 function blitRgbaSprite(cv, ox, oy, sprite) {
@@ -1540,7 +1561,7 @@ class OverlayRenderer {
         const cidJuncObj = (cidVision && cidVision.junction && cidVision.junction.active && cidVision.junction.rgba) ? cidVision.junction : null;
         const cpJuncObj = (cidVision && cidVision.carplayJunction && cidVision.carplayJunction.active && cidVision.carplayJunction.rgba) ? cidVision.carplayJunction : null;
         const hudJunctionMode = s.hudJunctionMode || 'auto';
-        const cidLaneMode = s.cidLaneMode || 'hud';
+        const cidLaneMode = s.cidLaneMode || 'both';
         const amapLaneOutput = s.amapLaneOutput === 'oem' ? 'oem' : 'cutout';
         const oemAmapLaneActive = Boolean(
             amapLaneOutput === 'oem' &&
@@ -1627,7 +1648,7 @@ class OverlayRenderer {
         const isPhevCar = Boolean(profile && profile.vehicleType === 'phev');
         const autoSafeBottom = Boolean(isBevCar || t.mdriveActive || legacyProfileCompat);
         const rawClusterProfile = safeMinimal ? 'safe_minimal' : (autoSafeBottom ? 'm_compat' : 'standard');
-        const rawGearDisplay = s.gearDisplay === 'left_of_speed' ? 'below_speed' : (s.gearDisplay || 'below_speed');
+        const rawGearDisplay = s.gearDisplay === 'left_of_speed' ? 'below_speed' : (s.gearDisplay || 'off');
         const gearDisplay = isBevCar ? 'off' : ((autoSafeBottom && rawGearDisplay === 'next_to_d') ? 'below_speed' : rawGearDisplay);
         const belowSpeedLine1 = s.belowSpeedLine1 || 'off';
         const belowSpeedLine2 = s.belowSpeedLine2 || 'off';
@@ -2112,13 +2133,13 @@ class OverlayRenderer {
             // 1b. Zone 2: Shift Position — freely movable gear_badge in below_speed mode, or GEAR_WIN-safe next_to_d
             const showGearDigit = !autoSafeBottom && gearDisplay === 'next_to_d' && inNormalD;
             if (showGearDigit) {
-                const gdNx = clamp(gearNudgeX, 0, 120);
-                const gdNy = clamp(gearNudgeY, -12, 12);
+                const gdNx = clamp(gearNudgeX, 0, 240);
+                const gdNy = clamp(gearNudgeY, -160, 24);
                 const gdRect = resolveWidgetRect(layoutState, 'gear_d', GEAR_D_BASE, cx + gdNx, cy + gdNy, {
                     minX: 1461,
-                    maxX: gdNx > 0 ? 1580 : 1464,
-                    minY: gdNy !== 0 ? 638 : 648,
-                    maxY: gdNy !== 0 ? 662 : 654,
+                    maxX: gdNx > 0 ? 1700 : 1464,
+                    minY: gdNy !== 0 ? 490 : 648,
+                    maxY: gdNy !== 0 ? 672 : 654,
                 });
                 gdRect.x = Math.max(1461, gdRect.x);
                 const lGd = this._ensureOrLocal('gear_d', Object.assign({ target: 'panel', visible: true, z: 14 }, gdRect));
@@ -2130,13 +2151,22 @@ class OverlayRenderer {
             }
 
             if (useStandaloneGearBadge) {
-                const gbNx = clamp(gearNudgeX, -300, 960);
-                const gbNy = clamp(gearNudgeY, -360, 220);
+                const gbNx = clamp(gearNudgeX, -300, 1220);
+                const gbNy = clamp(gearNudgeY, -360, 230);
                 const gbRect = resolveWidgetRect(layoutState, 'gear_badge', GEAR_BADGE_BASE, cx + gbNx, cy + gbNy, {
-                    minX: 140, maxX: 1760 - GEAR_BADGE_BASE.w, minY: 40, maxY: 642 - GEAR_BADGE_BASE.h,
+                    minX: 140, maxX: 1760 - GEAR_BADGE_BASE.w, minY: 40, maxY: 710 - GEAR_BADGE_BASE.h,
                 });
-                if (gbRect.y + gbRect.h > 646 && gbRect.x < 1461 && gbRect.x + gbRect.w > 1378) {
-                    gbRect.y = 646 - gbRect.h;
+                // Never allow gear badge into KOMBI4 GEAR_WIN (x=1380..1460, y=646..720) or M-cluster bottom-right safe zone
+                if (autoSafeBottom) {
+                    if (gbRect.y + gbRect.h > 642 && gbRect.x + gbRect.w > 1258) {
+                        gbRect.y = 642 - gbRect.h;
+                    }
+                } else if (gbRect.y + gbRect.h > 646 && gbRect.x < 1461 && gbRect.x + gbRect.w > 1378) {
+                    if (gbRect.x + Math.round(gbRect.w / 2) >= 1418) {
+                        gbRect.x = 1461;
+                    } else {
+                        gbRect.y = 646 - gbRect.h;
+                    }
                 }
                 const lGb = this._ensureOrLocal('gear_badge', Object.assign({ target: 'panel', visible: true, z: 14 }, gbRect));
                 const gbKey = dGearText + '|' + gbRect.w + 'x' + gbRect.h;
@@ -2333,7 +2363,9 @@ class OverlayRenderer {
                             ? t.bcFuelLPer100km
                             : (dispEff && typeof dispEff.tripAvgFuelL100 === 'number' && isFinite(dispEff.tripAvgFuelL100) && dispEff.tripAvgFuelL100 > 0
                                 ? dispEff.tripAvgFuelL100 : -1));
-                    const rwKey = 'T|' + getLanguage() + '|' + (profile ? profile.vehicleType : '') + '|' + [
+                    const tripArcTheme = (s.tripArcTheme === 'gray' || s.tripArcTheme === 'orange' || s.tripArcTheme === 'blue' || s.tripArcTheme === 'red')
+                        ? s.tripArcTheme : 'auto';
+                    const rwKey = 'T|' + getLanguage() + '|' + (profile ? profile.vehicleType : '') + '|' + tripArcTheme + '|' + [
                         isEvNow ? 'E' : 'F', isRegenNow ? 1 : 0, t.sailing ? 1 : 0, t.iceStartReason || '',
                         typeof t.regenRecoveryPct === 'number' ? t.regenRecoveryPct : '-',
                         units.system, units.tempUnit, units.distUnit, units.speedUnit, units.evEffUnit, units.fuelEffUnit,
@@ -2352,7 +2384,7 @@ class OverlayRenderer {
                         dispHero.value, dispHero.unit,
                     ].join('|');
                     if (rwKey !== this.lastRightWidgetKey || !lRw.prevBuf) {
-                        this._paintRightTrip(lRw.cv, t, dispHero, profile, units, dispEff);
+                        this._paintRightTrip(lRw.cv, t, dispHero, profile, units, dispEff, tripArcTheme);
                         this.lastRightWidgetKey = rwKey;
                     }
                 }
@@ -3308,7 +3340,7 @@ class OverlayRenderer {
     /**
      * Right-Wing Curved BMW Boomerang Efficiency Widget (chyiz-aligned + BEV/PHEV/ICE adaptive):
      */
-    _paintRightTrip(cv, t, hero, profile, units, eff) {
+    _paintRightTrip(cv, t, hero, profile, units, eff, tripArcTheme) {
         cv.clear(COL.clear);
         const tel = t || {};
         const leftX = 26;
@@ -3390,8 +3422,17 @@ class OverlayRenderer {
             else { avgNum = 235.214583 / rawAvgFuel; avgText = avgNum.toFixed(1); }
         }
 
-        const glowRgb = isEv ? [56, 199, 255] : (isIce ? [255, 138, 48] : [172, 198, 228]);
-        paintWingContrastBackdrop(cv, 210, 260, glowRgb, isEv ? 28 : 20);
+        const resolvedArcTheme = (tripArcTheme === 'gray' || tripArcTheme === 'orange' || tripArcTheme === 'blue' || tripArcTheme === 'red')
+            ? tripArcTheme
+            : (isEv ? 'blue' : (isIce ? 'orange' : 'gray'));
+        const arcPalette = resolvedArcTheme === 'blue'
+            ? { glow: [56, 199, 255], glowAlpha: 28, cap: [215, 250, 255], fill0: [28, 162, 234], fillD: [42, 62, 21] }
+            : (resolvedArcTheme === 'orange'
+                ? { glow: [242, 96, 20], glowAlpha: 22, cap: [255, 214, 178], fill0: [192, 54, 4], fillD: [63, 52, 6] }
+                : (resolvedArcTheme === 'red'
+                    ? { glow: [236, 46, 54], glowAlpha: 24, cap: [255, 208, 210], fill0: [176, 22, 30], fillD: [76, 36, 36] }
+                    : { glow: [182, 198, 220], glowAlpha: 20, cap: [248, 252, 255], fill0: [164, 172, 184], fillD: [60, 58, 56] }));
+        paintWingContrastBackdrop(cv, 210, 260, arcPalette.glow, arcPalette.glowAlpha);
 
         const rangeLbl = (tel && tel.bcResetLabel) ? String(tel.bcResetLabel).trim() : '';
         if (rangeLbl) {
@@ -3444,18 +3485,19 @@ class OverlayRenderer {
                 } else if (edgeIn) {
                     setPx(px, py, 86, 108, 134, 145);
                 } else if (isCap) {
-                    setPx(px, py, isEv ? 215 : 252, isEv ? 250 : (isIce ? 228 : 254), isIce ? 196 : 255, 255);
+                    setPx(px, py, arcPalette.cap[0], arcPalette.cap[1], arcPalette.cap[2], 255);
                 } else if (isSubTick && px >= ox - 9) {
                     setPx(px, py, 232, 240, 252, 235);
                 } else if (isLit) {
                     const depth = (px - ix) / bandW;
-                    if (isEv) {
-                        setPx(px, py, Math.round(28 + depth * 42), Math.round(162 + depth * 62), Math.round(234 + depth * 21), 238);
-                    } else if (isIce) {
-                        setPx(px, py, Math.round(212 + depth * 43), Math.round(112 + depth * 56), Math.round(28 + depth * 34), 236);
-                    } else {
-                        setPx(px, py, Math.round(162 + depth * 62), Math.round(172 + depth * 60), Math.round(186 + depth * 56), 232);
-                    }
+                    setPx(
+                        px,
+                        py,
+                        Math.round(arcPalette.fill0[0] + depth * arcPalette.fillD[0]),
+                        Math.round(arcPalette.fill0[1] + depth * arcPalette.fillD[1]),
+                        Math.round(arcPalette.fill0[2] + depth * arcPalette.fillD[2]),
+                        236
+                    );
                 } else {
                     const depth = (px - ix) / bandW;
                     setPx(px, py, Math.round(18 + depth * 14), Math.round(28 + depth * 18), Math.round(42 + depth * 22), 206);

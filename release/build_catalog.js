@@ -160,6 +160,15 @@ function verifyToolPackage(tgzPath) {
       }
     }
   }
+  if (!Array.isArray(comp.enable) || comp.enable.length === 0) {
+    throw new Error('Tool component.json must include top-level enable[] entries for mgu-deploy');
+  }
+  const unitSet = new Set((comp.units || []).map((u) => (typeof u === 'string' ? u : u.name)));
+  for (const en of comp.enable) {
+    if (!en || !en.unit || !en.target || !unitSet.has(en.unit)) {
+      throw new Error(`Invalid top-level enable entry in tool component.json: ${JSON.stringify(en)}`);
+    }
+  }
   return comp;
 }
 
@@ -200,13 +209,20 @@ function buildToolArchive(py, outTgz) {
     packedUnits.push({
       name: uName,
       from: uFrom,
-      enable: typeof u === 'object' ? u.enable !== false : true,
       sha256: sha256File(unitPath)
     });
   }
   comp.units = packedUnits;
-  if (!hasVisionBin && !requireNative && Array.isArray(comp.restart)) {
-    comp.restart = comp.restart.filter((r) => r !== 'cockpit-cid-vision.service');
+  if (!hasVisionBin && !requireNative) {
+    if (Array.isArray(comp.enable)) {
+      comp.enable = comp.enable.filter((en) => en && en.unit !== 'cockpit-cid-vision.service');
+    }
+    if (Array.isArray(comp.recmgr)) {
+      comp.recmgr = comp.recmgr.filter((r) => r !== 'cockpit-cid-vision');
+    }
+    if (Array.isArray(comp.restart)) {
+      comp.restart = comp.restart.filter((r) => r !== 'cockpit-cid-vision.service');
+    }
   }
 
   const pyScript = [

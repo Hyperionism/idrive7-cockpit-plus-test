@@ -414,6 +414,7 @@ bool tryExtractJunctionRect(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixe
     int totalSamples = 0;
     int upperLumaSum = 0, upperCount = 0;
     int lowerLumaSum = 0, lowerCount = 0;
+    int texEdgeHits = 0, texEdgeSamples = 0;
 
     for (int gy = 0; gy < gridN; gy++) {
         for (int gx = 0; gx < gridN; gx++) {
@@ -422,8 +423,11 @@ bool tryExtractJunctionRect(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixe
             int minL = 255, maxL = 0;
             int cellSamples = 0;
             int gradSum = 0;
+            uint8_t prevR = 0, prevG = 0, prevB = 0;
+            bool hasPrevRgb = false;
             for (int y = y0; y < y0 + cellH; y += 4) {
                 int prevL = -1;
+                hasPrevRgb = false;
                 for (int x = x0; x < x0 + cellW; x += 4) {
                     uint8_t cR, cG, cB;
                     readRgb(frame, fw, fmt, x, y, cR, cG, cB);
@@ -432,7 +436,13 @@ bool tryExtractJunctionRect(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixe
                     if (l < minL) minL = l;
                     if (l > maxL) maxL = l;
                     if (prevL >= 0) gradSum += std::abs(l - prevL);
+                    if (hasPrevRgb) {
+                        if (colorDistL1(cR, cG, cB, prevR, prevG, prevB) > 22) texEdgeHits++;
+                        texEdgeSamples++;
+                    }
                     prevL = l;
+                    prevR = cR; prevG = cG; prevB = cB;
+                    hasPrevRgb = true;
                     sumChroma += ch;
                     if (isJunctionDiagramColor(cR, cG, cB)) deepAccentPixels++;
                     if (l < 75 && ch < 35) darkRoadPixels++;
@@ -455,6 +465,7 @@ bool tryExtractJunctionRect(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixe
     const float deepAccentRatio = (float)deepAccentPixels / (float)totalSamples;
     const float roadRatio = (float)darkRoadPixels / (float)totalSamples;
     const float arrowRatio = (float)arrowAccentPixels / (float)totalSamples;
+    const float texRatio = texEdgeSamples > 0 ? (float)texEdgeHits / (float)texEdgeSamples : 0.0f;
     const float upperMean = upperCount > 0 ? (float)upperLumaSum / (float)upperCount : 0.0f;
     const float lowerMean = lowerCount > 0 ? (float)lowerLumaSum / (float)lowerCount : 0.0f;
 
@@ -471,17 +482,41 @@ bool tryExtractJunctionRect(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixe
         }
         return samples > 0 ? (float)contrast / (float)samples : 0.0f;
     };
-    const float borderRatio = std::max(edgeContrastRatio(r.x0), edgeContrastRatio(r.x1));
+    const float leftBorder = edgeContrastRatio(r.x0);
+    const float rightBorder = edgeContrastRatio(r.x1);
+    const float borderRatio = std::max(leftBorder, rightBorder);
+    const float minSideBorder = std::min(leftBorder, rightBorder);
+    const float innerBorder = mirroredRhd ? leftBorder : rightBorder;
+    auto horizContrastRatio = [&](int edgeY) -> float {
+        if (edgeY - 3 < 0 || edgeY + 3 >= (int)fh) return 0.0f;
+        int contrast = 0, samples = 0;
+        for (int x = r.x0 + 8; x < r.x1 - 8; x += 6) {
+            uint8_t rA, gA, bA, rB, gB, bB;
+            readRgb(frame, fw, fmt, x, edgeY - 3, rA, gA, bA);
+            readRgb(frame, fw, fmt, x, edgeY + 3, rB, gB, bB);
+            if (std::abs(lumaOf(rA, gA, bA) - lumaOf(rB, gB, bB)) > 20) contrast++;
+            samples++;
+        }
+        return samples > 0 ? (float)contrast / (float)samples : 0.0f;
+    };
+    const float topEdgeRatio = horizContrastRatio(r.y0);
+    const float botEdgeRatio = horizContrastRatio(r.y1);
     const bool hasSeam = !requireTopSeam || (topSeamSamples == 0) || (topSeamHits >= 6);
 
     // Path A: Amap 2D/2.5D schematic junction (day grass green OR night teal/cyan + dark asphalt + yellow/white arrow)
     const bool isSchematicJunction = hasSeam && deepAccentRatio >= 0.14f && roadRatio >= 0.08f &&
-                                     arrowRatio >= 0.008f && borderRatio >= 0.30f;
-    // Path B: Photorealistic 3D junction (expressway gantry / blue sky / bridge)
-    const bool isPhoto3dJunction = richCells >= 6 && meanChroma >= 20.0f && hasSeam &&
-                                   (deepAccentRatio >= 0.06f ||
-                                    (std::fabs(upperMean - lowerMean) >= 22.0f && borderRatio >= 0.35f && deepAccentRatio >= 0.02f));
-    if (!isSchematicJunction && !isPhoto3dJunction) return false;
+                                     arrowRatio >= 0.008f && borderRatio >= 0.30f && innerBorder >= 0.50f;
+    // Path B: Photorealistic 3D / real-view junction (expressway gantry / blue sky / night street-view bridge photo)
+    const bool isChromatic3d = richCells >= 6 && meanChroma >= 20.0f && hasSeam &&
+                               innerBorder >= 0.50f && borderRatio >= 0.30f &&
+                               (deepAccentRatio >= 0.06f ||
+                                (std::fabs(upperMean - lowerMean) >= 22.0f && borderRatio >= 0.35f && deepAccentRatio >= 0.02f));
+    const bool isRealViewPhoto = !requireTopSeam && richCells >= 6 && texRatio >= 0.12f &&
+                                 minSideBorder >= 0.40f && innerBorder >= 0.50f && borderRatio >= 0.35f &&
+                                 r.y0 <= (int)(fh * 0.36f) &&
+                                 (topEdgeRatio >= 0.25f || botEdgeRatio >= 0.25f) &&
+                                 (roadRatio >= 0.04f || std::fabs(upperMean - lowerMean) >= 14.0f || meanChroma >= 12.0f);
+    if (!isSchematicJunction && !isChromatic3d && !isRealViewPhoto) return false;
 
     std::vector<uint8_t> srcRgba((size_t)rw * (size_t)rh * 4);
     for (int y = 0; y < rh; y++) {
@@ -530,20 +565,29 @@ bool findAdaptiveJunctionInCard(const uint8_t *frame, uint32_t fw, uint32_t fh, 
 
     std::vector<uint8_t> rowActive((size_t)(scanY1 - scanY0), 0);
     for (int y = scanY0; y < scanY1; y += 2) {
-        int diagPx = 0, hiChromaPx = 0, nonBgPx = 0, tot = 0;
+        int diagPx = 0, hiChromaPx = 0, nonBgPx = 0, texPx = 0, texTot = 0, tot = 0;
+        uint8_t pR = 0, pG = 0, pB = 0;
+        bool hasP = false;
         for (int x = x0; x < x1; x += 4) {
             uint8_t r, g, b;
             readRgb(frame, fw, fmt, x, y, r, g, b);
             if (isJunctionDiagramColor(r, g, b)) diagPx++;
             if (chromaOf(r, g, b) >= 28) hiChromaPx++;
-            if (colorDistL1(r, g, b, card.bgR, card.bgG, card.bgB) > 42) nonBgPx++;
+            if (colorDistL1(r, g, b, card.bgR, card.bgG, card.bgB) > 44) nonBgPx++;
+            if (hasP) {
+                if (colorDistL1(r, g, b, pR, pG, pB) > 24) texPx++;
+                texTot++;
+            }
+            pR = r; pG = g; pB = b;
+            hasP = true;
             tot++;
         }
         if (tot < 12) continue;
         const float diagR = (float)diagPx / (float)tot;
         const float hiChR = (float)hiChromaPx / (float)tot;
         const float nonBgR = (float)nonBgPx / (float)tot;
-        if (diagR >= 0.08f || (hiChR >= 0.22f && nonBgR >= 0.50f)) {
+        const float texR = texTot > 0 ? (float)texPx / (float)texTot : 0.0f;
+        if (diagR >= 0.08f || (hiChR >= 0.22f && nonBgR >= 0.50f) || (nonBgR >= 0.54f && texR >= 0.14f)) {
             rowActive[(size_t)(y - scanY0)] = 1;
             if (y + 1 < scanY1) rowActive[(size_t)(y + 1 - scanY0)] = 1;
         }
@@ -575,21 +619,22 @@ bool findAdaptiveJunctionInCard(const uint8_t *frame, uint32_t fw, uint32_t fh, 
     int jy0 = scanY0 + bestY0;
     int jy1 = scanY0 + bestY1 + 1;
     // Expand slightly across road/sky edge rows while still distinct from header background
+    // (require strong color delta or junction diagram/texture so dark bottom lane strips are never swallowed)
     auto rowNonBg = [&](int y) -> bool {
         if (y < scanY0 || y >= scanY1) return false;
         int nb = 0, tot = 0;
         for (int x = x0; x < x1; x += 6) {
             uint8_t r, g, b;
             readRgb(frame, fw, fmt, x, y, r, g, b);
-            if (colorDistL1(r, g, b, card.bgR, card.bgG, card.bgB) > 42) nb++;
+            if (isJunctionDiagramColor(r, g, b) || colorDistL1(r, g, b, card.bgR, card.bgG, card.bgB) > 58) nb++;
             tot++;
         }
-        return tot > 0 && ((float)nb / (float)tot >= 0.45f);
+        return tot > 0 && ((float)nb / (float)tot >= 0.48f);
     };
     while (jy0 > scanY0 && rowNonBg(jy0 - 1)) jy0--;
     while (jy1 < scanY1 && rowNonBg(jy1)) jy1++;
 
-    // Trim horizontal bounds tightly to diagram columns inside [card.x0 .. card.x1]
+    // Trim horizontal bounds tightly to diagram/photo columns inside [card.x0 .. card.x1]
     int jx0 = card.x0 + 2;
     int jx1 = card.x1 - 2;
     auto colIsDiagram = [&](int x) -> bool {
@@ -605,6 +650,7 @@ bool findAdaptiveJunctionInCard(const uint8_t *frame, uint32_t fw, uint32_t fh, 
     while (jx0 < jx1 - 80 && !colIsDiagram(jx0)) jx0 += 2;
     while (jx1 > jx0 + 80 && !colIsDiagram(jx1 - 1)) jx1 -= 2;
 
+    // Require distinct top contrast vs card header OR card margins framing the junction box
     RectPx cand{jx0, jy0, jx1, jy1};
     return tryExtractJunctionRect(frame, fw, fh, fmt, cand, card.side == 2, false, out, boxOut);
 }
@@ -703,7 +749,7 @@ CardBox detectGuidanceCard(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixel
         for (int x = pr.x0; x < pr.x1; x += 6) {
             uint8_t r, g, b;
             readRgb(frame, fw, fmt, x, y, r, g, b);
-            if (colorDistL1(r, g, b, bgR, bgG, bgB) <= 24) hits++;
+            if (colorDistL1(r, g, b, bgR, bgG, bgB) <= 18) hits++;
             tot++;
         }
         return tot > 0 && ((float)hits / (float)tot >= 0.45f);
@@ -846,10 +892,23 @@ std::string detectNavApp(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFo
     const int rhdY = (int)((uint64_t)663 * fh / 720);
     const int spX = (int)((uint64_t)151 * fw / 1920);
     const int spY = (int)((uint64_t)569 * fh / 720);
+    const int badgeW = std::max(24, (int)((uint64_t)36 * fw / 1920));
+    const int badgeH = std::max(24, (int)((uint64_t)34 * fh / 720));
     if (hasBlueMapBadge(frame, fw, fh, fmt, fsX, fsY, 32, 34) ||
-        hasBlueMapBadge(frame, fw, fh, fmt, rhdX, rhdY, 36, 34) ||
+        hasBlueMapBadge(frame, fw, fh, fmt, rhdX, rhdY, badgeW, badgeH) ||
         hasBlueMapBadge(frame, fw, fh, fmt, spX, spY, 38, 36)) {
         return "amap";
+    }
+    // Slide compact 36x34 window across RHD bottom-left watermark zone (x=84..180 @1920p)
+    // so a realistic ~24x24 Amap icon is never diluted below the 14% blue threshold
+    const int rhdScanY1 = (int)((uint64_t)656 * fh / 720);
+    const int rhdScanY2 = (int)((uint64_t)663 * fh / 720);
+    for (int sx1920 = 84; sx1920 <= 180; sx1920 += 18) {
+        const int sx = (int)((uint64_t)sx1920 * fw / 1920);
+        if (hasBlueMapBadge(frame, fw, fh, fmt, sx, rhdScanY1, badgeW, badgeH) ||
+            hasBlueMapBadge(frame, fw, fh, fmt, sx, rhdScanY2, badgeW, badgeH)) {
+            return "amap";
+        }
     }
     // 2. Distinguish Amap deep navy-black (<28 or navy B>R+4) vs Baidu charcoal (R~38,G~37,B~43) on active card
     const CardBox card = detectGuidanceCard(frame, fw, fh, fmt);
@@ -1083,6 +1142,12 @@ bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     // 2. Dynamic anchor to detected guidance card bottom (adapts to 10.25" & 12.3", LHD & RHD, normal & shifted cards)
     if (card && card->valid && card->pct.w >= 14.0f) {
         const float botPct = card->pct.y + card->pct.h;
+        // Prefer tight ~9.6% strip (~69px @720p) at bottom of turn card so road-name text above never triggers center-offset rejection
+        const float innerTopTight = std::max(card->pct.y + 14.0f, botPct - 9.6f);
+        if (botPct - innerTopTight >= 4.5f) {
+            RoiPct innerBotTight{card->pct.x + 0.5f, innerTopTight, std::max(12.0f, card->pct.w - 1.0f), botPct - innerTopTight - 0.2f};
+            if (acceptLane(innerBotTight, rhd ? "laneCardBottom_rhd" : "laneCardBottom")) return true;
+        }
         const float innerTop = std::max(card->pct.y + 14.0f, botPct - 12.5f);
         if (botPct - innerTop >= 5.0f) {
             RoiPct innerBot{card->pct.x + 0.5f, innerTop, std::max(12.0f, card->pct.w - 1.0f), botPct - innerTop - 0.2f};
