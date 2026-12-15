@@ -5188,11 +5188,12 @@ function inBox(x, y, box) {
         assert.strictEqual(r.lastSummary.hudCalibActive, true);
         assert(r.layers.hud_calib && r.layers.hud_calib.visible === true, 'hud_calib crosshair layer must be visible');
 
-        // 6. Dual Lane Mode (amapLaneOutput === 'oem', Amap-only):
-        //    - Amap + OEM active -> suppress hud_cid_lane (no double lane bar)
-        //    - Baidu + OEM active -> Amap-only rule keeps hud_cid_lane active
-        //    - Amap + OEM inactive -> fallback cleanly to hud_cid_lane cutout
-        const oemSettings = Object.assign({}, baseSettings, { amapLaneOutput: 'oem' });
+        // 6. Dual Lane Mode (amapLaneOutput === 'oem', decoupled Cluster + HUD):
+        //    - Amap + OEM active + default hudNativeLaneStyle='redraw' -> Cluster uses BMW OEM (hides cluster_cid_lane), HUD keeps Cockpit+ lane bar!
+        //    - Amap + OEM active + hudNativeLaneStyle='oem' -> HUD yields cleanly to BMW OEM too
+        //    - Baidu + OEM active -> Amap-only rule keeps oemAmapLaneActive=false
+        //    - Amap + OEM inactive -> fallback cleanly to cutout on Cluster & HUD
+        const oemSettings = Object.assign({}, baseSettings, { amapLaneOutput: 'oem', cidLaneMode: 'both' });
         r.render(mkModel({
             cidVision: {
                 daemonAlive: true, app: 'amap',
@@ -5203,7 +5204,23 @@ function inBox(x, y, box) {
             },
         }), oemSettings, 4700);
         assert.strictEqual(r.lastSummary.oemAmapLaneActive, true, 'OEM Amap lane mode must be active');
-        assert.strictEqual(r.lastSummary.hudCidLaneActive, false, 'When OEM Amap lane injection is active, cutout must hide to prevent double lane bars');
+        assert.strictEqual(Boolean(r.layers.cluster_cid_lane && r.layers.cluster_cid_lane.visible), false, 'When OEM Amap lane injection is active, Cluster cutout must hide so BMW OEM lane bar shows');
+        assert.strictEqual(r.lastSummary.hudYieldedToNav, false, 'Default hudNativeLaneStyle=redraw must keep Cockpit+ HUD active even when Cluster uses OEM lanes');
+        assert.strictEqual(r.lastSummary.hudCidLaneActive, true, 'HUD must keep Cockpit+ lane bar under default hudNativeLaneStyle=redraw');
+
+        const oemBothSettings = Object.assign({}, oemSettings, { hudNativeLaneStyle: 'oem' });
+        r.render(mkModel({
+            cidVision: {
+                daemonAlive: true, app: 'amap',
+                oemLane: { active: true, mode: 'active', endpoint: 'setter:currentLaneGuiding', laneCount: 4 },
+                lane: Object.assign({ active: true }, demoLane),
+                junction: { active: false, rgba: null },
+                layout: vc.layout,
+            },
+        }), oemBothSettings, 4800);
+        assert.strictEqual(r.lastSummary.oemAmapLaneActive, true);
+        assert.strictEqual(r.lastSummary.hudYieldedToNav, true, 'When hudNativeLaneStyle=oem and OEM Amap lanes active, HUD must yield cleanly to BMW OEM');
+        assert.strictEqual(r.lastSummary.hudCidLaneActive, false, 'When HUD yields to BMW OEM, HUD cutout must hide');
 
         r.render(mkModel({
             cidVision: {

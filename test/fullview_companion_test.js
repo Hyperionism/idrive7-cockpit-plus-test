@@ -1012,8 +1012,11 @@ async function testVisionCalibrationWebServer() {
   }
 }
 
-function testAmapOemLaneInjectorLogic() {
-  const { buildInterfaceSchema, findLaneEndpoint, buildLanePayload, decideLaneAction } = require(path.join(ROOT, 'tools', 'cockpit-fullview', 'files', 'cockpit_lane_inject.js'));
+async function testAmapOemLaneInjectorLogic() {
+  const {
+    buildInterfaceSchema, findLaneEndpoint, summarizeLaneSchema,
+    buildLanePayload, decideLaneAction, connectSomeipProxy, sendLanesToProxy,
+  } = require(path.join(ROOT, 'tools', 'cockpit-fullview', 'files', 'cockpit_lane_inject.js'));
   const mockIfaces = {
     datatypes: {
       TurnDirection: { type: 'enum', items: { NONE: 0, STRAIGHT_ON: 1, LEFT: 2, RIGHT: 3 } },
@@ -1058,6 +1061,7 @@ function testAmapOemLaneInjectorLogic() {
   const schema = buildInterfaceSchema(mockIfaces, 'de.bmw.ProjectedModeGuiding');
   const ep = findLaneEndpoint(schema);
   assert.ok(ep && ep.kind === 'setter' && ep.name === 'currentLaneGuiding');
+  assert.ok(summarizeLaneSchema(schema).includes('f:currentLaneGuiding[GS]'), 'summarizeLaneSchema must list currentLaneGuiding flags');
 
   const lanes = [
     { hi: false, follows: [], others: ['STRAIGHT_ON'] },
@@ -1069,6 +1073,25 @@ function testAmapOemLaneInjectorLogic() {
   assert.strictEqual(payload.rows[0].recommendedCarPositionLaneIndex, 1);
   assert.strictEqual(payload.rows[0].lanes[1].directionToFollow, 'RIGHT');
   assert.strictEqual(payload.rows[0].lanes[1].isHighlighted, true);
+
+  // Verify real MGU someip.node async buildProxy().then(p => p.init()) + setValue() transport
+  let initCalled = false;
+  let setValueArgs = null;
+  const mockSomeip = {
+    buildProxy(sc, inst) {
+      return Promise.resolve({
+        inst,
+        init() { initCalled = true; return Promise.resolve(); },
+        setValue(name, val, timeout) { setValueArgs = { name, val, timeout }; return Promise.resolve(); },
+      });
+    },
+  };
+  const px = await connectSomeipProxy(mockSomeip, schema, 'Main_Instance');
+  assert.strictEqual(initCalled, true, 'connectSomeipProxy must await proxy.init()');
+  const sendRes = await sendLanesToProxy(px, ep, lanes, 9);
+  assert.strictEqual(sendRes.ok, true, 'sendLanesToProxy must use real someip.node setValue()');
+  assert.strictEqual(setValueArgs.name, 'currentLaneGuiding');
+  assert.strictEqual(setValueArgs.val.rows[0].uid, '9');
 
   // State machine: Amap-only + foreign yield + clean clear when switching to cutout
   const st = { injected: false, lastKey: '', uid: 0 };

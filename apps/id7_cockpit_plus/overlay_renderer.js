@@ -1571,6 +1571,7 @@ class OverlayRenderer {
         const visionLayout = (cidVision && cidVision.layout) ? cidVision.layout : null;
 
         const hudNativeLaneStyle = s.hudNativeLaneStyle === 'oem' ? 'oem' : 'redraw';
+        const anyOemLanes = Boolean(lanesOn || oemAmapLaneActive);
         let hudYieldedToNav = false;
         let hudYieldReason = '';
         if (hudCallYield) {
@@ -1583,12 +1584,12 @@ class OverlayRenderer {
             hudYieldedToNav = routeOn || wocHudOn;
             hudYieldReason = wocHudOn ? 'waze_hud' : (routeOn ? 'route' : '');
         } else if (!wocHudOn && hudNavMode === 'own_nav_minimap') {
-            const yieldNativeLanes = Boolean(lanesOn && hudNativeLaneStyle === 'oem');
+            const yieldNativeLanes = Boolean(anyOemLanes && hudNativeLaneStyle === 'oem');
             hudYieldedToNav = yieldNativeLanes || miniMapOn || fallbackNavOn;
             hudYieldReason = miniMapOn ? (hn.miniMapReason || 'minimap') : (yieldNativeLanes ? 'lanes' : (fallbackNavOn ? 'bmw_nav_fallback' : ''));
         } else if (!wocHudOn && hudNavMode === 'yield_lanes') {
-            hudYieldedToNav = lanesOn || miniMapOn || fallbackNavOn;
-            hudYieldReason = miniMapOn ? (hn.miniMapReason || 'minimap') : (lanesOn ? 'lanes' : (fallbackNavOn ? 'bmw_nav_fallback' : ''));
+            hudYieldedToNav = anyOemLanes || miniMapOn || fallbackNavOn;
+            hudYieldReason = miniMapOn ? (hn.miniMapReason || 'minimap') : (anyOemLanes ? 'lanes' : (fallbackNavOn ? 'bmw_nav_fallback' : ''));
         }
         const showHud = (wantHud && !hudYieldedToNav) || hudCalibActive || hudReplayActive;
         const showHudCidJunc = Boolean(
@@ -1604,8 +1605,10 @@ class OverlayRenderer {
             showHud && !hudPauseInSport && !wocHudOn && hudJunctionActive && lanesOn &&
             hn && hn.show && hn.show.lanes && Array.isArray(hn.show.lanes.lanes) && hn.show.lanes.lanes.length > 0
         );
+        // Decoupled HUD & Cluster: Cluster uses BMW OEM when oemAmapLaneActive, while HUD follows
+        // hudNativeLaneStyle (keeps Cockpit+ redrawn/cutout lane bar by default without breaking HUD junction).
         const showHudCidLane = Boolean(
-            showHud && !hudPauseInSport && cidLaneMode !== 'off' && !lanesOn && !oemAmapLaneActive && cidLaneObj
+            showHud && !hudPauseInSport && cidLaneMode !== 'off' && !lanesOn && cidLaneObj
         );
         const showAnyHudLane = showHudNativeLane || showHudCidLane;
         const hudLayoutProfile = s.hudLayoutProfile === 'reduced' ? 'reduced' : 'standard';
@@ -1615,7 +1618,7 @@ class OverlayRenderer {
         const hudShowTurnOpt = s.hudShowTurn !== false;
         // Keep turn arrow + distance visible even during HUD junction view (renders as compact strip above junction!)
         const showOwnHudNav = Boolean(
-            showHud && hudShowTurnOpt && !wocHudOn && !oemAmapLaneActive &&
+            showHud && hudShowTurnOpt && !wocHudOn &&
             hudNavMode !== 'yield_route' && hudNavMode !== 'keep' && hudNavMode !== 'oem_nav_vision' &&
             Boolean(hn && hn.show)
         );
@@ -1630,7 +1633,7 @@ class OverlayRenderer {
         const stripWithRoad = Boolean(hudNavStripMode && hudShowRoadOpt && hasHudRoadContent);
         // Full-width top-row street, highway shield & exit badge banner (respects hudShowRoad toggle & avoids duplicating stripWithRoad)
         const showHudRoad = Boolean(
-            showHud && hudShowRoadOpt && !stripWithRoad && !wocHudOn && !oemAmapLaneActive &&
+            showHud && hudShowRoadOpt && !stripWithRoad && !wocHudOn &&
             hudNavMode !== 'yield_route' && hudNavMode !== 'keep' && hudNavMode !== 'oem_nav_vision' &&
             (showOwnHudNav || hudJunctionActive) && hasHudRoadContent
         );
