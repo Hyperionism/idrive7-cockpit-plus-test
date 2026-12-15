@@ -172,7 +172,7 @@ function createBackgroundRuntime(bg) {
 
     const cjkWarmupTimer = setTimeout(() => {
         try { warmupCjkAsync(log); } catch (e) { /* non-fatal */ }
-    }, 250);
+    }, 800);
     if (cjkWarmupTimer && typeof cjkWarmupTimer.unref === 'function') cjkWarmupTimer.unref();
 
     const hub = new SignalHub(bg);
@@ -280,6 +280,8 @@ function createBackgroundRuntime(bg) {
                 const ph = visionClient.getPhoneCalibrationStatus(now);
                 if (ph && ph.active) visionClient.stopPhoneCalibration();
                 if (diagRecorder.active) diagRecorder.stop('vehicle_sleep', now);
+                const expSt = diagRecorder.getStatus(now).exportState;
+                if (expSt && (expSt.active || expSt.busy)) diagRecorder.stopExportServer();
             }
             // Allow active CarPlay/AA route capture even while parked in P (0% CPU whenever no route is active or car is sleeping)
             const wantDaemon = Boolean(appOn && isProjNav && !sleeping && (wantCidJunc || wantCidLane));

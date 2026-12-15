@@ -557,7 +557,7 @@ function loadBundledLatinTtf(log) {
     }
 }
 
-const COMMON_CJK_WARMUP_TEXT = '请检查车辆行驶后更新胎压温度偏低偏高偏热偏冷机油波箱高压电池平均车速本次行程行驶时间瞬时油耗纯电驱动动能回收滑行断油燃油驱动无启用的媒体源已暂停請檢查車輛行駛後更新胎壓溫度機油高壓電池平均車速行駛時間瞬時油耗純電驅動動能回收無啟用的媒體源已暫停';
+const COMMON_CJK_WARMUP_TEXT = '请检查车辆行驶后更新胎压温度偏低偏高偏热偏冷机油波箱高压电池平均车速本次行程行驶时间瞬时油耗纯电驱动动能回收滑行断油燃油驱动无启用的媒体源已暂停請檢查車輛行駛後更新胎壓溫度偏熱冷卻液變速箱機油高壓電池平均車速行駛時間瞬時油耗純電驅動動能回收滑行斷油無啟用的媒體源已暫停';
 let cjkGlyphPrewarmStarted = false;
 
 function warmupCommonCjkGlyphs(log) {
@@ -572,7 +572,7 @@ function warmupCommonCjkGlyphs(log) {
             cps.push(cp);
         }
     }
-    const boldSizes = [15, 16, 17, 19, 20, 22];
+    const boldSizes = [15, 17, 19, 22];
     const regSizes = [14, 17];
     const tasks = [];
     for (let i = 0; i < cps.length; i++) {
@@ -586,19 +586,19 @@ function warmupCommonCjkGlyphs(log) {
     let idx = 0;
     const step = () => {
         if (!cjkTtf) return;
-        const end = Math.min(tasks.length, idx + 8);
+        const end = Math.min(tasks.length, idx + 4);
         for (; idx < end; idx++) {
             const tk = tasks[idx];
             getOrRasterizeGlyph(cjkTtf, tk[0], tk[1], tk[2], tk[3]);
         }
         if (idx < tasks.length) {
-            const t = setTimeout(step, 40);
+            const t = setTimeout(step, 60);
             if (t && typeof t.unref === 'function') t.unref();
         } else if (log && typeof log.info === 'function') {
             log.info('bmw_font: prewarmed ' + tasks.length + ' common CJK glyphs');
         }
     };
-    const t0 = setTimeout(step, 20);
+    const t0 = setTimeout(step, 60);
     if (t0 && typeof t0.unref === 'function') t0.unref();
 }
 

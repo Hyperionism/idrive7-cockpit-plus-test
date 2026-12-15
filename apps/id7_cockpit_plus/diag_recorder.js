@@ -379,7 +379,7 @@ class DiagRecorder {
                     }
                     if (typeof onUpdate === 'function') onUpdate(this._exportState);
                     finish(this._exportState);
-                }, 15000);
+                }, 40000);
 
                 sock.on('connect', () => {
                     sock.write(JSON.stringify({ cmd: 'export' }) + '\n');
@@ -429,7 +429,9 @@ class DiagRecorder {
     }
 
     stopExportServer() {
+        this._exportState.busy = false;
         this._exportState.active = false;
+        this._exportState.error = '';
         this._exportState.url = '';
         this._exportState.qrPng = null;
         this._exportState.expiresAt = 0;

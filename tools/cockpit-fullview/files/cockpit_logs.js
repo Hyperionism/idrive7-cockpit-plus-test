@@ -22,10 +22,20 @@ const NFT_COMMENT = 'cockpit-logs';
 const TTL_MS = 15 * 60 * 1000;
 const MAX_ARCHIVES = 5;
 const TOTAL_MAX_BYTES = 16 * 1024 * 1024;
-const MIN_FREE_BYTES = 64 * 1024 * 1024;
+const MIN_FREE_BYTES = 16 * 1024 * 1024;
 
 function detectHotspotInfo() {
     const ifaces = os.networkInterfaces();
+    // If wlan0 is connected to an iPhone Personal Hotspot (172.20.10.x), iOS cannot run
+    // wireless CarPlay simultaneously; prefer wlan0 over static wlan_bridge 172.16.222.1.
+    if (Array.isArray(ifaces.wlan0)) {
+        for (let j = 0; j < ifaces.wlan0.length; j++) {
+            const addr = ifaces.wlan0[j];
+            if ((addr.family === 'IPv4' || addr.family === 4) && !addr.internal && /^172\.20\.10\./.test(addr.address)) {
+                return { ip: addr.address, iface: 'wlan0' };
+            }
+        }
+    }
     const preferred = ['wlan_bridge', 'ap0', 'wlan0', 'uap0'];
     for (let i = 0; i < preferred.length; i++) {
         const list = ifaces[preferred[i]];
@@ -52,38 +62,46 @@ function detectHotspotInfo() {
     return { ip: '172.16.222.1', iface: 'wlan_bridge' };
 }
 
-function buildNftInsertArgs(port, iface) {
-    return [
-        'insert', 'rule', 'ip', 'filter', 'input',
-        'iifname', String(iface || 'wlan_bridge'),
-        'tcp', 'dport', String(port),
-        'accept', 'comment', NFT_COMMENT,
-    ];
+function buildNftInsertArgs(port, iface, family) {
+    const fam = family || 'ip';
+    const args = ['insert', 'rule', fam, 'filter', 'input'];
+    if (iface && iface !== 'any') {
+        args.push('iifname', String(iface));
+    }
+    args.push('tcp', 'dport', String(port), 'accept', 'comment', NFT_COMMENT);
+    return args;
 }
 
 function manageFirewall(port, open, iface) {
     if (process.platform !== 'linux') return;
-    try {
-        const list = childProcess.spawnSync('nft', ['-a', 'list', 'chain', 'ip', 'filter', 'input'], {
-            encoding: 'utf8',
-            timeout: 2000,
-        });
-        if (list.status === 0) {
-            const lines = String(list.stdout || '').split('\n');
-            for (let i = 0; i < lines.length; i++) {
-                if (lines[i].indexOf('comment "' + NFT_COMMENT + '"') >= 0) {
-                    const m = /# handle (\d+)\s*$/.exec(lines[i]);
-                    if (m) {
-                        childProcess.spawnSync('nft', ['delete', 'rule', 'ip', 'filter', 'input', 'handle', m[1]], { timeout: 1500 });
+    let nftHandled = false;
+    const families = ['ip', 'inet'];
+    for (let f = 0; f < families.length; f++) {
+        const fam = families[f];
+        try {
+            const list = childProcess.spawnSync('nft', ['-a', 'list', 'chain', fam, 'filter', 'input'], {
+                encoding: 'utf8',
+                timeout: 2000,
+            });
+            if (list.status === 0) {
+                nftHandled = true;
+                const lines = String(list.stdout || '').split('\n');
+                for (let i = 0; i < lines.length; i++) {
+                    if (lines[i].indexOf('comment "' + NFT_COMMENT + '"') >= 0) {
+                        const m = /# handle (\d+)\s*$/.exec(lines[i]);
+                        if (m) {
+                            childProcess.spawnSync('nft', ['delete', 'rule', fam, 'filter', 'input', 'handle', m[1]], { timeout: 1500 });
+                        }
                     }
                 }
+                if (open) {
+                    // Open port across active wireless interfaces; 24-hex CSPRNG token guards access
+                    childProcess.spawnSync('nft', buildNftInsertArgs(port, '', fam), { timeout: 1500 });
+                }
             }
-            if (open) {
-                childProcess.spawnSync('nft', buildNftInsertArgs(port, iface), { timeout: 1500 });
-            }
-            return;
-        }
-    } catch (e) { /* fall back to iptables */ }
+        } catch (e) { /* try next family or fall back */ }
+    }
+    if (nftHandled) return;
     try {
         const flag = open ? '-I' : '-D';
         childProcess.spawnSync('iptables', [flag, 'INPUT', '-p', 'tcp', '--dport', String(port), '-j', 'ACCEPT'], { timeout: 1500 });
@@ -92,8 +110,8 @@ function manageFirewall(port, open, iface) {
 
 function scrubText(text) {
     return String(text || '')
-        // BMW 17-char VINs (WBA/WBS/WBY/etc.)
-        .replace(/\bW[A-Z0-9]{2}[A-HJ-NPR-Z0-9]{14}\b/g, '[VIN_REDACTED]')
+        // BMW 17-char VINs (Germany W**, China LBV, Mexico 3MW, USA 5UX/5YM, South Africa NC0)
+        .replace(/\b(?:W[A-Z0-9]{2}|LBV|3MW|5UX|5YM|NC0)[A-HJ-NPR-Z0-9]{14}\b/g, '[VIN_REDACTED]')
         // MAC addresses
         .replace(/\b([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b/g, '[MAC_REDACTED]')
         // Private LAN / hotspot / carrier IPv4 (preserve 127.0.0.1 & 0.0.0.0 & 172.16.222.1)
@@ -196,11 +214,23 @@ function collectAndPack(opts) {
     const framesDir = o.framesDir || '/tmp/cockpit-plus-frames';
     const diagDir = o.diagDir || '/tmp/cockpit-plus-diag';
 
-    try { mkdirp(logsDir); } catch (e) { /* ignore */ }
+    let targetLogsDir = logsDir;
+    try { mkdirp(targetLogsDir); } catch (e) { /* ignore */ }
 
-    const free = checkFreeBytes(logsDir);
+    let free = checkFreeBytes(targetLogsDir);
     if (free !== null && free < MIN_FREE_BYTES) {
-        return { error: 'no-space', saved: null, savedSize: 0 };
+        const fallbackDir = path.join(os.tmpdir(), 'cockpit-logs');
+        if (fallbackDir !== targetLogsDir) {
+            try { mkdirp(fallbackDir); } catch (e) { /* ignore */ }
+            const fbFree = checkFreeBytes(fallbackDir);
+            if (fbFree === null || fbFree >= MIN_FREE_BYTES) {
+                targetLogsDir = fallbackDir;
+                free = fbFree;
+            }
+        }
+        if (free !== null && free < MIN_FREE_BYTES) {
+            return { error: 'no-space', saved: null, savedSize: 0, archiveDir: targetLogsDir };
+        }
     }
 
     const d = new Date();
@@ -265,36 +295,40 @@ function collectAndPack(opts) {
                 fs.writeFileSync(path.join(stageDir, 'system.txt'), scrubText(sysInfo), 'utf8');
             } catch (e) { /* ignore */ }
 
-            const units = ['cockpit-cid-vision', 'cockpit-lane-inject', 'cockpit-logs', 'waze-on-cluster', 'cluster-render'];
-            for (let i = 0; i < units.length; i++) {
-                try {
-                    const out = runCmdOut('journalctl', ['-b', '-n', '500', '--no-pager', '-u', units[i]], 4000);
-                    if (out) {
-                        fs.writeFileSync(path.join(stageDir, 'journal_' + units[i] + '.txt'), scrubText(out), 'utf8');
-                    }
-                } catch (e) { /* ignore */ }
-            }
             try {
-                const oa7cOut = runCmdOut('journalctl', ['-b', '-n', '500', '--no-pager', '-t', 'OA7C'], 4000);
+                const svcOut = runCmdOut('journalctl', [
+                    '--since', '-3 hours', '-n', '800', '--no-pager',
+                    '-u', 'cockpit-cid-vision',
+                    '-u', 'cockpit-lane-inject',
+                    '-u', 'cockpit-logs',
+                    '-u', 'waze-on-cluster',
+                    '-u', 'cluster-render',
+                ], 4000);
+                if (svcOut) {
+                    fs.writeFileSync(path.join(stageDir, 'journal_services.txt'), scrubText(svcOut), 'utf8');
+                }
+            } catch (e) { /* ignore */ }
+            try {
+                const oa7cOut = runCmdOut('journalctl', ['--since', '-3 hours', '-n', '400', '--no-pager', '-t', 'OA7C'], 3000);
                 if (oa7cOut) {
                     fs.writeFileSync(path.join(stageDir, 'journal_OA7C.txt'), scrubText(oa7cOut), 'utf8');
                 }
             } catch (e) { /* ignore */ }
         }
 
-        const outPath = path.join(logsDir, archiveName);
-        const partPath = path.join(logsDir, '.' + archiveName + '.part');
+        const outPath = path.join(targetLogsDir, archiveName);
+        const partPath = path.join(targetLogsDir, '.' + archiveName + '.part');
         const tarRes = childProcess.spawnSync('tar', ['-czf', partPath, '-C', stageRoot, bundleName], { encoding: 'utf8', timeout: 15000 });
         if (tarRes.status !== 0 || !fs.existsSync(partPath)) {
-            return { error: 'failed', saved: null, savedSize: 0 };
+            return { error: 'failed', saved: null, savedSize: 0, archiveDir: targetLogsDir };
         }
         fs.chmodSync(partPath, 0o644);
         fs.renameSync(partPath, outPath);
         const size = fs.statSync(outPath).size;
-        pruneArchives(logsDir, archiveName);
-        return { error: null, saved: archiveName, savedSize: size };
+        pruneArchives(targetLogsDir, archiveName);
+        return { error: null, saved: archiveName, savedSize: size, archiveDir: targetLogsDir };
     } catch (e) {
-        return { error: 'failed', saved: null, savedSize: 0 };
+        return { error: 'failed', saved: null, savedSize: 0, archiveDir: targetLogsDir };
     } finally {
         rmDirSync(stageRoot);
     }
@@ -408,11 +442,36 @@ function createLogExportServer(opts) {
 
     function start(cb) {
         if (manageFw) manageFirewall(port, true, iface);
-        const listenHost = o.listenHost || (host === '172.16.222.1' ? '0.0.0.0' : host);
+        const listenHost = o.listenHost || '0.0.0.0';
+        let started = false;
+        let retriedAny = false;
+        let cbDone = false;
+        const done = (err, info) => {
+            if (cbDone) return;
+            cbDone = true;
+            if (typeof cb === 'function') cb(err, info);
+        };
+        server.on('error', (err) => {
+            if (!started && !retriedAny && err && err.code === 'EADDRNOTAVAIL' && listenHost !== '0.0.0.0') {
+                retriedAny = true;
+                try { server.listen(port, '0.0.0.0'); } catch (e) {
+                    if (manageFw) manageFirewall(port, false, iface);
+                    stopped = true;
+                    done(e, null);
+                }
+                return;
+            }
+            if (!started) {
+                if (manageFw) manageFirewall(port, false, iface);
+                stopped = true;
+                done(err, null);
+            }
+        });
         server.listen(port, listenHost, () => {
+            started = true;
             const addr = server.address();
             const actualPort = addr && addr.port ? addr.port : port;
-            if (typeof cb === 'function') cb(null, { url: 'http://' + host + ':' + actualPort + '/' + token + '/', port: actualPort });
+            done(null, { url: 'http://' + host + ':' + actualPort + '/' + token + '/', port: actualPort });
         });
     }
 
@@ -446,10 +505,12 @@ function runDaemon(opts) {
     let web = null;
     let idleTimer = null;
     let activeUrl = null;
+    let activeLogsDir = logsDir;
     let lastSaved = null;
     let lastSavedSize = 0;
     let lastErr = null;
     let expiresAt = 0;
+    let shuttingDown = false;
     const clients = new Set();
 
     function resetTimer() {
@@ -468,7 +529,7 @@ function runDaemon(opts) {
             error: lastErr,
             saved: lastSaved,
             savedSize: lastSavedSize,
-            archives: listArchives(logsDir),
+            archives: listArchives(activeLogsDir),
             expiresAt,
         }) + '\n';
     }
@@ -481,6 +542,8 @@ function runDaemon(opts) {
     }
 
     function shutdown() {
+        if (shuttingDown) return;
+        shuttingDown = true;
         if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
         activeUrl = null;
         if (web) { const w = web; web = null; w.stop(); }
@@ -517,12 +580,13 @@ function runDaemon(opts) {
                         resetTimer();
                         broadcastState(true, 'export_start');
                         const pk = collectAndPack({ logsDir, shmDir, diagDir, framesDir, tracePath });
+                        if (pk.archiveDir) activeLogsDir = pk.archiveDir;
                         lastErr = pk.error;
                         lastSaved = pk.saved;
                         lastSavedSize = pk.savedSize;
                         if (!web && !pk.error) {
                             web = createLogExportServer({
-                                logsDir,
+                                logsDir: activeLogsDir,
                                 shmDir,
                                 host: httpHost,
                                 listenHost: httpHost,
@@ -532,10 +596,19 @@ function runDaemon(opts) {
                                     web = null;
                                     activeUrl = null;
                                     broadcastState(false, 'stopped');
+                                    if (!shuttingDown && !noProcessExit) {
+                                        shutdown();
+                                    }
                                 },
                             });
                             web.start((err, info) => {
-                                if (!err && info) activeUrl = info.url;
+                                if (err) {
+                                    lastErr = (err && err.code) ? String(err.code) : 'listen_error';
+                                    web = null;
+                                    activeUrl = null;
+                                } else if (info) {
+                                    activeUrl = info.url;
+                                }
                                 broadcastState(false, 'export_done');
                             });
                         } else {

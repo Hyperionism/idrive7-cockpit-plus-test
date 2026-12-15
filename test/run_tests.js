@@ -3386,25 +3386,27 @@ function inBox(x, y, box) {
         const mockBase = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-pkg-test-'));
         const mockStage = path.join(mockBase, appSpec.id);
         const mockSrc = path.join(mockStage, 'source');
-        fs.mkdirSync(path.join(mockSrc, 'javascript'), { recursive: true });
-        fs.writeFileSync(path.join(mockSrc, 'package.json'), JSON.stringify({
-            name: appSpec.id,
-            version: appSpec.version,
-            private: false,
-            main: 'javascript/app.js',
-            oapAppSettings: { someipManifest: 'manifest.json' },
-        }));
-        fs.writeFileSync(path.join(mockSrc, 'manifest.json'), '{}');
-        fs.writeFileSync(path.join(mockSrc, 'javascript', 'app.js'), "'use strict';\n");
-        const mockTgz = path.join(mockBase, appSpec.id + '@' + appSpec.version + '.tgz');
         const pkgLink = path.join(mockBase, 'package');
-        fs.renameSync(mockSrc, pkgLink);
+        const writeMockPkg = (dir) => {
+            fs.mkdirSync(path.join(dir, 'javascript'), { recursive: true });
+            fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({
+                name: appSpec.id,
+                version: appSpec.version,
+                private: false,
+                main: 'javascript/app.js',
+                oapAppSettings: { someipManifest: 'manifest.json' },
+            }));
+            fs.writeFileSync(path.join(dir, 'manifest.json'), '{}');
+            fs.writeFileSync(path.join(dir, 'javascript', 'app.js'), "'use strict';\n");
+        };
+        writeMockPkg(mockSrc);
+        writeMockPkg(pkgLink);
+        const mockTgz = path.join(mockBase, appSpec.id + '@' + appSpec.version + '.tgz');
         const tarCmd = process.platform === 'win32' ? 'tar.exe' : 'tar';
         execFileSync(tarCmd, ['-czf', mockTgz, '-C', mockBase, 'package']);
-        fs.renameSync(pkgLink, mockSrc);
         const vRes = verifyPackage(mockStage, mockTgz, appSpec);
         assert(vRes && vRes.size > 0 && vRes.entryCount >= 3);
-        fs.rmSync(mockBase, { recursive: true, force: true });
+        try { fs.rmSync(mockBase, { recursive: true, force: true }); } catch (e) { /* Windows Defender transient lock */ }
     });
 
     /* 30. FullView Host, Native 0x100 Unhost, and Shader-Level Alpha Cutout Contract */
@@ -6095,12 +6097,41 @@ function inBox(x, y, box) {
             assert(savedPngs.some((f) => f.startsWith('cid_')) && savedPngs.some((f) => f.startsWith('junc_')) && savedPngs.some((f) => f.startsWith('lane_')),
                 'DiagRecorder must capture cid/junc/lane PNG thumbnails: ' + JSON.stringify(savedPngs));
 
-            const scrubbed = cockpitLogs.scrubText('VIN=WBA5P31090F123456 ip=192.168.43.12 gw=172.16.222.1 mac=AA:BB:CC:DD:EE:FF ?t=abcdef0123456789 http://172.16.222.1:18778/0123456789abcdef01234567/');
-            assert(scrubbed.indexOf('WBA5P31090F123456') < 0 && scrubbed.indexOf('[VIN_REDACTED]') >= 0, 'scrubText must redact 17-char BMW VIN');
+            const scrubbed = cockpitLogs.scrubText('VIN=WBA5P31090F123456 CN=LBV5S3109NS123456 MX=3MW5R1J09M8123456 US=5UXTY5C09L9123456 M=5YMJU0C09N9123456 ip=192.168.43.12 gw=172.16.222.1 mac=AA:BB:CC:DD:EE:FF ?t=abcdef0123456789 http://172.16.222.1:18778/0123456789abcdef01234567/');
+            assert(scrubbed.indexOf('WBA5P31090F123456') < 0 && scrubbed.indexOf('LBV5S3109NS123456') < 0 && scrubbed.indexOf('3MW5R1J09M8123456') < 0 && scrubbed.indexOf('5UXTY5C09L9123456') < 0 && scrubbed.indexOf('5YMJU0C09N9123456') < 0, 'scrubText must redact W/LBV/3MW/5UX/5YM BMW VINs');
+            assert(scrubbed.indexOf('[VIN_REDACTED]') >= 0, 'scrubText must emit [VIN_REDACTED]');
             assert(scrubbed.indexOf('192.168.43.12') < 0 && scrubbed.indexOf('172.16.222.1') >= 0, 'scrubText must redact private LAN IP while keeping MGU bridge IP');
             assert(scrubbed.indexOf('AA:BB:CC:DD:EE:FF') < 0 && scrubbed.indexOf('[MAC_REDACTED]') >= 0, 'scrubText must redact MAC address');
             assert(scrubbed.indexOf('abcdef0123456789') < 0 && scrubbed.indexOf('[TOKEN]') >= 0, 'scrubText must redact URL query token');
             assert(scrubbed.indexOf('0123456789abcdef01234567') < 0 && scrubbed.indexOf('http://172.16.222.1:18778/[TOKEN]/') >= 0, 'scrubText must redact URL path-segment token');
+
+            // Verify stopExportServer clears busy & error state immediately (no busy deadlock)
+            rec._exportState.busy = true;
+            rec._exportState.error = 'timeout';
+            rec.stopExportServer();
+            assert.strictEqual(rec._exportState.busy, false, 'stopExportServer must clear busy');
+            assert.strictEqual(rec._exportState.error, '', 'stopExportServer must clear error');
+
+            // Verify createLogExportServer catches EADDRINUSE cleanly via cb(err) without crashing
+            const blocker = http.createServer((req, res) => res.end('ok'));
+            await new Promise((resolve) => blocker.listen(0, '127.0.0.1', resolve));
+            const blockedPort = blocker.address().port;
+            try {
+                const listenErr = await new Promise((resolve) => {
+                    const srv = cockpitLogs.createLogExportServer({
+                        logsDir: outDir,
+                        shmDir: shmMock,
+                        host: '127.0.0.1',
+                        listenHost: '127.0.0.1',
+                        port: blockedPort,
+                        manageFirewall: false,
+                    });
+                    srv.start((err) => resolve(err || null));
+                });
+                assert(listenErr && listenErr.code === 'EADDRINUSE', 'createLogExportServer must report EADDRINUSE via callback: ' + (listenErr && listenErr.code));
+            } finally {
+                await new Promise((resolve) => blocker.close(resolve));
+            }
 
             // 6. End-to-end DiagRecorder <-> cockpit_logs.runDaemon IPC handshake, Buffer stripping, OAP log staging & re-export after web stop
             const dataMock = path.join(tmpLogRoot, 'app_data');

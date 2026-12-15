@@ -494,7 +494,7 @@ bool tryExtractJunctionRect(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixe
             uint8_t rA, gA, bA, rB, gB, bB;
             readRgb(frame, fw, fmt, x, edgeY - 3, rA, gA, bA);
             readRgb(frame, fw, fmt, x, edgeY + 3, rB, gB, bB);
-            if (std::abs(lumaOf(rA, gA, bA) - lumaOf(rB, gB, bB)) > 20) contrast++;
+            if (std::abs(lumaOf(rA, gA, bA) - lumaOf(rB, gB, bB)) > 20 || colorDistL1(rA, gA, bA, rB, gB, bB) > 36) contrast++;
             samples++;
         }
         return samples > 0 ? (float)contrast / (float)samples : 0.0f;
@@ -512,7 +512,7 @@ bool tryExtractJunctionRect(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixe
                                (deepAccentRatio >= 0.06f ||
                                 (std::fabs(upperMean - lowerMean) >= 22.0f && borderRatio >= 0.35f && deepAccentRatio >= 0.02f));
     const bool isRealViewPhoto = !requireTopSeam && richCells >= 6 && texRatio >= 0.12f &&
-                                 minSideBorder >= 0.40f && innerBorder >= 0.50f && borderRatio >= 0.35f &&
+                                 minSideBorder >= 0.40f && innerBorder >= 0.42f && borderRatio >= 0.35f &&
                                  r.y0 <= (int)(fh * 0.36f) &&
                                  (topEdgeRatio >= 0.25f || botEdgeRatio >= 0.25f) &&
                                  (roadRatio >= 0.04f || std::fabs(upperMean - lowerMean) >= 14.0f || meanChroma >= 12.0f);
@@ -650,7 +650,8 @@ bool findAdaptiveJunctionInCard(const uint8_t *frame, uint32_t fw, uint32_t fh, 
     while (jx0 < jx1 - 80 && !colIsDiagram(jx0)) jx0 += 2;
     while (jx1 > jx0 + 80 && !colIsDiagram(jx1 - 1)) jx1 -= 2;
 
-    // Require distinct top contrast vs card header OR card margins framing the junction box
+    // Require junction band to attach near the guidance header (reject detached live-map patches below)
+    if (jy0 > card.y1 + (int)(fh * 0.04f)) return false;
     RectPx cand{jx0, jy0, jx1, jy1};
     return tryExtractJunctionRect(frame, fw, fh, fmt, cand, card.side == 2, false, out, boxOut);
 }
@@ -749,7 +750,7 @@ CardBox detectGuidanceCard(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixel
         for (int x = pr.x0; x < pr.x1; x += 6) {
             uint8_t r, g, b;
             readRgb(frame, fw, fmt, x, y, r, g, b);
-            if (colorDistL1(r, g, b, bgR, bgG, bgB) <= 18) hits++;
+            if (colorDistL1(r, g, b, bgR, bgG, bgB) <= 20) hits++;
             tot++;
         }
         return tot > 0 && ((float)hits / (float)tot >= 0.45f);
