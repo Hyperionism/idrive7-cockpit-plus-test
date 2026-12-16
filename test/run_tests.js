@@ -5122,7 +5122,7 @@ function inBox(x, y, box) {
         assert.strictEqual(r.lastSummary.rightWidgetPage, 'junction3d', 'Right-BC must auto-switch to 3D junction');
         const rwCv = r.layers.right_widget.cv;
         const rwAlpha = (x, y) => rwCv.d[(y * rwCv.w + x) * 4 + 3];
-        assert(rwAlpha(70, 152) >= 230 && rwAlpha(386, 152) >= 230 && rwAlpha(70, 386) >= 230 && rwAlpha(386, 386) >= 230,
+        assert(rwAlpha(70, 130) >= 230 && rwAlpha(386, 130) >= 230 && rwAlpha(70, 366) >= 230 && rwAlpha(386, 366) >= 230,
             'Right-BC 3D junction must render as a clean 4:3 rectangle with all 4 corners unclipped');
         assert.strictEqual(rwAlpha(1778 - 1244, 358 - 88), 0, 'Right-BC 3D junction must stay strictly clear of right tach bezel');
         assert.strictEqual(rwAlpha(20, 150), 0, 'Right-BC 3D junction must stay transparent outside the rectangular card');
@@ -5520,14 +5520,27 @@ function inBox(x, y, box) {
         assert.strictEqual(Boolean(rIat.layers.hud_main && rIat.layers.hud_main.visible), false, 'hudShowVitals=false must hide hud_main');
         assert.strictEqual(Boolean(rIat.layers.hud_junction && rIat.layers.hud_junction.visible), true, 'hud_junction stays independent of hudShowRoad/Turn/Vitals');
 
-        // 5. Priority-2 CarPlay preview crop (/dev/shm/cockpit-vision/carplay_preview.rgb) feeds Right-BC when CID 3D absent
+        // 5. OAP RSS slimming: carplay_preview.rgb polling removed + lane/junction rgba released on inactive
         const tmpCp = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-cp-prev-'));
         const vcCp = new CidVisionClient({ shmDir: tmpCp, hudJunctionPath: path.join(tmpCp, 'hj'), cfgPaths: [path.join(tmpCp, 'c.json')] });
-        fs.writeFileSync(path.join(tmpCp, 'state.json'), JSON.stringify({ rev: 1, ts: Date.now(), grabberAlive: false, lane: { active: false }, junction: { active: false } }));
+        fs.writeFileSync(path.join(tmpCp, 'lane.rgba'), Buffer.alloc(64 * 32 * 4, 255));
+        fs.writeFileSync(path.join(tmpCp, 'junction.rgba'), Buffer.alloc(320 * 280 * 4, 255));
+        fs.writeFileSync(path.join(tmpCp, 'state.json'), JSON.stringify({
+            rev: 1, ts: Date.now(), grabberAlive: true,
+            lane: { active: true, w: 64, h: 32, hash: 'h1', lanes: [] },
+            junction: { active: true, w: 320, h: 280, hash: 'j1' },
+        }));
         fs.writeFileSync(path.join(tmpCp, 'carplay_preview.rgb'), Buffer.alloc(408 * 180 * 3, 128));
         const cpSt = vcCp.pollState(Date.now());
-        assert.strictEqual(cpSt.carplayJunction.active, true, 'Fresh 408x180 carplay_preview.rgb must produce active Priority-2 carplayJunction');
-        assert(cpSt.carplayJunction.rgba && cpSt.carplayJunction.w > 32 && cpSt.carplayJunction.h > 32);
+        assert.strictEqual(cpSt.carplayJunction.active, false, 'carplay_preview.rgb polling must stay disabled to avoid OAP Buffer churn');
+        assert(cpSt.lane.rgba && cpSt.junction.rgba, 'Active lane & junction buffers must load');
+        fs.writeFileSync(path.join(tmpCp, 'state.json'), JSON.stringify({
+            rev: 2, ts: Date.now(), grabberAlive: true,
+            lane: { active: false }, junction: { active: false },
+        }));
+        const cpStOff = vcCp.pollState(Date.now() + 1000);
+        assert.strictEqual(cpStOff.lane.rgba, null, 'Inactive lane must release rgba Buffer for GC');
+        assert.strictEqual(cpStOff.junction.rgba, null, 'Inactive junction must release rgba Buffer for GC');
         vcCp.shutdown();
         fs.rmSync(tmpCp, { recursive: true, force: true });
         rIat.close();
@@ -6271,6 +6284,64 @@ function inBox(x, y, box) {
         } finally {
             fs.rmSync(tmpLogRoot, { recursive: true, force: true });
         }
+    });
+
+    test('v0.9.40: native-lane session lock, OAP cache caps, Right-BC dedup, borderless junction & shared-stem combo lanes', () => {
+        // 1. NavTracker routeEverHadNativeLanes latches on native lanes, ignores self-injected OEM lanes, and resets on route end
+        const { NavTracker } = require(path.join(APP_DIR, 'nav_tracker'));
+        const nt = new NavTracker({});
+        let selfInjecting = true;
+        nt.isSelfInjectingLanes = () => selfInjecting;
+        nt.feedField('carplay', 'projectedGuidanceActive', true, 1000);
+        const sampleLanePayload = {
+            rows: [{
+                uid: 1,
+                lanes: [{
+                    turnDirections: [{ turnDirection: 'STRAIGHT_ON', isRecommended: true }],
+                    laneInfo: 'STANDARD',
+                }],
+            }],
+        };
+        nt.feedField('phone', 'currentLaneGuiding', sampleLanePayload, 1100);
+        assert.strictEqual(nt.snapshot(1100, 1100).routeEverHadNativeLanes, false, 'Self-injected OEM lanes must NOT latch routeEverHadNativeLanes');
+        selfInjecting = false;
+        nt.feedField('phone', 'currentLaneGuiding', sampleLanePayload, 1200);
+        assert.strictEqual(nt.snapshot(1200, 1200).routeEverHadNativeLanes, true, 'Native CarPlay lanes must latch routeEverHadNativeLanes');
+        nt.feedField('phone', 'currentLaneGuiding', { rows: [] }, 1300);
+        assert.strictEqual(nt.snapshot(1300, 1300).routeEverHadNativeLanes, true, 'routeEverHadNativeLanes must stay latched between intersections');
+        nt.feedField('carplay', 'projectedGuidanceActive', false, 1400);
+        assert.strictEqual(nt.snapshot(1400, 1400).routeEverHadNativeLanes, false, 'routeEverHadNativeLanes must reset when route ends');
+
+        // 2. OAP RSS cache caps + Right-BC dedup + borderless junction source checks
+        const ovSrc = fs.readFileSync(path.join(APP_DIR, 'overlay_renderer.js'), 'utf8');
+        const fontSrc = fs.readFileSync(path.join(APP_DIR, 'bmw_font.js'), 'utf8');
+        const mWing = ovSrc.match(/WING_BG_CACHE_MAX\s*=\s*(\d+)/);
+        const mGlyph = fontSrc.match(/GLYPH_CACHE_MAX\s*=\s*(\d+)/);
+        assert(mWing && Number(mWing[1]) <= 2, 'WING_BG_CACHE_MAX must be <= 2');
+        assert(mGlyph && Number(mGlyph[1]) <= 700, 'GLYPH_CACHE_MAX must be <= 700');
+        assert(ovSrc.includes('const bcJuncObj = cidJuncObj || null;'), 'Right BC must only render genuine cidJuncObj (no CarPlay map crop fallback)');
+        assert(!ovSrc.includes("tr('3D JUNCTION')"), 'Right BC junction card must not draw overlapping 3D JUNCTION header text');
+        assert(!ovSrc.includes('[110, 185, 255, 215]'), 'Right BC junction card must not draw harsh bright-blue frame');
+
+        // 3. Combo-lane LEFT+RIGHT shared stem: both directions start from cx (x=100), never separate parallel stems
+        const { drawLaneRow } = require(path.join(APP_DIR, 'hud_nav_renderer'));
+        const strokes = [];
+        const mockCv = {
+            stroke(pts) { strokes.push(pts); },
+            line() {},
+            triangle() {},
+            circle() {},
+            roundRect() {},
+            rect() {},
+        };
+        drawLaneRow(mockCv, {
+            lanes: [{ hi: true, follows: ['LEFT'], others: ['RIGHT'] }],
+        }, 100, 50, [255, 255, 255, 255], [140, 150, 160, 200], [56, 199, 255, 255], {
+            maxW: 200, cellMaxW: 42, h: 38, alpha: 1, underlineAlpha: 1,
+        });
+        assert(strokes.length === 2, 'LEFT+RIGHT combo lane must draw 2 strokes (got ' + strokes.length + ')');
+        assert(Math.abs(strokes[0][0][0] - 100) < 0.5 && Math.abs(strokes[1][0][0] - 100) < 0.5,
+            'LEFT+RIGHT combo lane must share ONE centered stem at x=100, got ' + strokes[0][0][0] + ' and ' + strokes[1][0][0]);
     });
 
     console.log('\nAll ' + passed + ' tests passed.');

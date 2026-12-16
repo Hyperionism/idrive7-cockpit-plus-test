@@ -269,6 +269,8 @@ function buildLanePayload(endpoint, parsedLanes, uid) {
 function decideLaneAction(state, ctrl, visionState, foreignActive) {
     const oemWanted = Boolean(ctrl && ctrl.active && ctrl.laneOutputMode === 'oem');
     if (foreignActive) {
+        state.pendingKey = '';
+        state.pendingCount = 0;
         if (state.injected) {
             state.injected = false;
             state.lastKey = '';
@@ -281,14 +283,26 @@ function decideLaneAction(state, ctrl, visionState, foreignActive) {
 
     if (oemWanted && isAmap && hasLanes) {
         const key = JSON.stringify(vLane.lanes);
-        if (!state.injected || key !== state.lastKey) {
-            state.injected = true;
-            state.lastKey = key;
-            state.uid = (state.uid || 0) + 1;
-            return { action: 'send', lanes: vLane.lanes, uid: state.uid };
+        if (state.injected && key === state.lastKey) {
+            state.pendingKey = '';
+            state.pendingCount = 0;
+            return { action: 'noop' };
         }
-        return { action: 'noop' };
+        // 2-frame stability guard: require 2 consecutive identical lane-set frames before pushing to SOME/IP
+        if (key !== state.pendingKey) {
+            state.pendingKey = key;
+            state.pendingCount = 1;
+            return { action: 'noop' };
+        }
+        state.pendingKey = '';
+        state.pendingCount = 0;
+        state.injected = true;
+        state.lastKey = key;
+        state.uid = (state.uid || 0) + 1;
+        return { action: 'send', lanes: vLane.lanes, uid: state.uid };
     }
+    state.pendingKey = '';
+    state.pendingCount = 0;
     if (state.injected) {
         state.injected = false;
         state.lastKey = '';
@@ -359,7 +373,7 @@ function sendLanesToProxy(pmgProxy, endpoint, parsedLanes, uid) {
 
 function runWorker(shmDir) {
     const dir = shmDir || DEFAULT_SHM_DIR;
-    const state = { injected: false, lastKey: '', uid: 100 };
+    const state = { injected: false, lastKey: '', pendingKey: '', pendingCount: 0, uid: 100 };
     let pmgProxy = null;
     let endpoint = null;
     let someipReady = false;

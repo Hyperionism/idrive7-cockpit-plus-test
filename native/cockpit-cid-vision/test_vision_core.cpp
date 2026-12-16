@@ -409,6 +409,84 @@ int main() {
         assert(!jr12.active);
     }
 
+    // 13. RHD nighttime Amap with dark-blue night map + bright white labels on LEFT half -> MUST pick side=2 (RHD), NOT side=1!
+    {
+        std::vector<uint8_t> img((size_t)fw * fh * 4, 255);
+        fillRectBgra(img, fw, fh, 0, 0, fw, fh, 22, 46, 72); // realistic dark-blue night map across entire screen
+        // Bright white road/speed pill & labels on LEFT half (previously fooled left-first break!)
+        fillRectBgra(img, fw, fh, 240, 60, 420, 102, 242, 246, 250);
+        fillRectBgra(img, fw, fh, 260, 140, 480, 168, 220, 232, 242);
+        // Bright RHD CarPlay Dock on far right (x=1774..1920)
+        fillRectBgra(img, fw, fh, 1774, 0, fw, fh, 210, 216, 224);
+        // Genuine RHD Amap deep-navy card (x=1110..1762, y=16..200) + green 2D junction + 1 bottom lane arrow
+        fillRectBgra(img, fw, fh, 1110, 16, 1762, 190, 14, 26, 46);
+        fillRectBgra(img, fw, fh, 1148, 42, 1205, 115, 252, 252, 252);
+        fillRectBgra(img, fw, fh, 1240, 50, 1510, 96, 248, 248, 248);
+        fillRectBgra(img, fw, fh, 1148, 130, 1245, 172, 22, 160, 78);
+        fillRectBgra(img, fw, fh, 1260, 136, 1620, 170, 238, 242, 248);
+        fillRectBgra(img, fw, fh, 1110, 190, 1762, 605, 108, 196, 115);
+        fillRectBgra(img, fw, fh, 1365, 190, 1505, 605, 30, 32, 36);
+        fillRectBgra(img, fw, fh, 1359, 190, 1365, 605, 245, 245, 245);
+        fillRectBgra(img, fw, fh, 1505, 190, 1511, 605, 245, 245, 245);
+        fillRectBgra(img, fw, fh, 1420, 200, 1450, 598, 252, 208, 20);
+        fillRectBgra(img, fw, fh, 1110, 605, 1762, 694, 14, 26, 46);
+        drawUpArrowBgra(img, fw, fh, 1436, 622, 255, 255, 255);
+
+        VisionPipeline pipe13;
+        LaneResult lr13;
+        JunctionResult jr13;
+        int side13 = 0;
+        CardBox card13;
+        pipe13.processFrame(img.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr13, &jr13, &side13, &card13);
+        pipe13.processFrame(img.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr13, &jr13, &side13, &card13);
+        assert(side13 == 2 && card13.valid);
+        assert(jr13.active && jr13.img.w == 320 && jr13.img.h == 280);
+        assert(lr13.active && lr13.lanes.size() == 1 && lr13.lanes[0].hi);
+    }
+
+    // 14. Negative test: Full-width dark BMW iDrive menu with multi-stroke text rows -> MUST reject card, lane & junction!
+    {
+        std::vector<uint8_t> img((size_t)fw * fh * 4, 255);
+        fillRectBgra(img, fw, fh, 0, 0, fw, fh, 16, 18, 24);
+        // Simulate 6 full-width menu rows with multi-stroke character blocks
+        for (int row = 0; row < 6; row++) {
+            const int y0 = 64 + row * 96;
+            for (int ch = 0; ch < 12; ch++) {
+                const int cx = 220 + ch * 34;
+                fillRectBgra(img, fw, fh, cx, y0, cx + 22, y0 + 4, 232, 236, 240);
+                fillRectBgra(img, fw, fh, cx, y0 + 12, cx + 22, y0 + 16, 232, 236, 240);
+                fillRectBgra(img, fw, fh, cx, y0 + 24, cx + 22, y0 + 28, 232, 236, 240);
+                fillRectBgra(img, fw, fh, cx, y0, cx + 4, y0 + 28, 232, 236, 240);
+                fillRectBgra(img, fw, fh, cx + 9, y0, cx + 13, y0 + 28, 232, 236, 240);
+                fillRectBgra(img, fw, fh, cx + 18, y0, cx + 22, y0 + 28, 232, 236, 240);
+            }
+        }
+        CardBox card14 = detectGuidanceCard(img.data(), fw, fh, PixelFormat::BGRA32);
+        assert(!card14.valid);
+        LaneResult lr14;
+        JunctionResult jr14;
+        assert(!extractLaneCutout(img.data(), fw, fh, PixelFormat::BGRA32, cfg, &lr14, 0, nullptr, nullptr));
+        assert(!extractJunction3d(img.data(), fw, fh, PixelFormat::BGRA32, cfg, &jr14, 0, nullptr));
+    }
+
+    // 15. Negative test: Centered multi-stroke Chinese text row inside dark card bottom -> MUST reject via run-complexity/skipRow!
+    {
+        auto txt = makeNightAmapBgra(false, false, 0);
+        // Draw 10 dense character-like boxes centered in lane band (x=320..650, y=242..276)
+        for (int ch = 0; ch < 10; ch++) {
+            const int cx = 325 + ch * 32;
+            fillRectBgra(txt, fw, fh, cx, 244, cx + 22, 248, 235, 240, 245);
+            fillRectBgra(txt, fw, fh, cx, 256, cx + 22, 260, 235, 240, 245);
+            fillRectBgra(txt, fw, fh, cx, 268, cx + 22, 272, 235, 240, 245);
+            fillRectBgra(txt, fw, fh, cx, 244, cx + 3, 272, 235, 240, 245);
+            fillRectBgra(txt, fw, fh, cx + 6, 244, cx + 9, 272, 235, 240, 245);
+            fillRectBgra(txt, fw, fh, cx + 12, 244, cx + 15, 272, 235, 240, 245);
+            fillRectBgra(txt, fw, fh, cx + 19, 244, cx + 22, 272, 235, 240, 245);
+        }
+        LaneResult lr15;
+        assert(!extractLaneCutout(txt.data(), fw, fh, PixelFormat::BGRA32, cfg, &lr15));
+    }
+
     std::printf("cockpit-cid-vision BGRA32 & Amap/Baidu LHD/RHD tests: ALL PASSED\n");
     return 0;
 }

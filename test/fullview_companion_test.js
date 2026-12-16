@@ -1093,14 +1093,19 @@ async function testAmapOemLaneInjectorLogic() {
   assert.strictEqual(setValueArgs.name, 'currentLaneGuiding');
   assert.strictEqual(setValueArgs.val.rows[0].uid, '9');
 
-  // State machine: Amap-only + foreign yield + clean clear when switching to cutout
-  const st = { injected: false, lastKey: '', uid: 0 };
+  // State machine: Amap-only + 2-frame stability guard + foreign yield + clean clear when switching to cutout
+  const st = { injected: false, lastKey: '', pendingKey: '', pendingCount: 0, uid: 0 };
   const ctrlOem = { active: true, laneOutputMode: 'oem' };
   const ctrlCutout = { active: true, laneOutputMode: 'cutout' };
   assert.strictEqual(decideLaneAction(st, ctrlOem, { app: 'baidu', lane: { active: true, lanes } }, false).action, 'noop', 'Baidu must never trigger OEM lane injection');
+  assert.strictEqual(decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes } }, false).action, 'noop', 'First Amap lane frame must wait for 2-frame confirmation');
   const d1 = decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes } }, false);
-  assert.strictEqual(d1.action, 'send');
+  assert.strictEqual(d1.action, 'send', 'Second consecutive identical Amap lane frame must send');
   assert.strictEqual(decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes } }, false).action, 'noop', 'Identical lanes must not re-send');
+  // Single-frame glitch to different lanes must NOT immediately overwrite OEM lanes
+  const glitchLanes = [{ hi: true, follows: ['STRAIGHT_ON'], others: [] }];
+  assert.strictEqual(decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes: glitchLanes } }, false).action, 'noop', 'Single-frame glitch must be debounced');
+  assert.strictEqual(decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes } }, false).action, 'noop', 'Returning to stable lanes clears pending glitch without re-send');
   assert.strictEqual(decideLaneAction(st, ctrlCutout, { app: 'amap', lane: { active: true, lanes } }, false).action, 'clear', 'Switching to cutout must clear OEM lanes');
   assert.strictEqual(decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes } }, true).action, 'yield', 'Foreign active guidance must yield');
 

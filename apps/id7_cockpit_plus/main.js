@@ -180,6 +180,17 @@ function createBackgroundRuntime(bg) {
     const profileEval = new VehicleProfile();
     const renderer = new OverlayRenderer({ log, dataDir });
     const visionClient = new CidVisionClient();
+    const visiblePages = Object.create(null);
+    if (hub && hub.navTracker) {
+        hub.navTracker.isSelfInjectingLanes = () => {
+            const st = visionClient.state;
+            const lOut = settings.get('amapLaneOutput') === 'oem' ? 'oem' : 'cutout';
+            return Boolean(
+                (st && st.oemLane && st.oemLane.active) ||
+                (lOut === 'oem' && st && st.app === 'amap' && st.lane && st.lane.active)
+            );
+        };
+    }
     const diagRecorder = new DiagRecorder({
         log,
         dataDir,
@@ -209,6 +220,7 @@ function createBackgroundRuntime(bg) {
         driverProfiles,
         diagRecorder,
         setOnProfileApplied(fn) { onProfileApplied = fn; },
+        setPageVisible(name, shown) { visiblePages[String(name || '')] = Boolean(shown); },
         diagVisible: false,
         alertPreviewKey: null,
         alertPreviewSeq: 0,
@@ -273,9 +285,12 @@ function createBackgroundRuntime(bg) {
             const lMode = settings.get('cidLaneMode') || 'both';
             const laneOutputMode = settings.get('amapLaneOutput') === 'oem' ? 'oem' : 'cutout';
             const wantCidJunc = (jMode === 'auto' || jMode === 'cid_only') || (settings.get('cidJunctionCluster') !== false);
-            // In OEM lane mode keep wantCidLane active so our own injected lanes don't feedback-disable capture
-            const wantCidLane = lMode !== 'off' && (!(hn && hn.hasLanes) || laneOutputMode === 'oem');
+            // In OEM lane mode keep wantCidLane active so our own injected lanes don't feedback-disable capture.
+            // If this route has ever delivered native SOME/IP lanes (Google/Baidu/Apple), lock out CID lane scraping.
+            const nativeLaneLocked = Boolean(hn && hn.routeEverHadNativeLanes);
+            const wantCidLane = lMode !== 'off' && !nativeLaneLocked && (!(hn && hn.hasLanes) || laneOutputMode === 'oem');
             const sleeping = Boolean(telemetry && (telemetry.carLocked || telemetry.huPowerOff));
+            const cockpitMenuForeground = Object.keys(visiblePages).some((k) => k !== 'HUD_CALIB' && visiblePages[k]);
             if (sleeping) {
                 const ph = visionClient.getPhoneCalibrationStatus(now);
                 if (ph && ph.active) visionClient.stopPhoneCalibration();
@@ -284,7 +299,7 @@ function createBackgroundRuntime(bg) {
                 if (expSt && (expSt.active || expSt.busy)) diagRecorder.stopExportServer();
             }
             // Allow active CarPlay/AA route capture even while parked in P (0% CPU whenever no route is active or car is sleeping)
-            const wantDaemon = Boolean(appOn && isProjNav && !sleeping && (wantCidJunc || wantCidLane));
+            const wantDaemon = Boolean(appOn && isProjNav && !sleeping && !cockpitMenuForeground && (wantCidJunc || wantCidLane));
             visionClient.updateControl({
                 active: wantDaemon,
                 needLane: wantDaemon && wantCidLane,
@@ -1223,6 +1238,7 @@ mgu.run({
         });
 
         ui.onVisible((name, shown) => {
+            runtime.setPageVisible(name, shown);
             if (name === 'MAIN') {
                 mainVisible = shown;
                 if (shown) tick(Date.now(), true);

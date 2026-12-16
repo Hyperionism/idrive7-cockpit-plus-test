@@ -132,7 +132,8 @@ bool hasBlueMapBadge(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat
 }
 
 bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
-                       const RoiPct &roi, ImageRgba *out, bool *isDarkCardOut, RoiPct *boxOut = nullptr) {
+                       const RoiPct &roi, ImageRgba *out, bool *isDarkCardOut, RoiPct *boxOut = nullptr,
+                       const CardBox *refCard = nullptr, bool requireCardBgMatch = false) {
     const RectPx r = roiToPx(roi, fw, fh);
     const int rw = r.w();
     const int rh = r.h();
@@ -175,6 +176,9 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     const bool isDarkCard = bgLuma <= 62;
     const bool isLightCard = bgLuma >= 176;
     if (!isDarkCard && !isLightCard) return false;
+    if (requireCardBgMatch && refCard && refCard->valid) {
+        if (colorDistL1(medR, medG, medB, refCard->bgR, refCard->bgG, refCard->bgB) > 42) return false;
+    }
     if (isDarkCardOut) *isDarkCardOut = isDarkCard;
 
     int perimMatch = 0;
@@ -274,16 +278,24 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     //    Skip thin 1-2px rows where foreground spans > 32% of ROI width (separator / rim highlight)
     std::vector<uint8_t> skipRow((size_t)validRows, 0);
     const int rimWidthThresh = (int)(rw * 0.32f);
+    int fgRows = 0;
+    int skippedFgRows = 0;
     for (int y = 0; y < validRows; y++) {
         int rowFg = 0;
         for (int x = 0; x < rw; x++) {
             const size_t idx = (size_t)y * rw + x;
             if (!bgMask[idx] && distMap[idx] > bgTol) rowFg++;
         }
-        if (rowFg > rimWidthThresh) {
-            skipRow[(size_t)y] = 1;
+        if (rowFg > 0) {
+            fgRows++;
+            if (rowFg > rimWidthThresh) {
+                skipRow[(size_t)y] = 1;
+                skippedFgRows++;
+            }
         }
     }
+    // Reject text/menu rows where horizontal strokes caused >= 30% of foreground rows to be stripped
+    if (fgRows > 0 && (float)skippedFgRows / (float)fgRows >= 0.30f) return false;
 
     // 5. Find tight bounding box of foreground arrows + horizontal centering check (anti-lyric!)
     int minX = rw, minY = validRows, maxX = -1, maxY = -1;
@@ -324,6 +336,73 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     const int cw = cx1 - cx0;
     const int ch = cy1 - cy0;
     if (cw < 10 || ch < 14) return false;
+    if ((float)cw / (float)ch > 7.5f) return false;
+
+    // 5b. Geometric arrow-vs-text whitelist: vertical-projection spans + per-span horizontal run complexity
+    const int fgW = maxX - minX + 1;
+    const int fgH = maxY - minY + 1;
+    std::vector<int> colFg((size_t)fgW, 0);
+    for (int y = minY; y <= maxY; y++) {
+        if (skipRow[(size_t)y]) continue;
+        for (int x = minX; x <= maxX; x++) {
+            const size_t idx = (size_t)y * rw + x;
+            if (!bgMask[idx] && distMap[idx] > bgTol) colFg[(size_t)(x - minX)]++;
+        }
+    }
+    struct FgSpan { int x0, x1; };
+    std::vector<FgSpan> fgSpans;
+    int sStart = -1, sGap = 0;
+    for (int x = 0; x < fgW; x++) {
+        if (colFg[(size_t)x] >= 2) {
+            if (sStart < 0) sStart = x;
+            sGap = 0;
+        } else if (sStart >= 0) {
+            sGap++;
+            if (sGap >= 3) {
+                const int sx1 = x - sGap;
+                if (sx1 - sStart + 1 >= 4) fgSpans.push_back({minX + sStart, minX + sx1});
+                sStart = -1;
+                sGap = 0;
+            }
+        }
+    }
+    if (sStart >= 0 && (fgW - 1 - sStart + 1) >= 4) fgSpans.push_back({minX + sStart, minX + fgW - 1});
+    if (fgSpans.empty() || fgSpans.size() > 8) return false;
+
+    int totalRuns = 0;
+    int activeSpanRows = 0;
+    const int minSpanH = std::max(8, (int)(fgH * 0.55f));
+    for (size_t si = 0; si < fgSpans.size(); si++) {
+        int syMin = maxY + 1, syMax = -1;
+        for (int y = minY; y <= maxY; y++) {
+            if (skipRow[(size_t)y]) continue;
+            for (int x = fgSpans[si].x0; x <= fgSpans[si].x1; x++) {
+                const size_t idx = (size_t)y * rw + x;
+                if (!bgMask[idx] && distMap[idx] > bgTol) {
+                    if (y < syMin) syMin = y;
+                    if (y > syMax) syMax = y;
+                    break;
+                }
+            }
+        }
+        if (syMax < syMin || (syMax - syMin + 1) < minSpanH) continue;
+        for (int y = syMin; y <= syMax; y++) {
+            if (skipRow[(size_t)y]) continue;
+            int runs = 0;
+            bool inRun = false;
+            for (int x = fgSpans[si].x0; x <= fgSpans[si].x1; x++) {
+                const size_t idx = (size_t)y * rw + x;
+                const bool on = (!bgMask[idx] && distMap[idx] > bgTol);
+                if (on && !inRun) { runs++; inRun = true; }
+                else if (!on) { inRun = false; }
+            }
+            if (runs > 0) {
+                totalRuns += runs;
+                activeSpanRows++;
+            }
+        }
+    }
+    if (activeSpanRows > 0 && ((float)totalRuns / (float)activeSpanRows) > 2.05f) return false;
 
     // 6. Build cropped transparent RGBA with 1px soft anti-aliased edge feathering
     std::vector<uint8_t> raw((size_t)cw * (size_t)ch * 4, 0);
@@ -477,7 +556,10 @@ bool tryExtractJunctionRect(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixe
             uint8_t rIn, gIn, bIn, rOut, gOut, bOut;
             readRgb(frame, fw, fmt, edgeX - 5, y, rIn, gIn, bIn);
             readRgb(frame, fw, fmt, edgeX + 5, y, rOut, gOut, bOut);
-            if (colorDistL1(rIn, gIn, bIn, rOut, gOut, bOut) >= 40) contrast++;
+            if (std::abs(lumaOf(rIn, gIn, bIn) - lumaOf(rOut, gOut, bOut)) > 20 ||
+                colorDistL1(rIn, gIn, bIn, rOut, gOut, bOut) >= 36) {
+                contrast++;
+            }
             samples++;
         }
         return samples > 0 ? (float)contrast / (float)samples : 0.0f;
@@ -500,7 +582,6 @@ bool tryExtractJunctionRect(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixe
         return samples > 0 ? (float)contrast / (float)samples : 0.0f;
     };
     const float topEdgeRatio = horizContrastRatio(r.y0);
-    const float botEdgeRatio = horizContrastRatio(r.y1);
     const bool hasSeam = !requireTopSeam || (topSeamSamples == 0) || (topSeamHits >= 6);
 
     // Path A: Amap 2D/2.5D schematic junction (day grass green OR night teal/cyan + dark asphalt + yellow/white arrow)
@@ -514,7 +595,7 @@ bool tryExtractJunctionRect(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixe
     const bool isRealViewPhoto = !requireTopSeam && richCells >= 6 && texRatio >= 0.12f &&
                                  minSideBorder >= 0.40f && innerBorder >= 0.42f && borderRatio >= 0.35f &&
                                  r.y0 <= (int)(fh * 0.36f) &&
-                                 (topEdgeRatio >= 0.25f || botEdgeRatio >= 0.25f) &&
+                                 topEdgeRatio >= 0.25f &&
                                  (roadRatio >= 0.04f || std::fabs(upperMean - lowerMean) >= 14.0f || meanChroma >= 12.0f);
     if (!isSchematicJunction && !isChromatic3d && !isRealViewPhoto) return false;
 
@@ -651,7 +732,7 @@ bool findAdaptiveJunctionInCard(const uint8_t *frame, uint32_t fw, uint32_t fh, 
     while (jx1 > jx0 + 80 && !colIsDiagram(jx1 - 1)) jx1 -= 2;
 
     // Require junction band to attach near the guidance header (reject detached live-map patches below)
-    if (jy0 > card.y1 + (int)(fh * 0.04f)) return false;
+    if (jy0 > card.y1 + std::max(10, (int)(fh * 0.04f))) return false;
     RectPx cand{jx0, jy0, jx1, jy1};
     return tryExtractJunctionRect(frame, fw, fh, fmt, cand, card.side == 2, false, out, boxOut);
 }
@@ -719,7 +800,8 @@ CardBox detectGuidanceCard(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixel
     CardBox out;
     if (!frame || fw < 320 || fh < 180) return out;
 
-    // Compact inner header probes staying safely clear of both narrow (7.8%) and wide (14%) CarPlay Docks
+    // Evaluate BOTH LHD and RHD probes and pick the highest-scoring valid rectangular guidance card.
+    // Never break on first left hit (prevents dark night maps on the left half of RHD screens from masking RHD cards!).
     struct Probe { int side; RoiPct roi; };
     const Probe probes[4] = {
         {1, {10.0f, 4.0f, 22.0f, 18.0f}},
@@ -727,156 +809,214 @@ CardBox detectGuidanceCard(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixel
         {2, {62.0f, 4.0f, 22.0f, 18.0f}},
         {2, {62.0f, 16.0f, 22.0f, 18.0f}},
     };
-    int hitIdx = -1;
-    uint8_t bgR = 0, bgG = 0, bgB = 0;
-    bool isDark = true;
+
+    float bestScore = -1.0f;
     for (int i = 0; i < 4; i++) {
-        if (checkHeaderRoiWithBg(frame, fw, fh, fmt, probes[i].roi, &bgR, &bgG, &bgB, &isDark)) {
-            hitIdx = i;
-            break;
+        uint8_t bgR = 0, bgG = 0, bgB = 0;
+        bool isDark = true;
+        if (!checkHeaderRoiWithBg(frame, fw, fh, fmt, probes[i].roi, &bgR, &bgG, &bgB, &isDark)) {
+            continue;
+        }
+
+        const RectPx pr = roiToPx(probes[i].roi, fw, fh);
+        const int side = probes[i].side;
+        const int centerX = (pr.x0 + pr.x1) / 2;
+
+        // First locate top edge cardY0 above the probe so we can sample the clean top card padding strip
+        // (above the big white turn arrow and text!) when tracing exact horizontal edges [cardX0, cardX1].
+        auto probeRowMatchesBg = [&](int y) -> bool {
+            if (y < 0 || y >= (int)fh) return false;
+            int hits = 0, tot = 0;
+            for (int x = pr.x0; x < pr.x1; x += 6) {
+                uint8_t r, g, b;
+                readRgb(frame, fw, fmt, x, y, r, g, b);
+                if (colorDistL1(r, g, b, bgR, bgG, bgB) <= 22) hits++;
+                tot++;
+            }
+            return tot > 0 && ((float)hits / (float)tot >= 0.45f);
+        };
+        int cardY0 = pr.y0;
+        int miss = 0;
+        for (int y = pr.y0; y >= 0; y--) {
+            if (probeRowMatchesBg(y)) {
+                cardY0 = y;
+                miss = 0;
+            } else if (++miss >= 3) {
+                break;
+            }
+        }
+
+        // Sample 5 rows including the clean top card padding (cardY0+4, cardY0+10) so scanning left
+        // across the big white turn arrow never stops early, while tight L1<=22 stops cleanly at dark night maps!
+        const int sampleYs[5] = {
+            std::min((int)fh - 1, cardY0 + 4),
+            std::min((int)fh - 1, cardY0 + 10),
+            std::min((int)fh - 1, pr.y0 + pr.h() / 2),
+            std::min((int)fh - 1, pr.y1 - 12),
+            std::min((int)fh - 1, pr.y1 - 4),
+        };
+        auto colOnCard = [&](int x) -> bool {
+            if (x < 0 || x >= (int)fw) return false;
+            int hits = 0;
+            for (int k = 0; k < 5; k++) {
+                uint8_t r, g, b;
+                readRgb(frame, fw, fmt, x, sampleYs[k], r, g, b);
+                if (colorDistL1(r, g, b, bgR, bgG, bgB) <= 20) hits++;
+            }
+            return hits >= 2;
+        };
+
+        // Expanded search limits allow full-width dark BMW menus to walk past 44% and be cleanly rejected
+        const int minX = (side == 1) ? 0 : (int)(fw * 0.44f);
+        const int maxX = (side == 1) ? (int)(fw * 0.56f) : (int)fw;
+        int cardX0 = centerX;
+        miss = 0;
+        for (int x = centerX; x >= minX; x--) {
+            if (colOnCard(x)) {
+                cardX0 = x;
+                miss = 0;
+            } else if (++miss >= 5) {
+                break;
+            }
+        }
+        int cardX1 = centerX;
+        miss = 0;
+        for (int x = centerX; x < maxX; x++) {
+            if (colOnCard(x)) {
+                cardX1 = x + 1;
+                miss = 0;
+            } else if (++miss >= 5) {
+                break;
+            }
+        }
+        const int cardW = cardX1 - cardX0;
+        if (cardW < (int)(fw * 0.16f) || cardW > (int)(fw * 0.44f)) {
+            continue;
+        }
+
+        auto rowMatchesBg = [&](int y) -> bool {
+            if (y < 0 || y >= (int)fh) return false;
+            int mHits = 0, mTot = 0;
+            const int ml0 = std::min((int)fw - 1, cardX0 + 3);
+            const int ml1 = std::min(cardX1, cardX0 + 15);
+            const int mr0 = std::max(cardX0, cardX1 - 15);
+            const int mr1 = std::max(cardX0, cardX1 - 3);
+            for (int x = ml0; x < ml1; x += 2) {
+                uint8_t r, g, b;
+                readRgb(frame, fw, fmt, x, y, r, g, b);
+                if (colorDistL1(r, g, b, bgR, bgG, bgB) <= 24) mHits++;
+                mTot++;
+            }
+            for (int x = mr0; x < mr1; x += 2) {
+                uint8_t r, g, b;
+                readRgb(frame, fw, fmt, x, y, r, g, b);
+                if (colorDistL1(r, g, b, bgR, bgG, bgB) <= 24) mHits++;
+                mTot++;
+            }
+            if (mTot >= 6 && ((float)mHits / (float)mTot >= 0.65f)) return true;
+
+            const int ix0 = cardX0 + std::min(12, (cardX1 - cardX0) / 6);
+            const int ix1 = cardX1 - std::min(12, (cardX1 - cardX0) / 6);
+            int bgHits = 0, tot = 0;
+            for (int x = ix0; x < ix1; x += 4) {
+                uint8_t r, g, b;
+                readRgb(frame, fw, fmt, x, y, r, g, b);
+                if (colorDistL1(r, g, b, bgR, bgG, bgB) <= 24) bgHits++;
+                tot++;
+            }
+            return tot > 0 && ((float)bgHits / (float)tot >= 0.45f);
+        };
+
+        int cardBot = pr.y1;
+        miss = 0;
+        const int botLimit = (int)(fh * 0.96f);
+        for (int y = pr.y0 + 8; y < botLimit; y++) {
+            if (rowMatchesBg(y)) {
+                cardBot = y + 1;
+                miss = 0;
+            } else if (y >= pr.y1 && ++miss >= 4) {
+                break;
+            }
+        }
+        const int cardH = cardBot - cardY0;
+        if (cardH < (int)(fh * 0.14f)) continue;
+
+        // Full-width dark menu guard: if the exact same menu background continues across screen center [45%..55%], reject!
+        const int midX0 = (int)(fw * 0.45f);
+        const int midX1 = (int)(fw * 0.55f);
+        const int midY0 = std::min((int)fh - 1, cardY0 + 8);
+        const int midY1 = std::min(cardBot, cardY0 + (int)(fh * 0.22f));
+        int midHits = 0, midTot = 0;
+        for (int y = midY0; y < midY1; y += 6) {
+            for (int x = midX0; x < midX1; x += 8) {
+                uint8_t r, g, b;
+                readRgb(frame, fw, fmt, x, y, r, g, b);
+                if (colorDistL1(r, g, b, bgR, bgG, bgB) <= 14) midHits++;
+                midTot++;
+            }
+        }
+        if (midTot >= 12 && ((float)midHits / (float)midTot >= 0.65f)) continue;
+
+        // Score candidate card: tight flatness + crisp inner/outer vertical card edges + CarPlay geometry
+        const int flatY0 = std::min((int)fh - 1, cardY0 + 4);
+        const int flatY1 = std::min(cardBot, cardY0 + (int)(fh * 0.24f));
+        const int flatX0 = std::min(cardX1 - 1, cardX0 + 8);
+        const int flatX1 = std::max(flatX0 + 1, cardX1 - 8);
+        int flatHits = 0, flatTot = 0;
+        for (int y = flatY0; y < flatY1; y += 4) {
+            for (int x = flatX0; x < flatX1; x += 6) {
+                uint8_t r, g, b;
+                readRgb(frame, fw, fmt, x, y, r, g, b);
+                if (colorDistL1(r, g, b, bgR, bgG, bgB) <= 22) flatHits++;
+                flatTot++;
+            }
+        }
+        const float tightBgRatio = flatTot > 0 ? (float)flatHits / (float)flatTot : 0.0f;
+        if (tightBgRatio < 0.44f) continue;
+
+        auto verticalEdgeContrast = [&](int edgeX) -> float {
+            if (edgeX - 4 < 0 || edgeX + 4 >= (int)fw) return 0.0f;
+            const int ey0 = std::min((int)fh - 1, cardY0 + 8);
+            const int ey1 = std::min(cardBot - 8, cardY0 + (int)(fh * 0.28f));
+            if (ey1 <= ey0 + 8) return 0.0f;
+            int hits = 0, tot = 0;
+            for (int y = ey0; y < ey1; y += 4) {
+                uint8_t rA, gA, bA, rB, gB, bB;
+                readRgb(frame, fw, fmt, edgeX - 4, y, rA, gA, bA);
+                readRgb(frame, fw, fmt, edgeX + 4, y, rB, gB, bB);
+                if (colorDistL1(rA, gA, bA, rB, gB, bB) >= 26) hits++;
+                tot++;
+            }
+            return tot > 0 ? (float)hits / (float)tot : 0.0f;
+        };
+        const float innerEdge = verticalEdgeContrast(side == 1 ? cardX1 : cardX0);
+        const float outerEdge = verticalEdgeContrast(side == 1 ? cardX0 : cardX1);
+
+        float score = tightBgRatio * 100.0f + innerEdge * 45.0f;
+        if (outerEdge >= 0.40f) score += 25.0f;
+        if (cardW >= (int)(fw * 0.24f) && cardW <= (int)(fw * 0.39f) && cardY0 <= (int)(fh * 0.18f)) score += 15.0f;
+        if (isDark && (int)bgB >= (int)bgR + 8 && bgR <= 38) score += 12.0f;
+        if (i == 0 || i == 2) score += 8.0f;
+
+        if (score > bestScore) {
+            bestScore = score;
+            out.valid = true;
+            out.side = side;
+            out.isDark = isDark;
+            out.x0 = cardX0;
+            out.y0 = cardY0;
+            out.x1 = cardX1;
+            out.y1 = cardBot;
+            out.cardBottomY = cardBot;
+            out.bgR = bgR;
+            out.bgG = bgG;
+            out.bgB = bgB;
+            out.pct.x = (float)cardX0 * 100.0f / (float)fw;
+            out.pct.y = (float)cardY0 * 100.0f / (float)fh;
+            out.pct.w = (float)(cardX1 - cardX0) * 100.0f / (float)fw;
+            out.pct.h = (float)(cardBot - cardY0) * 100.0f / (float)fh;
         }
     }
-    if (hitIdx < 0) return out;
-
-    const RectPx pr = roiToPx(probes[hitIdx].roi, fw, fh);
-    const int side = probes[hitIdx].side;
-    const int centerX = (pr.x0 + pr.x1) / 2;
-
-    // First locate top edge cardY0 above the probe so we can sample the clean top card padding strip
-    // (above the big white turn arrow and text!) when tracing exact horizontal edges [cardX0, cardX1].
-    auto probeRowMatchesBg = [&](int y) -> bool {
-        if (y < 0 || y >= (int)fh) return false;
-        int hits = 0, tot = 0;
-        for (int x = pr.x0; x < pr.x1; x += 6) {
-            uint8_t r, g, b;
-            readRgb(frame, fw, fmt, x, y, r, g, b);
-            if (colorDistL1(r, g, b, bgR, bgG, bgB) <= 20) hits++;
-            tot++;
-        }
-        return tot > 0 && ((float)hits / (float)tot >= 0.45f);
-    };
-    int cardY0 = pr.y0;
-    int miss = 0;
-    for (int y = pr.y0; y >= 0; y--) {
-        if (probeRowMatchesBg(y)) {
-            cardY0 = y;
-            miss = 0;
-        } else if (++miss >= 3) {
-            break;
-        }
-    }
-
-    // Sample 5 rows including the clean top card padding (cardY0+4, cardY0+10) so scanning left
-    // across the big white turn arrow never stops early, while tight L1<=20 stops cleanly at dark night maps!
-    const int sampleYs[5] = {
-        std::min((int)fh - 1, cardY0 + 4),
-        std::min((int)fh - 1, cardY0 + 10),
-        std::min((int)fh - 1, pr.y0 + pr.h() / 2),
-        std::min((int)fh - 1, pr.y1 - 12),
-        std::min((int)fh - 1, pr.y1 - 4),
-    };
-    auto colOnCard = [&](int x) -> bool {
-        if (x < 0 || x >= (int)fw) return false;
-        int hits = 0;
-        for (int k = 0; k < 5; k++) {
-            uint8_t r, g, b;
-            readRgb(frame, fw, fmt, x, sampleYs[k], r, g, b);
-            if (colorDistL1(r, g, b, bgR, bgG, bgB) <= 20) hits++;
-        }
-        return hits >= 2;
-    };
-
-    const int minX = (side == 1) ? (int)(fw * 0.04f) : (int)(fw * 0.48f);
-    const int maxX = (side == 1) ? (int)(fw * 0.52f) : (int)(fw * 0.96f);
-    int cardX0 = centerX;
-    miss = 0;
-    for (int x = centerX; x >= minX; x--) {
-        if (colOnCard(x)) {
-            cardX0 = x;
-            miss = 0;
-        } else if (++miss >= 5) {
-            break;
-        }
-    }
-    int cardX1 = centerX;
-    miss = 0;
-    for (int x = centerX; x < maxX; x++) {
-        if (colOnCard(x)) {
-            cardX1 = x + 1;
-            miss = 0;
-        } else if (++miss >= 5) {
-            break;
-        }
-    }
-    const int cardW = cardX1 - cardX0;
-    if (cardW < (int)(fw * 0.16f) || cardW > (int)(fw * 0.42f)) {
-        // Fallback to probe bounds expanded safely if header text was dense
-        cardX0 = pr.x0;
-        cardX1 = pr.x1;
-    }
-
-    auto rowMatchesBg = [&](int y) -> bool {
-        if (y < 0 || y >= (int)fh) return false;
-        // Check left & right inner card margins first so wide bold street names / exit badges
-        // never prematurely terminate cardBottomY, while full-bleed junction diagrams & maps stop cleanly!
-        int mHits = 0, mTot = 0;
-        const int ml0 = std::min((int)fw - 1, cardX0 + 3);
-        const int ml1 = std::min(cardX1, cardX0 + 15);
-        const int mr0 = std::max(cardX0, cardX1 - 15);
-        const int mr1 = std::max(cardX0, cardX1 - 3);
-        for (int x = ml0; x < ml1; x += 2) {
-            uint8_t r, g, b;
-            readRgb(frame, fw, fmt, x, y, r, g, b);
-            if (colorDistL1(r, g, b, bgR, bgG, bgB) <= 24) mHits++;
-            mTot++;
-        }
-        for (int x = mr0; x < mr1; x += 2) {
-            uint8_t r, g, b;
-            readRgb(frame, fw, fmt, x, y, r, g, b);
-            if (colorDistL1(r, g, b, bgR, bgG, bgB) <= 24) mHits++;
-            mTot++;
-        }
-        if (mTot >= 6 && ((float)mHits / (float)mTot >= 0.65f)) return true;
-
-        const int ix0 = cardX0 + std::min(12, (cardX1 - cardX0) / 6);
-        const int ix1 = cardX1 - std::min(12, (cardX1 - cardX0) / 6);
-        int bgHits = 0, tot = 0;
-        for (int x = ix0; x < ix1; x += 4) {
-            uint8_t r, g, b;
-            readRgb(frame, fw, fmt, x, y, r, g, b);
-            if (colorDistL1(r, g, b, bgR, bgG, bgB) <= 24) bgHits++;
-            tot++;
-        }
-        return tot > 0 && ((float)bgHits / (float)tot >= 0.45f);
-    };
-
-    int cardBot = pr.y1;
-    miss = 0;
-    const int botLimit = (int)(fh * 0.96f);
-    for (int y = pr.y0 + 8; y < botLimit; y++) {
-        if (rowMatchesBg(y)) {
-            cardBot = y + 1;
-            miss = 0;
-        } else if (y >= pr.y1 && ++miss >= 4) {
-            break;
-        }
-    }
-
-    out.valid = true;
-    out.side = side;
-    out.isDark = isDark;
-    out.x0 = cardX0;
-    out.y0 = cardY0;
-    out.x1 = cardX1;
-    out.y1 = cardBot;
-    out.cardBottomY = cardBot;
-    out.bgR = bgR;
-    out.bgG = bgG;
-    out.bgB = bgB;
-    out.pct.x = (float)cardX0 * 100.0f / (float)fw;
-    out.pct.y = (float)cardY0 * 100.0f / (float)fh;
-    out.pct.w = (float)(cardX1 - cardX0) * 100.0f / (float)fw;
-    out.pct.h = (float)(cardBot - cardY0) * 100.0f / (float)fh;
     return out;
 }
 
@@ -977,19 +1117,28 @@ std::vector<ParsedLane> classifyLaneArrows(const ImageRgba &cutout, bool /*isDar
     if (curStart >= 0 && (w - 1 - curStart + 1) >= 6) spans.push_back({curStart, w - 1, 0});
     if (spans.empty() || spans.size() > 10) return out;
 
-    // 2. Measure peak luminance per lane to separate recommended (bright white) vs non-recommended (gray)
+    // 2. Measure vertical height & peak luminance per span (filter out small text labels like "未划线")
+    std::vector<int> spanYMin(spans.size(), h);
+    std::vector<int> spanYMax(spans.size(), -1);
+    int maxSpanH = 0;
     int globalMaxLum = 1;
     for (size_t i = 0; i < spans.size(); i++) {
         int peak = 0;
         for (int y = 0; y < h; y++) {
             for (int x = spans[i].x0; x <= spans[i].x1; x++) {
                 const size_t o = ((size_t)y * w + x) * 4;
+                if (cutout.rgba[o + 3] >= 80) {
+                    if (y < spanYMin[i]) spanYMin[i] = y;
+                    if (y > spanYMax[i]) spanYMax[i] = y;
+                }
                 if (cutout.rgba[o + 3] < 100) continue;
                 const int lum = lumaOf(cutout.rgba[o], cutout.rgba[o + 1], cutout.rgba[o + 2]);
                 if (lum > peak) peak = lum;
             }
         }
         spans[i].maxLum = peak;
+        const int sh = (spanYMax[i] >= spanYMin[i]) ? (spanYMax[i] - spanYMin[i] + 1) : 0;
+        if (sh > maxSpanH) maxSpanH = sh;
         if (peak > globalMaxLum) globalMaxLum = peak;
     }
 
@@ -998,17 +1147,11 @@ std::vector<ParsedLane> classifyLaneArrows(const ImageRgba &cutout, bool /*isDar
         const int x0 = spans[i].x0;
         const int x1 = spans[i].x1;
         const int sw = std::max(1, x1 - x0 + 1);
-        int yMin = h, yMax = -1;
-        for (int y = 0; y < h; y++) {
-            for (int x = x0; x <= x1; x++) {
-                if (cutout.rgba[((size_t)y * w + x) * 4 + 3] >= 80) {
-                    if (y < yMin) yMin = y;
-                    if (y > yMax) yMax = y;
-                }
-            }
-        }
+        const int yMin = spanYMin[i];
+        const int yMax = spanYMax[i];
         if (yMax <= yMin) continue;
         const int sh = std::max(1, yMax - yMin + 1);
+        if (sw < 6 || (maxSpanH >= 16 && sh < (int)(maxSpanH * 0.55f))) continue;
 
         // Compute normalized zone densities (top-left, top-center, top-right, mid-left, mid-right, bot-left, bot-center, bot-right)
         int zTL = 0, zTC = 0, zTR = 0, zML = 0, zMR = 0, zBL = 0, zBC = 0, zBR = 0, tot = 0;
@@ -1113,9 +1256,9 @@ bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     auto adj = [&](const RoiPct &r) -> RoiPct { return rhd ? mirrorRoiX(r) : r; };
     bool isDark = true;
 
-    auto acceptLane = [&](const RoiPct &roi, const char *tag) -> bool {
+    auto acceptLane = [&](const RoiPct &roi, const char *tag, bool matchCardBg = false) -> bool {
         if (roi.w < 6.0f || roi.h < 4.0f || roi.y >= 96.0f) return false;
-        if (tryExtractLaneRoi(frame, fw, fh, fmt, roi, &out->img, &isDark, &out->box)) {
+        if (tryExtractLaneRoi(frame, fw, fh, fmt, roi, &out->img, &isDark, &out->box, card, matchCardBg)) {
             out->active = true;
             out->roiName = tag;
             out->lanes = classifyLaneArrows(out->img, isDark);
@@ -1128,46 +1271,57 @@ bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     if (juncPtr && juncPtr->active && juncPtr->box.w >= 10.0f) {
         const float jBot = juncPtr->box.y + juncPtr->box.h;
         if (jBot < 94.0f) {
-            RoiPct subJ{juncPtr->box.x + 1.0f, jBot + 0.6f, std::max(8.0f, juncPtr->box.w - 2.0f), std::min(12.5f, 97.5f - (jBot + 0.6f))};
-            if (acceptLane(subJ, rhd ? "laneSubJunction_rhd" : "laneSubJunction")) return true;
-            RoiPct subJWide{juncPtr->box.x, jBot + 0.2f, juncPtr->box.w, std::min(11.5f, 96.5f - (jBot + 0.2f))};
-            if (acceptLane(subJWide, rhd ? "laneSubJunction_rhd" : "laneSubJunction")) return true;
+            // Inset horizontally by 2% and stop at 95.6% vertically to clear rounded card corners & top green seam
+            const float sjTop = jBot + 1.4f;
+            const float sjH = std::min(11.5f, 95.6f - sjTop);
+            if (sjH >= 4.5f) {
+                RoiPct subJClean{juncPtr->box.x + 2.0f, sjTop, std::max(8.0f, juncPtr->box.w - 4.0f), sjH};
+                if (acceptLane(subJClean, rhd ? "laneSubJunction_rhd" : "laneSubJunction", true)) return true;
+            }
+            RoiPct subJ{juncPtr->box.x + 1.0f, jBot + 0.6f, std::max(8.0f, juncPtr->box.w - 2.0f), std::min(12.0f, 96.2f - (jBot + 0.6f))};
+            if (acceptLane(subJ, rhd ? "laneSubJunction_rhd" : "laneSubJunction", true)) return true;
+            RoiPct subJWide{juncPtr->box.x, jBot + 0.2f, juncPtr->box.w, std::min(11.5f, 96.2f - (jBot + 0.2f))};
+            if (acceptLane(subJWide, rhd ? "laneSubJunction_rhd" : "laneSubJunction", false)) return true;
         }
         if (card && card->valid) {
-            const float cY = std::min(85.0f, jBot);
-            RoiPct cardBotJ{card->pct.x + 0.4f, cY, std::max(14.0f, card->pct.w - 0.8f), std::min(14.0f, 99.0f - cY)};
-            if (acceptLane(cardBotJ, rhd ? "laneBelowJunction_rhd" : "laneBelowJunction")) return true;
+            const float cY = std::min(85.0f, jBot + 0.8f);
+            RoiPct cardBotJ{card->pct.x + 1.8f, cY, std::max(14.0f, card->pct.w - 3.6f), std::min(12.5f, 96.0f - cY)};
+            if (acceptLane(cardBotJ, rhd ? "laneBelowJunction_rhd" : "laneBelowJunction", true)) return true;
         }
     }
 
     // 2. Dynamic anchor to detected guidance card bottom (adapts to 10.25" & 12.3", LHD & RHD, normal & shifted cards)
     if (card && card->valid && card->pct.w >= 14.0f) {
         const float botPct = card->pct.y + card->pct.h;
-        // Prefer tight ~9.6% strip (~69px @720p) at bottom of turn card so road-name text above never triggers center-offset rejection
-        const float innerTopTight = std::max(card->pct.y + 14.0f, botPct - 9.6f);
-        if (botPct - innerTopTight >= 4.5f) {
-            RoiPct innerBotTight{card->pct.x + 0.5f, innerTopTight, std::max(12.0f, card->pct.w - 1.0f), botPct - innerTopTight - 0.2f};
-            if (acceptLane(innerBotTight, rhd ? "laneCardBottom_rhd" : "laneCardBottom")) return true;
+        // Inset x by 2.0% and bottom by 1.2% so rounded bottom corners never touch bright daytime map!
+        const float safeBot = botPct - 1.2f;
+        const float innerTopTight = std::max(card->pct.y + 14.0f, botPct - 10.4f);
+        if (safeBot - innerTopTight >= 4.5f) {
+            RoiPct innerBotTight{card->pct.x + 2.0f, innerTopTight, std::max(12.0f, card->pct.w - 4.0f), safeBot - innerTopTight};
+            if (acceptLane(innerBotTight, rhd ? "laneCardBottom_rhd" : "laneCardBottom", false)) return true;
         }
-        const float innerTop = std::max(card->pct.y + 14.0f, botPct - 12.5f);
-        if (botPct - innerTop >= 5.0f) {
-            RoiPct innerBot{card->pct.x + 0.5f, innerTop, std::max(12.0f, card->pct.w - 1.0f), botPct - innerTop - 0.2f};
-            if (acceptLane(innerBot, rhd ? "laneCardBottom_rhd" : "laneCardBottom")) return true;
+        const float innerTop = std::max(card->pct.y + 14.0f, botPct - 13.0f);
+        if (safeBot - innerTop >= 5.0f) {
+            RoiPct innerBot{card->pct.x + 2.0f, innerTop, std::max(12.0f, card->pct.w - 4.0f), safeBot - innerTop};
+            if (acceptLane(innerBot, rhd ? "laneCardBottom_rhd" : "laneCardBottom", false)) return true;
         }
-        if (botPct + 0.3f < 94.0f) {
-            RoiPct subCard{card->pct.x + 0.5f, botPct + 0.3f, std::max(12.0f, card->pct.w - 1.0f), std::min(12.5f, 99.0f - (botPct + 0.3f))};
-            if (acceptLane(subCard, rhd ? "laneSubCard_rhd" : "laneSubCard")) return true;
+        if (botPct + 0.5f < 94.0f) {
+            RoiPct subCard{card->pct.x + 2.0f, botPct + 0.5f, std::max(12.0f, card->pct.w - 4.0f), std::min(11.5f, 96.0f - (botPct + 0.5f))};
+            if (acceptLane(subCard, rhd ? "laneSubCard_rhd" : "laneSubCard", true)) return true;
         }
     }
 
     // 3. Fallback to configured ROIs (supports manual Web calibration overrides and split-screen Dashboard)
     if (side != 0) {
-        if (acceptLane(adj(cfg.laneUpper), rhd ? "laneUpper_rhd" : "laneUpper")) return true;
-        if (acceptLane(adj(cfg.laneUpperShifted), rhd ? "laneUpperShifted_rhd" : "laneUpperShifted")) return true;
-        if (acceptLane(adj(cfg.laneLower), rhd ? "laneLower_rhd" : "laneLower")) return true;
-        if (acceptLane(adj(cfg.laneLowerMid), rhd ? "laneLowerMid_rhd" : "laneLowerMid")) return true;
+        if (acceptLane(adj(cfg.laneUpper), rhd ? "laneUpper_rhd" : "laneUpper", true)) return true;
+        if (acceptLane(adj(cfg.laneUpperShifted), rhd ? "laneUpperShifted_rhd" : "laneUpperShifted", true)) return true;
+        if (acceptLane(adj(cfg.laneLower), rhd ? "laneLower_rhd" : "laneLower", true)) return true;
+        if (acceptLane(adj(cfg.laneLowerMid), rhd ? "laneLowerMid_rhd" : "laneLowerMid", true)) return true;
     }
-    if (acceptLane(adj(cfg.laneDashboard), rhd ? "laneDashboard_rhd" : "laneDashboard")) return true;
+    const bool dashHeaderOk = (card && card->valid) ||
+        checkHeaderRoiWithBg(frame, fw, fh, fmt, RoiPct{68.5f, 4.0f, 28.0f, 22.0f}, nullptr, nullptr, nullptr, nullptr) ||
+        checkHeaderRoiWithBg(frame, fw, fh, fmt, RoiPct{3.5f, 4.0f, 28.0f, 22.0f}, nullptr, nullptr, nullptr, nullptr);
+    if (dashHeaderOk && acceptLane(adj(cfg.laneDashboard), rhd ? "laneDashboard_rhd" : "laneDashboard")) return true;
     return false;
 }
 
@@ -1200,17 +1354,22 @@ bool extractJunction3d(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     }
 
     // 2. Fallback to configured ROIs (supports manual Web calibration overrides & split-screen Dashboard)
-    if (tryExtractJunctionRoi(frame, fw, fh, fmt, adj(cfg.junction3d), rhd, &out->img, &out->box)) {
-        out->active = true;
-        out->roiName = rhd ? "junction3d_rhd" : "junction3d";
-        return true;
+    if (card && card->valid) {
+        if (tryExtractJunctionRoi(frame, fw, fh, fmt, adj(cfg.junction3d), rhd, &out->img, &out->box)) {
+            out->active = true;
+            out->roiName = rhd ? "junction3d_rhd" : "junction3d";
+            return true;
+        }
+        if (tryExtractJunctionRoi(frame, fw, fh, fmt, adj(cfg.junction3dShifted), rhd, &out->img, &out->box)) {
+            out->active = true;
+            out->roiName = rhd ? "junction3dShifted_rhd" : "junction3dShifted";
+            return true;
+        }
     }
-    if (tryExtractJunctionRoi(frame, fw, fh, fmt, adj(cfg.junction3dShifted), rhd, &out->img, &out->box)) {
-        out->active = true;
-        out->roiName = rhd ? "junction3dShifted_rhd" : "junction3dShifted";
-        return true;
-    }
-    if (tryExtractJunctionRoi(frame, fw, fh, fmt, adj(cfg.junction3dDashboard), rhd, &out->img, &out->box)) {
+    const bool dashHeaderOk = (card && card->valid) ||
+        checkHeaderRoiWithBg(frame, fw, fh, fmt, RoiPct{68.5f, 4.0f, 28.0f, 22.0f}, nullptr, nullptr, nullptr, nullptr) ||
+        checkHeaderRoiWithBg(frame, fw, fh, fmt, RoiPct{3.5f, 4.0f, 28.0f, 22.0f}, nullptr, nullptr, nullptr, nullptr);
+    if (dashHeaderOk && tryExtractJunctionRoi(frame, fw, fh, fmt, adj(cfg.junction3dDashboard), rhd, &out->img, &out->box)) {
         out->active = true;
         out->roiName = rhd ? "junction3dDashboard_rhd" : "junction3dDashboard";
         return true;

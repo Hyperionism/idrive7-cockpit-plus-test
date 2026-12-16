@@ -72,12 +72,13 @@ function roundLanePath(path, r, headRun) {
     return out;
 }
 
-function laneGlyphSpec(dir, hasStraight, stemX) {
+function laneGlyphSpec(dir, hasStraight, stemX, isMulti) {
     const d = String(dir || '');
     const mir = laneDirSide(d);
     const sx = typeof stemX === 'number' ? stemX : 0;
+    const multi = typeof isMulti === 'boolean' ? isMulti : Boolean(hasStraight);
     if (/UTURN|U_TURN/.test(d)) {
-        if (!hasStraight) {
+        if (!multi) {
             // Full-height standalone U-turn with wide open hairpin channel
             const p = [[12, 35], [12, -14]];
             for (let i = 1; i <= 8; i++) {
@@ -94,21 +95,31 @@ function laneGlyphSpec(dir, hasStraight, stemX) {
             p.push([localSx + 10 + 10 * Math.cos(a), -10 - 10 * Math.sin(a)]);
         }
         p.push([localSx + 20, 15]);
-        return { path: p, mir, head: 0.74, round: 0, widthScale: 0.84 };
+        return { path: p, mir, head: 0.72, round: 0, widthScale: 0.76 };
     }
     const deg = laneTurnDeg(d);
-    if (deg === 0) return { path: [[sx, 35], [sx, -37]], mir: 1, head: 1.0, round: 0 };
-    if (!hasStraight) {
+    if (deg === 0) {
+        return multi
+            ? { path: [[sx, 35], [sx, -37]], mir: 1, head: 0.90, round: 0, widthScale: 0.78 }
+            : { path: [[sx, 35], [sx, -37]], mir: 1, head: 1.0, round: 0 };
+    }
+    if (!multi) {
         // Standalone turning lane: full-height stem + rounded bend so turning lanes match straight height
         if (deg === 90) return { path: [[-8, 35], [-8, -15], [25, -15]], mir, head: 0.96, round: 9 };
         if (deg === 45) return { path: [[-4, 35], [-4, -1], [24, -31]], mir, head: 0.96, round: 9 };
         return { path: [[-10, 35], [-10, -16], [23, 17]], mir, head: 0.92, round: 9 };
     }
-    // Combo lane (straight + turn): stem shifted slightly opposite the turn so the arm has clear horizontal neck
+    // Multi-direction combo lane (straight + turn OR left + right): share ONE stem so arrows never cross or fuse
     const localSx = sx * mir;
-    if (deg === 90) return { path: [[localSx, 35], [localSx, 3], [27, 3]], mir, head: 0.80, round: 7 };
-    if (deg === 45) return { path: [[localSx, 35], [localSx, 7], [26, -18]], mir, head: 0.82, round: 7 };
-    return { path: [[localSx, 35], [localSx, -2], [24, 21]], mir, head: 0.80, round: 7 };
+    if (deg === 90) {
+        const by = hasStraight ? 12 : -4;
+        return { path: [[localSx, 35], [localSx, by], [hasStraight ? 27 : 26, by]], mir, head: 0.74, round: 6, widthScale: 0.76 };
+    }
+    if (deg === 45) {
+        const by = hasStraight ? 10 : -2;
+        return { path: [[localSx, 35], [localSx, by], [26, hasStraight ? -16 : -28]], mir, head: 0.76, round: 6, widthScale: 0.76 };
+    }
+    return { path: [[localSx, 35], [localSx, 2], [24, 22]], mir, head: 0.74, round: 6, widthScale: 0.76 };
 }
 
 function drawLaneArrowPath(cv, path, X, Y, s, W, col, headScale) {
@@ -151,15 +162,16 @@ function drawBoldLaneArrows(cv, lane, cx, cy, cellW, cellH, col, dim) {
     const others = Array.isArray(lane.others) ? lane.others : [];
     const blocked = lane.info === 'BLOCKED';
     const allDirs = others.concat(follows);
+    const isMulti = allDirs.length > 1;
     const hasStraight = allDirs.some((d) => d === 'STRAIGHT_ON');
     const hasLeft = allDirs.some((d) => /LEFT/.test(String(d || '')));
     const hasRight = allDirs.some((d) => /RIGHT/.test(String(d || '')));
     // Shift shared stem slightly away from a one-sided combo turn so the turn arm is bold & unmistakable
-    const stemX = hasStraight ? (hasRight && !hasLeft ? -7 : (hasLeft && !hasRight ? 7 : 0)) : 0;
+    const stemX = hasStraight ? (hasRight && !hasLeft ? -9 : (hasLeft && !hasRight ? 9 : 0)) : 0;
 
     const one = (d, c) => {
         if (!d || d === 'NONE' || LANE_TURN_DIRECTIONS.indexOf(d) < 0) return;
-        const g = laneGlyphSpec(d, hasStraight, stemX);
+        const g = laneGlyphSpec(d, hasStraight, stemX, isMulti);
         const X = (p) => cx + p[0] * g.mir * s;
         const Y = (p) => cy + p[1] * s;
         const pts = g.round ? roundLanePath(g.path, g.round, 15 * (g.head || 1)) : g.path;

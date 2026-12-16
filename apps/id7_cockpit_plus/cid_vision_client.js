@@ -362,6 +362,8 @@ class CidVisionClient {
         } else {
             this.state.lane.active = false;
             this.state.lane.lanes = [];
+            this.state.lane.rgba = null;
+            this.state.lane.hash = '';
         }
 
         const rJunc = raw.junction || {};
@@ -379,57 +381,25 @@ class CidVisionClient {
                         };
                     } else {
                         this.state.junction.active = false;
+                        this.state.junction.rgba = null;
+                        this.state.junction.hash = '';
                     }
                 } catch (e) {
                     this.state.junction.active = false;
+                    this.state.junction.rgba = null;
+                    this.state.junction.hash = '';
                 }
             } else {
                 this.state.junction.active = true;
             }
         } else {
             this.state.junction.active = false;
+            this.state.junction.rgba = null;
+            this.state.junction.hash = '';
         }
 
-        // Priority-2 CarPlay preview crop (/dev/shm/cockpit-vision/carplay_preview.rgb: 408x180 RGB24 from waze-on-cluster 2.9.9)
-        try {
-            const cpPath = path.join(this.shmDir, 'carplay_preview.rgb');
-            const cpStat = fs.statSync(cpPath);
-            if (now - cpStat.mtimeMs < 5000 && cpStat.size === 408 * 180 * 3) {
-                if (cpStat.mtimeMs !== this._lastCpPrevMtime || !this.state.carplayJunction.rgba) {
-                    const rawRgb = fs.readFileSync(cpPath);
-                    const cp = this.layout.carplayJunction || DEFAULT_LAYOUT.carplayJunction;
-                    const sx0 = Math.max(0, Math.min(407, Math.round((cp.x || 32) * 408 / 100)));
-                    const sy0 = Math.max(0, Math.min(179, Math.round((cp.y || 22) * 180 / 100)));
-                    const cw = Math.max(32, Math.min(408 - sx0, Math.round((cp.w || 36) * 408 / 100)));
-                    const ch = Math.max(32, Math.min(180 - sy0, Math.round((cp.h || 56) * 180 / 100)));
-                    const rgba = Buffer.alloc(cw * ch * 4);
-                    for (let y = 0; y < ch; y++) {
-                        for (let x = 0; x < cw; x++) {
-                            const so = ((sy0 + y) * 408 + (sx0 + x)) * 3;
-                            const doff = (y * cw + x) * 4;
-                            rgba[doff] = rawRgb[so];
-                            rgba[doff + 1] = rawRgb[so + 1];
-                            rgba[doff + 2] = rawRgb[so + 2];
-                            rgba[doff + 3] = 255;
-                        }
-                    }
-                    this._lastCpPrevMtime = cpStat.mtimeMs;
-                    this.state.carplayJunction = {
-                        active: true,
-                        w: cw,
-                        h: ch,
-                        hash: 'cp:' + Math.round(cpStat.mtimeMs),
-                        rgba,
-                    };
-                } else {
-                    this.state.carplayJunction.active = true;
-                }
-            } else {
-                this.state.carplayJunction.active = false;
-            }
-        } catch (e) {
-            this.state.carplayJunction.active = false;
-        }
+        // CarPlay preview crop polling removed to eliminate OAP Node 8 external Buffer churn
+        this.state.carplayJunction = { active: false, w: 0, h: 0, hash: '', rgba: null };
 
         return this.state;
     }

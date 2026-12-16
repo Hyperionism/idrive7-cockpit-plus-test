@@ -20,7 +20,7 @@ const DEFAULT_MGU_FONT_DIR = '/mnt/dataro/dataro2/hmi/common/font';
 const SHARED_FONT_DIR = '/var/opt/cluster-render/fonts';
 const LATIN_PACK_FILENAME = 'latin_auto.pack';
 const CJK_PACK_FILENAME = 'cjk_gothic.pack';
-const GLYPH_CACHE_MAX = 1600;
+const GLYPH_CACHE_MAX = 700;
 const EMPTY_ALPHA = new Uint8Array(0);
 const PLAIN_FALLBACK = {
     0x2018: 0x27, 0x2019: 0x27, 0x201c: 0x22, 0x201d: 0x22,
@@ -572,8 +572,8 @@ function warmupCommonCjkGlyphs(log) {
             cps.push(cp);
         }
     }
-    const boldSizes = [15, 17, 19, 22];
-    const regSizes = [14, 17];
+    const boldSizes = [17, 19, 22];
+    const regSizes = [14];
     const tasks = [];
     for (let i = 0; i < cps.length; i++) {
         for (let j = 0; j < boldSizes.length; j++) {

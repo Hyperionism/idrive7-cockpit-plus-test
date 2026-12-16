@@ -583,6 +583,8 @@ class NavTracker {
         this.lanes = null;
         this.lanesAt = -Infinity;
         this.lanePromo = null;
+        this.routeEverHadNativeLanes = false;
+        this.isSelfInjectingLanes = null;
         this.turnKey = '';
         this.lanesSeenForTurn = false;
         this.lanesSwitchedToMiniMap = false;
@@ -669,6 +671,7 @@ class NavTracker {
         this.zeroRemainSince = 0;
         this.lanes = null;
         this.lanePromo = null;
+        this.routeEverHadNativeLanes = false;
         this.turnKey = '';
         this.lanesSeenForTurn = false;
         this.lanesSwitchedToMiniMap = false;
@@ -807,6 +810,9 @@ class NavTracker {
                 }
                 this.lanes = decoded;
                 this.lanesAt = now;
+                if (!(typeof this.isSelfInjectingLanes === 'function' && this.isSelfInjectingLanes())) {
+                    this.routeEverHadNativeLanes = true;
+                }
                 if (this.turnKey !== '') this.lanesSeenForTurn = true;
                 this.lanesSwitchedToMiniMap = false;
                 this.lanesMiniMapSince = 0;
@@ -1138,6 +1144,7 @@ class NavTracker {
             show,
             lanes,
             hasLanes,
+            routeEverHadNativeLanes: Boolean(routeActive && this.routeEverHadNativeLanes),
             hasStackedLanes,
             laneAnimating,
             turnDistMeters,

@@ -728,7 +728,7 @@ function paintEllipticalGlow(cv, cx, cy, rx, ry, rgb, peakAlpha) {
 }
 
 const WING_BG_CACHE = new Map();
-const WING_BG_CACHE_MAX = 12;
+const WING_BG_CACHE_MAX = 2;
 
 function getWingContrastTemplate(w, h, cx, cy, glowRgb, glowAlpha, o) {
     const rx = typeof o.rx === 'number' ? o.rx : 204;
@@ -1607,8 +1607,9 @@ class OverlayRenderer {
         );
         // Decoupled HUD & Cluster: Cluster uses BMW OEM when oemAmapLaneActive, while HUD follows
         // hudNativeLaneStyle (keeps Cockpit+ redrawn/cutout lane bar by default without breaking HUD junction).
+        const nativeLaneLocked = Boolean(hn && hn.routeEverHadNativeLanes);
         const showHudCidLane = Boolean(
-            showHud && !hudPauseInSport && cidLaneMode !== 'off' && !lanesOn && cidLaneObj
+            showHud && !hudPauseInSport && cidLaneMode !== 'off' && !lanesOn && !nativeLaneLocked && cidLaneObj
         );
         const showAnyHudLane = showHudNativeLane || showHudCidLane;
         const hudLayoutProfile = s.hudLayoutProfile === 'reduced' ? 'reduced' : 'standard';
@@ -1732,8 +1733,8 @@ class OverlayRenderer {
             this._bcBase = curBcStep;
         }
         const activeAlert = (rawAlert && !this._alertDismissed) ? rawAlert : null;
-        // Right-BC Junction: Priority 1 = CID 3D junction (at any distance); Priority 2 = 150m CarPlay preview crop
-        const bcJuncObj = cidJuncObj || ((wantCarplayHudJunc && cpJuncObj) ? cpJuncObj : null);
+        // Right-BC Junction: show genuine CID 2D/3D real-view junction only (never duplicate ordinary CarPlay map crop)
+        const bcJuncObj = cidJuncObj || null;
         const juncKey = (s.cidJunctionCluster !== false && bcJuncObj) ? String(bcJuncObj.hash || 'junc') : '';
         if (!juncKey) {
             this._activeJunctionKey = '';
@@ -2399,7 +2400,7 @@ class OverlayRenderer {
             }
 
             // 1g. Optional Cluster Transparent CID Lane Cutout (only when protocol lanes & Amap OEM lane injection absent)
-            if (cidLaneMode === 'both' && !lanesOn && !oemAmapLaneActive && cidLaneObj) {
+            if (cidLaneMode === 'both' && !lanesOn && !nativeLaneLocked && !oemAmapLaneActive && cidLaneObj) {
                 const clNx = clamp(Number(s.clusterCidLaneNudgeX) || 0, -520, 520);
                 const clNy = clamp(Number(s.clusterCidLaneNudgeY) || 0, -500, 120);
                 const clW = Math.round(CLUSTER_CID_LANE_BASE.w * clusterCidLaneScale);
@@ -2577,10 +2578,9 @@ class OverlayRenderer {
             this._setVisible('hud_junction', false);
         }
         if (typeof model.syncHudJunctionCrop === 'function') {
-            const wantBcPreview = Boolean(wantCarplayHudJunc && s.cidJunctionCluster !== false && !cidJuncObj);
             model.syncHudJunctionCrop({
                 on: wantCarplayHudJunc,
-                preview: wantBcPreview,
+                preview: false,
                 x: hudJuncRect.x,
                 y: hudJuncRect.y,
                 w: hudJuncRect.w,
@@ -2601,7 +2601,7 @@ class OverlayRenderer {
                 drawLaneRow(lHudL.cv, hn.show.lanes, Math.round(hudLaneRect.w / 2), laneCy,
                     [242, 245, 250, 255], [130, 142, 158, 210], [56, 199, 255, 255], {
                         maxW: hudLaneRect.w - 12,
-                        cellMaxW: 36,
+                        cellMaxW: 42,
                         h: laneRowH,
                         alpha: 1,
                         underlineAlpha: 1,
@@ -4697,25 +4697,18 @@ class OverlayRenderer {
     _paintRightJunction(cv, junc, ox, oy, turnDistMeters) {
         cv.clear(COL.clear);
         if (!junc || !junc.rgba || !junc.w || !junc.h) return;
-        // Clean 4:3 rectangular card strictly inside KOMBI4 right-wing safe pocket
-        // (world x=1300..1644, y=198..488: >=14px clear of right tach bezel ticks & >=22px above GEAR_WIN)
-        const cardX = 56, cardY = 110, cardW = 344, cardH = 290;
-        cv.roundRect(cardX, cardY, cardW, cardH, 10, [110, 185, 255, 215]);
-        cv.roundRect(cardX + 2, cardY + 2, cardW - 4, cardH - 4, 8, [6, 12, 22, 236]);
-        const label = (typeof turnDistMeters === 'number' && isFinite(turnDistMeters) && turnDistMeters > 0)
-            ? (tr('3D JUNCTION') + '  ' + Math.round(turnDistMeters) + 'm')
-            : tr('3D JUNCTION');
-        drawTextOutline(cv, label, cardX + Math.round(cardW / 2), cardY + 7, 16, COL.white, { align: 'center', font: 'label' });
-
-        // Crisp unclipped 4:3 rectangular 3D junction image (332x250) with bilinear scaling
-        const imgX = cardX + 6;
-        const imgY = cardY + 34;
-        const imgW = cardW - 12;
-        const imgH = cardH - 40;
+        // Minimalist OEM full-bleed 4:3 rounded card inside KOMBI4 right-wing safe pocket
+        // (world x=1300..1644, y=204..468: >=14px clear of right tach bezel ticks & >=22px above GEAR_WIN)
+        const cardX = 56, cardY = 116, cardW = 344, cardH = 264;
+        cv.roundRect(cardX - 2, cardY - 2, cardW + 4, cardH + 4, 16, [0, 0, 0, 110]);
+        const imgX = cardX;
+        const imgY = cardY;
+        const imgW = cardW;
+        const imgH = cardH;
         const sw = junc.w, sh = junc.h, rgba = junc.rgba;
         const scaleX = sw / imgW;
         const scaleY = sh / imgH;
-        const rad = 4;
+        const rad = 14;
         for (let py = 0; py < imgH; py++) {
             const dy = imgY + py;
             if (dy < 0 || dy >= cv.h) continue;
@@ -4725,18 +4718,27 @@ class OverlayRenderer {
             const fy = syF - sy0;
             const rowOff = dy * cv.w;
             for (let px = 0; px < imgW; px++) {
+                let dEdge = Math.min(Math.min(px, imgW - 1 - px), Math.min(py, imgH - 1 - py));
                 if (px < rad && py < rad) {
                     const ux = rad - px, uy = rad - py;
-                    if (ux * ux + uy * uy > rad * rad) continue;
+                    const dist = Math.sqrt(ux * ux + uy * uy);
+                    if (dist > rad) continue;
+                    dEdge = Math.min(dEdge, rad - dist);
                 } else if (px >= imgW - rad && py < rad) {
                     const ux = px - (imgW - rad - 1), uy = rad - py;
-                    if (ux * ux + uy * uy > rad * rad) continue;
+                    const dist = Math.sqrt(ux * ux + uy * uy);
+                    if (dist > rad) continue;
+                    dEdge = Math.min(dEdge, rad - dist);
                 } else if (px < rad && py >= imgH - rad) {
                     const ux = rad - px, uy = py - (imgH - rad - 1);
-                    if (ux * ux + uy * uy > rad * rad) continue;
+                    const dist = Math.sqrt(ux * ux + uy * uy);
+                    if (dist > rad) continue;
+                    dEdge = Math.min(dEdge, rad - dist);
                 } else if (px >= imgW - rad && py >= imgH - rad) {
                     const ux = px - (imgW - rad - 1), uy = py - (imgH - rad - 1);
-                    if (ux * ux + uy * uy > rad * rad) continue;
+                    const dist = Math.sqrt(ux * ux + uy * uy);
+                    if (dist > rad) continue;
+                    dEdge = Math.min(dEdge, rad - dist);
                 }
                 const dx = imgX + px;
                 if (dx < 0 || dx >= cv.w) continue;
@@ -4752,11 +4754,22 @@ class OverlayRenderer {
                 const w10 = fx * (1 - fy);
                 const w01 = (1 - fx) * fy;
                 const w11 = fx * fy;
+                let r = Math.round(rgba[o00] * w00 + rgba[o10] * w10 + rgba[o01] * w01 + rgba[o11] * w11);
+                let g = Math.round(rgba[o00 + 1] * w00 + rgba[o10 + 1] * w10 + rgba[o01 + 1] * w01 + rgba[o11 + 1] * w11);
+                let b = Math.round(rgba[o00 + 2] * w00 + rgba[o10 + 2] * w10 + rgba[o01 + 2] * w01 + rgba[o11 + 2] * w11);
+                let a = dEdge < 1.0 ? Math.round(252 * dEdge) : 252;
+                // Subtle 1px titanium-white inner highlight rim ([255,255,255,45] blended)
+                if (dEdge >= 0.5 && dEdge < 1.6) {
+                    const blend = 45 / 255;
+                    r = Math.round(r * (1 - blend) + 255 * blend);
+                    g = Math.round(g * (1 - blend) + 255 * blend);
+                    b = Math.round(b * (1 - blend) + 255 * blend);
+                }
                 const doff = (rowOff + dx) * 4;
-                cv.d[doff] = Math.round(rgba[o00] * w00 + rgba[o10] * w10 + rgba[o01] * w01 + rgba[o11] * w11);
-                cv.d[doff + 1] = Math.round(rgba[o00 + 1] * w00 + rgba[o10 + 1] * w10 + rgba[o01 + 1] * w01 + rgba[o11 + 1] * w11);
-                cv.d[doff + 2] = Math.round(rgba[o00 + 2] * w00 + rgba[o10 + 2] * w10 + rgba[o01 + 2] * w01 + rgba[o11 + 2] * w11);
-                cv.d[doff + 3] = 252;
+                cv.d[doff] = r;
+                cv.d[doff + 1] = g;
+                cv.d[doff + 2] = b;
+                cv.d[doff + 3] = a;
             }
         }
     }
@@ -4770,7 +4783,7 @@ class OverlayRenderer {
         for (let y = 0; y < dh; y++) {
             const sy = Math.min(sh - 1, Math.floor(y * sh / dh));
             for (let x = 0; x < dw; x++) {
-                // Rounded corner clip + crisp 2px rim
+                // Clean borderless anti-aliased rounded corners (no harsh colored frame)
                 let dEdge = Math.min(Math.min(x, dw - 1 - x), Math.min(y, dh - 1 - y));
                 if (x < rad && y < rad) {
                     const dx = rad - x, dy = rad - y;
@@ -4794,19 +4807,12 @@ class OverlayRenderer {
                     dEdge = Math.min(dEdge, rad - dist);
                 }
                 const doff = (y * dw + x) * 4;
-                if (dEdge < 2.0) {
-                    cv.d[doff] = 120;
-                    cv.d[doff + 1] = 195;
-                    cv.d[doff + 2] = 255;
-                    cv.d[doff + 3] = 210;
-                    continue;
-                }
                 const sx = Math.min(sw - 1, Math.floor(x * sw / dw));
                 const so = (sy * sw + sx) * 4;
                 cv.d[doff] = junc.rgba[so];
                 cv.d[doff + 1] = junc.rgba[so + 1];
                 cv.d[doff + 2] = junc.rgba[so + 2];
-                cv.d[doff + 3] = 248;
+                cv.d[doff + 3] = dEdge < 1.0 ? Math.max(0, Math.round(248 * dEdge)) : 248;
             }
         }
     }

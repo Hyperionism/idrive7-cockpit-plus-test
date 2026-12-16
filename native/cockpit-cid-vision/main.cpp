@@ -30,8 +30,34 @@ extern char **environ;
 namespace {
 
 constexpr int64_t kDeadmanMs = 15000;
-constexpr int64_t kActiveGrabIntervalMs = 500;
+constexpr int64_t kGrabChangingMs = 350;
+constexpr int64_t kGrabStaticMs = 700;
+constexpr int64_t kGrabNoCardMs = 1000;
 constexpr int64_t kGrabTimeoutMs = 2500;
+
+uint64_t computeRegionFingerprint(const uint8_t *frame, uint32_t fw, uint32_t fh,
+                                  cockpit_vision::PixelFormat fmt) {
+    if (!frame || fw < 160 || fh < 90) return 0;
+    const size_t bpp = (fmt == cockpit_vision::PixelFormat::RGB24) ? 3 : 4;
+    uint64_t h = 14695981039346656037ULL;
+    const int y0 = (int)(fh * 0.02f);
+    const int y1 = (int)(fh * 0.96f);
+    const int bands[2][2] = {
+        {(int)(fw * 0.06f), (int)(fw * 0.44f)},
+        {(int)(fw * 0.56f), (int)(fw * 0.94f)},
+    };
+    for (int b = 0; b < 2; b++) {
+        for (int y = y0; y < y1; y += 16) {
+            for (int x = bands[b][0]; x < bands[b][1]; x += 16) {
+                const size_t o = ((size_t)y * fw + (size_t)x) * bpp;
+                h ^= (uint64_t)frame[o];     h *= 1099511628211ULL;
+                h ^= (uint64_t)frame[o + 1]; h *= 1099511628211ULL;
+                h ^= (uint64_t)frame[o + 2]; h *= 1099511628211ULL;
+            }
+        }
+    }
+    return h;
+}
 
 bool matchFrameDims(size_t fsize, uint32_t *fwOut, uint32_t *fhOut,
                     cockpit_vision::PixelFormat *fmtOut, std::string *fmtNameOut) {
@@ -559,6 +585,9 @@ int main(int argc, char **argv) {
     uint64_t framesRead = 0;
     uint64_t lastLaneHash = 0;
     uint64_t lastJuncHash = 0;
+    uint64_t lastFrameFp = 0;
+    int staticStreak = 0;
+    bool lastCardValid = false;
     bool lastLaneActive = false;
     bool lastJuncActive = false;
     bool wasActive = false;
@@ -567,6 +596,10 @@ int main(int argc, char **argv) {
     int64_t lastPreviewTs = 0;
     int64_t nextGrabAtMs = 0;
     int failStreak = 0;
+    cockpit_vision::LaneResult cachedLane;
+    cockpit_vision::JunctionResult cachedJunc;
+    cockpit_vision::CardBox cachedCard;
+    int cachedSide = 0;
 
     writeStateJson(shmDir, ++rev, false, cockpit_vision::LaneResult(), cockpit_vision::JunctionResult(),
                    cockpit_vision::CardBox(), diag, 0, framesRead, "unknown");
@@ -589,6 +622,13 @@ int main(int argc, char **argv) {
                 lastJuncActive = false;
                 lastLaneHash = 0;
                 lastJuncHash = 0;
+                lastFrameFp = 0;
+                staticStreak = 0;
+                lastCardValid = false;
+                cachedLane = cockpit_vision::LaneResult();
+                cachedJunc = cockpit_vision::JunctionResult();
+                cachedCard = cockpit_vision::CardBox();
+                cachedSide = 0;
                 writeStateJson(shmDir, ++rev, false, cockpit_vision::LaneResult(), cockpit_vision::JunctionResult(),
                                cockpit_vision::CardBox(), diag, lastPreviewTs, framesRead, "unknown");
                 lastStateWriteMs = now;
@@ -622,38 +662,56 @@ int main(int argc, char **argv) {
         failStreak = 0;
         framesRead++;
         const int64_t afterGrab = nowMs();
-        nextGrabAtMs = afterGrab + kActiveGrabIntervalMs;
 
-        cockpit_vision::LaneResult lane;
-        cockpit_vision::JunctionResult junc;
-        cockpit_vision::CardBox card;
-        int detectedSide = 0;
-        pipeline.processFrame(frameBuf.data(), frameW, frameH, pixFmt,
-                              cfg, ctrl.active && ctrl.needLane, ctrl.active && ctrl.needJunction,
-                              &lane, &junc, &detectedSide, &card);
-        const char *sideName = detectedSide == 2 ? "right" : (detectedSide == 1 ? "left" : "unknown");
+        const uint64_t frameFp = computeRegionFingerprint(frameBuf.data(), frameW, frameH, pixFmt);
+        const bool fpUnchanged = (framesRead > 1 && frameFp != 0 && frameFp == lastFrameFp);
+        lastFrameFp = frameFp;
 
         bool stateDirty = false;
-        if (lane.active != lastLaneActive || (lane.active && lane.img.hash != lastLaneHash)) {
-            if (lane.active) {
-                writeAtomic(shmDir + "/lane.rgba", lane.img.rgba.data(), lane.img.rgba.size());
-                lastLaneHash = lane.img.hash;
-            } else {
-                lastLaneHash = 0;
+        if (fpUnchanged) {
+            staticStreak++;
+        } else {
+            staticStreak = 0;
+            cockpit_vision::LaneResult lane;
+            cockpit_vision::JunctionResult junc;
+            cockpit_vision::CardBox card;
+            int detectedSide = 0;
+            pipeline.processFrame(frameBuf.data(), frameW, frameH, pixFmt,
+                                  cfg, ctrl.active && ctrl.needLane, ctrl.active && ctrl.needJunction,
+                                  &lane, &junc, &detectedSide, &card);
+            cachedLane = lane;
+            cachedJunc = junc;
+            cachedCard = card;
+            cachedSide = detectedSide;
+            lastCardValid = card.valid || lane.active || junc.active;
+
+            if (lane.active != lastLaneActive || (lane.active && lane.img.hash != lastLaneHash)) {
+                if (lane.active) {
+                    writeAtomic(shmDir + "/lane.rgba", lane.img.rgba.data(), lane.img.rgba.size());
+                    lastLaneHash = lane.img.hash;
+                } else {
+                    lastLaneHash = 0;
+                }
+                lastLaneActive = lane.active;
+                stateDirty = true;
             }
-            lastLaneActive = lane.active;
-            stateDirty = true;
-        }
-        if (junc.active != lastJuncActive || (junc.active && junc.img.hash != lastJuncHash)) {
-            if (junc.active) {
-                writeAtomic(shmDir + "/junction.rgba", junc.img.rgba.data(), junc.img.rgba.size());
-                lastJuncHash = junc.img.hash;
-            } else {
-                lastJuncHash = 0;
+            if (junc.active != lastJuncActive || (junc.active && junc.img.hash != lastJuncHash)) {
+                if (junc.active) {
+                    writeAtomic(shmDir + "/junction.rgba", junc.img.rgba.data(), junc.img.rgba.size());
+                    lastJuncHash = junc.img.hash;
+                } else {
+                    lastJuncHash = 0;
+                }
+                lastJuncActive = junc.active;
+                stateDirty = true;
             }
-            lastJuncActive = junc.active;
-            stateDirty = true;
         }
+
+        const int64_t grabIntervalMs = !lastCardValid
+            ? kGrabNoCardMs
+            : (staticStreak >= 1 ? kGrabStaticMs : kGrabChangingMs);
+        nextGrabAtMs = afterGrab + grabIntervalMs;
+        const char *sideName = cachedSide == 2 ? "right" : (cachedSide == 1 ? "left" : "unknown");
 
         const int64_t previewIntervalMs = ctrl.calibrate ? 1000 : 4000;
         if ((ctrl.calibrate || ctrl.recordFrames) && afterGrab - lastPreviewMs >= previewIntervalMs) {
@@ -668,7 +726,7 @@ int main(int argc, char **argv) {
 
         // Write immediately on change, or heartbeat every 3s while active
         if (stateDirty || (afterGrab - lastStateWriteMs >= 3000)) {
-            writeStateJson(shmDir, ++rev, true, lane, junc, card, diag, lastPreviewTs, framesRead, sideName);
+            writeStateJson(shmDir, ++rev, true, cachedLane, cachedJunc, cachedCard, diag, lastPreviewTs, framesRead, sideName);
             lastStateWriteMs = afterGrab;
         }
     }
