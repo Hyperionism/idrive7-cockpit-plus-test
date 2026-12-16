@@ -1104,9 +1104,11 @@ async function testAmapOemLaneInjectorLogic() {
   assert.strictEqual(decideLaneAction(st, ctrlCutout, { app: 'amap', lane: { active: true, lanes } }, false).action, 'clear', 'Switching to cutout must clear OEM lanes');
   assert.strictEqual(decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes } }, true).action, 'yield', 'Foreign active guidance must yield');
 
-  // Verify cockpit-cid-vision.service uses real MGU groups (no nonexistent mgu_wayland) & main.cpp uses center.rgb + multi-res
+  // Verify cockpit-cid-vision.service uses real MGU groups (no video/mgu_wayland), Makefile sets MGU PT_INTERP, & main.cpp uses center.rgb + multi-res
   const cidSvc = fs.readFileSync(path.join(ROOT, 'tools', 'cockpit-fullview', 'units', 'cockpit-cid-vision.service'), 'utf8');
-  assert.ok(cidSvc.includes('User=hmi_5000') && cidSvc.includes('SupplementaryGroups=tm_oap_app video') && !cidSvc.includes('mgu_wayland'));
+  assert.ok(cidSvc.includes('User=hmi_5000') && /^SupplementaryGroups=tm_oap_app\r?$/m.test(cidSvc) && !cidSvc.includes('mgu_wayland') && !cidSvc.includes('video'));
+  const cidMake = fs.readFileSync(path.join(ROOT, 'native', 'cockpit-cid-vision', 'Makefile'), 'utf8');
+  assert.ok(cidMake.includes('-Wl,--dynamic-linker=/lib/ld-linux-x86-64.so.2'));
   const cidMain = fs.readFileSync(path.join(ROOT, 'native', 'cockpit-cid-vision', 'main.cpp'), 'utf8');
   assert.ok(cidMain.includes('center.rgb') && cidMain.includes('1920, 720') && cidMain.includes('1440, 540'));
 }

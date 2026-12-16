@@ -102,8 +102,9 @@ jobs:
       - name: Build & test native C++ CID vision daemon (Ubuntu 18.04 MGU ABI)
         run: |
           docker run --rm -v "$PWD/native/cockpit-cid-vision:/src" -w /src ubuntu:18.04 bash -c "
-            apt-get update -qq && apt-get install -y -qq g++ make >/dev/null
+            apt-get update -qq && apt-get install -y -qq g++ make binutils >/dev/null
             make clean all test
+            readelf -l cockpit-cid-vision | grep -F 'program interpreter: /lib/ld-linux-x86-64.so.2'
           "
           cp native/cockpit-cid-vision/cockpit-cid-vision tools/cockpit-fullview/files/cockpit-cid-vision
           chmod +x tools/cockpit-fullview/files/cockpit-cid-vision
@@ -132,7 +133,8 @@ jobs:
           CR_VER=$(node -e "console.log(require('./native/fullview-patch.js').UPSTREAM_PINS.clusterRenderVersion)")
           WOC_VER=$(node -e "console.log(require('./native/fullview-patch.js').UPSTREAM_PINS.wazeOnClusterVersion)")
           WOC_APP_VER=$(node -e "console.log(require('./native/fullview-patch.js').UPSTREAM_PINS.robertnWazeAppVersion)")
-          NOTES="Cockpit+ v${VER} full open-source FullView 1632x720 suite for BMW iDrive 7 (cluster-render ${CR_VER} + waze-on-cluster ${WOC_VER} + robertn_waze_cluster ${WOC_APP_VER} + cockpit-fullview 1.2.2 + id7_cockpit_plus ${VER}). Zero paid components required."
+          CFV_VER=$(node -e "console.log(require('./tools/cockpit-fullview/component.json').version)")
+          NOTES="Cockpit+ v${VER} full open-source FullView 1632x720 suite for BMW iDrive 7 (cluster-render ${CR_VER} + waze-on-cluster ${WOC_VER} + robertn_waze_cluster ${WOC_APP_VER} + cockpit-fullview ${CFV_VER} + id7_cockpit_plus ${VER}). Zero paid components required."
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${ASSETS[@]}" --clobber
           else

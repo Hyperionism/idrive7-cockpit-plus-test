@@ -5965,8 +5965,11 @@ function inBox(x, y, box) {
             'cockpit-cid-vision must support 1920x720 and 1440x540 CID resolutions');
         const svc2 = fs.readFileSync(path.join(ROOT, 'tools', 'cockpit-fullview', 'units', 'cockpit-cid-vision.service'), 'utf8');
         assert(svc2.indexOf('User=hmi_5000') >= 0 && svc2.indexOf('PermissionsStartOnly=true') >= 0, 'cockpit-cid-vision.service must run as hmi_5000 with PermissionsStartOnly=true');
-        assert(svc2.indexOf('mgu_wayland') < 0 && svc2.indexOf('SupplementaryGroups=tm_oap_app video') >= 0,
-            'cockpit-cid-vision.service must NOT reference nonexistent mgu_wayland group');
+        assert(svc2.indexOf('mgu_wayland') < 0 && /^SupplementaryGroups=tm_oap_app\r?$/m.test(svc2),
+            'cockpit-cid-vision.service must use SupplementaryGroups=tm_oap_app only (no video/mgu_wayland)');
+        const cidMake = fs.readFileSync(path.join(ROOT, 'native', 'cockpit-cid-vision', 'Makefile'), 'utf8');
+        assert(cidMake.indexOf('-Wl,--dynamic-linker=/lib/ld-linux-x86-64.so.2') >= 0,
+            'cockpit-cid-vision Makefile must set MGU PT_INTERP to /lib/ld-linux-x86-64.so.2');
     });
 
     await test('v0.9.38 optimizations: fast car_schematic, G20 MDrive gear unlock, tripArcTheme palettes & QR log export', async () => {
