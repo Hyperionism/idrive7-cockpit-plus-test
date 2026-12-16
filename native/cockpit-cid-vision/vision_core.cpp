@@ -48,6 +48,57 @@ inline int colorDistL1(uint8_t r1, uint8_t g1, uint8_t b1,
     return std::abs((int)r1 - (int)r2) + std::abs((int)g1 - (int)g2) + std::abs((int)b1 - (int)b2);
 }
 
+inline bool isGoogleMapsTeal(uint8_t r, uint8_t g, uint8_t b) {
+    // Google Maps CarPlay header (day & night identical: RGB(0..1, 96..99, 98..99); sub-bar RGB(0..1, 63..70, 66..70))
+    return r <= 24 && g >= 58 && g <= 120 && b >= 58 && b <= 120 &&
+           ((int)g - (int)r >= 44) && ((int)b - (int)r >= 44) &&
+           std::abs((int)g - (int)b) <= 22;
+}
+
+bool hasCarplayDock(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt, int side) {
+    if (!frame || fw < 320 || fh < 180 || (side != 1 && side != 2)) return false;
+    const int dx0 = (side == 1) ? 2 : (int)(fw * 0.928f);
+    const int dx1 = (side == 1) ? (int)(fw * 0.072f) : ((int)fw - 2);
+    if (dx1 <= dx0 + 4) return false;
+    int lumSum = 0, brightPx = 0, tot = 0;
+    for (int y = (int)(fh * 0.06f); y < (int)(fh * 0.94f); y += 8) {
+        for (int x = dx0; x < dx1; x += 6) {
+            uint8_t r, g, b;
+            readRgb(frame, fw, fmt, x, y, r, g, b);
+            const int l = lumaOf(r, g, b);
+            lumSum += l;
+            if (l >= 145) brightPx++;
+            tot++;
+        }
+    }
+    if (tot < 20) return false;
+    const float meanLum = (float)lumSum / (float)tot;
+    const float brightRatio = (float)brightPx / (float)tot;
+    if (brightRatio >= 0.04f || meanLum >= 125.0f) return true;
+
+    // Dark-mode CarPlay dock check: verify distinct vertical border separation at narrow (7.5%) or wide (14%) dock edge
+    const int edgeXs[2] = {
+        (side == 1) ? (int)(fw * 0.075f) : (int)(fw * 0.925f),
+        (side == 1) ? (int)(fw * 0.140f) : (int)(fw * 0.860f),
+    };
+    float bestEdge = 0.0f;
+    for (int e = 0; e < 2; e++) {
+        const int ex = edgeXs[e];
+        if (ex - 5 < 0 || ex + 5 >= (int)fw) continue;
+        int hits = 0, samples = 0;
+        for (int y = (int)(fh * 0.10f); y < (int)(fh * 0.90f); y += 10) {
+            uint8_t rA, gA, bA, rB, gB, bB;
+            readRgb(frame, fw, fmt, ex - 5, y, rA, gA, bA);
+            readRgb(frame, fw, fmt, ex + 5, y, rB, gB, bB);
+            if (colorDistL1(rA, gA, bA, rB, gB, bB) >= 24) hits++;
+            samples++;
+        }
+        const float ratio = samples > 0 ? (float)hits / (float)samples : 0.0f;
+        if (ratio > bestEdge) bestEdge = ratio;
+    }
+    return meanLum >= 32.0f && bestEdge >= 0.45f;
+}
+
 inline bool isJunctionDiagramColor(uint8_t r, uint8_t g, uint8_t b) {
     // Reject daylight pastel parks (R~173) and pastel water (R~170) by requiring R < 145.
     // Accepts both daylight grass-green AND nighttime bright/dark teal/cyan junction diagrams.
@@ -641,7 +692,7 @@ bool findAdaptiveJunctionInCard(const uint8_t *frame, uint32_t fw, uint32_t fh, 
     if (cw < 80) return false;
 
     const int scanY0 = std::max(card.y0 + (int)(fh * 0.10f), (int)(fh * 0.14f));
-    const int scanY1 = std::min((int)fh - 4, (int)(fh * 0.90f));
+    const int scanY1 = std::min((int)fh - 4, (int)(fh * 0.93f));
     if (scanY1 - scanY0 < (int)(fh * 0.22f)) return false;
 
     std::vector<uint8_t> rowActive((size_t)(scanY1 - scanY0), 0);
@@ -668,7 +719,8 @@ bool findAdaptiveJunctionInCard(const uint8_t *frame, uint32_t fw, uint32_t fh, 
         const float hiChR = (float)hiChromaPx / (float)tot;
         const float nonBgR = (float)nonBgPx / (float)tot;
         const float texR = texTot > 0 ? (float)texPx / (float)texTot : 0.0f;
-        if (diagR >= 0.08f || (hiChR >= 0.22f && nonBgR >= 0.50f) || (nonBgR >= 0.54f && texR >= 0.14f)) {
+        // Require >=22% diagram color per row so the small ~10%-wide green [出口] exit badge in the header never triggers!
+        if (diagR >= 0.22f || (hiChR >= 0.22f && nonBgR >= 0.50f) || (nonBgR >= 0.54f && texR >= 0.14f)) {
             rowActive[(size_t)(y - scanY0)] = 1;
             if (y + 1 < scanY1) rowActive[(size_t)(y + 1 - scanY0)] = 1;
         }
@@ -703,14 +755,17 @@ bool findAdaptiveJunctionInCard(const uint8_t *frame, uint32_t fw, uint32_t fh, 
     // (require strong color delta or junction diagram/texture so dark bottom lane strips are never swallowed)
     auto rowNonBg = [&](int y) -> bool {
         if (y < scanY0 || y >= scanY1) return false;
-        int nb = 0, tot = 0;
+        int nb = 0, bgHits = 0, tot = 0;
         for (int x = x0; x < x1; x += 6) {
             uint8_t r, g, b;
             readRgb(frame, fw, fmt, x, y, r, g, b);
-            if (isJunctionDiagramColor(r, g, b) || colorDistL1(r, g, b, card.bgR, card.bgG, card.bgB) > 58) nb++;
+            const int dBg = colorDistL1(r, g, b, card.bgR, card.bgG, card.bgB);
+            if (dBg <= 28) bgHits++;
+            if (isJunctionDiagramColor(r, g, b) || dBg > 58) nb++;
             tot++;
         }
-        return tot > 0 && ((float)nb / (float)tot >= 0.48f);
+        if (tot == 0 || ((float)bgHits / (float)tot >= 0.40f)) return false;
+        return ((float)nb / (float)tot >= 0.48f);
     };
     while (jy0 > scanY0 && rowNonBg(jy0 - 1)) jy0--;
     while (jy1 < scanY1 && rowNonBg(jy1)) jy1++;
@@ -731,7 +786,8 @@ bool findAdaptiveJunctionInCard(const uint8_t *frame, uint32_t fw, uint32_t fh, 
     while (jx0 < jx1 - 80 && !colIsDiagram(jx0)) jx0 += 2;
     while (jx1 > jx0 + 80 && !colIsDiagram(jx1 - 1)) jx1 -= 2;
 
-    // Require junction band to attach near the guidance header (reject detached live-map patches below)
+    // Require junction band to start in upper 42% of frame and attach near the guidance header
+    if (jy0 > (int)(fh * 0.42f)) return false;
     if (jy0 > card.y1 + std::max(10, (int)(fh * 0.04f))) return false;
     RectPx cand{jx0, jy0, jx1, jy1};
     return tryExtractJunctionRect(frame, fw, fh, fmt, cand, card.side == 2, false, out, boxOut);
@@ -756,7 +812,7 @@ bool checkHeaderRoiWithBg(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelF
     int modalBin = 0;
     for (int i = 1; i < 32; i++) if (lumaHist[i] > lumaHist[modalBin]) modalBin = i;
     const int bgLuma = modalBin * 8 + 4;
-    const bool darkMode = bgLuma <= 62;
+    const bool darkMode = bgLuma <= 76;
     const bool lightMode = bgLuma >= 176;
     if (!darkMode && !lightMode) return false;
 
@@ -778,9 +834,14 @@ bool checkHeaderRoiWithBg(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelF
     const float bgRatio = (float)nearBg / (float)total;
     const float fgRatio = (float)highContrast / (float)total;
     if (!(bgRatio >= 0.36f && fgRatio >= 0.020f && fgRatio <= 0.62f) || nearBg == 0) return false;
-    if (medROut) *medROut = (uint8_t)(sumR / nearBg);
-    if (medGOut) *medGOut = (uint8_t)(sumG / nearBg);
-    if (medBOut) *medBOut = (uint8_t)(sumB / nearBg);
+    const uint8_t mR = (uint8_t)(sumR / nearBg);
+    const uint8_t mG = (uint8_t)(sumG / nearBg);
+    const uint8_t mB = (uint8_t)(sumB / nearBg);
+    // Allow luma 63..76 ONLY for Google Maps teal-green headers (so detectNavApp explicitly identifies "google"!)
+    if (bgLuma > 62 && bgLuma < 176 && !isGoogleMapsTeal(mR, mG, mB)) return false;
+    if (medROut) *medROut = mR;
+    if (medGOut) *medGOut = mG;
+    if (medBOut) *medBOut = mB;
     if (isDarkOut) *isDarkOut = darkMode;
     return true;
 }
@@ -800,18 +861,23 @@ CardBox detectGuidanceCard(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixel
     CardBox out;
     if (!frame || fw < 320 || fh < 180) return out;
 
-    // Evaluate BOTH LHD and RHD probes and pick the highest-scoring valid rectangular guidance card.
-    // Never break on first left hit (prevents dark night maps on the left half of RHD screens from masking RHD cards!).
+    // Evaluate BOTH LHD and RHD probes (normal top AND UI-shifted y=20%..36% when top CarPlay toolbar pops out).
+    // Require CarPlay Dock presence on the candidate side so BMW Home screen music tiles are NEVER mistaken for cards!
     struct Probe { int side; RoiPct roi; };
     const Probe probes[4] = {
-        {1, {10.0f, 4.0f, 22.0f, 18.0f}},
-        {1, {10.0f, 16.0f, 22.0f, 18.0f}},
-        {2, {62.0f, 4.0f, 22.0f, 18.0f}},
-        {2, {62.0f, 16.0f, 22.0f, 18.0f}},
+        {1, {12.0f, 4.0f, 22.0f, 18.0f}},
+        {1, {12.0f, 20.0f, 22.0f, 12.0f}},
+        {2, {66.0f, 4.0f, 22.0f, 18.0f}},
+        {2, {66.0f, 20.0f, 22.0f, 12.0f}},
     };
+
+    const bool dockLeft = hasCarplayDock(frame, fw, fh, fmt, 1);
+    const bool dockRight = hasCarplayDock(frame, fw, fh, fmt, 2);
 
     float bestScore = -1.0f;
     for (int i = 0; i < 4; i++) {
+        if (probes[i].side == 1 && !dockLeft) continue;
+        if (probes[i].side == 2 && !dockRight) continue;
         uint8_t bgR = 0, bgG = 0, bgB = 0;
         bool isDark = true;
         if (!checkHeaderRoiWithBg(frame, fw, fh, fmt, probes[i].roi, &bgR, &bgG, &bgB, &isDark)) {
@@ -939,7 +1005,7 @@ CardBox detectGuidanceCard(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixel
             }
         }
         const int cardH = cardBot - cardY0;
-        if (cardH < (int)(fh * 0.14f)) continue;
+        if (cardH < (int)(fh * 0.10f)) continue;
 
         // Full-width dark menu guard: if the exact same menu background continues across screen center [45%..55%], reject!
         const int midX0 = (int)(fw * 0.45f);
@@ -1024,9 +1090,34 @@ int detectCardSide(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat f
     return detectGuidanceCard(frame, fw, fh, fmt).side;
 }
 
-std::string detectNavApp(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt) {
+std::string detectNavApp(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
+                         const CardBox *cardPtr) {
     if (!frame || fw < 640 || fh < 360) return "unknown";
-    // 1. Check Amap blue watermark badge in full-screen (LHD & RHD) or split-screen Dashboard
+    CardBox localCard;
+    const CardBox *card = cardPtr;
+    if (!card) {
+        localCard = detectGuidanceCard(frame, fw, fh, fmt);
+        if (localCard.valid) card = &localCard;
+    }
+
+    // 1. Google Maps: unmistakable pure teal-green card header RGB(0..1, 96..99, 98..99) day & night
+    if (card && card->valid) {
+        if (isGoogleMapsTeal(card->bgR, card->bgG, card->bgB)) return "google";
+        const RectPx hr{card->x0 + 8, card->y0 + 4, std::max(card->x0 + 16, card->x1 - 8),
+                        std::min(card->y1, card->y0 + (int)(fh * 0.22f))};
+        int tealHits = 0, tot = 0;
+        for (int y = hr.y0; y < hr.y1; y += 6) {
+            for (int x = hr.x0; x < hr.x1; x += 8) {
+                uint8_t r, g, b;
+                readRgb(frame, fw, fmt, x, y, r, g, b);
+                if (isGoogleMapsTeal(r, g, b)) tealHits++;
+                tot++;
+            }
+        }
+        if (tot >= 16 && ((float)tealHits / (float)tot >= 0.38f)) return "google";
+    }
+
+    // 2. Amap blue watermark badge in full-screen (LHD & RHD) or split-screen Dashboard
     const int fsX = (int)((uint64_t)686 * fw / 1920);
     const int fsY = (int)((uint64_t)663 * fh / 720);
     const int rhdX = (int)((uint64_t)136 * fw / 1920);
@@ -1040,8 +1131,6 @@ std::string detectNavApp(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFo
         hasBlueMapBadge(frame, fw, fh, fmt, spX, spY, 38, 36)) {
         return "amap";
     }
-    // Slide compact 36x34 window across RHD bottom-left watermark zone (x=84..180 @1920p)
-    // so a realistic ~24x24 Amap icon is never diluted below the 14% blue threshold
     const int rhdScanY1 = (int)((uint64_t)656 * fh / 720);
     const int rhdScanY2 = (int)((uint64_t)663 * fh / 720);
     for (int sx1920 = 84; sx1920 <= 180; sx1920 += 18) {
@@ -1051,26 +1140,25 @@ std::string detectNavApp(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFo
             return "amap";
         }
     }
-    // 2. Distinguish Amap deep navy-black (<28 or navy B>R+4) vs Baidu charcoal (R~38,G~37,B~43) on active card
-    const CardBox card = detectGuidanceCard(frame, fw, fh, fmt);
-    const RectPx r = card.valid
-        ? RectPx{card.x0, card.y0, card.x1, std::min(card.y1, card.y0 + (int)(fh * 0.24f))}
-        : roiToPx(RoiPct{10.0f, 4.0f, 24.0f, 20.0f}, fw, fh);
-    int amapDark = 0, baiduDark = 0, samples = 0;
+
+    // 3. Distinguish Amap deep navy vs Baidu/Apple neutral charcoal or daylight light card (requires valid CarPlay card)
+    if (!card || !card->valid) return "unknown";
+    const RectPx r{card->x0, card->y0, card->x1, std::min(card->y1, card->y0 + (int)(fh * 0.24f))};
+    int amapDark = 0, baiduNeutral = 0, samples = 0;
     for (int y = r.y0; y < r.y1; y += 4) {
         for (int x = r.x0; x < r.x1; x += 6) {
             uint8_t cR, cG, cB;
             readRgb(frame, fw, fmt, x, y, cR, cG, cB);
             const int mx = std::max(cR, std::max(cG, cB));
             const int ch = chromaOf(cR, cG, cB);
-            if (mx < 28 || (cB <= 60 && (int)cB >= (int)cR + 6)) amapDark++;
-            else if (mx <= 56 && ch <= 12) baiduDark++;
+            if (mx < 28 || (cB <= 60 && (int)cB >= (int)cR + 6 && (int)cB > (int)cG + 3)) amapDark++;
+            else if ((mx <= 58 && ch <= 14) || lumaOf(cR, cG, cB) >= 176) baiduNeutral++;
             samples++;
         }
     }
     if (samples > 30) {
         if ((float)amapDark / (float)samples >= 0.45f) return "amap";
-        if ((float)baiduDark / (float)samples >= 0.45f) return "baidu";
+        if ((float)baiduNeutral / (float)samples >= 0.45f) return "baidu";
     }
     return "unknown";
 }
@@ -1153,8 +1241,8 @@ std::vector<ParsedLane> classifyLaneArrows(const ImageRgba &cutout, bool /*isDar
         const int sh = std::max(1, yMax - yMin + 1);
         if (sw < 6 || (maxSpanH >= 16 && sh < (int)(maxSpanH * 0.55f))) continue;
 
-        // Compute normalized zone densities (top-left, top-center, top-right, mid-left, mid-right, bot-left, bot-center, bot-right)
-        int zTL = 0, zTC = 0, zTR = 0, zML = 0, zMR = 0, zBL = 0, zBC = 0, zBR = 0, tot = 0;
+        // Compute normalized zone densities + top-tip center mass (avoids hallucinating straight head on standalone 90-deg turns)
+        int zTL = 0, zTC = 0, zTR = 0, zML = 0, zMR = 0, zBL = 0, zBC = 0, zBR = 0, topTipC = 0, tot = 0;
         int hiL = 0, hiC = 0, hiR = 0;
         const int hiCut = (int)(globalMaxLum * 0.75f);
         for (int y = yMin; y <= yMax; y++) {
@@ -1166,6 +1254,7 @@ std::vector<ParsedLane> classifyLaneArrows(const ImageRgba &cutout, bool /*isDar
                 const int lum = lumaOf(cutout.rgba[o], cutout.rgba[o + 1], cutout.rgba[o + 2]);
                 const bool isHiPx = lum >= hiCut;
                 tot++;
+                if (ny < 0.26f && nx >= 0.34f && nx <= 0.66f) topTipC++;
                 if (ny < 0.42f) {
                     if (nx < 0.34f) { zTL++; if (isHiPx) hiL++; }
                     else if (nx > 0.66f) { zTR++; if (isHiPx) hiR++; }
@@ -1190,6 +1279,7 @@ std::vector<ParsedLane> classifyLaneArrows(const ImageRgba &cutout, bool /*isDar
         const float fTR = (float)zTR / (float)tot;
         const float fBL = (float)zBL / (float)tot;
         const float fBR = (float)zBR / (float)tot;
+        const float fTopTipC = (float)topTipC / (float)tot;
         const float aspect = (float)sw / (float)sh;
 
         std::vector<std::string> dirs;
@@ -1199,10 +1289,12 @@ std::vector<ParsedLane> classifyLaneArrows(const ImageRgba &cutout, bool /*isDar
         } else if (aspect >= 0.55f && fBR >= 0.14f && fTR >= 0.12f && fTL < 0.08f && zMR >= zML + 4) {
             dirs.push_back("UTURN_RIGHT");
         } else {
-            const bool hasLeft = (fTL >= 0.11f) && ((zTL + zML) > (int)(tot * 0.18f)) && (aspect >= 0.46f);
-            const bool hasRight = (fTR >= 0.11f) && ((zTR + zMR) > (int)(tot * 0.18f)) && (aspect >= 0.46f);
-            const bool hasCenter = (fTC >= 0.14f) || (!hasLeft && !hasRight);
-            if (hasCenter && (fTC >= 0.18f || (!hasLeft && !hasRight))) dirs.push_back("STRAIGHT_ON");
+            const bool hasLeft = (fTL >= 0.13f) && ((zTL + zML) > (int)(tot * 0.22f)) && (aspect >= 0.50f) &&
+                                 ((float)zTL >= (float)zTR * 1.4f || (float)zML >= (float)zMR * 1.4f);
+            const bool hasRight = (fTR >= 0.13f) && ((zTR + zMR) > (int)(tot * 0.22f)) && (aspect >= 0.50f) &&
+                                  ((float)zTR >= (float)zTL * 1.4f || (float)zMR >= (float)zML * 1.4f);
+            const bool hasCenter = (!hasLeft && !hasRight) || (fTC >= 0.18f && fTopTipC >= 0.08f);
+            if (hasCenter) dirs.push_back("STRAIGHT_ON");
             if (hasLeft) dirs.push_back("LEFT");
             if (hasRight) dirs.push_back("RIGHT");
             if (dirs.empty()) dirs.push_back("STRAIGHT_ON");
@@ -1267,25 +1359,26 @@ bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
         return false;
     };
 
-    // 1. Dynamic anchor below detected 2D/3D junction diagram (handles single/multi-lane bars under junction)
+    // 1. Dynamic anchor below detected 2D/3D junction diagram (handles normal AND UI-shifted bottom lane bars)
     if (juncPtr && juncPtr->active && juncPtr->box.w >= 10.0f) {
         const float jBot = juncPtr->box.y + juncPtr->box.h;
-        if (jBot < 94.0f) {
-            // Inset horizontally by 2% and stop at 95.6% vertically to clear rounded card corners & top green seam
-            const float sjTop = jBot + 1.4f;
-            const float sjH = std::min(11.5f, 95.6f - sjTop);
-            if (sjH >= 4.5f) {
+        if (jBot < 95.5f) {
+            // When UI is shifted down by top toolbar (jBot >= 86%), allow scanning down to 99.2% for bottom lane bar
+            const float botCap = (jBot >= 86.0f) ? 99.2f : 95.6f;
+            const float sjTop = jBot + (jBot >= 86.0f ? 0.6f : 1.4f);
+            const float sjH = std::min(11.5f, botCap - sjTop);
+            if (sjH >= 4.2f) {
                 RoiPct subJClean{juncPtr->box.x + 2.0f, sjTop, std::max(8.0f, juncPtr->box.w - 4.0f), sjH};
                 if (acceptLane(subJClean, rhd ? "laneSubJunction_rhd" : "laneSubJunction", true)) return true;
             }
-            RoiPct subJ{juncPtr->box.x + 1.0f, jBot + 0.6f, std::max(8.0f, juncPtr->box.w - 2.0f), std::min(12.0f, 96.2f - (jBot + 0.6f))};
+            RoiPct subJ{juncPtr->box.x + 1.0f, jBot + 0.6f, std::max(8.0f, juncPtr->box.w - 2.0f), std::min(12.0f, std::max(96.2f, botCap) - (jBot + 0.6f))};
             if (acceptLane(subJ, rhd ? "laneSubJunction_rhd" : "laneSubJunction", true)) return true;
-            RoiPct subJWide{juncPtr->box.x, jBot + 0.2f, juncPtr->box.w, std::min(11.5f, 96.2f - (jBot + 0.2f))};
+            RoiPct subJWide{juncPtr->box.x, jBot + 0.2f, juncPtr->box.w, std::min(11.5f, std::max(96.2f, botCap) - (jBot + 0.2f))};
             if (acceptLane(subJWide, rhd ? "laneSubJunction_rhd" : "laneSubJunction", false)) return true;
         }
         if (card && card->valid) {
-            const float cY = std::min(85.0f, jBot + 0.8f);
-            RoiPct cardBotJ{card->pct.x + 1.8f, cY, std::max(14.0f, card->pct.w - 3.6f), std::min(12.5f, 96.0f - cY)};
+            const float cY = std::min(89.0f, jBot + 0.6f);
+            RoiPct cardBotJ{card->pct.x + 1.8f, cY, std::max(14.0f, card->pct.w - 3.6f), std::min(12.5f, 99.0f - cY)};
             if (acceptLane(cardBotJ, rhd ? "laneBelowJunction_rhd" : "laneBelowJunction", true)) return true;
         }
     }
@@ -1396,6 +1489,9 @@ void makePreviewRgb24(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForma
 }
 
 void VisionPipeline::reset() {
+    lockedSide_ = 0;
+    sideConfirmStreak_ = 0;
+    oppSideStreak_ = 0;
     laneHitStreak_ = 0;
     laneMissStreak_ = 0;
     laneCommitted_ = false;
@@ -1412,14 +1508,46 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
                                   CardBox *cardOut) {
     const bool needLane = wantLane && cfg.laneEnabled;
     const bool needJunc = wantJunction && cfg.junctionEnabled;
-    const CardBox card = (needLane || needJunc) ? detectGuidanceCard(frame, fw, fh, fmt) : CardBox();
+    CardBox card = (needLane || needJunc) ? detectGuidanceCard(frame, fw, fh, fmt) : CardBox();
+
+    // Session side lock: once LHD/RHD is confirmed for 3 frames, ignore transient opposite-side flashes
+    if (card.valid && (card.side == 1 || card.side == 2)) {
+        if (lockedSide_ == 0) {
+            if (sideConfirmStreak_ == 0 || card.side == (sideConfirmStreak_ > 0 ? card.side : 0)) {
+                sideConfirmStreak_++;
+                if (sideConfirmStreak_ >= 3) lockedSide_ = card.side;
+            }
+        } else if (card.side == lockedSide_) {
+            oppSideStreak_ = 0;
+        } else {
+            oppSideStreak_++;
+            if (oppSideStreak_ >= 12) {
+                lockedSide_ = card.side;
+                oppSideStreak_ = 0;
+            } else {
+                card = CardBox(); // reject opposite-side false hit while locked
+            }
+        }
+    }
+
     const int side = card.valid ? card.side : 0;
+    const std::string appName = (needLane || needJunc)
+        ? detectNavApp(frame, fw, fh, fmt, card.valid ? &card : nullptr)
+        : std::string("unknown");
     if (sideOut) *sideOut = side;
     if (cardOut) *cardOut = card;
 
+    // 4-App routing:
+    //   amap    -> junction + lane cutout
+    //   baidu   -> junction only (Baidu & Apple Maps have native SOME/IP lanes)
+    //   google  -> skip both (native lanes, no real-view junction)
+    //   unknown -> skip both (blocks BMW Home music covers & non-nav menus)
+    const bool allowJunc = needJunc && (appName == "amap" || appName == "baidu");
+    const bool allowLane = needLane && (appName == "amap");
+
     // Run junction detection FIRST so its real bottom edge anchors sub-junction lane bar search!
     JunctionResult curJunc;
-    if (needJunc) {
+    if (allowJunc) {
         if (extractJunction3d(frame, fw, fh, fmt, cfg, &curJunc, side, card.valid ? &card : nullptr)) {
             juncHitStreak_++;
             juncMissStreak_ = 0;
@@ -1437,15 +1565,18 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
         }
     } else {
         juncHitStreak_ = 0;
-        juncMissStreak_ = 0;
-        juncCommitted_ = false;
-        lastJunc_ = JunctionResult();
+        juncMissStreak_++;
+        if (!needJunc || juncMissStreak_ >= 2) {
+            juncCommitted_ = false;
+            lastJunc_ = JunctionResult();
+        }
     }
 
-    if (needLane) {
+    if (allowLane) {
         LaneResult cur;
         const JunctionResult *jRef = curJunc.active ? &curJunc : (juncCommitted_ ? &lastJunc_ : nullptr);
         if (extractLaneCutout(frame, fw, fh, fmt, cfg, &cur, side, card.valid ? &card : nullptr, jRef)) {
+            cur.appName = appName;
             laneHitStreak_++;
             laneMissStreak_ = 0;
             if (laneHitStreak_ >= 2) {
@@ -1462,12 +1593,17 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
         }
     } else {
         laneHitStreak_ = 0;
-        laneMissStreak_ = 0;
-        laneCommitted_ = false;
-        lastLane_ = LaneResult();
+        laneMissStreak_++;
+        if (!needLane || laneMissStreak_ >= 2) {
+            laneCommitted_ = false;
+            lastLane_ = LaneResult();
+        }
     }
 
-    if (laneOut) *laneOut = laneCommitted_ ? lastLane_ : LaneResult();
+    if (laneOut) {
+        *laneOut = laneCommitted_ ? lastLane_ : LaneResult();
+        if (laneOut->appName.empty() || laneOut->appName == "unknown") laneOut->appName = appName;
+    }
     if (juncOut) *juncOut = juncCommitted_ ? lastJunc_ : JunctionResult();
 }
 

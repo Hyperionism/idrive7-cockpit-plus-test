@@ -487,6 +487,77 @@ int main() {
         assert(!extractLaneCutout(txt.data(), fw, fh, PixelFormat::BGRA32, cfg, &lr15));
     }
 
+    // 16. Google Maps teal-green card RGB(1,97,99) + sub-bar RGB(1,67,69) -> MUST identify app="google" & skip both junction & lane!
+    {
+        std::vector<uint8_t> img((size_t)fw * fh * 4, 255);
+        fillRectBgra(img, fw, fh, 0, 0, fw, fh, 224, 232, 236); // daytime map
+        fillRectBgra(img, fw, fh, 1774, 0, fw, fh, 170, 178, 182); // RHD CarPlay Dock
+        fillRectBgra(img, fw, fh, 1110, 14, 1762, 210, 1, 97, 99); // Google Maps teal-green top card
+        fillRectBgra(img, fw, fh, 1150, 40, 1210, 110, 252, 252, 252);
+        fillRectBgra(img, fw, fh, 1245, 48, 1480, 96, 252, 252, 252);
+        fillRectBgra(img, fw, fh, 1110, 210, 1762, 294, 1, 67, 69); // Google Maps darker teal sub-bar
+        drawUpArrowBgra(img, fw, fh, 1400, 224, 255, 255, 255);
+        drawRightArrowBgra(img, fw, fh, 1470, 224, 160, 180, 180);
+
+        VisionPipeline pipe16;
+        LaneResult lr16;
+        JunctionResult jr16;
+        int side16 = 0;
+        pipe16.processFrame(img.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr16, &jr16, &side16);
+        pipe16.processFrame(img.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr16, &jr16, &side16);
+        assert(side16 == 2);
+        assert(lr16.appName == "google");
+        assert(!jr16.active && !lr16.active);
+    }
+
+    // 17. Negative test: BMW iDrive Home screen with dark music tile + bright blue album cover on LEFT (NO CarPlay Dock!)
+    {
+        std::vector<uint8_t> img((size_t)fw * fh * 4, 255);
+        fillRectBgra(img, fw, fh, 0, 0, fw, fh, 14, 18, 26); // dark BMW Home background (no CarPlay Dock)
+        // Left music card tile with title + bright blue album cover
+        fillRectBgra(img, fw, fh, 160, 40, 740, 200, 22, 26, 36);
+        fillRectBgra(img, fw, fh, 200, 70, 560, 110, 240, 244, 248);
+        fillRectBgra(img, fw, fh, 160, 200, 740, 600, 20, 130, 225); // bright blue album art
+        fillRectBgra(img, fw, fh, 320, 260, 580, 520, 235, 245, 255);
+        CardBox card17 = detectGuidanceCard(img.data(), fw, fh, PixelFormat::BGRA32);
+        assert(!card17.valid);
+        VisionPipeline pipe17;
+        LaneResult lr17;
+        JunctionResult jr17;
+        pipe17.processFrame(img.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr17, &jr17);
+        pipe17.processFrame(img.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr17, &jr17);
+        assert(!jr17.active && !lr17.active);
+    }
+
+    // 18. UI-shifted RHD Amap 2D junction (top toolbar y=0..20%, header 20..32%, green junction 32..91%, bottom 1-lane 91..99%)
+    {
+        std::vector<uint8_t> img((size_t)fw * fh * 4, 255);
+        fillRectBgra(img, fw, fh, 0, 0, fw, fh, 226, 232, 238); // daytime map
+        fillRectBgra(img, fw, fh, 1774, 0, fw, fh, 232, 236, 240); // RHD CarPlay Dock
+        fillRectBgra(img, fw, fh, 1110, 144, 1762, 232, 14, 24, 44); // shifted header (20%..32.2%)
+        fillRectBgra(img, fw, fh, 1148, 162, 1200, 214, 250, 250, 250);
+        fillRectBgra(img, fw, fh, 1230, 168, 1520, 206, 245, 245, 245);
+        // Shifted 2D green junction (y=232..654 -> 32.2%..90.8%)
+        fillRectBgra(img, fw, fh, 1110, 232, 1762, 654, 108, 196, 115);
+        fillRectBgra(img, fw, fh, 1365, 232, 1505, 654, 30, 32, 36);
+        fillRectBgra(img, fw, fh, 1359, 232, 1365, 654, 245, 245, 245);
+        fillRectBgra(img, fw, fh, 1505, 232, 1511, 654, 245, 245, 245);
+        fillRectBgra(img, fw, fh, 1420, 242, 1450, 646, 252, 208, 20);
+        // Shifted bottom 1-lane bar (y=654..714 -> 90.8%..99.2%)
+        fillRectBgra(img, fw, fh, 1110, 654, 1762, 714, 12, 18, 34);
+        drawUpArrowBgra(img, fw, fh, 1436, 660, 255, 255, 255);
+
+        VisionPipeline pipe18;
+        LaneResult lr18;
+        JunctionResult jr18;
+        int side18 = 0;
+        pipe18.processFrame(img.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr18, &jr18, &side18);
+        pipe18.processFrame(img.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr18, &jr18, &side18);
+        assert(side18 == 2);
+        assert(jr18.active && jr18.img.w == 320 && jr18.img.h == 280);
+        assert(lr18.active && lr18.lanes.size() == 1);
+    }
+
     std::printf("cockpit-cid-vision BGRA32 & Amap/Baidu LHD/RHD tests: ALL PASSED\n");
     return 0;
 }

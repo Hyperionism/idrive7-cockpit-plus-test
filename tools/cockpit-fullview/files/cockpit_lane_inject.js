@@ -266,7 +266,7 @@ function buildLanePayload(endpoint, parsedLanes, uid) {
     return buildLaneStruct(s, parsedLanes, uid);
 }
 
-function decideLaneAction(state, ctrl, visionState, foreignActive) {
+function decideLaneAction(state, ctrl, visionState, foreignActive, opts) {
     const oemWanted = Boolean(ctrl && ctrl.active && ctrl.laneOutputMode === 'oem');
     if (foreignActive) {
         state.pendingKey = '';
@@ -280,12 +280,17 @@ function decideLaneAction(state, ctrl, visionState, foreignActive) {
     const isAmap = Boolean(visionState && visionState.app === 'amap');
     const vLane = visionState && visionState.lane ? visionState.lane : null;
     const hasLanes = Boolean(vLane && vLane.active && Array.isArray(vLane.lanes) && vLane.lanes.length > 0);
+    const forceReassert = Boolean(opts && opts.forceReassert);
 
     if (oemWanted && isAmap && hasLanes) {
         const key = JSON.stringify(vLane.lanes);
         if (state.injected && key === state.lastKey) {
             state.pendingKey = '';
             state.pendingCount = 0;
+            if (forceReassert) {
+                state.uid = (state.uid || 0) + 1;
+                return { action: 'send', lanes: vLane.lanes, uid: state.uid, reassert: true };
+            }
             return { action: 'noop' };
         }
         // 2-frame stability guard: require 2 consecutive identical lane-set frames before pushing to SOME/IP
@@ -381,6 +386,8 @@ function runWorker(shmDir) {
     let oemConfirmed = false;
     let foreignBmw = false;
     let foreignLanes = false;
+    let needsReassert = false;
+    let lastSentUid = 0;
     let lastSelfSendAt = 0;
     let lastError = '';
     let schemaHints = '';
@@ -439,8 +446,18 @@ function runWorker(shmDir) {
                 pmgProxy = p;
                 const onLaneEv = (v) => {
                     const hasRows = Boolean(v && Array.isArray(v.rows) && v.rows.length > 0);
-                    if (Date.now() - lastSelfSendAt > 1500) {
-                        foreignLanes = hasRows && !state.injected;
+                    const nowEv = Date.now();
+                    if (!hasRows) {
+                        foreignLanes = false;
+                        // CarPlay gateway periodically sends empty rows:[] for Amap; immediately flag re-assert!
+                        if (state.injected && oemConfirmed && !foreignBmw && (nowEv - lastSelfSendAt > 350)) {
+                            needsReassert = true;
+                        }
+                    } else {
+                        const rowUid = Number(v.rows[0] && v.rows[0].uid);
+                        if (nowEv - lastSelfSendAt > 1500 && (!state.injected || (isFinite(rowUid) && rowUid !== lastSentUid))) {
+                            foreignLanes = true;
+                        }
                     }
                 };
                 try {
@@ -527,9 +544,12 @@ function runWorker(shmDir) {
         }
         const vst = readJsonSafe(path.join(dir, 'state.json'), 10000);
         const foreign = foreignBmw || foreignLanes;
-        const dec = decideLaneAction(state, ctrl, vst, foreign);
         const now = Date.now();
+        const keepAliveDue = Boolean(state.injected && oemConfirmed && !foreign && (now - lastSelfSendAt >= 1500));
+        const dec = decideLaneAction(state, ctrl, vst, foreign, { forceReassert: Boolean(needsReassert || keepAliveDue) });
         if (dec.action === 'send') {
+            needsReassert = false;
+            lastSentUid = dec.uid;
             const seq = ++sendSeq;
             const laneCount = dec.lanes.length;
             // Only publish active=true AFTER SOME/IP write actually succeeds so HUD never goes blank!

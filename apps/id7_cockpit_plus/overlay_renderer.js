@@ -1601,15 +1601,17 @@ class OverlayRenderer {
             Boolean(hn && hn.junctionTrigger)
         );
         const hudJunctionActive = showHudCidJunc || wantCarplayHudJunc;
+        const amapVisionActive = Boolean(cidVision && cidVision.app === 'amap');
+        const selfEchoedOemLanes = Boolean(oemAmapLaneActive || (amapVisionActive && cidLaneObj && s.amapLaneOutput === 'oem'));
         const showHudNativeLane = Boolean(
-            showHud && !hudPauseInSport && !wocHudOn && hudJunctionActive && lanesOn &&
+            showHud && !hudPauseInSport && !wocHudOn && !selfEchoedOemLanes && hudJunctionActive && lanesOn &&
             hn && hn.show && hn.show.lanes && Array.isArray(hn.show.lanes.lanes) && hn.show.lanes.lanes.length > 0
         );
-        // Decoupled HUD & Cluster: Cluster uses BMW OEM when oemAmapLaneActive, while HUD follows
-        // hudNativeLaneStyle (keeps Cockpit+ redrawn/cutout lane bar by default without breaking HUD junction).
+        // Decoupled HUD & Cluster: Cluster uses BMW OEM when oemAmapLaneActive, while HUD stays locked on
+        // crisp Amap CID cutout lanes (ignoring self-echoed SOME/IP lanes so HUD never flip-flops between 2 styles!).
         const nativeLaneLocked = Boolean(hn && hn.routeEverHadNativeLanes);
         const showHudCidLane = Boolean(
-            showHud && !hudPauseInSport && cidLaneMode !== 'off' && !lanesOn && !nativeLaneLocked && cidLaneObj
+            showHud && !hudPauseInSport && cidLaneMode !== 'off' && (!lanesOn || selfEchoedOemLanes) && !nativeLaneLocked && cidLaneObj
         );
         const showAnyHudLane = showHudNativeLane || showHudCidLane;
         const hudLayoutProfile = s.hudLayoutProfile === 'reduced' ? 'reduced' : 'standard';
@@ -2414,7 +2416,7 @@ class OverlayRenderer {
                 const lCl = this._ensureOrLocal('cluster_cid_lane', Object.assign({ target: 'panel', visible: true, z: 16 }, clRect));
                 const clk = String(cidLaneObj.hash || '') + '|' + cidLaneObj.w + 'x' + cidLaneObj.h + '|' + clW + 'x' + clH;
                 if (clk !== this.lastClusterCidLaneKey || (this.cr && !lCl.prevBuf)) {
-                    this._blitRgbaCentered(lCl.cv, cidLaneObj.rgba, cidLaneObj.w, cidLaneObj.h, true);
+                    this._paintCidLaneBar(lCl.cv, cidLaneObj.rgba, cidLaneObj.w, cidLaneObj.h, { mode: 'cluster' });
                     this.lastClusterCidLaneKey = clk;
                 }
                 this._setVisible('cluster_cid_lane', true);
@@ -2482,6 +2484,14 @@ class OverlayRenderer {
             w: hudJuncW,
             h: hudJuncH,
         };
+        // Dynamically tuck HUD lane bar tightly below junction box (8px) or hud_nav (10px) so no awkward empty gap appears
+        if (showAnyHudLane && !hudCalibActive) {
+            if (hudJunctionActive) {
+                hudLaneRect.y = clamp(hudJuncRect.y + hudJuncRect.h + 8, 220, 440 - hudLaneH);
+            } else if (showOwnHudNav) {
+                hudLaneRect.y = clamp(navY + navH + 10, 220, 440 - hudLaneH);
+            }
+        }
 
         // 2a2. HUD FULL-WIDTH ROAD + HIGHWAY EXIT BADGE BANNER (544x38; tucks snugly above active right card in Reduced-Height when left telemetry is off)
         if (showHudRoad) {
@@ -2616,7 +2626,7 @@ class OverlayRenderer {
             }, hudLaneRect));
             const lk = String(cidLaneObj.hash || '') + '|' + hudLaneRect.w + 'x' + hudLaneRect.h;
             if (lk !== this.lastHudCidLaneKey || !lHudL.prevBuf) {
-                this._blitRgbaCentered(lHudL.cv, cidLaneObj.rgba, cidLaneObj.w, cidLaneObj.h);
+                this._paintCidLaneBar(lHudL.cv, cidLaneObj.rgba, cidLaneObj.w, cidLaneObj.h, { mode: 'hud' });
                 this.lastHudCidLaneKey = lk;
             }
             this._setVisible('hud_cid_lane', true);
@@ -4670,26 +4680,155 @@ class OverlayRenderer {
     }
 
     _blitRgbaCentered(cv, rgba, sw, sh, allowUpscale) {
+        this._paintCidLaneBar(cv, rgba, sw, sh, { mode: allowUpscale ? 'cluster' : 'hud' });
+    }
+
+    _paintCidLaneBar(cv, rgba, sw, sh, opts) {
         cv.clear(COL.clear);
         if (!rgba || !sw || !sh) return;
+        const mode = (opts && opts.mode === 'cluster') ? 'cluster' : 'hud';
         const dw = cv.w, dh = cv.h;
-        const scale = allowUpscale ? Math.min(dw / sw, dh / sh) : Math.min(1.0, dw / sw, dh / sh);
-        const tw = Math.max(1, Math.round(sw * scale));
-        const th = Math.max(1, Math.round(sh * scale));
+        // Measure tight opaque foreground bounds + peak luminance for optical normalization
+        let minX = sw, maxX = -1, minY = sh, maxY = -1, peakLum = 1;
+        for (let y = 0; y < sh; y++) {
+            for (let x = 0; x < sw; x++) {
+                const o = (y * sw + x) * 4;
+                const a = rgba[o + 3];
+                if (a < 28) continue;
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+                if (a >= 96) {
+                    const lum = (77 * rgba[o] + 150 * rgba[o + 1] + 29 * rgba[o + 2]) >> 8;
+                    if (lum > peakLum) peakLum = lum;
+                }
+            }
+        }
+        if (maxX < minX || maxY < minY) return;
+        const srcW = Math.max(1, maxX - minX + 1);
+        const srcH = Math.max(1, maxY - minY + 1);
+
+        // Normalize every cutout (1-lane .. 5-lane) to a consistent crisp optical arrow height
+        const targetH = mode === 'cluster'
+            ? clamp(38, 24, dh - 16)
+            : clamp(34, 22, dh - 10);
+        const maxW = mode === 'cluster' ? Math.max(24, dw - 28) : Math.max(24, dw - 16);
+        const scale = Math.min(targetH / srcH, maxW / srcW);
+        const tw = Math.max(1, Math.round(srcW * scale));
+        const th = Math.max(1, Math.round(srcH * scale));
         const ox = Math.floor((dw - tw) / 2);
-        const oy = Math.floor((dh - th) / 2);
+        const oy = mode === 'hud'
+            ? Math.max(2, Math.floor((dh - th - 6) / 2))
+            : Math.floor((dh - th) / 2);
+
+        // Cluster mode: sleek adaptive frosted dark glass pill matching eta_pill & guidance_turn_card
+        if (mode === 'cluster') {
+            const pillW = clamp(tw + 28, Math.min(dw, 76), dw);
+            const pillH = clamp(th + 16, Math.min(dh, 40), dh);
+            const px = Math.floor((dw - pillW) / 2);
+            const py = Math.floor((dh - pillH) / 2);
+            const r = Math.min(12, Math.floor(pillH / 2));
+            cv.roundRect(px, py, pillW, pillH, r, [255, 255, 255, 42]);
+            cv.roundRect(px + 1, py + 1, pillW - 2, pillH - 2, Math.max(2, r - 1), [8, 12, 22, 188]);
+        }
+
+        // Bilinear anti-aliased blit + pixel purity normalization (removes muddy H.264 dark-navy fringes)
+        const hiCut = Math.max(135, Math.round(peakLum * 0.74));
+        const colHits = new Uint16Array(tw);
+        const colHi = new Uint16Array(tw);
         for (let y = 0; y < th; y++) {
-            const sy = Math.min(sh - 1, Math.floor(y * sh / th));
+            const dy = oy + y;
+            if (dy < 0 || dy >= dh) continue;
+            const syF = minY + (y + 0.5) * (srcH / th) - 0.5;
+            const sy0 = clamp(Math.floor(syF), minY, maxY);
+            const sy1 = Math.min(maxY, sy0 + 1);
+            const fy = syF - sy0;
             for (let x = 0; x < tw; x++) {
-                const sx = Math.min(sw - 1, Math.floor(x * sw / tw));
-                const so = (sy * sw + sx) * 4;
-                const a = rgba[so + 3];
-                if (a <= 2) continue;
-                const doff = ((oy + y) * dw + (ox + x)) * 4;
-                cv.d[doff] = rgba[so];
-                cv.d[doff + 1] = rgba[so + 1];
-                cv.d[doff + 2] = rgba[so + 2];
-                cv.d[doff + 3] = a;
+                const dx = ox + x;
+                if (dx < 0 || dx >= dw) continue;
+                const sxF = minX + (x + 0.5) * (srcW / tw) - 0.5;
+                const sx0 = clamp(Math.floor(sxF), minX, maxX);
+                const sx1 = Math.min(maxX, sx0 + 1);
+                const fx = sxF - sx0;
+                const o00 = (sy0 * sw + sx0) * 4;
+                const o10 = (sy0 * sw + sx1) * 4;
+                const o01 = (sy1 * sw + sx0) * 4;
+                const o11 = (sy1 * sw + sx1) * 4;
+                const w00 = (1 - fx) * (1 - fy);
+                const w10 = fx * (1 - fy);
+                const w01 = (1 - fx) * fy;
+                const w11 = fx * fy;
+                const a = Math.round(rgba[o00 + 3] * w00 + rgba[o10 + 3] * w10 + rgba[o01 + 3] * w01 + rgba[o11 + 3] * w11);
+                if (a <= 6) continue;
+                const rRaw = rgba[o00] * w00 + rgba[o10] * w10 + rgba[o01] * w01 + rgba[o11] * w11;
+                const gRaw = rgba[o00 + 1] * w00 + rgba[o10 + 1] * w10 + rgba[o01 + 1] * w01 + rgba[o11 + 1] * w11;
+                const bRaw = rgba[o00 + 2] * w00 + rgba[o10 + 2] * w10 + rgba[o01 + 2] * w01 + rgba[o11 + 2] * w11;
+                const lum = (77 * rRaw + 150 * gRaw + 29 * bRaw) / 256;
+                const isBright = lum >= hiCut;
+                const doff = (dy * dw + dx) * 4;
+                const outR = isBright ? 245 : 138;
+                const outG = isBright ? 248 : 150;
+                const outB = isBright ? 255 : 168;
+                const outA = isBright ? a : Math.round(a * 0.84);
+                if (mode === 'cluster' && cv.d[doff + 3] > 0) {
+                    const fa = outA / 255;
+                    cv.d[doff] = Math.round(cv.d[doff] * (1 - fa) + outR * fa);
+                    cv.d[doff + 1] = Math.round(cv.d[doff + 1] * (1 - fa) + outG * fa);
+                    cv.d[doff + 2] = Math.round(cv.d[doff + 2] * (1 - fa) + outB * fa);
+                    cv.d[doff + 3] = Math.min(255, Math.max(cv.d[doff + 3], outA));
+                } else {
+                    cv.d[doff] = outR;
+                    cv.d[doff + 1] = outG;
+                    cv.d[doff + 2] = outB;
+                    cv.d[doff + 3] = outA;
+                }
+                if (a >= 72) {
+                    colHits[x]++;
+                    if (isBright) colHi[x]++;
+                }
+            }
+        }
+
+        // HUD mode: subtle BMW-style vertical lane separators '|' + crisp cyan underline beneath active arrow(s)
+        if (mode === 'hud') {
+            const spans = [];
+            let s0 = -1, gap = 0;
+            for (let x = 0; x < tw; x++) {
+                if (colHits[x] >= 2) {
+                    if (s0 < 0) s0 = x;
+                    gap = 0;
+                } else if (s0 >= 0) {
+                    gap++;
+                    if (gap >= 3) {
+                        const s1 = x - gap;
+                        if (s1 - s0 + 1 >= 5) spans.push({ x0: s0, x1: s1 });
+                        s0 = -1;
+                        gap = 0;
+                    }
+                }
+            }
+            if (s0 >= 0 && (tw - 1 - s0 + 1) >= 5) spans.push({ x0: s0, x1: tw - 1 });
+            if (spans.length >= 1 && spans.length <= 8) {
+                const sepY0 = Math.max(1, oy + 2);
+                const sepH = Math.max(12, th - 4);
+                for (let i = 0; i + 1 < spans.length; i++) {
+                    const mx = ox + Math.round((spans[i].x1 + spans[i + 1].x0) / 2);
+                    if (mx >= 1 && mx < dw - 1) cv.roundRect(mx, sepY0, 1, sepH, 0, [255, 255, 255, 85]);
+                }
+                const ulY = Math.min(dh - 3, oy + th + 2);
+                for (let i = 0; i < spans.length; i++) {
+                    let hiSum = 0, totSum = 0;
+                    for (let x = spans[i].x0; x <= spans[i].x1; x++) {
+                        hiSum += colHi[x];
+                        totSum += colHits[x];
+                    }
+                    if (totSum > 0 && (hiSum / totSum >= 0.35)) {
+                        const ux = ox + spans[i].x0;
+                        const uw = Math.max(10, spans[i].x1 - spans[i].x0 + 1);
+                        cv.roundRect(ux, ulY, uw, 3, 1, [56, 199, 255, 235]);
+                    }
+                }
             }
         }
     }

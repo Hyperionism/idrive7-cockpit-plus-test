@@ -87,8 +87,9 @@ enum class PixelFormat {
 
 uint64_t fnv1a_64(const uint8_t *data, size_t len);
 
-// Identify foreground CarPlay navigation app ("amap", "baidu", or "unknown").
-std::string detectNavApp(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt);
+// Identify foreground CarPlay navigation app ("amap", "google", "baidu", or "unknown").
+std::string detectNavApp(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
+                         const CardBox *cardPtr = nullptr);
 
 // Dynamically locate the active CarPlay guidance card (exact left/right/bottom edges,
 // automatically adapting to 10.25" & 12.3" screens, LHD & RHD, and CarPlay Dock width).
@@ -130,6 +131,10 @@ public:
                       CardBox *cardOut = nullptr);
 
 private:
+    int lockedSide_ = 0;
+    int sideConfirmStreak_ = 0;
+    int oppSideStreak_ = 0;
+
     int laneHitStreak_ = 0;
     int laneMissStreak_ = 0;
     bool laneCommitted_ = false;

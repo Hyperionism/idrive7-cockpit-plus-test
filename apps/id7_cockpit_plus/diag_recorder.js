@@ -240,6 +240,7 @@ class DiagRecorder {
                 oem: cv.oemLane || null,
                 err: cv.lastError || '',
                 rw: sum ? sum.rightWidgetPage : 'off',
+                rssMB: (typeof process !== 'undefined' && process.memoryUsage) ? Math.round(process.memoryUsage().rss / 1048576) : null,
             }, now);
         }
 

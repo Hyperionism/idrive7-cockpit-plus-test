@@ -33,6 +33,7 @@ constexpr int64_t kDeadmanMs = 15000;
 constexpr int64_t kGrabChangingMs = 350;
 constexpr int64_t kGrabStaticMs = 700;
 constexpr int64_t kGrabNoCardMs = 1000;
+constexpr int64_t kGrabGoogleMs = 3000;
 constexpr int64_t kGrabTimeoutMs = 2500;
 
 uint64_t computeRegionFingerprint(const uint8_t *frame, uint32_t fw, uint32_t fh,
@@ -707,9 +708,11 @@ int main(int argc, char **argv) {
             }
         }
 
-        const int64_t grabIntervalMs = !lastCardValid
-            ? kGrabNoCardMs
-            : (staticStreak >= 1 ? kGrabStaticMs : kGrabChangingMs);
+        const int64_t grabIntervalMs = (cachedLane.appName == "google")
+            ? kGrabGoogleMs
+            : (!lastCardValid
+                ? kGrabNoCardMs
+                : (staticStreak >= 1 ? kGrabStaticMs : kGrabChangingMs));
         nextGrabAtMs = afterGrab + grabIntervalMs;
         const char *sideName = cachedSide == 2 ? "right" : (cachedSide == 1 ? "left" : "unknown");
 

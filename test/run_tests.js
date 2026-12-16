@@ -2635,7 +2635,8 @@ function inBox(x, y, box) {
         assert.strictEqual(jpFixed, '季節は次々死んでいく', 'cleanMediaText must keep voiced kana (で U+3067) NFC-composed');
         assert.strictEqual(jpFixed.indexOf('\u3099'), -1, 'cleanMediaText must never leave dangling NFD combining dakuten U+3099');
         assert.strictEqual(cleanMediaText('밤편지 - 아이유'), '밤편지 - 아이유', 'cleanMediaText must preserve NFC Korean Hangul');
-        assert.strictEqual(cleanMediaText('Caf\u00E9 R\u00E9sum\u00E9'), 'Cafe Resume', 'cleanMediaText must still fold Latin accents');
+        assert.strictEqual(cleanMediaText('Caf\u00E9 R\u00E9sum\u00E9'), 'Caf\u00E9 R\u00E9sum\u00E9', 'cleanMediaText must preserve NFC Spanish/European Latin accents');
+        assert.strictEqual(cleanMediaText('\u00BFC\u00F3mo est\u00E1s? Ni\u00F1o'), '\u00BFC\u00F3mo est\u00E1s? Ni\u00F1o', 'cleanMediaText must preserve Spanish inverted punctuation and tilde');
 
         const fontsMod = require('./kit/fonts');
         const { getFontStatus } = require(path.join(APP_DIR, 'bmw_font'));
@@ -6286,7 +6287,7 @@ function inBox(x, y, box) {
         }
     });
 
-    test('v0.9.40: native-lane session lock, OAP cache caps, Right-BC dedup, borderless junction & shared-stem combo lanes', () => {
+    await test('v0.9.40: native-lane session lock, OAP cache caps, Right-BC dedup, borderless junction & shared-stem combo lanes', () => {
         // 1. NavTracker routeEverHadNativeLanes latches on native lanes, ignores self-injected OEM lanes, and resets on route end
         const { NavTracker } = require(path.join(APP_DIR, 'nav_tracker'));
         const nt = new NavTracker({});
@@ -6332,6 +6333,7 @@ function inBox(x, y, box) {
             triangle() {},
             circle() {},
             roundRect() {},
+            fillRect() {},
             rect() {},
         };
         drawLaneRow(mockCv, {
@@ -6342,6 +6344,75 @@ function inBox(x, y, box) {
         assert(strokes.length === 2, 'LEFT+RIGHT combo lane must draw 2 strokes (got ' + strokes.length + ')');
         assert(Math.abs(strokes[0][0][0] - 100) < 0.5 && Math.abs(strokes[1][0][0] - 100) < 0.5,
             'LEFT+RIGHT combo lane must share ONE centered stem at x=100, got ' + strokes[0][0][0] + ' and ' + strokes[1][0][0]);
+    });
+
+    await test('v0.9.41: Disk-Backed TTF bit-identical CJK/Latin, Spanish accents, HUD anti-flip-flop & rssMB telemetry', () => {
+        const zlib = require('zlib');
+        const bmwFont = require(path.join(APP_DIR, 'bmw_font'));
+        // 1. Disk-Backed parseTtfFile must produce bit-for-bit identical glyphs to in-memory parseTtf for Chinese & English
+        const tmpFontDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-ttf-disk-'));
+        try {
+            const cjkRaw = fs.readFileSync(path.join(APP_DIR, 'cjk_gothic.pack'));
+            const cjkUnpacked = zlib.inflateSync(cjkRaw.slice(12));
+            const cjkFile = path.join(tmpFontDir, 'cjk.ttf');
+            fs.writeFileSync(cjkFile, cjkUnpacked);
+            const memCjk = bmwFont.parseTtf(cjkUnpacked);
+            const diskCjk = bmwFont.parseTtfFile(cjkFile);
+            assert(diskCjk && diskCjk.diskBacked === true && diskCjk.numGlyphs === memCjk.numGlyphs, 'parseTtfFile must open disk-backed TTF');
+            for (const ch of ['中', '路', '灣', '机', '星']) {
+                const cp = ch.codePointAt(0);
+                const gMem = bmwFont.rasterizeGlyph(memCjk, cp, 24, 0.005);
+                const gDisk = bmwFont.rasterizeGlyph(diskCjk, cp, 24, 0.005);
+                assert.strictEqual(gDisk.w, gMem.w, 'Disk-backed CJK glyph width must match in-memory for ' + ch);
+                assert.strictEqual(gDisk.h, gMem.h, 'Disk-backed CJK glyph height must match in-memory for ' + ch);
+                assert.strictEqual(gDisk.adv, gMem.adv, 'Disk-backed CJK glyph advance must match in-memory for ' + ch);
+                assert(Buffer.from(gDisk.bmp).equals(Buffer.from(gMem.bmp)), 'Disk-backed CJK bitmap must be bit-identical for ' + ch);
+            }
+            diskCjk.close();
+
+            const latRaw = fs.readFileSync(path.join(APP_DIR, 'latin_auto.pack'));
+            const latUnpacked = zlib.inflateSync(latRaw.slice(12));
+            const latFile = path.join(tmpFontDir, 'lat.ttf');
+            fs.writeFileSync(latFile, latUnpacked);
+            const memLat = bmwFont.parseTtf(latUnpacked);
+            const diskLat = bmwFont.parseTtfFile(latFile);
+            for (const ch of ['A', '8', 'g', '\u00E1', '\u00F1', '\u00BF', '\u00A1']) {
+                const cp = ch.codePointAt(0);
+                assert(diskLat.cmapLookup(cp) !== 0, 'latin_auto.pack must cover English & Spanish char: ' + ch);
+                const gMem = bmwFont.rasterizeGlyph(memLat, cp, 28, 0);
+                const gDisk = bmwFont.rasterizeGlyph(diskLat, cp, 28, 0);
+                assert(Buffer.from(gDisk.bmp).equals(Buffer.from(gMem.bmp)), 'Disk-backed Latin bitmap must be bit-identical for ' + ch);
+            }
+            diskLat.close();
+        } finally {
+            fs.rmSync(tmpFontDir, { recursive: true, force: true });
+        }
+
+        // 2. HUD anti-flip-flop: self-echoed Amap OEM lanes must NOT hijack HUD into vector style
+        const ovSrc = fs.readFileSync(path.join(APP_DIR, 'overlay_renderer.js'), 'utf8');
+        assert(ovSrc.includes('const selfEchoedOemLanes = Boolean(oemAmapLaneActive'), 'overlay_renderer must detect selfEchoedOemLanes');
+        assert(ovSrc.includes('_paintCidLaneBar(cv, rgba, sw, sh, opts)'), 'overlay_renderer must provide upgraded _paintCidLaneBar');
+
+        // 3. DiagRecorder snap includes numeric rssMB
+        const { DiagRecorder } = require(path.join(APP_DIR, 'diag_recorder'));
+        const tmpDiag = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-rss-test-'));
+        try {
+            const dr = new DiagRecorder({
+                tracePath: path.join(tmpDiag, 'trace.jsonl'),
+                framesDir: path.join(tmpDiag, 'frames'),
+                diagDir: tmpDiag,
+                shmDir: tmpDiag,
+            });
+            dr.start(1000);
+            dr.tick({ telemetry: { speedKmh: 50, hudNav: { routeActive: true } }, cidVision: { daemonAlive: true, app: 'amap' } }, { rightWidgetPage: 'media' }, 1500);
+            dr.flush(1500);
+            const lines = fs.readFileSync(path.join(tmpDiag, 'trace.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+            const snap = lines.find((x) => x.k === 'snap');
+            assert(snap && typeof snap.d.rssMB === 'number' && snap.d.rssMB > 0, 'DiagRecorder snap must log numeric rssMB');
+            dr.stop('test_done', 2000);
+        } finally {
+            fs.rmSync(tmpDiag, { recursive: true, force: true });
+        }
     });
 
     console.log('\nAll ' + passed + ' tests passed.');

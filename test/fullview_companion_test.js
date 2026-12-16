@@ -1101,7 +1101,10 @@ async function testAmapOemLaneInjectorLogic() {
   assert.strictEqual(decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes } }, false).action, 'noop', 'First Amap lane frame must wait for 2-frame confirmation');
   const d1 = decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes } }, false);
   assert.strictEqual(d1.action, 'send', 'Second consecutive identical Amap lane frame must send');
-  assert.strictEqual(decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes } }, false).action, 'noop', 'Identical lanes must not re-send');
+  assert.strictEqual(decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes } }, false).action, 'noop', 'Identical lanes must not re-send without forceReassert');
+  const dRe = decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes } }, false, { forceReassert: true });
+  assert.strictEqual(dRe.action, 'send', 'Keep-alive / anti-wipe forceReassert must re-send identical Amap lanes');
+  assert.strictEqual(dRe.reassert, true);
   // Single-frame glitch to different lanes must NOT immediately overwrite OEM lanes
   const glitchLanes = [{ hi: true, follows: ['STRAIGHT_ON'], others: [] }];
   assert.strictEqual(decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes: glitchLanes } }, false).action, 'noop', 'Single-frame glitch must be debounced');
