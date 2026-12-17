@@ -959,6 +959,9 @@ async function testVisionCalibrationWebServer() {
   assert.ok(nftArgs.includes('"wlan_bridge"') && nftArgs.includes('18777') && nftArgs.includes('ip') && nftArgs.includes('filter'));
   const sc = sanitizeConfig({ junction3dDashboard: { x: 68.5, y: 11.5, w: 30.5, h: 48.0 } });
   assert.strictEqual(sc.junction3dDashboard.x, 68.5);
+  const legacy = sanitizeConfig({ laneDashboard: { x: 71, y: 26, w: 22, h: 11 } });
+  assert.deepStrictEqual(legacy.laneDashboard, { x: 65, y: 37.5, w: 32, h: 11 });
+  assert.strictEqual(sanitizeConfig({ laneDashboard: { x: 66 } }).laneDashboard.x, 66);
   assert.strictEqual(sc.laneUpperShifted.y, 45);
   const tmp = mkTempDir();
   const cfgPath = path.join(tmp, 'vision_config.json');
@@ -1099,7 +1102,13 @@ async function testAmapOemLaneInjectorLogic() {
   const ctrlCutout = { active: true, laneOutputMode: 'cutout' };
   assert.strictEqual(decideLaneAction(st, ctrlOem, { app: 'baidu', lane: { active: true, lanes } }, false).action, 'noop', 'Baidu must never trigger OEM lane injection');
   assert.strictEqual(decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes } }, false).action, 'noop', 'First Amap lane frame must wait for 2-frame confirmation');
-  const d1 = decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes } }, false);
+  const sample = { app: 'amap', frames: 11, rev: 4, lane: { active: true, lanes } };
+  assert.strictEqual(decideLaneAction(st, ctrlOem, sample, false).action, 'noop');
+  assert.strictEqual(decideLaneAction(st, ctrlOem, sample, false).action, 'noop');
+  sample.rev++;
+  assert.strictEqual(decideLaneAction(st, ctrlOem, sample, false).action, 'noop');
+  sample.frames++;
+  const d1 = decideLaneAction(st, ctrlOem, sample, false);
   assert.strictEqual(d1.action, 'send', 'Second consecutive identical Amap lane frame must send');
   assert.strictEqual(decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes } }, false).action, 'noop', 'Identical lanes must not re-send without forceReassert');
   const dRe = decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes } }, false, { forceReassert: true });

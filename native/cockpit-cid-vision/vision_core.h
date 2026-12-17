@@ -24,6 +24,7 @@ struct RoiPct {
 
 struct CardBox {
     bool valid = false;
+    bool dashboard = false;
     int side = 0;  // 1 = LHD, 2 = RHD
     bool isDark = true;
     int x0 = 0;
@@ -43,10 +44,10 @@ struct VisionConfig {
     RoiPct laneUpperShifted = {9.5f, 45.0f, 31.5f, 10.8f};    // +100px when top CarPlay button bar pops out
     RoiPct laneLower = {9.5f, 84.0f, 31.5f, 12.0f};           // Bottom lane bar inside Amap 3D/schematic junction card
     RoiPct laneLowerMid = {9.5f, 66.0f, 31.5f, 11.0f};        // Baidu / split lower lane fallback
-    RoiPct laneDashboard = {71.0f, 26.0f, 22.0f, 11.0f};
+    RoiPct laneDashboard = {65.0f, 37.5f, 32.0f, 11.0f};
     RoiPct junction3d = {8.2f, 25.5f, 33.8f, 58.5f};          // Full Amap 2D/3D junction graphic
     RoiPct junction3dShifted = {8.2f, 28.0f, 33.8f, 62.0f};   // When top CarPlay button bar pops out
-    RoiPct junction3dDashboard = {68.5f, 11.5f, 30.5f, 48.0f}; // CarPlay Dashboard split-screen tile
+    RoiPct junction3dDashboard = {68.5f, 11.5f, 30.5f, 48.0f}; // Legacy config only
     bool laneEnabled = true;
     bool junctionEnabled = true;
 };
@@ -112,7 +113,7 @@ bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
                        const CardBox *card = nullptr, const JunctionResult *junc = nullptr);
 
 // Detect and bilinearly downscale 2D/3D junction view (320x280 RGBA), supporting daylight green
-// & nighttime teal/cyan diagrams, adaptive vertical search, and split-screen fallback.
+// & nighttime teal/cyan diagrams, adaptive vertical search, excluding Dashboard.
 bool extractJunction3d(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
                        const VisionConfig &cfg, JunctionResult *out, int precomputedSide = -1,
                        const CardBox *card = nullptr);
@@ -125,12 +126,21 @@ void makePreviewRgb24(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForma
 class VisionPipeline {
 public:
     void reset();
+    bool needsConfirmation() const {
+        return laneHitStreak_ == 1 || juncHitStreak_ == 1 ||
+               (laneCommitted_ && laneMissStreak_ == 1) ||
+               (juncCommitted_ && juncMissStreak_ == 1);
+    }
     void processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
                       const VisionConfig &cfg, bool wantLane, bool wantJunction,
                       LaneResult *laneOut, JunctionResult *juncOut, int *sideOut = nullptr,
                       CardBox *cardOut = nullptr);
 
 private:
+    int pendingSide_ = 0;
+    bool dashboard_ = false;
+    RoiPct pendingLane_, pendingJunction_;
+    std::string laneSignature_;
     int lockedSide_ = 0;
     int sideConfirmStreak_ = 0;
     int oppSideStreak_ = 0;

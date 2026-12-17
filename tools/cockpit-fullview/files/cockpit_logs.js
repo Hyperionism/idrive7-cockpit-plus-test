@@ -206,6 +206,15 @@ function rmDirSync(dirPath) {
     } catch (e) { /* ignore */ }
 }
 
+function sessionImages(dir) {
+    const marker = path.join(dir, 'session');
+    if (!fs.lstatSync(marker).isFile() || fs.statSync(marker).size !== 16) return [];
+    const id = fs.readFileSync(marker, 'utf8');
+    if (!/^[a-f0-9]{16}$/.test(id)) return [];
+    return fs.readdirSync(dir).filter(n => /^(cid|junc|lane)_\d+_[0-9a-f]{16}\.png$/.test(n) &&
+        n.endsWith('_' + id + '.png') && fs.lstatSync(path.join(dir, n)).isFile()).sort();
+}
+
 function collectAndPack(opts) {
     const o = opts || {};
     const logsDir = o.logsDir || DEFAULT_LOGS_DIR;
@@ -271,7 +280,7 @@ function collectAndPack(opts) {
         // Visual thumbnails
         try {
             if (fs.existsSync(framesDir)) {
-                const imgs = fs.readdirSync(framesDir).filter((n) => /\.png$/i.test(n)).sort();
+                const imgs = sessionImages(framesDir);
                 for (let i = 0; i < imgs.length; i++) {
                     safeCopyBinary(path.join(framesDir, imgs[i]), path.join(stageDir, 'frames', imgs[i]), 512 * 1024);
                 }
@@ -651,6 +660,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+    sessionImages,
     mkdirp,
     scrubText,
     detectHotspotInfo,

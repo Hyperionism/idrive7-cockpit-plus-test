@@ -316,6 +316,56 @@ function restoreWazeFeatures(wocDir) {
   return { restored: restored };
 }
 
+// Read only on-device stock fonts. Never include proprietary files in the package.
+function syncStockFonts(src, dest, parser) {
+  const files = fs.readdirSync(src).filter(n => /\.tt[fc]$/i.test(n)).sort();
+  const parent = path.dirname(dest);
+  if (!fs.lstatSync(parent).isDirectory()) throw new Error('invalid font parent');
+  if (!fs.existsSync(dest)) fs.mkdirSync(dest, 0o755);
+  const dir = fs.lstatSync(dest);
+  if (!dir.isDirectory() || (process.platform === 'linux' && (dir.uid !== process.getuid() || (dir.mode & 0o022)))) {
+    throw new Error('unsafe font directory');
+  }
+  fs.chmodSync(dest, 0o755);
+  const covered = new Set();
+  const selected = [];
+  for (const name of files) {
+    const from = path.join(src, name);
+    const to = path.join(dest, name);
+    let tmp = '';
+    try {
+      const st = fs.lstatSync(from);
+      if (!st.isFile() || st.size > 40 * 1024 * 1024) continue;
+      const latin = /^BMWTA[RL]G\.ttf$/.test(name);
+      const samples = [0x4e2d, 0x8f66, 0x3042, 0xac00, 0xd55c, 0x8eca];
+      const font = parser.parseTtfFile(from, face => latin
+        ? face.cmapLookup(65) && face.cmapLookup(48)
+        : samples.some(cp => !covered.has(cp) && face.cmapLookup(cp)));
+      if (!font) continue;
+      let hits;
+      try { hits = samples.filter(cp => font.cmapLookup(cp)); }
+      finally { font.close(); }
+      const prev = fs.existsSync(to) && fs.lstatSync(to);
+      if (!prev || !prev.isFile() || prev.size !== st.size || (prev.mode & 0o777) !== 0o644 ||
+          Math.abs(prev.mtimeMs - st.mtimeMs) > 1000) {
+        const target = to + '.' + require('crypto').randomBytes(8).toString('hex');
+        fs.copyFileSync(from, target, fs.constants.COPYFILE_EXCL);
+        tmp = target;
+        fs.chmodSync(tmp, 0o644);
+        fs.utimesSync(tmp, st.atime, st.mtime);
+        fs.renameSync(tmp, to);
+        tmp = '';
+      }
+      if (!latin) hits.forEach(cp => covered.add(cp));
+      selected.push(name);
+    } catch (err) {
+      if (tmp) safeUnlink(tmp);
+      console.warn('stock font skipped', name, err.code || err.message);
+    }
+  }
+  return selected;
+}
+
 function activate(opts) {
   var wocDir = (opts && opts.wocDir) || process.env.COCKPIT_WOC_DIR || '/var/opt/waze-on-cluster';
   var crDir = (opts && opts.crDir) || process.env.COCKPIT_CR_DIR || '/var/opt/cluster-render';
@@ -450,7 +500,14 @@ function deactivate(opts) {
 function main() {
   var cmd = process.argv[2] || 'activate';
   var res;
-  if (cmd === 'activate') res = activate();
+  if (cmd === 'activate') {
+    res = activate();
+    try {
+      const parser = require('./bmw_font');
+      res.stockFonts = syncStockFonts(parser.DEFAULT_MGU_FONT_DIR, parser.SHARED_FONT_DIR, parser);
+      console.error('stock fonts: ' + res.stockFonts.join(', '));
+    } catch (e) { console.warn('stock fonts unavailable', e.code || e.message); }
+  }
   else if (cmd === 'deactivate') res = deactivate();
   else throw new Error('Unknown command: ' + cmd);
   process.stdout.write(JSON.stringify(res) + '\n');
@@ -472,6 +529,7 @@ module.exports = {
   buildCockpitProfileText: buildCockpitProfileText,
   repairClusterRenderConf: repairClusterRenderConf,
   restoreClusterRenderConf: restoreClusterRenderConf,
+  syncStockFonts: syncStockFonts,
   activate: activate,
   deactivate: deactivate
 };

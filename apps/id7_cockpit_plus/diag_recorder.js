@@ -145,12 +145,20 @@ class DiagRecorder {
         if (this.active) return true;
         this.active = true;
         this.startedAt = now;
+        this.framesWritten = 0;
+        this.eventsWritten = 0;
+        this.session = require('crypto').randomBytes(8).toString('hex');
         this.expiresAt = now + this.maxRecordMs;
         this._lastFlushMs = now;
         this._lastSnapMs = 0;
         this._lastFrameMs = 0;
         ensureDir(this.framesDir);
         ensureDir(this.diagDir);
+        try {
+            const marker = path.join(this.framesDir, 'session');
+            fs.writeFileSync(marker + '.tmp', this.session);
+            fs.renameSync(marker + '.tmp', marker);
+        } catch (e) { this.session = ''; }
         this.recordEvent('rec_start', { version: this.appVersion || '' }, now);
         this.flush(now);
         return true;
@@ -264,7 +272,7 @@ class DiagRecorder {
             this._lastPreviewMtime = st.mtimeMs;
             ensureDir(this.framesDir);
 
-            const stamp = String(now);
+            const stamp = String(now) + '_' + this.session;
             const rgb = fs.readFileSync(pPath);
             const png = encodeRgb24HalfSizePng(rgb, 640, 240);
             if (png) {

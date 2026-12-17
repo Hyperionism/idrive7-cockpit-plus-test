@@ -83,7 +83,7 @@ class DriverProfileStore {
     }
 
     _saveDisk() {
-        this._saveDirty = false;
+        this._saveDirty = true;
         if (this._saveTimer) {
             clearTimeout(this._saveTimer);
             this._saveTimer = null;
@@ -92,18 +92,24 @@ class DriverProfileStore {
             const tmp = this.filePath + '.tmp';
             fs.writeFileSync(tmp, JSON.stringify(this.store, null, 2) + '\n', 'utf8');
             fs.renameSync(tmp, this.filePath);
+            this._saveDirty = false;
+            this._saveFailures = 0;
         } catch (e) {
-            try { fs.writeFileSync(this.filePath, JSON.stringify(this.store, null, 2) + '\n', 'utf8'); } catch (e2) { /* ignore */ }
+            this._saveFailures = (this._saveFailures || 0) + 1;
+            if (this.log.warn) this.log.warn('driver_profile: save failed ' + (e.code || e.message));
+            if (this._saveFailures <= 3) this._scheduleSaveDisk(this._saveFailures * 1000);
+            return false;
         }
     }
 
-    _scheduleSaveDisk() {
+    _scheduleSaveDisk(delay) {
+        if (!delay) this._saveFailures = 0;
         this._saveDirty = true;
         if (this._saveTimer || this._stopped) return;
         this._saveTimer = setTimeout(() => {
             this._saveTimer = null;
             if (this._saveDirty) this._saveDisk();
-        }, 500);
+        }, delay || 500);
         if (this._saveTimer && typeof this._saveTimer.unref === 'function') {
             this._saveTimer.unref();
         }

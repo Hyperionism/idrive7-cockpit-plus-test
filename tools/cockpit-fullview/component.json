@@ -1,7 +1,7 @@
 {
   "id": "cockpit-fullview",
   "kind": "tool",
-  "version": "1.2.8",
+  "version": "1.2.9",
   "title": "Cockpit+ FullView Companion",
   "description": "Configures waze-on-cluster for pure 1632x720 FullView CarPlay/AMAP/Baidu map projection alongside Cockpit+, and bundles the on-demand C++ CID vision daemon, Amap OEM lane injector, phone calibration web UI & QR diagnostic log exporter",
   "author": "Hyperionism",
@@ -13,6 +13,11 @@
     "waze-on-cluster": "0.1.0"
   },
   "files": [
+    {
+      "path": "bmw_font.js",
+      "mode": "0644",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
     {
       "path": "cockpit_fullview.js",
       "mode": "0755",

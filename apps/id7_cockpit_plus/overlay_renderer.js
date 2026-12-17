@@ -1283,6 +1283,7 @@ class OverlayRenderer {
                 reason: st.reason ? String(st.reason) : '',
                 error: st.error ? String(st.error) : '',
             } : null;
+            if (this.wazeStatus) this._hadWazeStatus = true;
             this.wazeShowing = Boolean(st && st.state === 'showing' && (st.target === 'map' || st.target === 'panel'));
         } catch (e) {
             this.wazeStatus = null;
@@ -1905,8 +1906,14 @@ class OverlayRenderer {
                 activeGuide = Object.assign({}, rawGuideObj, { dist: dTxt, unit: uTxt });
             }
         }
-        const allowNativeMapNav = Boolean(!panelAllowed && wantCluster && isPureNativeMode && !phoneCallYield);
-        const allowClusterNavCards = Boolean(panelAllowed || allowNativeMapNav);
+        // A phone can keep sending guidance while the vehicle has no map.
+        // A live host can stand in for missing status, never for explicit idle.
+        const mapVisible = rawMapMode === 'fullview_dials'
+            ? fullviewMapLive
+            : (wazeStatusPresent ? wazeOn : (!this._hadWazeStatus && (!this.cr || this.hostingState === 'live')));
+        const allowPanelNav = panelAllowed && mapVisible;
+        const allowNativeMapNav = Boolean(mapVisible && !panelAllowed && wantCluster && isPureNativeMode && !phoneCallYield);
+        const allowClusterNavCards = Boolean(allowPanelNav || allowNativeMapNav);
         let turnCardGuide = null;
         if (!routeOn || !clusterTurnCardEnabled || !allowClusterNavCards) {
             this._turnCardHold = null;
@@ -1920,9 +1927,9 @@ class OverlayRenderer {
         }
 
         const showClusterSpeed = Boolean(panelAllowed && clusterSpeedEnabled);
-        const showPanelTurnCard = Boolean(panelAllowed && clusterTurnCardEnabled && turnCardGuide);
+        const showPanelTurnCard = Boolean(allowPanelNav && clusterTurnCardEnabled && turnCardGuide);
         const clusterEtaObj = (routeOn && hn && hn.eta && (hn.eta.text || typeof hn.eta.remainMeters === 'number')) ? hn.eta : null;
-        const showPanelEtaPill = Boolean(panelAllowed && clusterEtaEnabled && clusterEtaObj);
+        const showPanelEtaPill = Boolean(allowPanelNav && clusterEtaEnabled && clusterEtaObj);
         const showNativeMapTurnCard = Boolean(allowNativeMapNav && clusterTurnCardEnabled && turnCardGuide);
         const showNativeMapEtaPill = Boolean(allowNativeMapNav && clusterEtaEnabled && clusterEtaObj);
         const showClusterTurnCard = Boolean(showPanelTurnCard || showNativeMapTurnCard);

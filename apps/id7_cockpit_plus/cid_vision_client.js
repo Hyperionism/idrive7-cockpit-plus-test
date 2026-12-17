@@ -262,9 +262,13 @@ class CidVisionClient {
         // Write immediately on state transition, or heartbeat every 3s while active/calibrating
         const due = key !== this.lastCtrlKey || ((active || calibrate) && now - this.lastCtrlWriteMs >= 3000);
         if (!due) return;
-        this.lastCtrlKey = key;
-        this.lastCtrlWriteMs = now;
-        this._lastCtrlActive = Boolean(active || calibrate);
+        const requested = Boolean(active || calibrate);
+        if (this._lastCtrlActive !== false && !requested) {
+            this._resumeAfter = now;
+            this._clearImages();
+        }
+        this._lastCtrlActive = requested;
+        if (key === this._failedKey && now < this._retryAt) return;
         const payload = JSON.stringify({
             active,
             needLane,
@@ -274,7 +278,30 @@ class CidVisionClient {
             recordFrames,
             ts: now,
         }) + '\n';
-        writeAtomic(path.join(this.shmDir, 'control.json'), payload);
+        if (!writeAtomic(path.join(this.shmDir, 'control.json'), payload)) {
+            this._failedKey = key;
+            this._retryAt = now + 500;
+            this.lastCtrlKey = '';
+            return;
+        }
+        this._failedKey = '';
+        this.lastCtrlKey = key;
+        this.lastCtrlWriteMs = now;
+    }
+
+    _clearImages() {
+        this.state.grabberAlive = false;
+        this.state.detected = null;
+        this.state.oemLane.active = false;
+        for (const image of [this.state.lane, this.state.junction]) {
+            image.active = false;
+            image.hash = '';
+            image.rgba = null;
+            image.w = image.h = 0;
+            image.roi = '';
+        }
+        if (this.state.lane.lanes.length) this.state.lane.lanes = [];
+        return this.state;
     }
 
     pollState(nowMs) {
@@ -283,7 +310,7 @@ class CidVisionClient {
         if (this._webInfo && this._webInfo.active && now >= this._webInfo.expiresAt) {
             this.stopPhoneCalibration();
         }
-        if (now - this.lastStateReadMs < 250) return this.state;
+        if (now >= this.lastStateReadMs && now - this.lastStateReadMs < 250) return this.state;
         this.lastStateReadMs = now;
 
         const stPath = path.join(this.shmDir, 'state.json');
@@ -292,14 +319,16 @@ class CidVisionClient {
             const stat = fs.statSync(stPath);
             // Active grabbing requires fresh heartbeat (<10s); dormant daemon keeps rev>=1 liveness up to 1h
             raw = JSON.parse(fs.readFileSync(stPath, 'utf8'));
+            if (!raw || typeof raw !== 'object') throw new Error('invalid state');
+            if (this._resumeAfter) {
+                if (stat.mtimeMs <= this._resumeAfter) raw.grabberAlive = false;
+                else this._resumeAfter = 0;
+            }
             const maxAgeMs = this._lastCtrlActive ? 10000 : 3600000;
             this.state.daemonAlive = Boolean(raw && typeof raw.rev === 'number' && (now - stat.mtimeMs < maxAgeMs));
         } catch (e) {
             this.state.daemonAlive = false;
-            this.state.grabberAlive = false;
-            this.state.lane.active = false;
-            this.state.junction.active = false;
-            return this.state;
+            return this._clearImages();
         }
 
         this.state.rev = Number(raw.rev) || 0;
@@ -312,6 +341,8 @@ class CidVisionClient {
         this.state.exitCode = typeof raw.exitCode === 'number' ? raw.exitCode : 0;
         this.state.lastError = typeof raw.lastError === 'string' ? raw.lastError : '';
         this.state.detected = (raw.detected && typeof raw.detected === 'object') ? raw.detected : null;
+
+        if (!this._lastCtrlActive || !this.state.daemonAlive || !raw.grabberAlive) return this._clearImages();
 
         // Read optional OEM lane injector status written by cockpit-lane-inject.service
         try {
@@ -366,6 +397,11 @@ class CidVisionClient {
             this.state.lane.hash = '';
         }
 
+        if (!this.state.lane.active) {
+            this.state.lane.hash = '';
+            this.state.lane.rgba = null;
+            this.state.lane.lanes = [];
+        }
         const rJunc = raw.junction || {};
         if (rJunc.active && rJunc.w > 0 && rJunc.h > 0 && rJunc.hash) {
             if (rJunc.hash !== this.state.junction.hash || !this.state.junction.rgba) {
@@ -414,15 +450,17 @@ class CidVisionClient {
         const y = Math.round(typeof s.y === 'number' ? s.y : hj.y);
         const w = Math.round(typeof s.w === 'number' ? s.w : hj.w);
         const h = Math.round(typeof s.h === 'number' ? s.h : hj.h);
-        const cx = Math.round((cp.x || 32) * 10);
-        const cy = Math.round((cp.y || 22) * 10);
-        const cw = Math.round((cp.w || 36) * 10);
-        const ch = Math.round((cp.h || 56) * 10);
+        const pct = (v, fallback, max) => Math.round((Number.isFinite(v) && v >= 0 && v <= max ? v : fallback) * 10);
+        const cw = pct(cp.w > 0 ? cp.w : null, 36, 100);
+        const ch = pct(cp.h > 0 ? cp.h : null, 56, 100);
+        const cx = Math.min(1000 - cw, pct(cp.x, 32, 100));
+        const cy = Math.min(1000 - ch, pct(cp.y, 22, 100));
         const line = 'on=' + on + ' x=' + x + ' y=' + y + ' w=' + w + ' h=' + h +
             ' cx=' + cx + ' cy=' + cy + ' cw=' + cw + ' ch=' + ch + ' preview=' + preview + '\n';
         if (line === this.lastHudJuncLine) return false;
+        if (!writeAtomic(this.hudJunctionPath, line)) return false;
         this.lastHudJuncLine = line;
-        return writeAtomic(this.hudJunctionPath, line);
+        return true;
     }
 
     startPhoneCalibration(opts) {

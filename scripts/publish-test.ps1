@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-only
-# One-click version sync, WSL2 stub build, test & release script for Hyperionism/idrive7-cockpit-plus-test.
+# Staged release with version sync, WSL2 stub build, test & release script for Hyperionism/idrive7-cockpit-plus-test.
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File scripts/publish-test.ps1 -AppVer 0.9.39 -Message "v0.9.39: ..."
 #   powershell -ExecutionPolicy Bypass -File scripts/publish-test.ps1 -AppVer 0.9.39 -CompanionVer 1.2.6 -WocVer 2.9.12
-#   powershell -ExecutionPolicy Bypass -File scripts/publish-test.ps1 -SkipBuild -SkipTests
+#   powershell -ExecutionPolicy Bypass -File scripts/publish-test.ps1 -DryRun -SkipBuild -SkipTests
 #   powershell -ExecutionPolicy Bypass -File scripts/publish-test.ps1 -PushOnly
 #   powershell -ExecutionPolicy Bypass -File scripts/publish-test.ps1 -DryRun
 
@@ -52,10 +52,13 @@ function Replace-RegexInFile([string]$RelPath, [string]$Pattern, [string]$Replac
 
 # 1. Safety guard: refuse to push anywhere except the test repository
 $originUrl = (git remote get-url origin).Trim()
-if ($originUrl -notmatch "idrive7-cockpit-plus-test(\.git)?$") {
+if ($originUrl -notmatch "^(https://github\.com/|git@github\.com:)Hyperionism/idrive7-cockpit-plus-test(\.git)?$") {
     Write-Error "SAFETY ABORT: origin '$originUrl' is NOT idrive7-cockpit-plus-test!"
     exit 1
 }
+
+if (!$DryRun -and ($SkipTests -or $SkipBuild)) { throw 'Skip flags require -DryRun.' }
+if (!$DryRun -and (git branch --show-current) -ne 'main') { throw 'Release requires main.' }
 
 # 2. Read source-of-truth versions & optionally bump, then always align downstream files
 $appJsonPath = Join-Path $RepoRoot "apps\id7_cockpit_plus\app.json"
@@ -141,25 +144,33 @@ $dirty = git status --porcelain
 $tagSha = ""
 $tagVerify = git rev-parse -q --verify "refs/tags/$tag^{commit}" 2>$null
 if ($LASTEXITCODE -eq 0 -and $tagVerify) { $tagSha = $tagVerify.Trim() }
-$stampFile = Join-Path $RepoRoot ".git\.last-tested-head"
+$stampFile = git rev-parse --path-format=absolute --git-path last-tested-head-v2
+if ($LASTEXITCODE -ne 0) { throw 'Missing Git metadata.' }
+if (!$DryRun -and $tagSha -and ($dirty -or $tagSha -ne $headSha)) { throw "Tag $tag already exists. Use a new version." }
+# Only explicitly staged changes may be committed. Review version sync before publishing.
+function Assert-ReleaseTree {
+    $statusLines = git status --porcelain --untracked-files=all
+    if ($LASTEXITCODE -ne 0 -or ($statusLines | Where-Object { $_[1] -ne ' ' })) {
+        throw 'Review and stage all intended changes first. Unstaged or untracked files found.'
+    }
+    $tree = git write-tree
+    if ($LASTEXITCODE -ne 0 -or !$tree) { throw 'Cannot verify index.' }
+    return $tree
+}
+if (!$DryRun) { $testedTree = Assert-ReleaseTree }
 $alreadyTestedHead = (-not $dirty) -and ($tagSha -eq $headSha) -and (Test-Path $stampFile) -and (((Get-Content -Raw $stampFile).Trim()) -eq $headSha)
 
 if ($PushOnly) {
+    if (!$alreadyTestedHead) { throw 'PushOnly requires a clean, tested, tagged HEAD.' }
     Write-Host "==> [PushOnly] Skipping build, tests, and commit." -ForegroundColor Magenta
 } elseif ($alreadyTestedHead -and (-not $DryRun)) {
     Write-Host "==> HEAD $($headSha.Substring(0, 7)) is clean, tagged $tag, and already verified; skipping build & tests." -ForegroundColor Green
 } else {
-    # 3. Rebuild stub package via WSL2 (+ C++ vision tests if native/cockpit-cid-vision changed)
+    # 3. Rebuild stub package and run native tests even for a clean checkout.
     if (-not $SkipBuild) {
         $wslRoot = Convert-ToWslPath $RepoRoot
         $wslCmd = "cd '$wslRoot' && python3 vendor/cauliflowermossgrape-idrive7-apps/kit/tools/build.py --app-root . --stub-sdk id7_cockpit_plus"
-        $visionDirty = git status --porcelain native/cockpit-cid-vision
-        if ($visionDirty) {
-            Write-Host "==> Rebuilding stub package & running C++ vision tests via WSL2 ..." -ForegroundColor Yellow
-            $wslCmd += " && make -C native/cockpit-cid-vision test"
-        } else {
-            Write-Host "==> Rebuilding stub package via WSL2 ..." -ForegroundColor Yellow
-        }
+        $wslCmd += " && make -B -C native/cockpit-cid-vision all test"
         wsl -e bash -lc $wslCmd
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
@@ -167,6 +178,7 @@ if ($PushOnly) {
     # 4. Run full local verification suites unless -SkipTests
     if (-not $SkipTests) {
         Write-Host "==> Running test/run_tests.js ..." -ForegroundColor Yellow
+        $env:REQUIRE_DIST = '1'
         node test/run_tests.js
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -181,27 +193,25 @@ if ($PushOnly) {
         exit 0
     }
 
-    # 5. Stage & commit if working tree has pending changes
+    if ((Assert-ReleaseTree) -ne $testedTree -or (git rev-parse HEAD) -ne $headSha) { throw 'Tree changed during tests.' }
+    # 5. Commit only the verified index
     $dirty = git status --porcelain
     if ($dirty) {
         $commitMsg = if ($Message) { $Message } else { "Release $tag" }
         Write-Host "==> Committing pending changes: $commitMsg" -ForegroundColor Yellow
-        git add -A
         git commit -m $commitMsg
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } else {
         Write-Host "==> Working tree clean (HEAD = $(git rev-parse --short HEAD))" -ForegroundColor Green
     }
 
-    # 6. Create or update annotated tag v<version> & record verified HEAD stamp
-    $newHeadSha = (git rev-parse HEAD).Trim()
-    Write-Host "==> Tagging $tag at $($newHeadSha.Substring(0, 7))" -ForegroundColor Yellow
-    git tag -fa $tag -m $tag
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-    if (-not $SkipTests) {
-        Write-Utf8Lf $stampFile "$newHeadSha`n"
+    $newHeadSha = git rev-parse HEAD
+    if ((git rev-parse 'HEAD^{tree}') -ne $testedTree -or (git status --porcelain)) { throw 'Committed tree differs from tested tree.' }
+    if (!$tagSha) {
+        git tag -a $tag $newHeadSha -m $tag
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
+    Write-Utf8Lf $stampFile "$newHeadSha"
 }
 
 if ($DryRun) {
@@ -216,12 +226,12 @@ if ($Proxy) {
     $env:HTTPS_PROXY = $Proxy
 }
 
-Write-Host "==> Pushing main to origin ..." -ForegroundColor Yellow
-git push origin main
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-Write-Host "==> Pushing tag $tag to origin ..." -ForegroundColor Yellow
-git push -f origin $tag
+$verified = (Get-Content -Raw $stampFile).Trim()
+$tagObject = git rev-parse "refs/tags/$tag"
+if (!$verified -or !$tagObject -or (git branch --show-current) -ne 'main' -or
+    (git rev-parse HEAD) -ne $verified -or (git rev-parse "$tagObject^{commit}") -ne $verified -or
+    (git status --porcelain)) { throw 'Release state changed. Aborting.' }
+git push --atomic origin "${verified}:refs/heads/main" "${tagObject}:refs/tags/$tag"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # 8. Show triggered GitHub Actions run (best-effort)

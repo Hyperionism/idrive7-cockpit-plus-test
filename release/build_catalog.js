@@ -179,7 +179,7 @@ function buildToolArchive(py, outTgz) {
   const packedFiles = [];
   let hasVisionBin = false;
   for (const f of (comp.files || [])) {
-    const filePath = path.join(TOOL_DIR, 'files', f.path);
+    const filePath = f.path === 'bmw_font.js' ? path.join(APP_DIR, f.path) : path.join(TOOL_DIR, 'files', f.path);
     if (!fs.existsSync(filePath)) {
       if (f.optional && !requireNative) {
         continue;
@@ -240,7 +240,7 @@ function buildToolArchive(py, outTgz) {
     '    ti.gid = 0',
     '    tf.addfile(ti, io.BytesIO(comp_bytes))',
     '    for f in comp["files"]:',
-    '        src = os.path.join(tool_dir, "files", f["path"])',
+    '        src = sys.argv[4] if f["path"] == "bmw_font.js" else os.path.join(tool_dir, "files", f["path"])',
     '        data = open(src, "rb").read()',
     '        fi = tarfile.TarInfo("files/" + f["path"].replace("\\\\", "/"))',
     '        fi.size = len(data)',
@@ -264,7 +264,7 @@ function buildToolArchive(py, outTgz) {
 
   const res = childProcess.spawnSync(
     py.cmd,
-    [...py.args, '-c', pyScript, JSON.stringify(comp), TOOL_DIR, outTgz],
+    [...py.args, '-c', pyScript, JSON.stringify(comp), TOOL_DIR, outTgz, path.join(APP_DIR, 'bmw_font.js')],
     { encoding: 'utf8' }
   );
   if (res.status !== 0) {

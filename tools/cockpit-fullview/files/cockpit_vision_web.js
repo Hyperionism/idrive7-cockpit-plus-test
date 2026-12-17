@@ -24,7 +24,7 @@ const DEFAULT_CONFIG = {
     laneUpper: { x: 9.5, y: 32.0, w: 31.5, h: 10.8 },
     laneUpperShifted: { x: 9.5, y: 45.0, w: 31.5, h: 10.8 },
     laneLower: { x: 9.5, y: 84.0, w: 31.5, h: 12.0 },
-    laneDashboard: { x: 71.0, y: 26.0, w: 22.0, h: 11.0 },
+    laneDashboard: { x: 65.0, y: 37.5, w: 32.0, h: 11.0 },
     junction3d: { x: 8.2, y: 25.5, w: 33.8, h: 58.5 },
     junction3dDashboard: { x: 68.5, y: 11.5, w: 30.5, h: 48.0 },
     carplayJunction: { x: 32.0, y: 22.0, w: 36.0, h: 56.0 },
@@ -63,13 +63,15 @@ function sanitizeHudRect(raw, def, minW, minH, maxW, maxH) {
 function sanitizeConfig(raw) {
     const d = cloneDefaults();
     const s = raw && typeof raw === 'object' ? raw : {};
+    const dash = sanitizeRoi(s.laneDashboard, d.laneDashboard);
+    const legacyDash = dash.x === 71 && dash.y === 26 && dash.w === 22 && dash.h === 11;
     return {
         laneEnabled: s.laneEnabled !== false,
         junctionEnabled: s.junctionEnabled !== false,
         laneUpper: sanitizeRoi(s.laneUpper, d.laneUpper),
         laneUpperShifted: sanitizeRoi(s.laneUpperShifted, d.laneUpperShifted),
         laneLower: sanitizeRoi(s.laneLower, d.laneLower),
-        laneDashboard: sanitizeRoi(s.laneDashboard, d.laneDashboard),
+        laneDashboard: legacyDash ? d.laneDashboard : dash,
         junction3d: sanitizeRoi(s.junction3d, d.junction3d),
         junction3dDashboard: sanitizeRoi(s.junction3dDashboard, d.junction3dDashboard),
         carplayJunction: sanitizeRoi(s.carplayJunction, d.carplayJunction),
@@ -286,7 +288,7 @@ const CALIB_HTML = [
     'var tok=(new URLSearchParams(location.search)).get("t")||"";',
     'if(tok&&history.replaceState){try{history.replaceState(null,"",location.pathname);}catch(e){}}',
     'var cfg=null, liveSt=null, tab="cid", sel="laneUpper", drag=null, img=new Image(), imgOk=false, pollTimer=null;',
-    'var ROIS_CID=[["laneUpper","上车道条","#39e68c"],["laneUpperShifted","下移车道","#7ee0a2"],["laneLower","下车道条","#ffd166"],["laneDashboard","分屏车道","#c792ea"],["junction3d","全屏3D路口","#4ea8ff"],["junction3dDashboard","分屏3D路口","#5bd6ff"]];',
+    'var ROIS_CID=[["laneUpper","上车道条","#39e68c"],["laneUpperShifted","下移车道","#7ee0a2"],["laneLower","下车道条","#ffd166"],["laneDashboard","分屏车道","#c792ea"],["junction3d","全屏3D路口","#4ea8ff"]];',
     'var ROIS_CP=[["carplayJunction","CarPlay 路口裁剪","#ff8a4c"]];',
     'var cv=document.getElementById("cv"), ctx=cv.getContext("2d");',
     'function api(p,opt){opt=opt||{};opt.headers=Object.assign({"X-Cockpit-Token":tok,"Content-Type":"application/json"},opt.headers||{});return fetch(p,opt);}',

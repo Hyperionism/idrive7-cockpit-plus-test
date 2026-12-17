@@ -294,7 +294,14 @@ function decideLaneAction(state, ctrl, visionState, foreignActive, opts) {
             return { action: 'noop' };
         }
         // 2-frame stability guard: require 2 consecutive identical lane-set frames before pushing to SOME/IP
-        if (key !== state.pendingKey) {
+        const frame = visionState.frames;
+        if (!Number.isSafeInteger(frame) || frame < 1) {
+            state.pendingKey = '';
+            return { action: 'noop' };
+        }
+        if (frame === state.pendingFrame && key === state.pendingKey) return { action: 'noop' };
+        if (key !== state.pendingKey || frame < state.pendingFrame) {
+            state.pendingFrame = frame;
             state.pendingKey = key;
             state.pendingCount = 1;
             return { action: 'noop' };

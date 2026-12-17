@@ -3176,7 +3176,7 @@ function inBox(x, y, box) {
         const crFile = path.join(tmpDir, 'cr_status.txt');
         const wazeFile = path.join(tmpDir, 'waze_status.json');
         fs.writeFileSync(crFile, '');
-        fs.writeFileSync(wazeFile, JSON.stringify({ state: 'idle', target: 'map' }));
+        fs.writeFileSync(wazeFile, JSON.stringify({ state: 'showing', target: 'map' }));
 
         const nt = new NavTracker({ crStatusPath: crFile, wazeStatusPath: wazeFile });
         // 1. Active CarPlay route with standalone 5AU lanes + waypoints (even BEFORE any maneuver arrives!)
@@ -4220,11 +4220,43 @@ function inBox(x, y, box) {
         assert.strictEqual(rGuard.lastSummary.showClusterSpeed, false, 'FullView auto speed MUST stay hidden when CarPlay is not connected (wazeStatus=idle)');
         assert.strictEqual(fs.readFileSync(zoomFile, 'utf8').trim(), '120', 'nativeMapZoom setting must write atomically to nativeZoomPath');
 
+        // #36: projected guidance can remain live when the map stream stops.
+        for (const mode of ['native', 'center_panel', 'fullview_dials']) {
+            rGuard.render(modelBase, { enabled: true, mapHostMode: mode, clusterTurnCard: true, clusterEtaPill: true }, 1050);
+            assert.strictEqual(rGuard.lastSummary.showClusterTurnCard, false, mode);
+            assert.strictEqual(rGuard.lastSummary.showClusterEtaPill, false, mode);
+            assert.strictEqual(rGuard._turnCardHold, null);
+        }
+
+        const rStop = new OverlayRenderer({ allowPanel: true, wazeStatusPath: wazeFile });
+        const stopSettings = { enabled: true, mapHostMode: 'center_panel', clusterTurnCard: true, clusterEtaPill: true };
+        fs.writeFileSync(wazeFile, JSON.stringify({ state: 'showing', target: 'map' }));
+        rStop.render(modelBase, stopSettings, 1000);
+        assert(rStop.lastSummary.showClusterTurnCard && rStop.lastSummary.showClusterEtaPill);
+        fs.writeFileSync(wazeFile, JSON.stringify({ state: 'idle', target: 'map' }));
+        rStop.render(modelBase, stopSettings, 1600);
+        assert(!rStop.lastSummary.showClusterTurnCard && !rStop.lastSummary.showClusterEtaPill);
+        assert(!rStop.layers.guidance_turn_card.visible && !rStop.layers.eta_pill.visible);
+
+        fs.unlinkSync(wazeFile);
+        rStop.render(modelBase, stopSettings, 2200);
+        assert(!rStop.lastSummary.showClusterTurnCard && !rStop.lastSummary.showClusterEtaPill);
+        fs.writeFileSync(wazeFile, JSON.stringify({ state: 'showing', target: 'map' }));
+        rStop.render(modelBase, stopSettings, 2800);
+        assert(rStop.lastSummary.showClusterTurnCard && rStop.lastSummary.showClusterEtaPill);
+
         // Once CarPlay stream is actually showing, FullView auto speed enables cleanly
         fs.writeFileSync(wazeFile, JSON.stringify({ state: 'showing', target: 'panel' }));
         rGuard.render(modelBase, { enabled: true, mapHostMode: 'fullview_dials', nativeMapZoom: '100' }, 1600);
         assert.strictEqual(rGuard.lastSummary.showClusterSpeed, true, 'FullView auto speed must show once waze-on-cluster is actively showing');
         assert.strictEqual(fs.readFileSync(zoomFile, 'utf8').trim(), '100', 'nativeMapZoom update to 1.0x must write 100');
+
+        for (const state of ['waiting', 'stopped', 'live']) {
+            rGuard.cr.emit('hosting', 'map', { state });
+            rGuard.render(modelBase, { enabled: true, mapHostMode: 'fullview_dials', clusterTurnCard: true, clusterEtaPill: true }, 1650);
+            assert.strictEqual(rGuard.lastSummary.showClusterTurnCard, state === 'live', state);
+            assert.strictEqual(rGuard.lastSummary.showClusterEtaPill, state === 'live', state);
+        }
 
         // 2. Pure Native mode (0x100) Turn Card & ETA Pill with toggles and position nudges (Item 2)
         rGuard.render(modelBase, {
@@ -5532,6 +5564,7 @@ function inBox(x, y, box) {
             junction: { active: true, w: 320, h: 280, hash: 'j1' },
         }));
         fs.writeFileSync(path.join(tmpCp, 'carplay_preview.rgb'), Buffer.alloc(408 * 180 * 3, 128));
+        vcCp.updateControl({ active: true, needLane: true, needJunction: true });
         const cpSt = vcCp.pollState(Date.now());
         assert.strictEqual(cpSt.carplayJunction.active, false, 'carplay_preview.rgb polling must stay disabled to avoid OAP Buffer churn');
         assert(cpSt.lane.rgba && cpSt.junction.rgba, 'Active lane & junction buffers must load');
@@ -5646,6 +5679,15 @@ function inBox(x, y, box) {
         assert.strictEqual(fs.existsSync(profileFile), false, 'onSettingChanged must debounce disk write');
         dp.flushDisk();
         assert.strictEqual(fs.existsSync(profileFile), true, 'flushDisk must persist profile immediately');
+        const good = fs.readFileSync(profileFile, 'utf8');
+        fs.mkdirSync(profileFile + '.tmp');
+        dp.onSettingChanged('mapDisplayMode', 'center_panel');
+        dp.flushDisk();
+        assert(dp._saveDirty && dp._saveTimer);
+        assert.strictEqual(fs.readFileSync(profileFile, 'utf8'), good);
+        fs.rmdirSync(profileFile + '.tmp');
+        dp.flushDisk();
+        assert(!dp._saveDirty && !dp._saveTimer);
         dp.stop();
         fs.rmSync(tmpDp, { recursive: true, force: true });
 
@@ -6131,6 +6173,9 @@ function inBox(x, y, box) {
             assert(savedPngs.some((f) => f.startsWith('cid_')) && savedPngs.some((f) => f.startsWith('junc_')) && savedPngs.some((f) => f.startsWith('lane_')),
                 'DiagRecorder must capture cid/junc/lane PNG thumbnails: ' + JSON.stringify(savedPngs));
 
+            fs.writeFileSync(path.join(framesDir, 'cid_123.png'), 'old');
+            fs.writeFileSync(path.join(framesDir, 'lane_123_1234567890abcdef.png'), 'old');
+            assert.deepStrictEqual(cockpitLogs.sessionImages(framesDir), savedPngs.sort());
             const scrubbed = cockpitLogs.scrubText('VIN=WBA5P31090F123456 CN=LBV5S3109NS123456 MX=3MW5R1J09M8123456 US=5UXTY5C09L9123456 M=5YMJU0C09N9123456 ip=192.168.43.12 gw=172.16.222.1 mac=AA:BB:CC:DD:EE:FF ?t=abcdef0123456789 http://172.16.222.1:18778/0123456789abcdef01234567/');
             assert(scrubbed.indexOf('WBA5P31090F123456') < 0 && scrubbed.indexOf('LBV5S3109NS123456') < 0 && scrubbed.indexOf('3MW5R1J09M8123456') < 0 && scrubbed.indexOf('5UXTY5C09L9123456') < 0 && scrubbed.indexOf('5YMJU0C09N9123456') < 0, 'scrubText must redact W/LBV/3MW/5UX/5YM BMW VINs');
             assert(scrubbed.indexOf('[VIN_REDACTED]') >= 0, 'scrubText must emit [VIN_REDACTED]');
@@ -6412,6 +6457,124 @@ function inBox(x, y, box) {
             dr.stop('test_done', 2000);
         } finally {
             fs.rmSync(tmpDiag, { recursive: true, force: true });
+        }
+    });
+
+    await test('CID stale images, recovery, control retry and origin crop', () => {
+        const { CidVisionClient } = require(path.join(APP_DIR, 'cid_vision_client'));
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cid-retry-'));
+        const hud = path.join(tmp, 'hud');
+        const vc = new CidVisionClient({ shmDir: tmp, hudJunctionPath: hud, cfgPaths: [] });
+        const file = path.join(tmp, 'state.json');
+        const t = Date.now();
+        const img = { w: 1, h: 1, active: true, hash: 'same', lanes: [1] };
+        const fresh = (ms, alive) => {
+            fs.writeFileSync(file, JSON.stringify({ rev: 2, grabberAlive: alive, lane: img, junction: img }));
+            fs.utimesSync(file, new Date(ms), new Date(ms));
+        };
+        try {
+            vc.updateControl({ active: true, needLane: true, needJunction: true }, t);
+            for (const name of ['lane', 'junction']) fs.writeFileSync(path.join(tmp, name + '.rgba'), Buffer.alloc(4, 1));
+            fresh(t, true);
+            assert(vc.pollState(t).lane.active);
+            for (const age of [12000, 60000]) {
+                const st = vc.pollState(t + age);
+                assert(!st.grabberAlive && !st.lane.active && !st.junction.active);
+                assert(!st.lane.hash && !st.lane.rgba && !st.junction.rgba && !st.lane.lanes.length);
+            }
+            fs.writeFileSync(path.join(tmp, 'lane.rgba'), Buffer.alloc(4, 2));
+            fresh(t + 61000, true);
+            assert.strictEqual(vc.pollState(t + 61000).lane.rgba[0], 2);
+            fresh(t + 62000, false);
+            assert(!vc.pollState(t + 62000).junction.active);
+            const ctrl = path.join(tmp, 'control.json');
+            fs.mkdirSync(ctrl + '.tmp');
+            vc.updateControl({ active: false }, t + 63000);
+            fs.rmdirSync(ctrl + '.tmp');
+            vc.updateControl({ active: false }, t + 64000);
+            assert.strictEqual(JSON.parse(fs.readFileSync(ctrl)).active, false);
+            fresh(t + 62000, true);
+            vc.updateControl({ active: true }, t + 65000);
+            assert(!vc.pollState(t + 65000).lane.active);
+            fresh(t + 66000, true);
+            assert(vc.pollState(t + 66000).lane.active);
+            vc.layout.carplayJunction = { x: 0, y: 0 };
+            fs.mkdirSync(hud + '.tmp');
+            assert(!vc.syncHudJunctionCrop({ on: true }));
+            fs.rmdirSync(hud + '.tmp');
+            assert(vc.syncHudJunctionCrop({ on: true }));
+            assert(fs.readFileSync(hud, 'utf8').includes('cx=0 cy=0 cw=360 ch=560'));
+        } finally { vc.shutdown(); fs.rmSync(tmp, { recursive: true, force: true }); }
+    });
+
+    await test('Companion stock font bridge and disk-backed TTC second face', () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'font-bridge-'));
+        const dest = path.join(dir, 'fonts');
+        const key = require.resolve(path.join(APP_DIR, 'bmw_font'));
+        const saved = require.cache[key];
+        delete require.cache[key];
+        try {
+            const parser = require(key);
+            const tool = require('../tools/cockpit-fullview/files/cockpit_fullview');
+            const unpack = name => require('zlib').inflateSync(fs.readFileSync(path.join(APP_DIR, name)).slice(12));
+            const latin = unpack('latin_auto.pack');
+            fs.writeFileSync(path.join(dir, 'BMWTARG.ttf'), latin);
+            fs.writeFileSync(path.join(dir, 'unrelated.ttf'), latin);
+            const cjk = unpack('cjk_gothic.pack');
+            const hdr = Buffer.alloc(32);
+            hdr.write('ttcf');
+            hdr.writeUInt32BE(0x10000, 4);
+            hdr.writeUInt32BE(2, 8);
+            hdr.writeUInt32BE(20, 12);
+            hdr.writeUInt32BE(32, 16);
+            for (let i = 0; i < cjk.readUInt16BE(4); i++) {
+                const pos = 20 + 16 * i;
+                cjk.writeUInt32BE(cjk.readUInt32BE(pos) + 32, pos);
+            }
+            fs.writeFileSync(path.join(dir, 'stock.ttc'), Buffer.concat([hdr, cjk]));
+            assert.deepStrictEqual(tool.syncStockFonts(dir, dest, parser), ['BMWTARG.ttf', 'stock.ttc']);
+            const fonts = { get: () => null };
+            assert.strictEqual(parser.installStockBmwFonts(fonts, { fontDir: dest }), 'bmw_stock_ttf');
+            const label = fonts.get('label', 26);
+            const han = fonts.get('cjk', 26);
+            assert(label._ttf.diskBacked && han._ttf.diskBacked);
+            assert.strictEqual(han._ttf.filePath, path.join(dest, 'stock.ttc'));
+            assert(fonts.resolveGlyph(label, 0x4e2d).font.alpha.some(Boolean));
+            assert(parser.getFontStatus().cjk.includes('stock_disk_cjk'));
+            han._ttf.close();
+            label._ttf.close();
+        } finally {
+            if (saved) require.cache[key] = saved;
+            else delete require.cache[key];
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    await test('Hangul lyrics survive inaccessible stock fonts and an unwritable CJK cache', () => {
+        const modulePath = require.resolve(path.join(APP_DIR, 'bmw_font'));
+        const previous = require.cache[modulePath];
+        const readDir = fs.readdirSync;
+        const log = [];
+        delete require.cache[modulePath];
+        try {
+            const font = require(modulePath);
+            const fonts = { get: () => null };
+            fs.readdirSync = () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }); };
+            font.installStockBmwFonts(fonts, { cacheDir: __filename, log: { info: line => log.push(line) } });
+            const primary = fonts.get('label', 32);
+            const glyph = ch => Buffer.from(fonts.resolveGlyph(primary, ch.codePointAt(0)).font.alpha);
+            const fallback = glyph('?');
+            for (const ch of '밤편지사랑해요힣日本語中文') {
+                const bitmap = glyph(ch);
+                assert(bitmap.some(Boolean) && !bitmap.equals(fallback), 'missing glyph ' + ch);
+            }
+            assert.notDeepStrictEqual(glyph('밤'), glyph('편'));
+            assert(log.some(line => line.includes('cache unavailable')));
+            assert(font.getFontStatus().cjk.includes('disk_cjk+disk_hangul'));
+        } finally {
+            fs.readdirSync = readDir;
+            if (previous) require.cache[modulePath] = previous;
+            else delete require.cache[modulePath];
         }
     });
 

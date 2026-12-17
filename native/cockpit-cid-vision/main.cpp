@@ -587,6 +587,7 @@ int main(int argc, char **argv) {
     uint64_t lastLaneHash = 0;
     uint64_t lastJuncHash = 0;
     uint64_t lastFrameFp = 0;
+    int lastRequest = -1;
     int staticStreak = 0;
     bool lastCardValid = false;
     bool lastLaneActive = false;
@@ -608,7 +609,13 @@ int main(int argc, char **argv) {
     while (!gStop) {
         const int64_t now = nowMs();
         const ControlState ctrl = readControl(shmDir, now, &ctrlTracker);
+        const time_t prevConfig = cfgMtime;
         reloadConfigIfChanged(&cfg, &cfgMtime);
+        const int request = ctrl.active ? (ctrl.needLane ? 1 : 0) | (ctrl.needJunction ? 2 : 0) : 0;
+        if (prevConfig != cfgMtime || lastRequest != request) {
+            lastFrameFp = 0;
+            lastRequest = request;
+        }
 
         const bool wantGrab = ctrl.active || ctrl.calibrate;
         if (!wantGrab) {
@@ -650,6 +657,8 @@ int main(int argc, char **argv) {
         uint32_t frameW = 1920;
         uint32_t frameH = 720;
         if (!captureSingleFrame(shmDir, &frameBuf, &frameW, &frameH, &pixFmt, &diag)) {
+            lastFrameFp = 0;
+            pipeline.reset();
             failStreak++;
             static const int64_t kBackoffsMs[4] = {3000, 10000, 30000, 60000};
             const int64_t delay = kBackoffsMs[std::min(3, failStreak - 1)];
@@ -669,7 +678,8 @@ int main(int argc, char **argv) {
         lastFrameFp = frameFp;
 
         bool stateDirty = false;
-        if (fpUnchanged) {
+        // Static images still need a second sample to confirm a transition.
+        if (fpUnchanged && !pipeline.needsConfirmation()) {
             staticStreak++;
         } else {
             staticStreak = 0;
@@ -728,7 +738,7 @@ int main(int argc, char **argv) {
         }
 
         // Write immediately on change, or heartbeat every 3s while active
-        if (stateDirty || (afterGrab - lastStateWriteMs >= 3000)) {
+        if (stateDirty || cachedLane.active || (afterGrab - lastStateWriteMs >= 3000)) {
             writeStateJson(shmDir, ++rev, true, cachedLane, cachedJunc, cachedCard, diag, lastPreviewTs, framesRead, sideName);
             lastStateWriteMs = afterGrab;
         }

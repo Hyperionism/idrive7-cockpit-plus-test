@@ -278,7 +278,36 @@ function parseTtf(buf) {
  * in RAM and reads individual glyph contours (100-300 B) on demand via fs.readSync(fd).
  * Produces bit-for-bit identical contour output to in-memory parseTtf(buf) at ~1/30th the memory.
  */
-function parseTtfFile(filePath) {
+// TTC table offsets are absolute, only the SFNT directory is face-relative.
+function parseTtfFile(filePath, accept) {
+    let fd;
+    let offsets = [0];
+    try {
+        fd = fs.openSync(filePath, 'r');
+        const header = Buffer.alloc(12);
+        if (fs.readSync(fd, header, 0, 12, 0) !== 12) return null;
+        if (header.toString('ascii', 0, 4) === 'ttcf') {
+            const count = header.readUInt32BE(8);
+            if (!count || count > 64) return null;
+            const bytes = Buffer.alloc(count * 4);
+            if (fs.readSync(fd, bytes, 0, bytes.length, 12) !== bytes.length) return null;
+            offsets = [];
+            for (let i = 0; i < count; i++) offsets.push(bytes.readUInt32BE(i * 4));
+        }
+    } catch (e) { return null; }
+    finally { if (fd !== undefined) fs.closeSync(fd); }
+    for (const off of offsets) {
+        const font = parseFace(filePath, off);
+        if (!font) continue;
+        try {
+            if (!accept || accept(font)) return font;
+        } catch (e) { font.close(); throw e; }
+        font.close();
+    }
+    return null;
+}
+
+function parseFace(filePath, offset) {
     let fd = -1;
     try {
         fd = fs.openSync(filePath, 'r');
@@ -288,7 +317,7 @@ function parseTtfFile(filePath) {
             return null;
         }
         const sfntHdr = Buffer.allocUnsafe(12);
-        if (fs.readSync(fd, sfntHdr, 0, 12, 0) !== 12) {
+        if (fs.readSync(fd, sfntHdr, 0, 12, offset) !== 12) {
             fs.closeSync(fd);
             return null;
         }
@@ -299,7 +328,7 @@ function parseTtfFile(filePath) {
         }
         const dirLen = numTables * 16;
         const dirBuf = Buffer.allocUnsafe(dirLen);
-        if (fs.readSync(fd, dirBuf, 0, dirLen, 12) !== dirLen) {
+        if (fs.readSync(fd, dirBuf, 0, dirLen, offset + 12) !== dirLen) {
             fs.closeSync(fd);
             return null;
         }
@@ -317,7 +346,7 @@ function parseTtfFile(filePath) {
             return null;
         }
         const readTbl = (t) => {
-            if (!t || t.len <= 0 || t.off + t.len > st.size) return null;
+            if (!t || t.len <= 0 || t.len > 4 * 1024 * 1024 || t.off + t.len > st.size) return null;
             const b = Buffer.allocUnsafe(t.len);
             const n = fs.readSync(fd, b, 0, t.len, t.off);
             return n === t.len ? b : null;
@@ -676,6 +705,33 @@ let cjkTried = false;
 let cjkSource = '';
 let sysFallbackTtfs = [];
 let sysFallbackTried = false;
+let stockDir = '';
+let stockCjk = null;
+let extraCjk = null;
+let extraTried = false;
+
+function supportsCjk(font) {
+    return font && [0x4e2d, 0x8def, 0x8f66, 0x5bfc].every(cp => font.cmapLookup(cp));
+}
+
+// Keep the packaged font cold until a missing CJK/kana glyph actually needs it.
+function cjkForGlyph(cp, log) {
+    const primary = loadCjkVectorTtf(log);
+    if (!stockCjk || primary.cmapLookup(cp)) return primary;
+    if (loadSystemFallbackTtfs(log).some(f => f.ttf.cmapLookup(cp))) return null;
+    if (cp >= 0xac00 && cp <= 0xd7a3) return null;
+    if (!extraTried) {
+        extraTried = true;
+        try {
+            const pack = path.join(__dirname, CJK_PACK_FILENAME);
+            const size = fs.statSync(pack).size;
+            extraCjk = openCachedCjkTtf(size) ||
+                saveAndOpenDiskCjkTtf(zlib.inflateSync(fs.readFileSync(pack).slice(12)), size, log);
+            if (extraCjk) cjkSource += '+bundled_missing_glyph';
+        } catch (e) { if (log && log.info) log.info('bmw_font: missing glyph fallback ' + e.message); }
+    }
+    return extraCjk;
+}
 let fontCacheDir = '';
 let activeSource = 'bundled_ubuntu';
 let activeFontDir = '';
@@ -751,7 +807,7 @@ function warmupCommonCjkGlyphs(log) {
 let cjkWarmupStarted = false;
 
 function openCachedCjkTtf(packSize) {
-    const dir = fontCacheDir || os.tmpdir();
+    const dir = fontCacheDir;
     if (!dir) return null;
     const ttfPath = path.join(dir, 'cjk_gothic_v1.ttf');
     const metaPath = path.join(dir, 'cjk_gothic_v1.meta');
@@ -765,26 +821,77 @@ function openCachedCjkTtf(packSize) {
     }
 }
 
-function saveAndOpenDiskCjkTtf(ttfBuf, packSize) {
-    const dir = fontCacheDir || os.tmpdir();
-    if (!dir) return parseTtf(ttfBuf);
+// Use an exclusive private temporary file. Once parsed, the open descriptor
+// remains readable after unlink on Linux, with no stale files across restarts.
+function openTemporaryFont(buf, log) {
+    let tmp;
+    try {
+        tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-font-'));
+        const file = path.join(tmp, 'glyphs.ttf');
+        fs.writeFileSync(file, buf, { flag: 'wx', mode: 0o600 });
+        const disk = parseTtfFile(file);
+        if (!disk) throw new Error('temporary TTF parse failed');
+        return disk;
+    } catch (err) {
+        if (log && log.info) log.info('bmw_font: temporary font failed: ' + (err.code || err.message));
+        return parseTtf(buf);
+    } finally {
+        if (tmp) {
+            try { fs.unlinkSync(path.join(tmp, 'glyphs.ttf')); } catch (err) { /* already gone */ }
+            try { fs.rmdirSync(tmp); } catch (err) { /* best effort */ }
+        }
+    }
+}
+
+function saveAndOpenDiskCjkTtf(ttfBuf, packSize, log) {
+    const dir = fontCacheDir;
+    if (!dir) return openTemporaryFont(ttfBuf, log);
     const ttfPath = path.join(dir, 'cjk_gothic_v1.ttf');
-    const tmpPath = ttfPath + '.tmp';
+    const tmpPath = ttfPath + '.' + process.pid + '.tmp';
     const metaPath = path.join(dir, 'cjk_gothic_v1.meta');
     try {
-        try { if (!fs.existsSync(dir)) fs.mkdirSync(dir); } catch (e0) { /* ignore */ }
+        if (!fs.existsSync(dir)) fs.mkdirSync(dir);
         fs.writeFileSync(tmpPath, ttfBuf);
         fs.renameSync(tmpPath, ttfPath);
         fs.writeFileSync(metaPath, String(packSize), 'utf8');
         const disk = parseTtfFile(ttfPath);
-        if (disk) return disk;
-    } catch (e) {
+        if (!disk) throw new Error('cached TTF parse failed');
+        return disk;
+    } catch (err) {
         try { fs.unlinkSync(tmpPath); } catch (e2) { /* ignore */ }
+        if (log && log.info) log.info('bmw_font: cache unavailable, trying temporary font: ' + (err.code || err.message));
+        return openTemporaryFont(ttfBuf, log);
     }
-    return parseTtf(ttfBuf);
+}
+
+let hangulTtf = null;
+let triedHangul = false;
+function fallbackFonts(cp, log) {
+    const fonts = loadSystemFallbackTtfs(log);
+    if (!((cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0x3131 && cp <= 0x318e) ||
+          (cp >= 0x1100 && cp <= 0x11ff))) return fonts;
+    if (fonts.some(entry => entry.ttf.cmapLookup(cp))) return fonts;
+    if (!triedHangul) {
+        triedHangul = true;
+        try {
+            // Renamed OFL subset, including all 11,172 precomposed syllables.
+            const raw = fs.readFileSync(path.join(__dirname, 'hangul.pack'));
+            if (raw.toString('ascii', 0, 5) !== 'CGOT1') throw new Error('invalid Hangul pack');
+            const ttf = openTemporaryFont(zlib.inflateSync(raw.slice(12)), log);
+            if (ttf) {
+                hangulTtf = { ttf, tag: 'hangul' };
+                cjkSource += ttf.diskBacked ? '+disk_hangul' : '+vector_hangul';
+                if (log && log.info) log.info('bmw_font: loaded ' + cjkSource);
+            }
+        } catch (err) {
+            if (log && log.info) log.info('bmw_font: Hangul unavailable: ' + (err.code || err.message));
+        }
+    }
+    return hangulTtf ? fonts.concat(hangulTtf) : fonts;
 }
 
 function warmupCjkAsync(log, cb) {
+    if (stockCjk) loadCjkVectorTtf(log);
     if (cjkTtf || cjkTried || cjkWarmupStarted) {
         if (cjkTtf) warmupCommonCjkGlyphs(log);
         if (typeof cb === 'function') cb(cjkTtf);
@@ -820,7 +927,7 @@ function warmupCjkAsync(log, cb) {
                 return;
             }
             if (!cjkTtf) {
-                const parsed = saveAndOpenDiskCjkTtf(ttfBuf, raw.length);
+                const parsed = saveAndOpenDiskCjkTtf(ttfBuf, raw.length, log);
                 if (parsed) {
                     cjkTtf = parsed;
                     cjkTried = true;
@@ -839,6 +946,12 @@ function warmupCjkAsync(log, cb) {
 function loadCjkVectorTtf(log) {
     if (cjkTried) return cjkTtf;
     cjkTried = true;
+    if (stockCjk) {
+        cjkTtf = stockCjk;
+        cjkSource = 'stock_disk_cjk+' + path.basename(stockCjk.filePath);
+        if (log && log.info) log.info('bmw_font: ' + cjkSource);
+        return cjkTtf;
+    }
     const packPath = path.join(__dirname, CJK_PACK_FILENAME);
     try {
         if (!fs.existsSync(packPath)) return null;
@@ -856,7 +969,7 @@ function loadCjkVectorTtf(log) {
         const raw = fs.readFileSync(packPath);
         if (raw.length < 16 || raw.toString('ascii', 0, 5) !== 'CGOT1') return null;
         const ttfBuf = zlib.inflateSync(raw.slice(12));
-        cjkTtf = saveAndOpenDiskCjkTtf(ttfBuf, raw.length);
+        cjkTtf = saveAndOpenDiskCjkTtf(ttfBuf, raw.length, log);
         if (cjkTtf) {
             cjkSource = cjkTtf.diskBacked ? 'disk_cjk' : 'vector_cjk';
             if (log && typeof log.info === 'function') {
@@ -875,7 +988,7 @@ function loadCjkVectorTtf(log) {
 function loadSystemFallbackTtfs(log) {
     if (sysFallbackTried) return sysFallbackTtfs;
     sysFallbackTried = true;
-    const dirs = [process.env.BMW_FONT_DIR, SHARED_FONT_DIR, DEFAULT_MGU_FONT_DIR, '/usr/share/fonts', '/usr/share/fonts/truetype'];
+    const dirs = [stockDir, process.env.BMW_FONT_DIR, SHARED_FONT_DIR, DEFAULT_MGU_FONT_DIR, '/usr/share/fonts', '/usr/share/fonts/truetype'];
     const seen = Object.create(null);
     for (let i = 0; i < dirs.length && sysFallbackTtfs.length < 4; i++) {
         const dir = dirs[i];
@@ -884,27 +997,23 @@ function loadSystemFallbackTtfs(log) {
         try { entries = fs.readdirSync(dir); } catch (e) { continue; }
         for (let j = 0; j < entries.length && sysFallbackTtfs.length < 4; j++) {
             const fn = entries[j];
-            if (!/\.ttf$/i.test(fn) || /^BMWTARG\.ttf$|^BMWTALG\.ttf$/i.test(fn)) continue;
+            if (!/\.tt[fc]$/i.test(fn) || /^BMWTARG\.ttf$|^BMWTALG\.ttf$/i.test(fn)) continue;
             const full = path.join(dir, fn);
-            if (seen[full]) continue;
-            seen[full] = true;
+            if (seen[fn]) continue;
             try {
                 const st = fs.statSync(full);
                 if (!st.isFile() || st.size < 100 * 1024 || st.size > 40 * 1024 * 1024) continue;
-                const parsed = parseTtfFile(full);
-                if (!parsed) continue;
-                const hasHangul = parsed.cmapLookup(0xac00) !== 0 && parsed.cmapLookup(0xd55c) !== 0;
-                const hasCjk = parsed.cmapLookup(0x4e2d) !== 0 && parsed.cmapLookup(0x8def) !== 0;
-                const hasKana = parsed.cmapLookup(0x3042) !== 0;
-                const hasCyr = parsed.cmapLookup(0x041f) !== 0;
-                if (hasHangul || hasCjk || hasKana || hasCyr) {
+                const parsed = parseTtfFile(full, face => {
+                    const has = cp => face.cmapLookup(cp) !== 0;
+                    return (has(0xac00) && has(0xd55c)) || supportsCjk(face) || has(0x3042) || has(0x041f);
+                });
+                if (parsed) {
+                    seen[fn] = true;
                     sysFallbackTtfs.push({ ttf: parsed, tag: 'sfb' + sysFallbackTtfs.length, fn });
                     cjkSource = (cjkSource ? cjkSource + '+' : '') + fn;
                     if (log && typeof log.info === 'function') {
                         log.info('bmw_font: mounted disk-backed system fallback ' + full + ' (' + parsed.numGlyphs + ' glyphs)');
                     }
-                } else {
-                    parsed.close();
                 }
             } catch (e) { /* skip unreadable font */ }
         }
@@ -1076,13 +1185,13 @@ function ensureFontsHooked(fontsMod, log) {
                 return getOrRasterizeGlyph(bmwTtfRg, 'num', sz, 0.008, cp, 0, 1);
             }
             if (cp > 0x7e) {
-                const ct = loadCjkVectorTtf(log);
+                const ct = cjkForGlyph(cp, log);
                 if (ct && ct.cmapLookup(cp) !== 0) {
                     const cjkEmb = primaryFont._vec === 'bold' ? 0.005 : 0;
                     const cjkTag = primaryFont._vec === 'bold' ? 'cjk_b' : 'cjk';
                     return getOrRasterizeGlyph(ct, cjkTag, sz, cjkEmb, cp, 0, 1);
                 }
-                const sfbs = loadSystemFallbackTtfs(log);
+                const sfbs = fallbackFonts(cp, log);
                 for (let fi = 0; fi < sfbs.length; fi++) {
                     if (sfbs[fi].ttf.cmapLookup(cp) !== 0) {
                         const cjkEmb = primaryFont._vec === 'bold' ? 0.005 : 0;
@@ -1120,14 +1229,14 @@ function ensureFontsHooked(fontsMod, log) {
             return { font: primaryFont, g: primaryFont.glyphs[plain] };
         }
         if (cp > 0x7e) {
-            const ct = loadCjkVectorTtf(log);
+            const ct = cjkForGlyph(cp, log);
             if (ct && ct.cmapLookup(cp) !== 0) {
                 const sz = Math.max(12, Math.round(primaryFont.size || 28));
                 const cjkEmb = primaryFont.family === 'bold' ? 0.005 : 0;
                 const cjkTag = primaryFont.family === 'bold' ? 'cjk_b' : 'cjk';
                 return getOrRasterizeGlyph(ct, cjkTag, sz, cjkEmb, cp);
             }
-            const sfbs = loadSystemFallbackTtfs(log);
+            const sfbs = fallbackFonts(cp, log);
             for (let fi = 0; fi < sfbs.length; fi++) {
                 if (sfbs[fi].ttf.cmapLookup(cp) !== 0) {
                     const sz = Math.max(12, Math.round(primaryFont.size || 28));
@@ -1199,8 +1308,9 @@ function installStockBmwFonts(fontsMod, opts) {
     }
     addDir(DEFAULT_MGU_FONT_DIR);
 
-    let rgBuf = null;
-    let lgBuf = null;
+    stockDir = o.fontDir || '';
+    let ttfRg = null;
+    let ttfLg = null;
     let foundDir = '';
     let firstErr = '';
 
@@ -1208,9 +1318,11 @@ function installStockBmwFonts(fontsMod, opts) {
         const dir = dirs[i];
         const rgPath = path.join(dir, 'BMWTARG.ttf');
         try {
-            rgBuf = fs.readFileSync(rgPath);
+            fs.accessSync(rgPath, fs.constants.R_OK);
+            ttfRg = parseTtfFile(rgPath, f => f.cmapLookup(65) && f.cmapLookup(48));
+            if (!ttfRg) { firstErr = 'PARSE'; continue; }
             foundDir = dir;
-            try { lgBuf = fs.readFileSync(path.join(dir, 'BMWTALG.ttf')); } catch (e2) { lgBuf = null; }
+            ttfLg = parseTtfFile(path.join(dir, 'BMWTALG.ttf'), f => f.cmapLookup(65) && f.cmapLookup(48));
             break;
         } catch (e) {
             const code = (e && e.code) ? String(e.code) : String(e && e.message || e);
@@ -1220,7 +1332,11 @@ function installStockBmwFonts(fontsMod, opts) {
         }
     }
 
-    if (!rgBuf) {
+    if (!cjkTried && !cjkWarmupStarted) {
+        const fallback = loadSystemFallbackTtfs(log).find(f => supportsCjk(f.ttf));
+        stockCjk = supportsCjk(ttfRg) ? ttfRg : (fallback && fallback.ttf);
+    }
+    if (!ttfRg) {
         lastFontError = firstErr || 'ENOENT';
         const bundledLat = loadBundledLatinTtf(log);
         if (bundledLat) {
@@ -1238,12 +1354,6 @@ function installStockBmwFonts(fontsMod, opts) {
 
     try {
         const t0 = Date.now();
-        const ttfRg = parseTtf(rgBuf);
-        const ttfLg = lgBuf ? parseTtf(lgBuf) : ttfRg;
-        if (!ttfRg) {
-            lastFontError = 'PARSE';
-            return activeSource;
-        }
         bmwTtfRg = ttfRg;
         bmwTtfLg = ttfLg || ttfRg;
         Object.keys(dynHandleCache).forEach((k) => { delete dynHandleCache[k]; });
@@ -1252,7 +1362,7 @@ function installStockBmwFonts(fontsMod, opts) {
         activeFontDir = foundDir;
         lastFontError = '';
         if (log && typeof log.info === 'function') {
-            log.info('bmw_font: active 1:1 vector (source=' + foundDir + ', ' + (Date.now() - t0) + 'ms)');
+            log.info('bmw_font: active disk-backed 1:1 vector (source=' + foundDir + ', ' + (Date.now() - t0) + 'ms)');
         }
     } catch (e) {
         lastFontError = String((e && e.code) || (e && e.message) || e).slice(0, 24);

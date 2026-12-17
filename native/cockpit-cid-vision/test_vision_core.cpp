@@ -558,6 +558,111 @@ int main() {
         assert(lr18.active && lr18.lanes.size() == 1);
     }
 
+    // 19. The two grey right turns on the real four-lane display must
+    // not acquire an extra straight branch. Exercise compound arrows too.
+    {
+        auto img = makeNightAmapBgra(false,false);
+        for (int x : {395,455}) drawUpArrowBgra(img,fw,fh,x,240,255,255,255);
+        for (int x : {515,575}) drawRightArrowBgra(img,fw,fh,x,240,85,90,96);
+        LaneResult lanes;
+        assert(extractLaneCutout(img.data(),fw,fh,PixelFormat::BGRA32,cfg,&lanes));
+        assert(lanes.lanes.size() == 4);
+        for (int i = 0; i < 2; ++i) {
+            assert(lanes.lanes[i].follows == std::vector<std::string>{"STRAIGHT_ON"});
+            assert(lanes.lanes[i+2].others == std::vector<std::string>{"RIGHT"});
+            assert(lanes.lanes[i+2].follows.empty());
+        }
+        for (int dir : {-1,1}) {
+            for (bool compound : {false,true}) {
+                ImageRgba glyph;
+                glyph.w = 80; glyph.h = 60;
+                glyph.rgba.assign(80*60*4,0);
+                drawRightArrowBgra(glyph.rgba,80,60,40,4,255,255,255);
+                if (compound) drawUpArrowBgra(glyph.rgba,80,60,34,0,255,255,255);
+                if (dir < 0) for (int y=0;y<60;++y) for (int x=0;x<40;++x)
+                    for (int k=0;k<4;++k) std::swap(glyph.rgba[(y*80+x)*4+k],glyph.rgba[(y*80+79-x)*4+k]);
+                auto parsed = classifyLaneArrows(glyph,true);
+                assert(parsed.size() == 1);
+                assert(parsed[0].follows.size() == (compound ? 2u : 1u));
+                assert(parsed[0].follows.back() == (dir < 0 ? "LEFT" : "RIGHT"));
+                if (compound) assert(parsed[0].follows.front() == "STRAIGHT_ON");
+            }
+        }
+    }
+
+    // White straight tip, grey turn branch. The brightest pixels on the
+    // shared stem must not mark the whole compound arrow as recommended.
+    {
+        ImageRgba glyph;
+        glyph.w=80; glyph.h=60;
+        glyph.rgba.assign(80*60*4,0);
+        drawRightArrowBgra(glyph.rgba,80,60,40,14,75,80,90);
+        drawUpArrowBgra(glyph.rgba,80,60,34,0,255,255,255);
+        const auto parsed = classifyLaneArrows(glyph,true);
+        assert(parsed.size()==1);
+        assert(parsed[0].follows == std::vector<std::string>{"STRAIGHT_ON"});
+        assert(parsed[0].others == std::vector<std::string>{"RIGHT"});
+    }
+
+    // A turn-back has a second, downward-facing stem, unlike a normal turn.
+    for (int dir : {-1, 1}) {
+        ImageRgba glyph;
+        glyph.w = 80; glyph.h = 60;
+        glyph.rgba.assign(80*60*4,0);
+        const int x = 40 + 24*dir;
+        fillRectBgra(glyph.rgba,80,60,36,6,44,56,255,255,255);
+        fillRectBgra(glyph.rgba,80,60,std::min(x,40),5,std::max(x,40),12,255,255,255);
+        fillRectBgra(glyph.rgba,80,60,x-4,6,x+4,34,255,255,255);
+        for (int k=0;k<10;++k)
+            fillRectBgra(glyph.rgba,80,60,x-10+k,31+k,x+10-k,32+k,255,255,255);
+        const auto turns = classifyLaneArrows(glyph,true);
+        assert(turns.size()==1 && turns[0].follows.size()==1);
+        assert(turns[0].follows[0] == (dir < 0 ? "UTURN_LEFT" : "UTURN_RIGHT"));
+    }
+
+    // 20. Dashboard: the badge stays on the left of the map. Only the
+    // card position mirrors, and a bright half-map never becomes a junction.
+    for (bool rhd : {false,true}) {
+        std::vector<uint8_t> img((size_t)fw*fh*4,255);
+        const int tile = rhd ? 0 : 1200;
+        const int badge = rhd ? 760 : 178;
+        fillRectBgra(img,fw,fh,tile,0,tile+720,fh,116,76,60);
+        fillRectBgra(img,fw,fh,badge,544,badge+34,578,10,120,230);
+        fillRectBgra(img,fw,fh,badge+8,548,badge+22,570,255,255,255);
+        VisionPipeline pipe;
+        LaneResult l; JunctionResult j; int side = 0;
+        auto step = [&]() {
+            pipe.processFrame(img.data(),fw,fh,PixelFormat::BGRA32,cfg,true,true,&l,&j,&side);
+            assert(!j.active && side == (rhd ? 2 : 1));
+        };
+        step(); step(); assert(!l.active);
+        drawUpArrowBgra(img,fw,fh,tile+360,280,255,255,255);
+        step(); assert(!l.active && pipe.needsConfirmation());
+        step(); assert(l.active && l.lanes.size()==1 && !pipe.needsConfirmation());
+        drawRightArrowBgra(img,fw,fh,tile+424,280,255,255,255);
+        step(); assert(!l.active);
+        step(); assert(l.active && l.lanes.size()==2);
+        fillRectBgra(img,fw,fh,tile,270,tile+720,350,116,76,60);
+        step(); assert(pipe.needsConfirmation());
+        step(); assert(!l.active && !pipe.needsConfirmation());
+    }
+
+    // 21. Speed sign and night ETA glass on an open map.
+    {
+        auto img = makeNightAmapBgra(false,false);
+        for (int y=-27;y<=27;++y) for (int x=-27;x<=27;++x) {
+            const int d=x*x+y*y;
+            if (d<=729) fillRectBgra(img,fw,fh,480+x,264+y,481+x,265+y,255,d<420?255:12,d<420?255:12);
+        }
+        LaneResult l;
+        assert(!extractLaneCutout(img.data(),fw,fh,PixelFormat::BGRA32,cfg,&l));
+        fillRectBgra(img,fw,fh,170,540,788,686,39,61,75);
+        fillRectBgra(img,fw,fh,203,561,510,592,235,240,245);
+        fillRectBgra(img,fw,fh,420,312,431,540,16,180,105);
+        JunctionResult j;
+        assert(!extractJunction3d(img.data(),fw,fh,PixelFormat::BGRA32,cfg,&j));
+    }
+
     std::printf("cockpit-cid-vision BGRA32 & Amap/Baidu LHD/RHD tests: ALL PASSED\n");
     return 0;
 }
