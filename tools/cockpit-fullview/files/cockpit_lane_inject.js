@@ -266,6 +266,11 @@ function buildLanePayload(endpoint, parsedLanes, uid) {
     return buildLaneStruct(s, parsedLanes, uid);
 }
 
+// Coalesce gateway clears. A stream of empty rows cannot flood the bus.
+function reassertDelay(ageMs) {
+    return Math.max(40, 250 - Math.max(0, ageMs));
+}
+
 function decideLaneAction(state, ctrl, visionState, foreignActive, opts) {
     const oemWanted = Boolean(ctrl && ctrl.active && ctrl.laneOutputMode === 'oem');
     if (foreignActive) {
@@ -277,7 +282,7 @@ function decideLaneAction(state, ctrl, visionState, foreignActive, opts) {
         }
         return { action: 'yield' };
     }
-    const isAmap = Boolean(visionState && visionState.app === 'amap');
+    const isAmap = Boolean(visionState && visionState.grabberAlive !== false && visionState.app === 'amap');
     const vLane = visionState && visionState.lane ? visionState.lane : null;
     const hasLanes = Boolean(vLane && vLane.active && Array.isArray(vLane.lanes) && vLane.lanes.length > 0);
     const forceReassert = Boolean(opts && opts.forceReassert);
@@ -394,6 +399,7 @@ function runWorker(shmDir) {
     let foreignBmw = false;
     let foreignLanes = false;
     let needsReassert = false;
+    let lastReason = 'startup';
     let lastSentUid = 0;
     let lastSelfSendAt = 0;
     let lastError = '';
@@ -406,7 +412,7 @@ function runWorker(shmDir) {
             endpoint: endpoint ? (endpoint.kind + ':' + endpoint.name) : 'none',
             laneCount: laneCount || 0,
             lastError,
-            schemaHints,
+            schemaHints, reason: lastReason, uid: state.uid, sequence: sendSeq,
             ts: Date.now(),
         });
     }
@@ -455,16 +461,18 @@ function runWorker(shmDir) {
                     const hasRows = Boolean(v && Array.isArray(v.rows) && v.rows.length > 0);
                     const nowEv = Date.now();
                     if (!hasRows) {
+                        if (!v || !Array.isArray(v.rows)) return;
                         foreignLanes = false;
-                        // CarPlay gateway periodically sends empty rows:[] for Amap; immediately flag re-assert!
-                        if (state.injected && oemConfirmed && !foreignBmw && (nowEv - lastSelfSendAt > 350)) {
+                        if (!needsReassert && state.injected && oemConfirmed && !foreignBmw) {
                             needsReassert = true;
+                            scheduleTick(reassertDelay(nowEv - lastSelfSendAt));
                         }
                     } else {
                         const rowUid = Number(v.rows[0] && v.rows[0].uid);
-                        if (nowEv - lastSelfSendAt > 1500 && (!state.injected || (isFinite(rowUid) && rowUid !== lastSentUid))) {
+                        if (!state.injected || !isFinite(rowUid) || rowUid !== lastSentUid) {
                             foreignLanes = true;
-                        }
+                            needsReassert = false;
+                        } else needsReassert = false;
                     }
                 };
                 try {
@@ -533,6 +541,7 @@ function runWorker(shmDir) {
 
     function scheduleTick(ms) {
         if (stopped) return;
+        if (timer) clearTimeout(timer);
         timer = setTimeout(pollOnce, ms);
     }
 
@@ -540,7 +549,7 @@ function runWorker(shmDir) {
         timer = null;
         if (stopped) return;
         const ctrl = readJsonSafe(path.join(dir, 'control.json'), 15000);
-        if (!ctrl || !ctrl.active || ctrl.laneOutputMode !== 'oem') {
+        if (!ctrl || !ctrl.active || ctrl.needLane === false || ctrl.laneOutputMode !== 'oem') {
             shutdown();
             return;
         }
@@ -549,13 +558,17 @@ function runWorker(shmDir) {
             scheduleTick(500);
             return;
         }
-        const vst = readJsonSafe(path.join(dir, 'state.json'), 10000);
+        const vst = readJsonSafe(path.join(dir, 'state.json'), 3000);
         const foreign = foreignBmw || foreignLanes;
         const now = Date.now();
         const keepAliveDue = Boolean(state.injected && oemConfirmed && !foreign && (now - lastSelfSendAt >= 1500));
         const dec = decideLaneAction(state, ctrl, vst, foreign, { forceReassert: Boolean(needsReassert || keepAliveDue) });
-        if (dec.action === 'send') {
+        if (dec.action !== 'noop') {
+            lastReason = dec.reassert ? (needsReassert ? 'gateway_clear' : 'keepalive') :
+                (dec.action === 'clear' ? (vst ? 'lane_absent' : 'vision_stale') : dec.action);
             needsReassert = false;
+        }
+        if (dec.action === 'send') {
             lastSentUid = dec.uid;
             const seq = ++sendSeq;
             const laneCount = dec.lanes.length;
@@ -603,7 +616,7 @@ function runWorker(shmDir) {
         if (timer) { clearTimeout(timer); timer = null; }
         oemConfirmed = false;
         let clearPromise = Promise.resolve();
-        if (state.injected) {
+        if (state.injected && !foreignBmw && !foreignLanes) {
             state.injected = false;
             clearPromise = sendLanes([], ++state.uid);
         }
@@ -639,7 +652,7 @@ function runService(shmDir) {
         checkScheduled = false;
         if (stopped) return;
         const ctrl = readJsonSafe(path.join(dir, 'control.json'), 15000);
-        const wantWorker = Boolean(ctrl && ctrl.active && ctrl.laneOutputMode === 'oem');
+        const wantWorker = Boolean(ctrl && ctrl.active && ctrl.needLane !== false && ctrl.laneOutputMode === 'oem');
         if (wantWorker && !worker) {
             try {
                 const child = childProcess.fork(__filename, ['--worker', dir], { stdio: 'ignore' });
@@ -702,6 +715,7 @@ module.exports = {
     summarizeLaneSchema,
     buildLanePayload,
     decideLaneAction,
+    reassertDelay,
     connectSomeipProxy,
     sendLanesToProxy,
 };

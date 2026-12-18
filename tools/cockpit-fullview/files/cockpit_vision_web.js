@@ -95,8 +95,8 @@ function saveConfig(cfgPath, cfg) {
     if (!fs.existsSync(dir)) {
         try { fs.mkdirSync(dir); } catch (e) { /* ignore */ }
     }
-    const tmp = cfgPath + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(clean, null, 2) + '\n', 'utf8');
+    const tmp = cfgPath + '.' + crypto.randomBytes(8).toString('hex');
+    fs.writeFileSync(tmp, JSON.stringify(clean, null, 2) + '\n', { flag: 'wx', mode: 0o644 });
     try { fs.chmodSync(tmp, 0o644); } catch (e) { /* ignore */ }
     fs.renameSync(tmp, cfgPath);
     return clean;
@@ -198,9 +198,9 @@ function detectHotspotIp() {
 
 const NFT_COMMENT = 'cockpit-vision-calib';
 
-function buildNftInsertArgs(port, iface) {
+function buildNftInsertArgs(port, iface, family) {
     return [
-        'insert', 'rule', 'ip', 'filter', 'input',
+        'insert', 'rule', family || 'ip', 'filter', 'input',
         'iifname', '"' + (iface || 'wlan_bridge') + '"',
         'tcp', 'dport', String(port),
         'accept', 'comment', '"' + NFT_COMMENT + '"',
@@ -208,32 +208,33 @@ function buildNftInsertArgs(port, iface) {
 }
 
 function manageFirewall(port, open, iface) {
-    if (process.platform !== 'linux') return;
-    try {
-        const list = childProcess.spawnSync('nft', ['-a', 'list', 'chain', 'ip', 'filter', 'input'], {
-            encoding: 'utf8',
-            timeout: 2000,
-        });
-        if (list.status === 0) {
-            const lines = String(list.stdout || '').split('\n');
-            for (let i = 0; i < lines.length; i++) {
-                if (lines[i].indexOf('comment "' + NFT_COMMENT + '"') >= 0) {
-                    const m = /# handle (\d+)\s*$/.exec(lines[i]);
-                    if (m) {
-                        childProcess.spawnSync('nft', ['delete', 'rule', 'ip', 'filter', 'input', 'handle', m[1]], { timeout: 1500 });
-                    }
-                }
-            }
-            if (open) {
-                childProcess.spawnSync('nft', buildNftInsertArgs(port, iface || 'wlan_bridge'), { timeout: 1500 });
-            }
-            return;
+    if (!/^(wlan_bridge|ap0|wlan0|uap0)$/.test(iface)) return false;
+    const run = (cmd, args) => childProcess.spawnSync(cmd, args, { encoding: 'utf8', timeout: 1800 });
+    let handled = false;
+    for (const family of ['ip', 'inet']) {
+        const list = run('nft', ['-a', 'list', 'chain', family, 'filter', 'input']);
+        if (list.status !== 0) continue;
+        handled = true;
+        for (const line of list.stdout.split('\n')) {
+            if (line.indexOf('comment "' + NFT_COMMENT + '"') < 0) continue;
+            const id = /# handle (\d+)\s*$/.exec(line);
+            if (id) run('nft', ['delete', 'rule', family, 'filter', 'input', 'handle', id[1]]);
         }
-    } catch (e) { /* fall back to iptables */ }
+        if (open && run('nft', buildNftInsertArgs(port, iface, family)).status !== 0) return false;
+    }
+    if (handled) return true;
+    const args = ['INPUT', '-i', iface, '-p', 'tcp', '--dport', String(port), '-j', 'ACCEPT'];
+    run('iptables', ['-D'].concat(args));
+    return !open || run('iptables', ['-I'].concat(args)).status === 0;
+}
+
+function readSnapshot(file, limit) {
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     try {
-        const flag = open ? '-I' : '-D';
-        childProcess.spawnSync('iptables', [flag, 'INPUT', '-p', 'tcp', '--dport', String(port), '-j', 'ACCEPT'], { timeout: 1500 });
-    } catch (e) { /* best-effort */ }
+        const stat = fs.fstatSync(fd);
+        if (!stat.isFile() || stat.size > limit) throw new Error('invalid snapshot');
+        return fs.readFileSync(fd);
+    } finally { fs.closeSync(fd); }
 }
 
 const CALIB_HTML = [
@@ -365,8 +366,8 @@ function createCalibrationServer(opts) {
         if (req.method === 'GET' && pathname === '/api/status') {
             let stObj = null;
             let oemObj = null;
-            try { stObj = JSON.parse(fs.readFileSync(path.join(shmDir, 'state.json'), 'utf8')); } catch (e) { /* ignore */ }
-            try { oemObj = JSON.parse(fs.readFileSync(path.join(shmDir, 'oem_lane_status.json'), 'utf8')); } catch (e) { /* ignore */ }
+            try { stObj = JSON.parse(readSnapshot(path.join(shmDir, 'state.json'), 65536)); } catch (e) { /* ignore */ }
+            try { oemObj = JSON.parse(readSnapshot(path.join(shmDir, 'oem_lane_status.json'), 65536)); } catch (e) { /* ignore */ }
             res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
             res.end(JSON.stringify({ state: stObj, oem: oemObj }));
             return;
@@ -400,7 +401,9 @@ function createCalibrationServer(opts) {
         }
 
         if (req.method === 'POST' && pathname === '/api/reset') {
-            const saved = saveConfig(configPath, cloneDefaults());
+            let saved;
+            try { saved = saveConfig(configPath, cloneDefaults()); }
+            catch (e) { res.writeHead(500); res.end('config_write_failed'); return; }
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify(saved));
             return;
@@ -421,7 +424,7 @@ function createCalibrationServer(opts) {
             let rgb = null;
             try {
                 if (fs.existsSync(file)) {
-                    const buf = fs.readFileSync(file);
+                    const buf = readSnapshot(file, w * h * 3);
                     if (buf.length === w * h * 3) rgb = buf;
                 }
             } catch (e) { /* use placeholder */ }
@@ -445,7 +448,8 @@ function createCalibrationServer(opts) {
         if (stopped) { if (cb) cb(); return; }
         stopped = true;
         if (expiryTimer) { clearTimeout(expiryTimer); expiryTimer = null; }
-        if (manageFw) manageFirewall(port, false, iface);
+        if (opened) manageFirewall(port, false, iface);
+        if (o.onStop) o.onStop();
         sockets.forEach((s) => { try { s.destroy(); } catch (e) { /* ignore */ } });
         sockets.clear();
         try {
@@ -455,9 +459,17 @@ function createCalibrationServer(opts) {
         }
     }
 
+    let opened = false;
     function start(cb) {
-        if (manageFw) manageFirewall(port, true, iface);
+        server.once('error', err => { if (cb) cb(err); stop(); });
         server.listen(port, host, () => {
+            if (stopped) { server.close(); return; }
+            opened = manageFw;
+            if (manageFw && !manageFirewall(port, true, iface)) {
+                if (cb) cb(Object.assign(new Error('firewall'), { code: 'FIREWALL' }));
+                stop();
+                return;
+            }
             const addr = server.address();
             const actualPort = addr && typeof addr.port === 'number' ? addr.port : port;
             if (ttlSec > 0) {
@@ -466,10 +478,7 @@ function createCalibrationServer(opts) {
             }
             if (cb) cb(null, { host, iface, port: actualPort, token });
         });
-        server.on('error', (err) => {
-            if (manageFw) manageFirewall(port, false, iface);
-            if (cb) cb(err);
-        });
+
     }
 
     return { server, start, stop, token, host, iface, port };
@@ -515,5 +524,6 @@ module.exports = {
     detectHotspotInfo,
     detectHotspotIp,
     buildNftInsertArgs,
+    manageFirewall,
     createCalibrationServer,
 };

@@ -485,7 +485,7 @@ function decodeDart(v) {
 }
 
 function parseHudStatusText(txt) {
-    const out = { miniMapScene: false, stockGuidanceScene: false, hudSlots: '' };
+    const out = { miniMapScene: false, stockGuidanceScene: false, hudSlots: '', popupSlot: '' };
     if (!txt || typeof txt !== 'string') return out;
     const lines = txt.split(/\r?\n/);
     const slots = [];
@@ -505,6 +505,13 @@ function parseHudStatusText(txt) {
             const mapSt = parseInt(em[2], 10);
             const shortContent = contentHex.replace(/^0+/, '') || '0';
             shortEnts.push(shortContent + '@m' + mapSt);
+            // Match cluster-render popup_blocks. Cached/parked rows (map 0/3)
+            // and stock guidance are not a phone/media list.
+            if (/^0x3[27][12]$/.test(slotHex) && contentId && (mapSt === 1 || mapSt === 2) &&
+                contentId !== 0x01000200 && contentId !== 0x01000201 &&
+                contentId !== 0x01000210 && contentId !== 0x01000211 &&
+                contentId !== 0x01000300 && contentId !== 0x01000301 &&
+                !(contentId >= 0x01000310 && contentId <= 0x01000314)) out.popupSlot = slotHex;
             if (contentId === 0x01000200 || contentId === 0x01000201) {
                 out.stockGuidanceScene = true;
                 if (mapSt >= 1 && mapSt <= 3 && (slotSt === 1 || slotSt === 2)) {
@@ -600,7 +607,9 @@ class NavTracker {
         this.hudRenderedMiniMap = false;
         this.hudRenderedReason = '';
         this.rawNextIntersection = null;
-        this.lastStatusPoll = 0;
+        this.lastStatusPoll = -Infinity;
+        this.popupSlot = '';
+        this.popupUntil = 0;
         this.dcsmMiniMap = false;
         this.hudSlots = '';
         this.wocHudShowing = false;
@@ -981,13 +990,18 @@ class NavTracker {
     }
 
     _pollStatusFiles(nowWallMs) {
-        if (nowWallMs - this.lastStatusPoll < 500) return;
+        if (nowWallMs >= this.lastStatusPoll && nowWallMs - this.lastStatusPoll < 250) return;
+        if (nowWallMs < this.lastStatusPoll) this.popupUntil = 0;
         this.lastStatusPoll = nowWallMs;
         try {
             const crTxt = fs.readFileSync(this.crStatusPath, 'utf8');
             const parsed = parseHudStatusText(crTxt);
             this.dcsmMiniMap = parsed.miniMapScene;
             this.hudSlots = parsed.hudSlots;
+            if (parsed.popupSlot) {
+                this.popupSlot = parsed.popupSlot;
+                this.popupUntil = nowWallMs + 600;
+            }
         } catch (e) {
             this.dcsmMiniMap = false;
             this.hudSlots = '';
@@ -1158,6 +1172,7 @@ class NavTracker {
             hudViewSeen: this.hudViewSeen,
             wocHudShowing: this.wocHudShowing,
             hudSlots: this.hudSlots,
+            popupSlot: wall < this.popupUntil ? this.popupSlot : '',
             rawNextIntersection: this.rawNextIntersection,
             lastErr: this.lastErr,
             lastEventRaw: this.lastEventRaw,

@@ -277,6 +277,7 @@ function collectAndPack(opts) {
             safeCopyScrubbed(path.join(appDataCandidates[i], 'layout.json'), path.join(stageDir, 'layout_' + i + '.json'));
         }
 
+        safeCopyScrubbed('/var/opt/cockpit-fullview/fonts/stock_fonts_status.json', path.join(stageDir, 'stock_fonts_status.json'));
         // Visual thumbnails
         try {
             if (fs.existsSync(framesDir)) {
@@ -290,8 +291,10 @@ function collectAndPack(opts) {
         // System info + journalctl logs (Linux MGU only)
         if (process.platform === 'linux') {
             const runCmdOut = (cmd, args, timeout) => {
-                const r = childProcess.spawnSync(cmd, args, { encoding: 'utf8', timeout: timeout || 2000 });
-                return String((r && r.stdout) || '').trim();
+                const r = childProcess.spawnSync(cmd, args, { encoding: 'utf8', timeout: timeout || 2000, maxBuffer: 4 * 1024 * 1024 });
+                const err = r.error || r.status !== 0;
+                return (err ? '[' + cmd + ' ' + (r.error ? r.error.code : r.status) + '] ' + String(r.stderr || '').slice(0, 160) + '\n' : '') +
+                    String(r.stdout || '').trim();
             };
             try {
                 const sysInfo = [
@@ -306,7 +309,7 @@ function collectAndPack(opts) {
 
             try {
                 const svcOut = runCmdOut('journalctl', [
-                    '--since', '-3 hours', '-n', '800', '--no-pager',
+                    '--since', '-45 minutes', '-r', '-n', '2000', '--no-pager',
                     '-u', 'cockpit-cid-vision',
                     '-u', 'cockpit-lane-inject',
                     '-u', 'cockpit-logs',
@@ -318,7 +321,7 @@ function collectAndPack(opts) {
                 }
             } catch (e) { /* ignore */ }
             try {
-                const oa7cOut = runCmdOut('journalctl', ['--since', '-3 hours', '-n', '400', '--no-pager', '-t', 'OA7C'], 3000);
+                const oa7cOut = runCmdOut('journalctl', ['--since', '-45 minutes', '-r', '-n', '800', '--no-pager', '-t', 'OA7C'], 3000);
                 if (oa7cOut) {
                     fs.writeFileSync(path.join(stageDir, 'journal_OA7C.txt'), scrubText(oa7cOut), 'utf8');
                 }
@@ -512,6 +515,33 @@ function runDaemon(opts) {
     const httpPort = typeof o.httpPort === 'number' ? o.httpPort : DEFAULT_PORT;
     const noProcessExit = o.noProcessExit === true;
     let web = null;
+    let calibration = null;
+    function startCalibration(sock) {
+        // Only this connection owns the session. Never accept paths, ports or
+        // commands from the app and never broadcast the calibration token.
+        const reply = data => { if (!sock.destroyed) sock.write(JSON.stringify(data) + '\n'); };
+        if (calibration) { reply({ error: 'BUSY' }); return; }
+        const hs = o.calibrationHost || detectHotspotInfo();
+        if (manageFw && !/^(wlan_bridge|ap0|wlan0|uap0)$/.test(hs.iface)) {
+            reply({ error: 'NO_HOTSPOT' }); return;
+        }
+        resetTimer();
+        const srv = require('./cockpit_vision_web').createCalibrationServer({
+            host: hs.ip, iface: hs.iface, port: o.calibrationPort === 0 ? 0 : 18777,
+            manageFirewall: manageFw, ttlSec: 600, shmDir,
+            onStop: () => {
+                if (calibration === srv) calibration = null;
+                if (!sock.destroyed) sock.end();
+            },
+        });
+        calibration = srv;
+        sock.once('close', () => srv.stop());
+        srv.start((err, info) => {
+            if (calibration !== srv) return;
+            if (err) { reply({ error: err.code || 'LISTEN' }); srv.stop(); return; }
+            reply({ ev: 'calibration', ip: info.host, port: info.port, token: info.token });
+        });
+    }
     let idleTimer = null;
     let activeUrl = null;
     let activeLogsDir = logsDir;
@@ -555,6 +585,7 @@ function runDaemon(opts) {
         shuttingDown = true;
         if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
         activeUrl = null;
+        if (calibration) calibration.stop();
         if (web) { const w = web; web = null; w.stop(); }
         for (const c of clients) {
             try { c.end(); } catch (e) { /* ignore */ }
@@ -573,6 +604,7 @@ function runDaemon(opts) {
         sock.on('error', () => clients.delete(sock));
         sock.on('data', (chunk) => {
             buf += chunk.toString('utf8');
+            if (buf.length > 4096) { sock.destroy(); return; }
             let nl;
             while ((nl = buf.indexOf('\n')) >= 0) {
                 const line = buf.slice(0, nl).trim();
@@ -580,11 +612,16 @@ function runDaemon(opts) {
                 if (!line) continue;
                 try {
                     const req = JSON.parse(line);
-                    if (req.cmd === 'state') {
+                    if (req.cmd === 'calibrate') {
+                        clients.delete(sock);
+                        startCalibration(sock);
+                    } else if (req.cmd === 'state') {
                         try { sock.write(buildStateMsg(false, 'state')); } catch (e) { /* ignore */ }
                     } else if (req.cmd === 'stop') {
+                        if (web) { web.stop(); web = null; }
+                        activeUrl = null;
                         broadcastState(false, 'stopped');
-                        shutdown();
+                        if (!calibration) shutdown();
                     } else if (req.cmd === 'export') {
                         resetTimer();
                         broadcastState(true, 'export_start');
@@ -605,7 +642,7 @@ function runDaemon(opts) {
                                     web = null;
                                     activeUrl = null;
                                     broadcastState(false, 'stopped');
-                                    if (!shuttingDown && !noProcessExit) {
+                                    if (!shuttingDown && !noProcessExit && !calibration) {
                                         shutdown();
                                     }
                                 },
@@ -653,6 +690,7 @@ function runDaemon(opts) {
 if (require.main === module) {
     if (process.argv[2] === '--cleanup-fw') {
         manageFirewall(DEFAULT_PORT, false, detectHotspotInfo().iface);
+        require('./cockpit_vision_web').manageFirewall(18777, false, detectHotspotInfo().iface);
         process.exit(0);
     } else {
         runDaemon();

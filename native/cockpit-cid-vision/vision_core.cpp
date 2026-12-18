@@ -184,7 +184,8 @@ bool hasBlueMapBadge(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat
 
 bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
                        const RoiPct &roi, ImageRgba *out, bool *isDarkCardOut, RoiPct *boxOut = nullptr,
-                       const CardBox *refCard = nullptr, bool requireCardBgMatch = false, bool dashboard = false) {
+                       const CardBox *refCard = nullptr, bool requireCardBgMatch = false, bool dashboard = false,
+                       bool *ambiguous = nullptr) {
     const RectPx r = roiToPx(roi, fw, fh);
     const int rw = r.w();
     const int rh = r.h();
@@ -424,9 +425,10 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
         }
     }
     if (sStart >= 0 && (fgW - 1 - sStart + 1) >= 4) fgSpans.push_back({minX + sStart, minX + fgW - 1});
-    if (fgSpans.empty() || fgSpans.size() > 8) return false;
+    if (fgSpans.empty() || fgSpans.size() > 16) return false;
 
-    int totalRuns = 0;
+    std::vector<uint8_t> arrowCol(rw, 0);
+    int totalRuns = 0, validArrows = 0;
     int activeSpanRows = 0;
     const int minSpanH = std::max(8, (int)(fgH * 0.55f));
     for (size_t si = 0; si < fgSpans.size(); si++) {
@@ -442,7 +444,26 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
                 }
             }
         }
-        if (syMax < syMin || (syMax - syMin + 1) < minSpanH) continue;
+        // A dashed separator or stacked 未划线 label has no continuous
+        // lower stem. Remove it from the HUD pixels as well as the classifier.
+        const int height = syMax - syMin + 1;
+        const int width = fgSpans[si].x1 - fgSpans[si].x0 + 1;
+        int longest = 0;
+        for (int x = fgSpans[si].x0; x <= fgSpans[si].x1; ++x) {
+            int length = 0;
+            for (int y = syMax; y >= syMin; --y) {
+                const size_t idx = (size_t)y * rw + x;
+                if (bgMask[idx] || distMap[idx] <= bgTol) break;
+                ++length;
+            }
+            longest = std::max(longest, length);
+        }
+        if (height < minSpanH || width < height * 0.20f || longest < height * 0.32f) {
+            if (ambiguous && width >= 6 && height >= minSpanH) *ambiguous = true;
+            continue;
+        }
+        std::fill(arrowCol.begin()+fgSpans[si].x0, arrowCol.begin()+fgSpans[si].x1+1, 1);
+        ++validArrows;
         for (int y = syMin; y <= syMax; y++) {
             if (skipRow[(size_t)y]) continue;
             int runs = 0;
@@ -459,6 +480,7 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
             }
         }
     }
+    if (!validArrows || validArrows > 8) return false;
     // Isolated speed discs have a wide base, unlike a narrow lane stem.
     if (fgSpans.size() == 1 && fgW > fgH * 0.8f) {
         int base = 0;
@@ -478,7 +500,7 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
             const int sx = cx0 + x;
             const size_t sidx = (size_t)sy * rw + sx;
             const size_t didx = ((size_t)y * cw + x) * 4;
-            if (bgMask[sidx] || distMap[sidx] <= bgTol) {
+            if (!arrowCol[sx] || bgMask[sidx] || distMap[sidx] <= bgTol) {
                 raw[didx + 3] = 0;
                 continue;
             }
@@ -1147,6 +1169,9 @@ CardBox detectGuidanceCard(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixel
         if (isDark && (int)bgB >= (int)bgR + 8 && bgR <= 38) score += 12.0f;
         if (i == 0 || i == 2) score += 8.0f;
 
+        // Probe edges can include the bright Dock. Score a featureless interior
+        // below a competing header containing actual glyphs.
+        if (tightBgRatio > 0.995f) score *= 0.25f;
         if (score > bestScore) {
             bestScore = score;
             out.valid = true;
@@ -1433,9 +1458,12 @@ bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
 
     auto acceptLane = [&](const RoiPct &roi, const char *tag, bool matchCardBg = false) -> bool {
         if (roi.w < 6.0f || roi.h < 4.0f || roi.y >= 96.0f) return false;
-        if (tryExtractLaneRoi(frame, fw, fh, fmt, roi, &out->img, &isDark, &out->box, card, matchCardBg, card && card->dashboard)) {
+        bool ambiguous = false;
+        if (tryExtractLaneRoi(frame, fw, fh, fmt, roi, &out->img, &isDark, &out->box, card, matchCardBg, card && card->dashboard, &ambiguous)) {
             out->lanes = classifyLaneArrows(out->img, isDark);
             if (out->lanes.empty()) return false;
+            // Keep the cutout, but never inject a shortened row into KOMBI.
+            if (ambiguous) out->lanes.clear();
             out->active = true;
             out->roiName = tag;
             return true;
@@ -1589,6 +1617,28 @@ void VisionPipeline::reset() {
     lastJunc_ = JunctionResult();
 }
 
+// A toolbar can move an already confirmed diagram vertically. Match the
+// normalized crops before carrying confirmation over to the new position.
+static bool sameMovedJunction(const JunctionResult &prev, const JunctionResult &cur) {
+    const auto &a = prev.img, &b = cur.img;
+    const float dy = std::fabs(prev.box.y - cur.box.y);
+    if (!prev.active || dy < 2 || dy > 22 ||
+        std::fabs(prev.box.x - cur.box.x) >= 2 || std::fabs(prev.box.w - cur.box.w) >= 3 ||
+        std::fabs(prev.box.h - cur.box.h) >= 4 ||
+        a.w != b.w || a.h != b.h || a.rgba.empty() || a.rgba.size() != b.rgba.size()) return false;
+    int matches = 0, total = 0;
+    for (uint32_t y = 4; y < a.h; y += 8) {
+        for (uint32_t x = 4; x < a.w; x += 8) {
+            const size_t i = (size_t(y) * a.w + x) * 4;
+            const int diff = std::abs(a.rgba[i] - b.rgba[i]) +
+                std::abs(a.rgba[i+1] - b.rgba[i+1]) + std::abs(a.rgba[i+2] - b.rgba[i+2]);
+            if (diff <= 60) ++matches;
+            ++total;
+        }
+    }
+    return total && matches * 4 >= total * 3;
+}
+
 void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
                                   const VisionConfig &cfg, bool wantLane, bool wantJunction,
                                   LaneResult *laneOut, JunctionResult *juncOut, int *sideOut,
@@ -1597,6 +1647,18 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
     const bool needJunc = wantJunction && cfg.junctionEnabled;
     CardBox card = (needLane || needJunc) ? detectGuidanceCard(frame, fw, fh, fmt) : CardBox();
 
+    // A volume popup can cover the badge or the tile seam. Revalidate the
+    // current frame against the confirmed tile instead of freezing old pixels.
+    if (dashboard_ && !card.dashboard && needLane && laneCommitted_ && frame) {
+        CardBox tile;
+        tile.side = lastLane_.roiName == "laneDashboard_rhd" ? 2 : 1;
+        tile.dashboard = tile.valid = true;
+        LaneResult check;
+        if (hasCarplayDock(frame, fw, fh, fmt, tile.side) &&
+            extractLaneCutout(frame, fw, fh, fmt, cfg, &check, tile.side, &tile) &&
+            check.roiName == lastLane_.roiName && check.img.hash == lastLane_.img.hash)
+            card = tile;
+    }
     if (card.dashboard != dashboard_) {
         reset();
         dashboard_ = card.dashboard;
@@ -1644,7 +1706,7 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
     if (allowJunc) {
         if (extractJunction3d(frame, fw, fh, fmt, cfg, &curJunc, side, card.valid ? &card : nullptr)) {
             if (!sameBox(curJunc.box,pendingJunction_)) {
-                juncHitStreak_ = 0;
+                juncHitStreak_ = juncCommitted_ && sameMovedJunction(lastJunc_, curJunc) ? 1 : 0;
                 juncCommitted_ = false;
             }
             pendingJunction_ = curJunc.box;
@@ -1683,7 +1745,10 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
                 for (const auto &d : lane.others) signature += "-" + d;
             }
             if (!sameBox(cur.box,pendingLane_) || signature != laneSignature_) {
-                laneHitStreak_ = 0;
+                const bool shifted = laneCommitted_ && signature == laneSignature_ &&
+                    cur.img.hash == lastLane_.img.hash && std::fabs(cur.box.x - lastLane_.box.x) < 2 &&
+                    std::fabs(cur.box.y - lastLane_.box.y) <= 22;
+                laneHitStreak_ = shifted ? 1 : 0;
                 laneCommitted_ = false;
             }
             pendingLane_ = cur.box;

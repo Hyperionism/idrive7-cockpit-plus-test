@@ -606,7 +606,7 @@ class MediaTracker {
 
     _cachePut(key, cover) {
         this.coverCache.unshift({ key, cover });
-        if (this.coverCache.length > 8) this.coverCache.length = 8;
+        if (this.coverCache.length > 4) this.coverCache.length = 4;
     }
 
     _cancelCoverTimers() {
@@ -1693,6 +1693,7 @@ class MediaTracker {
 
         return {
             active,
+            coverCacheBytes: this.coverCache.reduce((n, c) => n + (c.cover && c.cover.d ? c.cover.d.byteLength : 0), 0),
             everActive: Boolean(this._everActive || active),
             playing: effectivePlaying,
             source: activeMp ? activeMp.source : (this.source || (m ? 'CarPlay' : '')),

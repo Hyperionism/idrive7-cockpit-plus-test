@@ -293,7 +293,7 @@ function createBackgroundRuntime(bg) {
             const cockpitMenuForeground = Object.keys(visiblePages).some((k) => k !== 'HUD_CALIB' && visiblePages[k]);
             if (sleeping) {
                 const ph = visionClient.getPhoneCalibrationStatus(now);
-                if (ph && ph.active) visionClient.stopPhoneCalibration();
+                if (ph && (ph.active || ph.pending)) visionClient.stopPhoneCalibration();
                 if (diagRecorder.active) diagRecorder.stop('vehicle_sleep', now);
                 const expSt = diagRecorder.getStatus(now).exportState;
                 if (expSt && (expSt.active || expSt.busy)) diagRecorder.stopExportServer();
@@ -304,7 +304,7 @@ function createBackgroundRuntime(bg) {
                 active: wantDaemon,
                 needLane: wantDaemon && wantCidLane,
                 needJunction: wantDaemon && wantCidJunc,
-                calibrate: !sleeping && undefined,
+                calibrate: false, // active phone sessions are merged by updateControl
                 laneOutputMode: sleeping ? 'cutout' : laneOutputMode,
                 recordFrames: Boolean(wantDaemon && diagRecorder.active),
             }, now);
@@ -313,6 +313,7 @@ function createBackgroundRuntime(bg) {
                 ? {
                     daemonAlive: liveVision.daemonAlive,
                     grabberAlive: liveVision.grabberAlive,
+                    capture: 'demo',
                     frames: liveVision.frames || 0,
                     side: liveVision.side || 'unknown',
                     app: 'amap',
@@ -329,6 +330,12 @@ function createBackgroundRuntime(bg) {
                     grabberAlive: liveVision.grabberAlive,
                     frames: liveVision.frames || 0,
                     side: liveVision.side || 'unknown',
+                    capture: sleeping ? 'sleep' : !appOn ? 'off' : !isProjNav ? 'no_projection' :
+                        cockpitMenuForeground ? 'menu' : !wantDaemon ? 'disabled' :
+                        !liveVision.grabberAlive ? 'waiting' : 'active',
+                    needLane: wantDaemon && wantCidLane,
+                    needJunction: wantDaemon && wantCidJunc,
+                    detected: liveVision.detected,
                     app: liveVision.app,
                     pixelFormat: liveVision.pixelFormat || '',
                     lastError: liveVision.lastError || '',
@@ -1091,12 +1098,21 @@ mgu.run({
             openLayoutPos(null);
         });
 
+        let lastCalibrationQr = null;
         function syncHudCalibStatus(model, nowMs) {
             const now = typeof nowMs === 'number' ? nowMs : Date.now();
             const phone = visionClient.getPhoneCalibrationStatus(now);
             const parts = [];
-            if (phone.active) {
-                parts.push(phone.url + ' (' + phone.remainSec + 's)');
+            if (lastCalibrationQr !== phone.qrPng && typeof ui.image === 'function') {
+                ui.image('HUD_CALIB_QR', phone.qrPng || Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'));
+                lastCalibrationQr = phone.qrPng;
+            }
+            if (phone.pending) {
+                parts.push(tr('Starting calibration...'));
+            } else if (phone.error) {
+                parts.push(tr('Calibration unavailable') + ' (' + phone.error + ')');
+            } else if (phone.active) {
+                parts.push(phone.url.split('?')[0] + ' (' + phone.remainSec + 's)');
             } else {
                 parts.push(tr('Phone QR calibration idle'));
             }
@@ -1113,7 +1129,7 @@ mgu.run({
             parts.push(vTag);
             setTwoRow('HUD_CALIB_INFO', tr('Calibration Status'), parts.join(' | '));
             try {
-                ui.text('BTN_HUD_PHONE_QR', phone.active ? tr('Stop Phone QR Calibration') : tr('Start Phone QR Calibration (10 min)'));
+                ui.text('BTN_HUD_PHONE_QR', (phone.active || phone.pending) ? tr('Stop Phone QR Calibration') : tr('Start Phone QR Calibration (10 min)'));
             } catch (e) { /* ignore */ }
         }
 
@@ -1144,14 +1160,8 @@ mgu.run({
         ui.onClick('BTN_HUD_PHONE_QR', () => {
             const now = Date.now();
             const cur = visionClient.getPhoneCalibrationStatus(now);
-            if (cur.active) {
-                visionClient.stopPhoneCalibration();
-            } else {
-                const st = visionClient.startPhoneCalibration({ ttlSec: 600 });
-                if (st && st.qrPng && typeof ui.image === 'function') {
-                    ui.image('HUD_CALIB_QR', st.qrPng);
-                }
-            }
+            if (cur.active || cur.pending) visionClient.stopPhoneCalibration();
+            else visionClient.startPhoneCalibration();
             const m = tick(now, true);
             syncHudCalibStatus(m, now);
         });

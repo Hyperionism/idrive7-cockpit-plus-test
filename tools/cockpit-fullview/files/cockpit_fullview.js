@@ -317,8 +317,7 @@ function restoreWazeFeatures(wocDir) {
 }
 
 // Read only on-device stock fonts. Never include proprietary files in the package.
-function syncStockFonts(src, dest, parser) {
-  const files = fs.readdirSync(src).filter(n => /\.tt[fc]$/i.test(n)).sort();
+function ensureFontDir(dest) {
   const parent = path.dirname(dest);
   if (!fs.lstatSync(parent).isDirectory()) throw new Error('invalid font parent');
   if (!fs.existsSync(dest)) fs.mkdirSync(dest, 0o755);
@@ -327,6 +326,49 @@ function syncStockFonts(src, dest, parser) {
     throw new Error('unsafe font directory');
   }
   fs.chmodSync(dest, 0o755);
+}
+
+function writeFontFile(file, data) {
+  const tmp = file + '.' + require('crypto').randomBytes(8).toString('hex');
+  try {
+    fs.writeFileSync(tmp, data, { flag: 'wx', mode: 0o644 });
+    fs.chmodSync(tmp, 0o644);
+    fs.renameSync(tmp, file);
+  } finally { safeUnlink(tmp); }
+}
+
+// Expand the bundled pack only in the short-lived companion, outside the OAP quota.
+function prepareFonts(src, dest, parser, pack) {
+  ensureFontDir(dest);
+  const status = { stock: [], skipped: [], cache: false };
+  try { status.stock = syncStockFonts(src, dest, parser, status.skipped); }
+  catch (e) { status.stockError = e.code || e.message; }
+  try {
+    const dir = path.join(dest, 'cache');
+    ensureFontDir(dir);
+    const raw = fs.readFileSync(pack);
+    const digest = require('crypto').createHash('sha256').update(raw).digest('hex');
+    const hashFile = path.join(dir, 'pack.sha256');
+    let cached = fs.existsSync(hashFile) && fs.readFileSync(hashFile, 'utf8') === digest &&
+      parser.openCachedIn(dir, raw.length);
+    if (!cached) {
+      const buf = require('zlib').inflateSync(raw.slice(12));
+      writeFontFile(path.join(dir, 'cjk_gothic_v1.ttf'), buf);
+      writeFontFile(path.join(dir, 'cjk_gothic_v1.meta'), String(raw.length));
+      cached = parser.openCachedIn(dir, raw.length);
+      if (!cached) throw new Error('font parse failed');
+      cached.close();
+      writeFontFile(hashFile, digest);
+    } else cached.close();
+    status.cache = true;
+  } catch (e) { status.cacheError = e.code || e.message; }
+  writeFontFile(path.join(dest, 'stock_fonts_status.json'), JSON.stringify(status));
+  return status;
+}
+
+function syncStockFonts(src, dest, parser, skipped) {
+  ensureFontDir(dest);
+  const files = fs.readdirSync(src).filter(n => /\.tt[fc]$/i.test(n)).sort();
   const covered = new Set();
   const selected = [];
   for (const name of files) {
@@ -360,6 +402,7 @@ function syncStockFonts(src, dest, parser) {
       selected.push(name);
     } catch (err) {
       if (tmp) safeUnlink(tmp);
+      if (skipped) skipped.push({ name, error: err.code || err.message });
       console.warn('stock font skipped', name, err.code || err.message);
     }
   }
@@ -504,8 +547,10 @@ function main() {
     res = activate();
     try {
       const parser = require('./bmw_font');
-      res.stockFonts = syncStockFonts(parser.DEFAULT_MGU_FONT_DIR, parser.SHARED_FONT_DIR, parser);
-      console.error('stock fonts: ' + res.stockFonts.join(', '));
+      const status = prepareFonts(parser.DEFAULT_MGU_FONT_DIR, parser.SHARED_FONT_DIR, parser,
+        path.join(__dirname, parser.CJK_PACK_FILENAME));
+      res.stockFonts = status.stock;
+      console.error('stock fonts: ' + JSON.stringify(status));
     } catch (e) { console.warn('stock fonts unavailable', e.code || e.message); }
   }
   else if (cmd === 'deactivate') res = deactivate();
@@ -530,6 +575,7 @@ module.exports = {
   repairClusterRenderConf: repairClusterRenderConf,
   restoreClusterRenderConf: restoreClusterRenderConf,
   syncStockFonts: syncStockFonts,
+  prepareFonts: prepareFonts,
   activate: activate,
   deactivate: deactivate
 };

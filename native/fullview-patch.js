@@ -17,7 +17,7 @@ const UPSTREAM_PINS = {
   idriveAppsRepo: 'robertnisipeanu/idrive-apps',
   idriveAppsCommit: '2cafdd61153b2b285aa34c2ba6c79347f2b53926',
   clusterRenderVersion: '2.9.12',
-  wazeOnClusterVersion: '2.9.11',
+  wazeOnClusterVersion: '2.9.12',
   robertnWazeAppVersion: '0.7.1'
 };
 
@@ -1234,7 +1234,7 @@ function patchHudJunctionOverlay(wocDir) {
           '     * the scene\'s owner decides that; in HUD junction overlay mode never contend */',
           '    lo_.contend = !hosted() && !junc_overlay;',
           '    lo_.guide_hold = junc_overlay ? false : cfg_.guide_hold;',
-          '    lo_.yield = junc_overlay ? false : (hosted() || cfg_.target != "hud" || !cfg_.hud_keep_shown);',
+          '    lo_.yield = junc_overlay || hosted() || cfg_.target != "hud" || !cfg_.hud_keep_shown;',
           '    if (junc_overlay) lo_.z = 14;'
         ].join('\n'),
         'waze-on-cluster/src/map_feed.cpp layer options'

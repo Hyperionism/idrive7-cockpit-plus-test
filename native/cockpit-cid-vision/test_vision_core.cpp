@@ -145,6 +145,18 @@ int main() {
         LaneResult lr;
         assert(extractLaneCutout(shifted.data(), fw, fh, PixelFormat::BGRA32, cfg, &lr));
         assert(lr.active && (lr.roiName == "laneCardBottom" || lr.roiName == "laneUpperShifted"));
+        auto regular = makeNightAmapBgra(true,false);
+        VisionPipeline p;
+        auto observe = [&](const std::vector<uint8_t> &frame) {
+            p.processFrame(frame.data(),fw,fh,PixelFormat::BGRA32,cfg,true,false,&lr,nullptr,nullptr);
+        };
+        observe(regular); observe(regular);
+        assert(lr.active);
+        const float y = lr.box.y;
+        observe(shifted);
+        assert(lr.active && lr.box.y > y + 8);
+        observe(regular);
+        assert(lr.active && lr.box.y == y);
     }
 
     // 3. Left-aligned music lyric line inside lane ROI -> rejected by horizontal center check!
@@ -345,6 +357,31 @@ int main() {
         assert(side10 == 2 && card10.valid);
         assert(jr10.active && jr10.img.w == 320 && jr10.img.h == 280);
         assert(lr10.active && lr10.lanes.size() == 1 && lr10.lanes[0].hi);
+
+        // The toolbar pushes the same validated night junction down by 72px.
+        auto shifted = img;
+        fillRectBgra(shifted, fw, fh, 1094, 0, 1632, 144, 32, 40, 50);
+        fillRectBgra(shifted, fw, fh, 1094, 144, 1632, 254, 10, 14, 24);
+        fillRectBgra(shifted, fw, fh, 1130, 160, 1190, 218, 250, 250, 250);
+        fillRectBgra(shifted, fw, fh, 1220, 168, 1520, 214, 240, 244, 250);
+        for (int y = 254; y < fh; ++y)
+            std::copy_n(img.data() + ((y-72)*fw+1094)*4, (1632-1094)*4,
+                        shifted.data() + (y*fw+1094)*4);
+        const float originalY = jr10.box.y;
+        pipe10.processFrame(shifted.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr10, &jr10, &side10, &card10);
+        assert(jr10.active && jr10.box.y > originalY + 5);
+        pipe10.processFrame(img.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr10, &jr10, &side10, &card10);
+        assert(jr10.active && jr10.box.y == originalY);
+
+        // A different diagram appearing below the toolbar still needs confirmation.
+        for (int y = 254; y < 670; ++y)
+            for (int x = 1094; x < 1632; ++x)
+                for (int c = 0; c < 3; ++c)
+                    shifted[(y * fw + x) * 4 + c] = 255 - shifted[(y * fw + x) * 4 + c];
+        pipe10.processFrame(shifted.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr10, &jr10, &side10, &card10);
+        assert(!jr10.active);
+        pipe10.processFrame(shifted.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr10, &jr10, &side10, &card10);
+        assert(jr10.active && jr10.box.y > originalY + 5);
     }
 
     // 11. RHD 10.25" daytime light-mode Amap turn card with short road text above lanes + bottom-left badge
@@ -642,6 +679,22 @@ int main() {
         drawRightArrowBgra(img,fw,fh,tile+424,280,255,255,255);
         step(); assert(!l.active);
         step(); assert(l.active && l.lanes.size()==2);
+        // Occlude the map badge as a volume toast would. Only current verified
+        // arrows can keep the dashboard active during the occlusion.
+        fillRectBgra(img,fw,fh,badge,544,badge+34,578,64,64,64);
+        step(); step(); assert(l.active && l.lanes.size()==2);
+        fillRectBgra(img,fw,fh,badge,544,badge+34,578,10,120,230);
+        fillRectBgra(img,fw,fh,badge+8,548,badge+22,570,255,255,255);
+        // Three vertically stacked short glyphs between dashed separators.
+        for (int y=280; y<328; y+=16) {
+            fillRectBgra(img,fw,fh,tile+254,y,tile+257,y+8,210,208,210);
+            fillRectBgra(img,fw,fh,tile+273,y,tile+287,y+9,210,208,210);
+            fillRectBgra(img,fw,fh,tile+303,y,tile+306,y+8,210,208,210);
+        }
+        step(); step(); assert(l.active && l.lanes.empty());
+        for (unsigned y=0; y<l.img.h; ++y)
+            for (unsigned x=0; x<l.img.w/3; ++x)
+                assert(!l.img.rgba[(y*l.img.w+x)*4+3]);
         fillRectBgra(img,fw,fh,tile,270,tile+720,350,116,76,60);
         step(); assert(pipe.needsConfirmation());
         step(); assert(!l.active && !pipe.needsConfirmation());

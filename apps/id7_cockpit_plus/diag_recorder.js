@@ -145,6 +145,8 @@ class DiagRecorder {
         if (this.active) return true;
         this.active = true;
         this.startedAt = now;
+        this._lastNavSig = '';
+        this._lastMediaSource = '';
         this.framesWritten = 0;
         this.eventsWritten = 0;
         this.session = require('crypto').randomBytes(8).toString('hex');
@@ -213,7 +215,19 @@ class DiagRecorder {
         const t = (model && model.telemetry) || {};
         const hn = t.hudNav || {};
         const cv = (model && model.cidVision) || {};
+        // Only record the transition, never the media source label or metadata.
+        const source = (t.media && t.media.source) || '';
+        const mediaSourceChanged = Boolean(source && this._lastMediaSource && source !== this._lastMediaSource);
+        if (source) this._lastMediaSource = source;
+        const hudSlots = typeof hn.hudSlots === 'string' ? hn.hudSlots.slice(0, 256) : '';
+        const hudJunction = sum && sum.hudCidJuncActive ? 'cid' :
+            (sum && sum.hudCarplayJuncActive ? 'carplay_requested' : 'none');
+        const hud = sum || {};
         const navSig = [
+            hudSlots, hud.hudLayoutProfile, hud.hudYieldReason, hud.hudLaneSource, hudJunction,
+            hud.showHudMain, hud.showOwnHudNav, hud.turnCardReason, hud.mapHeld, hud.mapSlotLocked,
+            hud.hostingState, hud.wazeStatus && hud.wazeStatus.state, hud.independentPanel, cv.capture,
+            cv.oemLane && cv.oemLane.sequence,
             hn.routeActive ? 1 : 0,
             hn.guide || '',
             hn.hasLanes ? 1 : 0,
@@ -227,9 +241,10 @@ class DiagRecorder {
             sum && sum.rightWidgetPage ? sum.rightWidgetPage : '-',
         ].join('|');
 
-        if (navSig !== this._lastNavSig || (now - this._lastSnapMs >= 2000)) {
+        if (mediaSourceChanged || navSig !== this._lastNavSig || (now - this._lastSnapMs >= 2000)) {
             this._lastNavSig = navSig;
             this._lastSnapMs = now;
+            const mem = process.memoryUsage();
             this.recordEvent('snap', {
                 spd: typeof t.speedKmh === 'number' ? Math.round(t.speedKmh) : null,
                 stage: t.stage || null,
@@ -239,16 +254,31 @@ class DiagRecorder {
                 turnM: typeof hn.turnDistMeters === 'number' ? hn.turnDistMeters : null,
                 jTrig: Boolean(hn.junctionTrigger),
                 hasLanes: Boolean(hn.hasLanes),
+                hudSlots, mediaSourceChanged, hudJunction,
+                hudProfile: hud.hudLayoutProfile || null,
+                hudYield: hud.hudYieldReason || '',
+                hudLane: hud.hudLaneSource || null,
+                hudMain: Boolean(hud.showHudMain),
+                hudNav: Boolean(hud.showOwnHudNav),
                 cidAlive: Boolean(cv.daemonAlive),
                 cidFrames: cv.frames || 0,
+                capture: cv.capture, needLane: cv.needLane, needJunc: cv.needJunction,
+                cardBox: cv.detected && cv.detected.card,
+                independentPanel: hud.independentPanel, hostReason: hud.hostingReason,
+                mapReason: hud.wazeStatus && hud.wazeStatus.reason,
                 app: cv.app || 'unknown',
                 side: cv.side || 'unknown',
                 laneRoi: cv.lane && cv.lane.active ? cv.lane.roi : null,
-                juncRoi: cv.junction && cv.junction.active ? cv.junction.roi : null,
+                juncRoi: cv.junction && cv.junction.active ? (cv.junction.roi || 'unknown') : null,
                 oem: cv.oemLane || null,
                 err: cv.lastError || '',
                 rw: sum ? sum.rightWidgetPage : 'off',
-                rssMB: (typeof process !== 'undefined' && process.memoryUsage) ? Math.round(process.memoryUsage().rss / 1048576) : null,
+                rssMB: Math.round(mem.rss / 1048576), heapMB: Math.round(mem.heapUsed / 1048576),
+                externalMB: Math.round((mem.external || 0) / 1048576),
+                coverKB: Math.round((t.media && t.media.coverCacheBytes || 0) / 1024),
+                host: hud.hostingState, mapState: hud.wazeStatus && hud.wazeStatus.state,
+                mapVisible: hud.mapVisible, mapHeld: hud.mapHeld, locked: hud.mapSlotLocked,
+                card: hud.turnCardReason, font: hud.fontSource,
             }, now);
         }
 

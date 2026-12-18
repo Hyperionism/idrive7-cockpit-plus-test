@@ -485,6 +485,8 @@
   "Start Phone QR Calibration (10 min)": "开启手机扫码标定 (车机热点 10 分钟有效)",
   "Stop Phone QR Calibration": "停止手机扫码标定服务",
   "Calibration Status": "标定与视觉服务状态",
+  "Starting calibration...": "正在启动标定…",
+  "Calibration unavailable": "标定服务不可用",
   "Phone QR calibration idle": "手机扫码标定未开启",
   "Crosshair": "标定框",
   "Demo Replay": "离线演示",

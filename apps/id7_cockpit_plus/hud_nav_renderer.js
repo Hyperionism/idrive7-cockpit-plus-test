@@ -840,7 +840,7 @@ function drawHudNav(cv, m, opts) {
         const arrowScale = stackedLayout
             ? (stackedScale + (singleScale - stackedScale) * animSingleBlend)
             : singleScale;
-        drawArrow(cv, m, arrowCx, arrowCy, arrowScale, col, dim);
+        drawArrow(cv, m, arrowCx, arrowCy, o.smallTurn ? Math.min(0.96, arrowScale) : arrowScale, col, dim);
 
         const rx = 126;
         const rMax = cv.w - rx - 6;

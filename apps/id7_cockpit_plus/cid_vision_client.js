@@ -12,8 +12,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const crypto = require('crypto');
-const childProcess = require('child_process');
+const net = require('net');
 const { renderQrPng } = require('./qr_gen');
 
 const DEFAULT_SHM_DIR = '/dev/shm/cockpit-vision';
@@ -22,10 +21,7 @@ const DEFAULT_CFG_PATHS = [
     '/var/opt/cockpit-fullview/vision_config.json',
     '/data/cockpit-vision-config.json',
 ];
-const DEFAULT_WEB_PATHS = [
-    '/var/opt/cockpit-fullview/current/cockpit_vision_web.js',
-    path.resolve(__dirname, '..', '..', 'tools', 'cockpit-fullview', 'files', 'cockpit_vision_web.js'),
-];
+
 
 const DEFAULT_LAYOUT = {
     carplayJunction: { x: 32.0, y: 22.0, w: 36.0, h: 56.0 },
@@ -188,7 +184,7 @@ class CidVisionClient {
         this.shmDir = o.shmDir || DEFAULT_SHM_DIR;
         this.hudJunctionPath = o.hudJunctionPath || DEFAULT_HUD_JUNC_PATH;
         this.cfgPaths = Array.isArray(o.cfgPaths) ? o.cfgPaths : DEFAULT_CFG_PATHS;
-        this.webScriptPaths = Array.isArray(o.webScriptPaths) ? o.webScriptPaths : DEFAULT_WEB_PATHS;
+        this.logsSock = o.logsSock || '/run/cockpit-logs.sock';
 
         this.lastCtrlWriteMs = 0;
         this.lastCtrlKey = '';
@@ -218,7 +214,7 @@ class CidVisionClient {
         this._lastCpPrevMtime = 0;
 
         this._demoCache = null;
-        this._webProc = null;
+        this._webSock = null;
         this._webInfo = null;
     }
 
@@ -355,6 +351,7 @@ class CidVisionClient {
                     mode: String((oj && oj.mode) || 'idle'),
                     endpoint: String((oj && oj.endpoint) || 'none'),
                     laneCount: Number((oj && oj.laneCount) || 0),
+                    sequence: Number(oj.sequence || 0), reason: String(oj.reason || ''),
                     lastError: String((oj && oj.lastError) || ''),
                 };
             } else {
@@ -389,6 +386,7 @@ class CidVisionClient {
             } else {
                 this.state.lane.active = true;
                 this.state.lane.lanes = parsedLanes;
+                this.state.lane.roi = String(rLane.roi || '');
             }
         } else {
             this.state.lane.active = false;
@@ -434,6 +432,9 @@ class CidVisionClient {
             this.state.junction.hash = '';
         }
 
+        // A toolbar can change the ROI without changing the normalized image hash.
+        this.state.junction.roi = this.state.junction.active ? String(rJunc.roi || '') : '';
+
         // CarPlay preview crop polling removed to eliminate OAP Node 8 external Buffer churn
         this.state.carplayJunction = { active: false, w: 0, h: 0, hash: '', rgba: null };
 
@@ -463,93 +464,61 @@ class CidVisionClient {
         return true;
     }
 
-    startPhoneCalibration(opts) {
-        const o = opts || {};
+    startPhoneCalibration() {
         this.stopPhoneCalibration();
-        const port = typeof o.port === 'number' ? o.port : 18777;
-        const ttlSec = typeof o.ttlSec === 'number' ? o.ttlSec : 600;
-        const token = crypto.randomBytes(8).toString('hex');
-        const hs = detectHotspotInfo();
-        const ip = o.host || hs.ip;
-        const iface = o.iface || hs.iface;
-        const urlStr = 'http://' + ip + ':' + port + '/?t=' + token;
-        const qrPng = renderQrPng(urlStr, { size: 280 });
-
-        let scriptPath = null;
-        for (let i = 0; i < this.webScriptPaths.length; i++) {
-            if (fs.existsSync(this.webScriptPaths[i])) {
-                scriptPath = this.webScriptPaths[i];
-                break;
-            }
-        }
-        const cfgPath = this.cfgPaths[0] || '/data/cockpit-vision-config.json';
-        if (scriptPath && !o.dryRun) {
-            try {
-                const args = [
-                    scriptPath,
-                    '--host', ip === '172.16.222.1' ? '0.0.0.0' : ip,
-                    '--iface', iface,
-                    '--port', String(port),
-                    '--token', token,
-                    '--ttl', String(ttlSec),
-                    '--config', cfgPath,
-                    '--shm', this.shmDir,
-                ];
-                this._webProc = childProcess.spawn(process.execPath || 'node', args, {
-                    stdio: 'ignore',
-                    detached: false,
-                });
-                this._webProc.on('exit', () => {
-                    this._webProc = null;
-                    if (this._webInfo) this._webInfo.active = false;
-                });
-            } catch (e) {
-                this._webProc = null;
-            }
-        }
-
-        const now = Date.now();
-        this._webInfo = {
-            active: true,
-            url: urlStr,
-            token,
-            ip,
-            port,
-            startedAt: now,
-            expiresAt: now + ttlSec * 1000,
-            qrPng,
+        const state = this._webInfo = { pending: true, active: false, error: '' };
+        let sock;
+        try { sock = this._webSock = net.createConnection(this.logsSock); }
+        catch (e) { state.pending = false; state.error = e.code || 'IPC'; return state; }
+        const fail = code => {
+            if (sock !== this._webSock) return;
+            this._webSock = null;
+            this._webInfo = { active: false, pending: false, error: code };
+            sock.destroy();
         };
-        return this.getPhoneCalibrationStatus(now);
+        let buf = '';
+        sock.setTimeout(12000, () => fail('TIMEOUT'));
+        sock.once('connect', () => sock.write('{"cmd":"calibrate"}\n'));
+        sock.on('error', err => fail(err.code || 'IPC'));
+        sock.once('close', () => fail(state.active ? '' : 'DISCONNECTED'));
+        sock.on('data', chunk => {
+            if (!state.pending || this._webSock !== sock) return;
+            buf += chunk.toString('utf8');
+            if (buf.length > 16384) return fail('BAD_REPLY');
+            try {
+                let msg;
+                do {
+                    const end = buf.indexOf('\n');
+                    if (end < 0) return;
+                    msg = JSON.parse(buf.slice(0, end));
+                    buf = buf.slice(end + 1);
+                } while (msg.ev === 'state');
+                if (msg.error) return fail(String(msg.error).slice(0, 32));
+                if (msg.ev !== 'calibration' || !net.isIPv4(msg.ip) || !/^[a-f0-9]{24}$/.test(msg.token) ||
+                    !Number.isInteger(msg.port) || msg.port < 1 || msg.port > 65535) return fail('BAD_REPLY');
+                sock.setTimeout(0);
+                const url = 'http://' + msg.ip + ':' + msg.port + '/?t=' + msg.token;
+                Object.assign(state, { url, token: msg.token, active: true, pending: false,
+                    expiresAt: Date.now() + 600000, qrPng: renderQrPng(url, { size: 280 }) });
+            } catch (e) { fail('BAD_REPLY'); }
+        });
+        return this.getPhoneCalibrationStatus();
     }
 
     stopPhoneCalibration() {
-        if (this._webProc) {
-            try { this._webProc.kill('SIGTERM'); } catch (e) { /* ignore */ }
-            this._webProc = null;
-        }
-        if (this._webInfo) {
-            this._webInfo.active = false;
-        }
+        if (this._webSock) this._webSock.destroy();
+        this._webSock = null;
+        this._webInfo = null;
         this.syncHudJunctionCrop({ on: false, preview: false });
     }
 
     getPhoneCalibrationStatus(nowMs) {
         const now = typeof nowMs === 'number' ? nowMs : Date.now();
-        if (!this._webInfo || !this._webInfo.active) {
-            return { active: false, url: '', token: '', remainSec: 0, qrPng: null };
-        }
-        const remainSec = Math.max(0, Math.ceil((this._webInfo.expiresAt - now) / 1000));
-        if (remainSec <= 0) {
-            this.stopPhoneCalibration();
-            return { active: false, url: '', token: '', remainSec: 0, qrPng: null };
-        }
-        return {
-            active: true,
-            url: this._webInfo.url,
-            token: this._webInfo.token,
-            remainSec,
-            qrPng: this._webInfo.qrPng,
-        };
+        if (this._webInfo && this._webInfo.active && now >= this._webInfo.expiresAt) this.stopPhoneCalibration();
+        const st = this._webInfo || {};
+        return { active: Boolean(st.active), pending: Boolean(st.pending), error: st.error || '',
+            url: st.url || '', token: st.token || '', qrPng: st.qrPng || null,
+            remainSec: st.active ? Math.ceil((st.expiresAt - now) / 1000) : 0 };
     }
 
     shutdown() {

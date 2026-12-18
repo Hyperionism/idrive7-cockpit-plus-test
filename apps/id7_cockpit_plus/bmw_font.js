@@ -18,7 +18,7 @@ const path = require('path');
 const zlib = require('zlib');
 
 const DEFAULT_MGU_FONT_DIR = '/mnt/dataro/dataro2/hmi/common/font';
-const SHARED_FONT_DIR = '/var/opt/cluster-render/fonts';
+const SHARED_FONT_DIR = '/var/opt/cockpit-fullview/fonts';
 const LATIN_PACK_FILENAME = 'latin_auto.pack';
 const CJK_PACK_FILENAME = 'cjk_gothic.pack';
 const GLYPH_CACHE_MAX = 700;
@@ -807,7 +807,10 @@ function warmupCommonCjkGlyphs(log) {
 let cjkWarmupStarted = false;
 
 function openCachedCjkTtf(packSize) {
-    const dir = fontCacheDir;
+    return openCachedIn(path.join(SHARED_FONT_DIR, 'cache'), packSize) || openCachedIn(fontCacheDir, packSize);
+}
+
+function openCachedIn(dir, packSize) {
     if (!dir) return null;
     const ttfPath = path.join(dir, 'cjk_gothic_v1.ttf');
     const metaPath = path.join(dir, 'cjk_gothic_v1.meta');
@@ -1383,6 +1386,7 @@ function getFontStatus() {
 
 module.exports = {
     SHARED_FONT_DIR,
+    openCachedIn,
     DEFAULT_MGU_FONT_DIR,
     LATIN_PACK_FILENAME,
     CJK_PACK_FILENAME,

@@ -590,6 +590,7 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
   assert.ok(vlCppOut.includes('if (p_.always_packed)\n        masked_quads_ = ok && masked;'));
   assert.ok(vlCppOut.includes('p_.always_packed ? (mask_fx_[1] != 0)'));
   const mfOut = fs.readFileSync(path.join(wocDir, 'src', 'map_feed.cpp'), 'utf8');
+  assert.ok(mfOut.includes('lo_.yield = junc_overlay || hosted()'), 'HUD junction must yield to stock popups');
   assert.ok(mfOut.includes('COCKPIT_NATIVE_MAP_ZOOM') && mfOut.includes('read_cockpit_native_zoom_pct()') && mfOut.includes('remake_layer()'));
   const mfhOut = fs.readFileSync(path.join(wocDir, 'src', 'map_feed.h'), 'utf8');
   assert.ok(mfhOut.includes('native_zoom_pct_') && mfhOut.includes('last_zoom_check_ms_') && mfhOut.includes('COCKPIT_HUD_JUNCTION') && mfhOut.includes('HudJunctionSpec'));
@@ -1114,6 +1115,9 @@ async function testAmapOemLaneInjectorLogic() {
   const dRe = decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes } }, false, { forceReassert: true });
   assert.strictEqual(dRe.action, 'send', 'Keep-alive / anti-wipe forceReassert must re-send identical Amap lanes');
   assert.strictEqual(dRe.reassert, true);
+  const { reassertDelay } = require('../tools/cockpit-fullview/files/cockpit_lane_inject');
+  assert.strictEqual(reassertDelay(1000), 40);
+  assert.strictEqual(reassertDelay(20), 230);
   // Single-frame glitch to different lanes must NOT immediately overwrite OEM lanes
   const glitchLanes = [{ hi: true, follows: ['STRAIGHT_ON'], others: [] }];
   assert.strictEqual(decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes: glitchLanes } }, false).action, 'noop', 'Single-frame glitch must be debounced');

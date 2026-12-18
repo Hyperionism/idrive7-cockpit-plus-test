@@ -1170,6 +1170,19 @@ function inBox(x, y, box) {
             'parked map 3 mini-map scene behind 0x323 must yield immediately');
         assert.strictEqual(parseHudStatusText('slot 0x330 status 2: 0x01000201 class 0 map 3\n').miniMapScene, true);
 
+        const popupTracker = new NavTracker({ crStatusPath: crFile, wazeStatusPath: wazeFile });
+        const list = 'slot 0x322 status 2: 0x1000251 class 512 map 1';
+        for (const [entry, expected] of [[list, '0x322'], [list.replace('322', '321'), '0x321'],
+            [list.replace('map 1','map 0'), ''], [list.replace('map 1','map 3'), ''],
+            [list.replace('1000251','1000210'), ''], [list.replace('322','323'), '']]) {
+            assert.strictEqual(parseHudStatusText(entry).popupSlot, expected);
+        }
+        fs.writeFileSync(crFile, list);
+        assert.strictEqual(popupTracker.snapshot(1000).popupSlot, '0x322');
+        fs.writeFileSync(crFile, 'slot 0x300 status 2: 0x1000210 class 0 map 1\n');
+        assert(popupTracker.snapshot(1300).popupSlot);
+        assert(!popupTracker.snapshot(1800).popupSlot);
+
         // Verify startup order where conclusiveDart arrives before guidingProvider settles into 'BMW' preserves dart (no "waiting for turn")
         // AND passiveManeuver/nextIntersection decode cleanly, plus 5s noTurnFallback triggers if a BMW route truly lacks maneuver data!
         const ntBmw = new NavTracker({ crStatusPath: crFile, wazeStatusPath: wazeFile });
@@ -4245,6 +4258,19 @@ function inBox(x, y, box) {
         rStop.render(modelBase, stopSettings, 2800);
         assert(rStop.lastSummary.showClusterTurnCard && rStop.lastSummary.showClusterEtaPill);
 
+        fs.unlinkSync(wazeFile);
+        rStop.render(modelBase, stopSettings, 3400);
+        assert(rStop.lastSummary.mapHeld && rStop.lastSummary.showClusterTurnCard);
+        rStop.render(modelBase, stopSettings, 4900);
+        assert(!rStop.lastSummary.mapHeld && !rStop.lastSummary.showClusterTurnCard);
+
+        fs.writeFileSync(wazeFile, JSON.stringify({ state: 'starting', target: 'map', reason: 'target waiting: slot locked', turn_card: 'off' }));
+        rStop.render(modelBase, stopSettings, 5500);
+        assert(rStop.lastSummary.independentPanel && rStop.lastSummary.showClusterTurnCard);
+        const parked = Object.assign({}, modelBase, { telemetry: Object.assign({}, modelBase.telemetry, { speedKmh: 0, stage: 'P' }) });
+        rStop.render(parked, stopSettings, 6100);
+        assert(!rStop.lastSummary.showClusterTurnCard && !rStop.lastSummary.showClusterEtaPill);
+
         // Once CarPlay stream is actually showing, FullView auto speed enables cleanly
         fs.writeFileSync(wazeFile, JSON.stringify({ state: 'showing', target: 'panel' }));
         rGuard.render(modelBase, { enabled: true, mapHostMode: 'fullview_dials', nativeMapZoom: '100' }, 1600);
@@ -4254,9 +4280,31 @@ function inBox(x, y, box) {
         for (const state of ['waiting', 'stopped', 'live']) {
             rGuard.cr.emit('hosting', 'map', { state });
             rGuard.render(modelBase, { enabled: true, mapHostMode: 'fullview_dials', clusterTurnCard: true, clusterEtaPill: true }, 1650);
-            assert.strictEqual(rGuard.lastSummary.showClusterTurnCard, state === 'live', state);
-            assert.strictEqual(rGuard.lastSummary.showClusterEtaPill, state === 'live', state);
+            assert.strictEqual(rGuard.lastSummary.mapHeld, state !== 'live', state);
+            assert(rGuard.lastSummary.showClusterTurnCard && rGuard.lastSummary.showClusterEtaPill);
+            if (state !== 'live') {
+                const cold = new OverlayRenderer({ ClusterRender: GuardCR, allowPanel: true, wazeStatusPath: wazeFile, crStatusPath: crFile, nativeZoomPath: zoomFile });
+                cold.connect();
+                cold.cr.emit('host', 'map', { into: 'panel' });
+                cold.cr.emit('hosting', 'map', { state });
+                cold.render(modelBase, { enabled: true, mapHostMode: 'fullview_dials' }, 1650);
+                assert(!cold.lastSummary.showClusterTurnCard && !cold.lastSummary.showClusterEtaPill);
+            }
         }
+
+        // BC: no formerly visible TPMS pixels may be presented before music.
+        const bc = new OverlayRenderer({ ClusterRender: GuardCR, allowPanel: true, wazeStatusPath: wazeFile, crStatusPath: crFile, nativeZoomPath: zoomFile });
+        bc.connect();
+        const page = mode => bc.render(modelBase, { enabled: true, mapHostMode: 'center_panel', rightWidgetMode: mode }, 2100);
+        page('tpms');
+        const widget = bc.layers.right_widget;
+        page('off');
+        assert(widget && !widget.visible);
+        const order = [];
+        bc.cr.pixels = ref => { if (ref === widget.ref) order.push('pixels'); };
+        bc.cr.set = (ref, options) => { if (ref === widget.ref && options.visible) order.push('show'); };
+        page('media');
+        assert.deepStrictEqual(order, ['pixels', 'show']);
 
         // 2. Pure Native mode (0x100) Turn Card & ETA Pill with toggles and position nudges (Item 2)
         rGuard.render(modelBase, {
@@ -5150,6 +5198,24 @@ function inBox(x, y, box) {
             syncHudJunctionCrop: (spec) => vc.syncHudJunctionCrop(spec),
         }, overrides);
 
+        const popupModel = mkModel();
+        popupModel.telemetry.hudNav.popupSlot = '0x322';
+        popupModel.hudCalibActive = true;
+        let crop;
+        popupModel.syncHudJunctionCrop = spec => { crop = spec; };
+        r.render(mkModel(), baseSettings, 2100);
+        r.render(popupModel, baseSettings, 2400);
+        assert.strictEqual(r.lastSummary.hudYieldReason, 'stock_popup_0x322');
+        assert(!r.lastSummary.showHud && !crop.on && r.lastSummary.rightBcJunctionActive);
+        assert(!Object.values(r.layers).some(l => l.target === 'hud' && l.visible));
+        popupModel.hudCalibActive = false;
+        popupModel.cidVision = {};
+        r.render(popupModel, baseSettings, 2600);
+        assert(!crop.on);
+        popupModel.telemetry.hudNav.popupSlot = '';
+        r.render(popupModel, baseSettings, 2800);
+        assert(crop.on && r.lastSummary.showHud);
+
         // Priority 1 active: CID 3D junction wins on HUD & Right-BC, CarPlay HUD crop stays on=0, hud_cid_lane shows below
         r.render(mkModel(), baseSettings, 3000);
         assert.strictEqual(r.lastSummary.rightWidgetPage, 'junction3d', 'Right-BC must auto-switch to 3D junction');
@@ -5322,6 +5388,37 @@ function inBox(x, y, box) {
         assert(r.layers.hud_nav.rect.y >= 200 && r.layers.hud_nav.rect.h <= 128, 'Reduced-Height regular turn must stay compact in lower half-height band');
         assert.strictEqual(rectsOverlap(r.layers.hud_road.rect, r.layers.hud_nav.rect), false, 'Reduced-Height: hud_road and hud_nav must have 0 overlap');
 
+        // Native lanes outside junctions are drawn inside hud_nav, including the next row.
+        const nativeModel = mkModel();
+        nativeModel.cidVision = { app: 'unknown' };
+        const nav = nativeModel.telemetry.hudNav;
+        nav.hasLanes = true;
+        nav.junctionTrigger = false;
+        nav.show.dist = '6.7';
+        nav.show.unit = 'km';
+        const row = { lanes: [{ follows: ['STRAIGHT_ON'], others: [], hi: true },
+            { follows: [], others: ['RIGHT'], hi: false }], rec: 0, markers: ['SOLID','DASHED','SOLID'] };
+        const nativeSettings = Object.assign({}, baseSettings, { hudNativeLaneStyle: 'redraw', hudLayoutProfile: 'reduced' });
+        const lanePixels = cv => Buffer.from(cv.d.slice(4 * cv.w * (nav.show.lanes.next ? 134 : 164)));
+        for (const stacked of [false, true]) {
+            nav.show.lanes = stacked ? Object.assign({}, row, { next: row }) : row;
+            r.render(nativeModel, Object.assign({}, nativeSettings, { hudLayoutProfile: 'standard' }), 5510);
+            const full = r.layers.hud_nav.cv;
+            const reference = lanePixels(full);
+            assert(reference.some(Boolean));
+            r.render(nativeModel, nativeSettings, 5520);
+            assert.deepStrictEqual(r.layers.hud_nav.cv.h, full.h, 'Reduced HUD must expand for native lanes');
+            assert(lanePixels(r.layers.hud_nav.cv).equals(reference), 'Native lane pixels must match standard');
+            assert(!r.layers.hud_cid_lane.visible, 'No duplicate lane layer');
+            assert.strictEqual(r.lastSummary.hudLaneSource, 'native_inline');
+        }
+        nav.junctionTrigger = true;
+        r.render(nativeModel, nativeSettings, 5540);
+        assert(r.lastSummary.showHudNativeLane && r.layers.hud_cid_lane.visible);
+        nav.junctionTrigger = false;
+        r.render(nativeModel, nativeSettings, 5550);
+        assert(!r.layers.hud_cid_lane.visible && lanePixels(r.layers.hud_nav.cv).some(Boolean));
+
         // 7c. Reduced-Height mode: turn + hud_cid_lane -> lifts hud_nav & hud_road cleanly above hud_cid_lane with 0 overlap
         r.render(mkModel({
             telemetry: {
@@ -5338,11 +5435,16 @@ function inBox(x, y, box) {
         assert.strictEqual(rectsOverlap(r.layers.hud_road.rect, r.layers.hud_nav.rect), false, 'Reduced-Height turn+lane: hud_road and hud_nav must have 0 overlap');
         assert.strictEqual(rectsOverlap(r.layers.hud_nav.rect, r.layers.hud_cid_lane.rect), false, 'Reduced-Height: hud_nav and hud_cid_lane must have 0 overlap');
 
+        r.render(mkModel(), Object.assign({}, baseSettings, { hudLayoutProfile: 'standard' }), 5850);
+        const standardJunctionRect = Object.assign({}, r.layers.hud_junction.rect);
+        const standardLaneRect = Object.assign({}, r.layers.hud_cid_lane.rect);
         // 7d. Reduced-Height mode: 3D junction + hud_cid_lane -> integrated 64px hud_nav strip (arrow + distance + road name) above junction with 0 overlap & no duplicate hud_road!
         r.render(mkModel(), Object.assign({}, baseSettings, { hudLayoutProfile: 'reduced' }), 5900);
         assert.strictEqual(r.layers.hud_road.visible, false, 'When turn strip renders road name inline above junction, hud_road yields to avoid duplicate road name');
         assert.strictEqual(r.layers.hud_nav.visible, true, 'HUD junction view must keep complete turn arrow + distance + road strip visible');
         assert.strictEqual(r.layers.hud_nav.rect.h, 64, 'HUD junction complete turn strip (arrow + distance + road) must be 64px tall');
+        assert.deepStrictEqual(r.layers.hud_junction.rect, standardJunctionRect);
+        assert.deepStrictEqual(r.layers.hud_cid_lane.rect, standardLaneRect);
         let stArrowPx = 0, stDistPx = 0, stRoadPx = 0;
         const stCv = r.layers.hud_nav.cv;
         for (let py = 0; py < stCv.h; py++) {
@@ -5561,19 +5663,30 @@ function inBox(x, y, box) {
         fs.writeFileSync(path.join(tmpCp, 'state.json'), JSON.stringify({
             rev: 1, ts: Date.now(), grabberAlive: true,
             lane: { active: true, w: 64, h: 32, hash: 'h1', lanes: [] },
-            junction: { active: true, w: 320, h: 280, hash: 'j1' },
+            junction: { active: true, w: 320, h: 280, hash: 'j1', roi: 'junctionAdaptive' },
         }));
         fs.writeFileSync(path.join(tmpCp, 'carplay_preview.rgb'), Buffer.alloc(408 * 180 * 3, 128));
         vcCp.updateControl({ active: true, needLane: true, needJunction: true });
         const cpSt = vcCp.pollState(Date.now());
         assert.strictEqual(cpSt.carplayJunction.active, false, 'carplay_preview.rgb polling must stay disabled to avoid OAP Buffer churn');
         assert(cpSt.lane.rgba && cpSt.junction.rgba, 'Active lane & junction buffers must load');
+        assert.strictEqual(cpSt.junction.roi, 'junctionAdaptive');
+        const sharedPixels = cpSt.junction.rgba;
+        fs.writeFileSync(path.join(tmpCp, 'state.json'), JSON.stringify({
+            rev: 2, ts: Date.now(), grabberAlive: true,
+            lane: { active: false },
+            junction: { active: true, w: 320, h: 280, hash: 'j1', roi: 'junction3dShifted' },
+        }));
+        const moved = vcCp.pollState(Date.now() + 500);
+        assert.strictEqual(moved.junction.roi, 'junction3dShifted');
+        assert.strictEqual(moved.junction.rgba, sharedPixels);
         fs.writeFileSync(path.join(tmpCp, 'state.json'), JSON.stringify({
             rev: 2, ts: Date.now(), grabberAlive: true,
             lane: { active: false }, junction: { active: false },
         }));
         const cpStOff = vcCp.pollState(Date.now() + 1000);
         assert.strictEqual(cpStOff.lane.rgba, null, 'Inactive lane must release rgba Buffer for GC');
+        assert(!cpStOff.junction.roi);
         assert.strictEqual(cpStOff.junction.rgba, null, 'Inactive junction must release rgba Buffer for GC');
         vcCp.shutdown();
         fs.rmSync(tmpCp, { recursive: true, force: true });
@@ -6167,7 +6280,22 @@ function inBox(x, y, box) {
                     lane: { active: true, roi: 'l', w: 4, h: 4, rgba: Buffer.alloc(64, 255) },
                 },
             }, { rightWidgetPage: 'tpms' }, 10500);
+            const mediaTest = { telemetry: { hudNav: { hudSlots: '0x301 s1:empty' }, media: { source: 'test-source-A' } } };
+            const hudTest = { hudLayoutProfile: 'reduced', hudLaneSource: 'native_inline', showOwnHudNav: true };
+            rec.tick(mediaTest, hudTest, 10600);
+            mediaTest.telemetry.hudNav.hudSlots = '0x301 s1:123@m1';
+            rec.tick(mediaTest, hudTest, 10700);
+            mediaTest.telemetry.media.source = 'test-source-B';
+            rec.tick(mediaTest, hudTest, 10800);
             rec.stop('test_done', 11000);
+            const trace = fs.readFileSync(traceFile, 'utf8');
+            assert(!trace.includes('test-source-'));
+            const samples = trace.trim().split('\n').map(line => JSON.parse(line)).filter(e => e.k === 'snap');
+            const changes = samples.slice(-3).map(e => e.d);
+            assert.deepStrictEqual(changes.map(d => d.mediaSourceChanged), [false, false, true]);
+            assert.strictEqual(changes[1].hudSlots, '0x301 s1:123@m1');
+            assert.strictEqual(changes[2].hudLane, 'native_inline');
+            assert.strictEqual(changes[2].hudProfile, 'reduced');
             assert(fs.existsSync(traceFile) && fs.readFileSync(traceFile, 'utf8').indexOf('CAR_PLAY') >= 0, 'DiagRecorder must write trace jsonl');
             const savedPngs = fs.readdirSync(framesDir).filter((f) => f.endsWith('.png'));
             assert(savedPngs.some((f) => f.startsWith('cid_')) && savedPngs.some((f) => f.startsWith('junc_')) && savedPngs.some((f) => f.startsWith('lane_')),
@@ -6196,6 +6324,11 @@ function inBox(x, y, box) {
             await new Promise((resolve) => blocker.listen(0, '127.0.0.1', resolve));
             const blockedPort = blocker.address().port;
             try {
+                const blockedCalibration = require('../tools/cockpit-fullview/files/cockpit_vision_web').createCalibrationServer({
+                    host: '127.0.0.1', port: blockedPort, manageFirewall: false,
+                });
+                const startupErr = await new Promise(resolve => blockedCalibration.start(resolve));
+                assert.strictEqual(startupErr.code, 'EADDRINUSE');
                 const listenErr = await new Promise((resolve) => {
                     const srv = cockpitLogs.createLogExportServer({
                         logsDir: outDir,
@@ -6229,10 +6362,27 @@ function inBox(x, y, box) {
                 manageFirewall: false,
                 httpHost: '127.0.0.1',
                 httpPort: 0,
+                calibrationHost: { ip: '127.0.0.1', iface: 'lo' }, calibrationPort: 0,
                 noProcessExit: true,
             });
             try {
                 await new Promise((r) => setTimeout(r, 40));
+                const { CidVisionClient } = require(path.join(APP_DIR, 'cid_vision_client'));
+                const cal = new CidVisionClient({ logsSock: pipePath, hudJunctionPath: path.join(tmpLogRoot, 'hud') });
+                const pending = cal.startPhoneCalibration();
+                assert(pending.pending && !pending.qrPng);
+                for (let i = 0; i < 100 && cal.getPhoneCalibrationStatus().pending; ++i)
+                    await new Promise(resolve => setTimeout(resolve, 20));
+                const ready = cal.getPhoneCalibrationStatus();
+                assert(ready.active && ready.qrPng && ready.url, 'Calibration startup: ' + ready.error);
+                const getCode = url => new Promise((resolve, reject) => {
+                    http.get(url, res => { res.resume(); resolve(res.statusCode); }).on('error', reject);
+                });
+                assert.strictEqual(await getCode(ready.url), 200);
+                assert.strictEqual(await getCode(ready.url.split('?')[0]), 401);
+                cal.stopPhoneCalibration();
+                await new Promise(resolve => setTimeout(resolve, 80));
+                await assert.rejects(getCode(ready.url));
                 const ipcRec = new DiagRecorder({
                     tracePath: traceFile,
                     framesDir,
@@ -6533,6 +6683,12 @@ function inBox(x, y, box) {
             }
             fs.writeFileSync(path.join(dir, 'stock.ttc'), Buffer.concat([hdr, cjk]));
             assert.deepStrictEqual(tool.syncStockFonts(dir, dest, parser), ['BMWTARG.ttf', 'stock.ttc']);
+            const packFile = path.join(APP_DIR, 'cjk_gothic.pack');
+            const status = tool.prepareFonts(path.join(dir, 'inaccessible'), dest, parser, packFile);
+            assert(status.stockError && status.cache && fs.existsSync(path.join(dest, 'stock_fonts_status.json')));
+            const cached = parser.openCachedIn(path.join(dest, 'cache'), fs.statSync(packFile).size);
+            assert(cached.diskBacked && cached.cmapLookup(0x4e2d));
+            cached.close();
             const fonts = { get: () => null };
             assert.strictEqual(parser.installStockBmwFonts(fonts, { fontDir: dest }), 'bmw_stock_ttf');
             const label = fonts.get('label', 26);
