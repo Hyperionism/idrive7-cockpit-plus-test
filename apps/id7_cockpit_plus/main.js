@@ -360,7 +360,7 @@ function createBackgroundRuntime(bg) {
                 units,
                 profile,
                 efficiency,
-                layoutTarget: visiblePages.LAYOUT_POS && !sleeping && appOn && !settings.get('demoMode') ?
+                layoutTarget: (visiblePages.LAYOUT_POS || (visiblePages.STUDIO && state.studioEditing)) && !sleeping && appOn && !settings.get('demoMode') ?
                     (settings.get('posTarget') || 'turn_card') : null,
                 previewAlert,
                 alertPreviewRemSec,
@@ -374,6 +374,7 @@ function createBackgroundRuntime(bg) {
             const now = typeof nowMs === 'number' ? nowMs : Date.now();
             const model = state.computeModel(now);
             const huOff = Boolean(model.telemetry && model.telemetry.huPowerOff);
+            if (state.updateStudio) state.updateStudio(model);
             if (huOff) {
                 if (!state._huPowerOffSent) {
                     state._huPowerOffSent = true;
@@ -1029,6 +1030,21 @@ mgu.run({
             );
         }
 
+        const studio = require('./cockpit_menu').createMenu(ctx, {
+            targets: POS_TARGETS, nudge: nudgeSelectedPos, reset: resetSelectedPos,
+            preset: presetTurnCard,
+            recording: () => diagRecorder.getStatus(Date.now()),
+            record: toggleRecording, read: readSensors, details: openDiagnostics,
+            alerts: openAlerts,
+            exportLogs() {
+                openDiagnostics();
+                const exp = diagRecorder.getStatus(Date.now()).exportState;
+                if (!exp.active && !exp.busy) exportLogs();
+            },
+            editing(active) { runtime.studioEditing = active; },
+        });
+
+        runtime.updateStudio = studio.update;
         runtime.onUiTick = (model, now, forceUi) => {
             const sum = renderer.lastSummary || {};
             const heroStr = sum.hero ? (sum.hero.value + ' ' + sum.hero.unit) : '--';
@@ -1076,11 +1092,12 @@ mgu.run({
             ui.open('UNITS');
         });
 
-        ui.onClick('BTN_ALERTS_MENU', () => {
+        ui.onClick('BTN_ALERTS_MENU', openAlerts);
+        function openAlerts() {
             alertsVisible = true;
             syncAlertPreviewStatus(computeModel(Date.now()));
             ui.open('ALERTS');
-        });
+        }
 
         const alertButtons = [
             ['ALERT_TPMS_LOW', 'tpms_low'],
@@ -1206,12 +1223,13 @@ mgu.run({
         ui.onClick('BTN_POS_RIGHT', () => { nudgeSelectedPos(1, 0); });
         ui.onClick('BTN_POS_UP', () => { nudgeSelectedPos(0, -1); });
         ui.onClick('BTN_POS_DOWN', () => { nudgeSelectedPos(0, 1); });
-        ui.onClick('BTN_POS_RESET_ONE', () => {
+        ui.onClick('BTN_POS_RESET_ONE', resetSelectedPos);
+        function resetSelectedPos() {
             const cfg = currentPosTarget();
             if (cfg.xKey) settings.set(cfg.xKey, 0);
             if (cfg.yKey) settings.set(cfg.yKey, defaultY(cfg.yKey));
             syncLayoutPosStatus();
-        });
+        }
         ui.onClick('BTN_POS_RESET_ALL', () => {
             const seen = Object.create(null);
             Object.keys(POS_TARGETS).forEach((k) => {
@@ -1227,26 +1245,29 @@ mgu.run({
             ui.open('HUD');
         });
 
-        ui.onClick('BTN_DIAG', () => {
+        ui.onClick('BTN_DIAG', openDiagnostics);
+        function openDiagnostics() {
             diagVisible = true;
             runtime.diagVisible = true;
             hub.syncDemand(settings.values, { diagVisible: true });
             tick(Date.now(), true);
             syncDiagRecordStatus(Date.now());
             ui.open('DIAG');
-        });
+        }
 
-        ui.onClick('BTN_READ_NOW', () => {
+        ui.onClick('BTN_READ_NOW', readSensors);
+        function readSensors() {
             ui.text('BTN_READ_NOW', tr('Reading UDS...'));
-            hub.pollNow().then(() => {
+            return hub.pollNow().then(() => {
                 ui.text('BTN_READ_NOW', tr('Read UDS Sensors Now'));
                 tick(Date.now(), true);
             }).catch(() => {
                 ui.text('BTN_READ_NOW', tr('Read UDS Sensors Now'));
             });
-        });
+        }
 
-        ui.onClick('BTN_REC_LOGS', () => {
+        ui.onClick('BTN_REC_LOGS', toggleRecording);
+        function toggleRecording() {
             const now = Date.now();
             if (diagRecorder.active) {
                 diagRecorder.stop('manual', now);
@@ -1255,9 +1276,10 @@ mgu.run({
             }
             syncDiagRecordStatus(now);
             tick(now, true);
-        });
+        }
 
-        ui.onClick('BTN_EXPORT_LOGS', () => {
+        ui.onClick('BTN_EXPORT_LOGS', exportLogs);
+        function exportLogs() {
             const now = Date.now();
             const cur = diagRecorder.getStatus(now).exportState;
             if (cur.active || cur.busy) {
@@ -1281,10 +1303,11 @@ mgu.run({
                 syncDiagRecordStatus(Date.now());
             });
             syncDiagRecordStatus(now);
-        });
+        }
 
         ui.onVisible((name, shown) => {
             runtime.setPageVisible(name, shown);
+            if (name === 'STUDIO') studio.visible(shown);
             if (name === 'COCKPIT_NAV') {
                 runtime.clusterMenuShown = shown;
                 if (shown) tick(Date.now(), true);
@@ -1328,6 +1351,7 @@ mgu.run({
         tick(Date.now(), true);
 
         ctx.stop = () => {
+            studio.visible(false);
             driverProfiles.stop();
             runtime.cleanup();
         };

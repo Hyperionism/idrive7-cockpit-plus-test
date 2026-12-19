@@ -6684,6 +6684,8 @@ function inBox(x, y, box) {
         }
     });
 
+    await test('Visual settings: touch, hardware controls, previews and parking gate', () => require('./cockpit_menu_test')());
+
     await test('v0.9.46 map card requires a user request and status confirmation', () => {
         const { OverlayRenderer } = require(path.join(APP_DIR, 'overlay_renderer'));
         const render = new OverlayRenderer({ allowPanel: true });

@@ -1,4 +1,9 @@
 {
+  "Graphical menu (experimental)": "图形化菜单（实验性）",
+  "Previous item": "上一项",
+  "Next item": "下一项",
+  "Select item": "选择",
+  "Go back": "返回",
   "Map turn card": "地图内置转向卡",
   "Turn off map turn card": "关闭地图内置转向卡",
   "Turn card: clear camera": "转向卡移至摄像头下方",

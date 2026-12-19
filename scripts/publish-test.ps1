@@ -17,7 +17,8 @@ param(
     [switch]$SkipTests,
     [switch]$PushOnly,
     [switch]$DryRun,
-    [string]$Proxy = "http://127.0.0.1:7897"
+    [switch]$ForceTests,
+    [string]$Proxy = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -28,13 +29,6 @@ function Write-Utf8Lf([string]$Path, [string]$Text) {
     $lf = $Text -replace "`r`n", "`n"
     $enc = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($Path, $lf, $enc)
-}
-
-function Convert-ToWslPath([string]$WinPath) {
-    if ($WinPath -match '^([A-Za-z]):\\(.*)$') {
-        return "/mnt/" + $Matches[1].ToLower() + "/" + ($Matches[2] -replace '\\', '/')
-    }
-    throw "Cannot convert Windows path to WSL path: $WinPath"
 }
 
 function Replace-RegexInFile([string]$RelPath, [string]$Pattern, [string]$Replacement, [string]$Label) {
@@ -57,6 +51,7 @@ if ($originUrl -notmatch "^(https://github\.com/|git@github\.com:)Hyperionism/id
     exit 1
 }
 
+if ($ForceTests -and ($SkipBuild -or $SkipTests)) { throw 'ForceTests requires full checks.' }
 if (!$DryRun -and ($SkipTests -or $SkipBuild)) { throw 'Skip flags require -DryRun.' }
 if (!$DryRun -and (git branch --show-current) -ne 'main') { throw 'Release requires main.' }
 
@@ -157,42 +152,108 @@ function Assert-ReleaseTree {
     if ($LASTEXITCODE -ne 0 -or !$tree) { throw 'Cannot verify index.' }
     return $tree
 }
-if (!$DryRun) { $testedTree = Assert-ReleaseTree }
-$alreadyTestedHead = (-not $dirty) -and ($tagSha -eq $headSha) -and (Test-Path $stampFile) -and (((Get-Content -Raw $stampFile).Trim()) -eq $headSha)
+# A dry run can test unstaged edits. Snapshot them without touching the real index.
+function Get-VerificationTree {
+    if (!$DryRun) { return Assert-ReleaseTree }
+    $previous = $env:GIT_INDEX_FILE
+    $scratch = Join-Path ([IO.Path]::GetTempPath()) ("cockpit-index-" + [guid]::NewGuid())
+    try {
+        $env:GIT_INDEX_FILE = $scratch
+        git read-tree HEAD
+        if ($LASTEXITCODE) { throw 'Cannot initialize verification index.' }
+        git add -A -- .
+        if ($LASTEXITCODE) { throw 'Cannot snapshot working files.' }
+        $tree = git write-tree
+        if ($LASTEXITCODE -or !$tree) { throw 'Cannot verify working files.' }
+        return $tree
+    } finally {
+        $env:GIT_INDEX_FILE = $previous
+        if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch }
+    }
+}
 
+function Resolve-BuildPython {
+    $candidates = @($env:PYTHON, "$PSHOME\..\python\python.exe", "$env:LOCALAPPDATA\Python\bin\python.exe")
+    foreach ($exe in @('python.exe','python3.exe','py.exe')) {
+        $cmd = Get-Command $exe -CommandType Application -ErrorAction SilentlyContinue
+        if ($cmd) { $candidates += $cmd.Source }
+    }
+    foreach ($candidate in $candidates) {
+        if (!$candidate) { continue }
+        $cmd = Get-Command $candidate -CommandType Application -ErrorAction SilentlyContinue
+        if (!$cmd) { continue }
+        $argsPy = @()
+        if ($cmd.Name -eq 'py.exe') { $argsPy += '-3' }
+        $path = & $cmd.Source @argsPy -c 'import sys; print(sys.executable)' 2>$null
+        if (!$LASTEXITCODE -and $path -and (Test-Path -LiteralPath $path)) { return $path }
+    }
+    throw 'Python 3 required. Set PYTHON to the full path of python.exe.'
+}
+
+function Invoke-CoreChecks {
+    param([string]$Tree)
+    $cache = git rev-parse --path-format=absolute --git-path cockpit-checks-v1.json
+    if ($LASTEXITCODE -or !$cache) { throw 'Cannot locate local test record.' }
+    $vision = git rev-parse "${Tree}:native/cockpit-cid-vision"
+    if ($LASTEXITCODE -or !$vision) { throw 'Missing native vision tree.' }
+    $old = $null
+    if (Test-Path -LiteralPath $cache) {
+        try { $old = Get-Content -Raw -LiteralPath $cache | ConvertFrom-Json }
+        catch { Write-Warning 'Unreadable test record. Running checks.' }
+    }
+    $complete = !$SkipBuild -and !$SkipTests
+    $previousPython = $env:PYTHON
+    $previousDist = $env:REQUIRE_DIST
+    try {
+        $env:PYTHON = Resolve-BuildPython
+        $pythonVersion = & $env:PYTHON --version
+        if ($LASTEXITCODE -or $pythonVersion -notmatch '^Python 3\.') { throw 'Python 3 required.' }
+        $nodeVersion = node --version
+        if ($LASTEXITCODE -or !$nodeVersion) { throw 'Node.js required.' }
+        $runtime = "$nodeVersion / $pythonVersion"
+        if ($complete -and !$ForceTests -and $old.tree -eq $Tree -and $old.runtime -eq $runtime -and $old.vision -eq $vision) {
+            Write-Host "==> Reusing passed checks for $Tree ($runtime)." -ForegroundColor Green
+            return
+        }
+        if ($complete) { Write-Utf8Lf $cache '{}' }
+        if (!$SkipBuild) {
+            Write-Host "==> Building stub ($runtime) ..."
+            & $env:PYTHON vendor/cauliflowermossgrape-idrive7-apps/kit/tools/build.py --app-root . --stub-sdk id7_cockpit_plus
+            if ($LASTEXITCODE) { throw 'Stub build failed.' }
+            if ($ForceTests -or $old.vision -ne $vision) {
+                Write-Host '==> Checking native vision with WSL ...'
+                wsl.exe --exec make -B -C native/cockpit-cid-vision all test
+                if ($LASTEXITCODE) { throw 'Vision check failed. Check WSL, make and g++.' }
+            } else { Write-Host '==> Vision sources unchanged.' }
+        }
+        if (!$SkipTests) {
+            $env:REQUIRE_DIST = '1'
+            foreach ($suite in 'test/run_tests.js','test/fullview_companion_test.js') {
+                node $suite
+                if ($LASTEXITCODE) { throw "Failed: $suite" }
+            }
+        }
+        if ($complete) {
+            if ((Get-VerificationTree) -ne $Tree -or (git rev-parse HEAD) -ne $headSha) { throw 'Tree changed during tests.' }
+            Write-Utf8Lf $cache (@{tree=$Tree; vision=$vision; runtime=$runtime} | ConvertTo-Json)
+        }
+    } finally {
+        $env:PYTHON = $previousPython
+        $env:REQUIRE_DIST = $previousDist
+    }
+}
+
+if ($PushOnly -and $ForceTests) { throw 'ForceTests and PushOnly are mutually exclusive.' }
 if ($PushOnly) {
-    if (!$alreadyTestedHead) { throw 'PushOnly requires a clean, tested, tagged HEAD.' }
-    Write-Host "==> [PushOnly] Skipping build, tests, and commit." -ForegroundColor Magenta
-} elseif ($alreadyTestedHead -and (-not $DryRun)) {
-    Write-Host "==> HEAD $($headSha.Substring(0, 7)) is clean, tagged $tag, and already verified; skipping build & tests." -ForegroundColor Green
+    if ($dirty -or $tagSha -ne $headSha -or !(Test-Path $stampFile) -or
+        (Get-Content -Raw $stampFile).Trim() -ne $headSha) { throw 'PushOnly requires a clean, tested, tagged HEAD.' }
 } else {
-    # 3. Rebuild stub package and run native tests even for a clean checkout.
-    if (-not $SkipBuild) {
-        $wslRoot = Convert-ToWslPath $RepoRoot
-        $wslCmd = "cd '$wslRoot' && python3 vendor/cauliflowermossgrape-idrive7-apps/kit/tools/build.py --app-root . --stub-sdk id7_cockpit_plus"
-        $wslCmd += " && make -B -C native/cockpit-cid-vision all test"
-        wsl -e bash -lc $wslCmd
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    }
-
-    # 4. Run full local verification suites unless -SkipTests
-    if (-not $SkipTests) {
-        Write-Host "==> Running test/run_tests.js ..." -ForegroundColor Yellow
-        $env:REQUIRE_DIST = '1'
-        node test/run_tests.js
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-        Write-Host "==> Running test/fullview_companion_test.js ..." -ForegroundColor Yellow
-        node test/fullview_companion_test.js
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    }
-
+    $testedTree = Get-VerificationTree
+    Invoke-CoreChecks $testedTree
     if ($DryRun) {
-        Write-Host "==> [DryRun] Stopping before commit/tag/push." -ForegroundColor Magenta
-        git status --short
-        exit 0
+        Write-Host '==> [DryRun] No commit, tag or push.'
+        return
     }
-
     if ((Assert-ReleaseTree) -ne $testedTree -or (git rev-parse HEAD) -ne $headSha) { throw 'Tree changed during tests.' }
     # 5. Commit only the verified index
     $dirty = git status --porcelain
@@ -214,11 +275,7 @@ if ($PushOnly) {
     Write-Utf8Lf $stampFile "$newHeadSha"
 }
 
-if ($DryRun) {
-    Write-Host "==> [DryRun] Stopping before push." -ForegroundColor Magenta
-    git status --short
-    exit 0
-}
+if ($DryRun) { return }
 
 # 7. Configure proxy for git & gh and push main + tag
 if ($Proxy) {

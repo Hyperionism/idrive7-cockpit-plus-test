@@ -1,4 +1,9 @@
 {
+  "Graphical menu (experimental)": "圖形化選單（實驗性）",
+  "Previous item": "上一項",
+  "Next item": "下一項",
+  "Select item": "選擇",
+  "Go back": "返回",
   "Map turn card": "地圖內建轉向卡",
   "Turn off map turn card": "關閉地圖內建轉向卡",
   "Turn card: clear camera": "轉向卡移至攝影機下方",
