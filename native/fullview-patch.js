@@ -17,7 +17,7 @@ const UPSTREAM_PINS = {
   idriveAppsRepo: 'robertnisipeanu/idrive-apps',
   idriveAppsCommit: '2cafdd61153b2b285aa34c2ba6c79347f2b53926',
   clusterRenderVersion: '2.9.12',
-  wazeOnClusterVersion: '2.9.13',
+  wazeOnClusterVersion: '2.9.14',
   robertnWazeAppVersion: '0.7.1'
 };
 
@@ -1625,6 +1625,20 @@ function patchIdriveApps(rootDir) {
   const wocConfPath = path.join(wocDir, 'waze-on-cluster.conf');
   let wocConf = fs.readFileSync(wocConfPath, 'utf8');
   wocConf = setIniLine(wocConf, 'tex_size', '1632x720');
+  // Preserve explicit saved choices. Only change the fallback used on first install.
+  wocConf = setIniLine(wocConf, 'turn_card', 'off');
+  // The upstream test checks the shipped config separately from the library
+  // default. Keep the latter test and all explicit mode tests intact.
+  const keysTest = path.join(wocDir, 'test', 'keys_test.cpp');
+  if (fs.existsSync(keysTest)) {
+    const original = fs.readFileSync(keysTest, 'utf8');
+    const expected = 'ok("Cockpit+ ships with the map turn card off", shipped.str("turn_card") == "off");';
+    if (!original.includes(expected)) {
+      fs.writeFileSync(keysTest, replaceExactOrThrow(original,
+        'ok("the turn card at the top as shipped", shipped.str("turn_card") == "top");',
+        expected, 'test/keys_test.cpp'), 'utf8');
+    }
+  }
   wocConf = setIniLine(wocConf, 'idle_ms', '120000');
   wocConf = setIniLine(wocConf, 'stall_ms', '60000');
   fs.writeFileSync(wocConfPath, wocConf, 'utf8');

@@ -445,7 +445,7 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
     '    h.edge.blur = (uint32_t)ev[4];'
   ].join('\n'), 'utf8');
   fs.writeFileSync(path.join(crDir, 'component.json'), JSON.stringify({ id: 'cluster-render', kind: 'tool', version: '0.8.13' }), 'utf8');
-  fs.writeFileSync(path.join(wocDir, 'waze-on-cluster.conf'), 'tex_size = 1088x480\nhosted_vpp_scale = 0\nalways_packed = 0\nidle_ms = 60000\nstall_ms = 6000\n', 'utf8');
+  fs.writeFileSync(path.join(wocDir, 'waze-on-cluster.conf'), 'tex_size = 1088x480\nturn_card = top\nhosted_vpp_scale = 0\nalways_packed = 0\nidle_ms = 60000\nstall_ms = 6000\n', 'utf8');
   fs.writeFileSync(
     path.join(wocDir, 'patch', 'patchd.js'),
     "function planArgs(panel, mode) {\n    var args = ['--panel', panel];\n    return args;\n}\nvar keep = rec && rec.enabled === true && Array.isArray(rec.args) && rec.args.length ? rec.args : null;\n",
@@ -617,6 +617,7 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
   assert.ok(patchdOut.includes("'840x570+396+40'") && patchdOut.includes("'690x490+380+110'") && patchdOut.includes("'504x368+286+72'") && patchdOut.includes("'8x368+534+72'") && patchdOut.includes("'12x552+801+108'"));
   assert.ok(fs.readFileSync(path.join(crDir, 'kit', 'map_geometry.h'), 'utf8').includes('kMaxMapTexWidth = 1632'));
   assert.ok(fs.readFileSync(path.join(crDir, 'kit', 'map_geometry.cpp'), 'utf8').includes('tex_h > kMaxMapTexHeight'));
+  assert.ok(/^turn_card = off$/m.test(fs.readFileSync(path.join(wocDir, 'waze-on-cluster.conf'), 'utf8')));
   assert.ok(/^\s*tex_size\s*=\s*1632x720\s*$/m.test(fs.readFileSync(path.join(wocDir, 'waze-on-cluster.conf'), 'utf8')));
   assert.ok(/^\s*idle_ms\s*=\s*120000\s*$/m.test(fs.readFileSync(path.join(wocDir, 'waze-on-cluster.conf'), 'utf8')));
   assert.ok(/^\s*stall_ms\s*=\s*60000\s*$/m.test(fs.readFileSync(path.join(wocDir, 'waze-on-cluster.conf'), 'utf8')));
@@ -1049,7 +1050,7 @@ async function testAmapOemLaneInjectorLogic() {
       },
       LaneGuiding: {
         type: 'struct',
-        members: [{ name: 'rows', dataRef: 'LaneRow', dimension: 1 }],
+        members: [{ name: 'rows', dataRef: 'LaneRow', dimension: 1 }, { name: 'carPositionLaneIndex', dataRef: 'UInt8' }],
       },
     },
     instanceIDs: { 'de.bmw.ProjectedModeGuiding': { Main_Instance: 1 } },
@@ -1078,7 +1079,13 @@ async function testAmapOemLaneInjectorLogic() {
   const payload = buildLanePayload(ep, lanes, 7);
   assert.strictEqual(payload.rows.length, 1);
   assert.strictEqual(payload.rows[0].uid, '7');
-  assert.strictEqual(payload.rows[0].recommendedCarPositionLaneIndex, 1);
+  assert.strictEqual(payload.rows[0].recommendedCarPositionLaneIndex, 255);
+  assert.strictEqual(payload.carPositionLaneIndex, 255);
+  assert.deepStrictEqual(payload.rows[0].lanes.map(l => l.isHighlighted), [false, true]);
+  const four = buildLanePayload(ep, [lanes[0], lanes[1], lanes[1], lanes[1]], 7);
+  assert.deepStrictEqual(four.rows[0].lanes.map(l => l.isHighlighted), [false, true, true, true]);
+  assert.strictEqual(four.rows[0].recommendedCarPositionLaneIndex, 255);
+  assert.strictEqual(buildLanePayload(ep, [], 8).carPositionLaneIndex, 255);
   assert.strictEqual(payload.rows[0].lanes[1].directionToFollow, 'RIGHT');
   assert.strictEqual(payload.rows[0].lanes[1].isHighlighted, true);
 
@@ -1089,7 +1096,7 @@ async function testAmapOemLaneInjectorLogic() {
   vehicle.datatypes.LaneItem.members.push({ name: 'additionalLaneInfo', dataRef: 'AdditionalLaneInfo' });
   const vehicleEndpoint = () => findLaneEndpoint(buildInterfaceSchema(vehicle, 'de.bmw.ProjectedModeGuiding'));
   const row = buildLanePayload(vehicleEndpoint(), mixed, 8).rows[0];
-  assert.strictEqual(row.recommendedCarPositionLaneIndex, 3);
+  assert.strictEqual(row.recommendedCarPositionLaneIndex, 255);
   assert.strictEqual(row.lanes[3].directionToFollow, 'RIGHT');
   assert.deepStrictEqual(row.lanes[1].otherDirections, ['STRAIGHT_ON']);
   assert.strictEqual(row.laneMarkers.length, mixed.length + 1);
@@ -1138,6 +1145,16 @@ async function testAmapOemLaneInjectorLogic() {
   sample.rev++;
   assert.strictEqual(decideLaneAction(st, ctrlOem, sample, false).action, 'noop');
   sample.frames++;
+  const handoff = {};
+  const onPage = (screenSeq, frames, framePage) => decideLaneAction(handoff,
+    Object.assign({}, ctrlOem, { screenSeq }),
+    Object.assign({}, sample, { frames, screenSeq: framePage }), false).action;
+  assert.strictEqual(onPage(1, 12, 1), 'noop');
+  assert.strictEqual(onPage(3, 13, 3), 'noop', 'A new page cannot confirm an old pending row');
+  assert.strictEqual(onPage(3, 14, 3), 'send');
+  assert.strictEqual(onPage(4, 15, 3), 'clear', 'Discard the previous screen even in the same maneuver');
+  assert.strictEqual(onPage(4, 16, 3), 'noop');
+  assert.strictEqual(onPage(4, 17, 3), 'noop');
   const d1 = decideLaneAction(st, ctrlOem, sample, false);
   assert.strictEqual(d1.action, 'send', 'Second consecutive identical Amap lane frame must send');
   assert.strictEqual(decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes } }, false).action, 'noop', 'Identical lanes must not re-send without forceReassert');

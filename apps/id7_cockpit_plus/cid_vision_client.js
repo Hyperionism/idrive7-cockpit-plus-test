@@ -264,7 +264,14 @@ class CidVisionClient {
             this.state.lane.active = false;
             this.state.oemLane.active = false;
         }
-        const key = (active ? '1' : '0') + (needLane ? '1' : '0') + (needJunction ? '1' : '0') + (calibrate ? '1' : '0') + (recordFrames ? '1' : '0') + ':' + laneOutputMode + ':' + epoch;
+        const screenSeq = (req && req.screenSeq) || 0;
+        if (screenSeq !== this._screenSeq && screenSeq) {
+            this._resumeAfter = now;
+            this.lastStateReadMs = 0;
+            this._clearImages();
+        }
+        this._screenSeq = screenSeq;
+        const key = (active ? '1' : '0') + (needLane ? '1' : '0') + (needJunction ? '1' : '0') + (calibrate ? '1' : '0') + (recordFrames ? '1' : '0') + ':' + laneOutputMode + ':' + epoch + ':' + screenSeq;
         // Write immediately on state transition, or heartbeat every 3s while active/calibrating
         const due = key !== this.lastCtrlKey || ((active || calibrate) && now - this.lastCtrlWriteMs >= 3000);
         if (!due) return;
@@ -283,7 +290,8 @@ class CidVisionClient {
             active,
             needLane,
             needJunction,
-            laneOutputMode, laneEpoch: epoch,
+            laneOutputMode, laneEpoch: epoch, screenSeq,
+            screenProjected: !!(req && req.screenOwner === 'PROJECTED'),
             calibrate,
             recordFrames,
             ts: now,
@@ -366,7 +374,9 @@ class CidVisionClient {
         }
 
         this.state.rev = Number(raw.rev) || 0;
+        if (this._screenSeq && raw.screenSeq !== undefined && raw.screenSeq !== this._screenSeq) raw.grabberAlive = false;
         this.state.grabberAlive = Boolean(raw.grabberAlive);
+        this.state.captureStats = raw.captureStats;
         this.state.laneHeld = Boolean(raw.laneHeld);
         this.state.frames = Number(raw.frames) || 0;
         this.state.side = typeof raw.side === 'string' && raw.side ? raw.side : 'unknown';
@@ -394,10 +404,13 @@ class CidVisionClient {
                     }
                 }
                 this.state.oemLane = {
-                    active: Boolean(oj && oj.active && (oj.laneEpoch === undefined || oj.laneEpoch === this._laneEpoch)),
+                    active: Boolean(oj && oj.active && (oj.laneEpoch === undefined || oj.laneEpoch === this._laneEpoch) &&
+                        (oj.screenSeq === undefined || oj.screenSeq === this._screenSeq)),
                     mode: String((oj && oj.mode) || 'idle'),
                     endpoint: String((oj && oj.endpoint) || 'none'),
                     laneCount: Number((oj && oj.laneCount) || 0),
+                    carPositionLaneIndex: oj.indices && oj.indices.carPositionLaneIndex,
+                    recommendedLaneIndex: oj.indices && oj.indices.recommendedLaneIndex,
                     recovery, fallback: Boolean(oj.fallback),
                     sequence: Number(oj.sequence || 0), reason: String(oj.reason || ''),
                     lastError: String((oj && oj.lastError) || ''),

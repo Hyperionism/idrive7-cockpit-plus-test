@@ -169,6 +169,8 @@ bool parseRoiObj(const std::string &s, const char *key, cockpit_vision::RoiPct *
 }
 
 struct ControlState {
+    unsigned screenSeq = 0;
+    bool screenProjected = false;
     unsigned laneEpoch = 0;
     bool active = false;
     bool needLane = true;
@@ -209,6 +211,13 @@ ControlState readControl(const std::string &shmDir, int64_t monoNowMs, ControlTr
         if (colon != std::string::npos)
             c.laneEpoch = (unsigned)std::strtoul(body.c_str() + colon + 1, nullptr, 10);
     }
+    const size_t screen = body.find("\"screenSeq\"");
+    if (screen != std::string::npos) {
+        const size_t colon = body.find(':', screen + 11);
+        if (colon != std::string::npos)
+            c.screenSeq = (unsigned)std::strtoul(body.c_str() + colon + 1, nullptr, 10);
+    }
+    c.screenProjected = jsonBool(body, "screenProjected", false);
     c.active = jsonBool(body, "active", false);
     c.needLane = jsonBool(body, "needLane", true);
     c.needJunction = jsonBool(body, "needJunction", true);
@@ -284,6 +293,8 @@ std::string serializeBoxJson(const cockpit_vision::RoiPct &b, bool valid) {
 }
 
 struct GrabDiag {
+    unsigned screenSeq = 0;
+    int captureMs = 0, failStreak = 0, backoffMs = 0, lockedSide = 0, oppositeHits = 0, returnMs = -1;
     std::string lastError;
     std::string pixelFormat;
     int exitCode = 0;
@@ -303,11 +314,13 @@ void writeStateJson(const std::string &shmDir, uint64_t rev, bool grabberAlive,
     const std::string detJson = std::string("{\"card\":") + serializeBoxJson(card.pct, card.valid) +
                                 ",\"junction\":" + serializeBoxJson(junc.box, junc.active) +
                                 ",\"lane\":" + serializeBoxJson(lane.box, lane.active) + "}";
-    char head[1536];
+    char head[2048];
     std::snprintf(
         head, sizeof(head),
         "{\"rev\":%llu,\"ts\":%lld,\"grabberAlive\":%s,\"frames\":%llu,\"side\":\"%s\",\"app\":\"%s\","
         "\"pixelFormat\":\"%s\",\"frameBytes\":%llu,\"exitCode\":%d,\"lastError\":\"%s\","
+        "\"screenSeq\":%u,\"captureStats\":{\"captureMs\":%d,\"captureFailStreak\":%d,\"captureBackoffMs\":%d,"
+        "\"lockedSide\":%d,\"oppSideStreak\":%d,\"screenReturnMs\":%d},"
         "\"laneEpoch\":%u,\"laneHeld\":%s,\"detected\":%s,"
         "\"lane\":{\"active\":%s,\"w\":%u,\"h\":%u,\"hash\":\"%016llx\",\"roi\":\"%s\",\"lanes\":",
         (unsigned long long)rev,
@@ -320,6 +333,7 @@ void writeStateJson(const std::string &shmDir, uint64_t rev, bool grabberAlive,
         (unsigned long long)diag.frameBytes,
         diag.exitCode,
         escErr.c_str(),
+        diag.screenSeq, diag.captureMs, diag.failStreak, diag.backoffMs, diag.lockedSide, diag.oppositeHits, diag.returnMs,
         laneEpoch, laneHeld ? "true" : "false", detJson.c_str(),
         lane.active ? "true" : "false",
         lane.img.w, lane.img.h,
@@ -604,6 +618,8 @@ int main(int argc, char **argv) {
     bool lastJuncActive = false;
     bool wasActive = false;
     int64_t lastStateWriteMs = 0;
+    int64_t returnStart = 0, burstUntil = 0, slowUntil = 0;
+    int missingCards = 0;
     int64_t lastPreviewMs = 0;
     int64_t lastPreviewTs = 0;
     int64_t nextGrabAtMs = 0;
@@ -622,6 +638,22 @@ int main(int argc, char **argv) {
         const time_t prevConfig = cfgMtime;
         reloadConfigIfChanged(&cfg, &cfgMtime);
         const int request = ctrl.active ? (ctrl.needLane ? 1 : 0) | (ctrl.needJunction ? 2 : 0) : 0;
+        if (ctrl.screenSeq != diag.screenSeq) {
+            // Screen handoff invalidates geometry, not the navigation maneuver.
+            diag.screenSeq = ctrl.screenSeq;
+            pipeline.reset();
+            cachedLane = cockpit_vision::LaneResult();
+            cachedJunc = cockpit_vision::JunctionResult();
+            lastFrameFp = lastLaneHash = lastJuncHash = 0;
+            lastCardValid = bridging = false;
+            nextGrabAtMs = lastStateWriteMs = laneDeadline = 0;
+            failStreak = missingCards = staticStreak = 0;
+            diag.returnMs = -1;
+            returnStart = ctrl.screenProjected ? now : 0;
+            burstUntil = returnStart ? now + 2000 : 0;
+            // Never depend on the next notification to resume capture.
+            slowUntil = ctrl.active && ctrl.screenSeq && !ctrl.screenProjected ? now + 2000 : 0;
+        }
         if (ctrl.laneEpoch != lastLaneEpoch) {
             pipeline.advanceTurn();
             lastStateWriteMs = 0;
@@ -683,12 +715,15 @@ int main(int argc, char **argv) {
             lastFrameFp = 0;
             pipeline.reset();
             laneDeadline = 0;
-            failStreak++;
+            diag.captureMs = int(nowMs() - now);
+            diag.failStreak = ++failStreak;
+            diag.lockedSide = diag.oppositeHits = 0;
             static const int64_t kBackoffsMs[4] = {3000, 10000, 30000, 60000};
             const int64_t delay = kBackoffsMs[std::min(3, failStreak - 1)];
-            nextGrabAtMs = nowMs() + delay;
+            diag.backoffMs = ctrl.active && ctrl.needLane && nowMs() < burstUntil && failStreak == 1 ? 200 : int(delay);
+            nextGrabAtMs = nowMs() + diag.backoffMs;
             writeStateJson(shmDir, ++rev, false, cockpit_vision::LaneResult(), cockpit_vision::JunctionResult(),
-                           cockpit_vision::CardBox(), diag, lastPreviewTs, framesRead, "unknown");
+                           cockpit_vision::CardBox(), diag, lastPreviewTs, framesRead, "unknown", ctrl.laneEpoch);
             lastStateWriteMs = nowMs();
             continue;
         }
@@ -697,6 +732,8 @@ int main(int argc, char **argv) {
         framesRead++;
         const int64_t afterGrab = nowMs();
 
+        diag.captureMs = int(afterGrab - now);
+        diag.failStreak = diag.backoffMs = 0;
         const uint64_t frameFp = computeRegionFingerprint(frameBuf.data(), frameW, frameH, pixFmt);
         const bool fpUnchanged = (framesRead > 1 && frameFp != 0 && frameFp == lastFrameFp);
         lastFrameFp = frameFp;
@@ -736,6 +773,10 @@ int main(int argc, char **argv) {
             cachedCard = card;
             cachedSide = detectedSide;
             lastCardValid = card.valid || lane.active || junc.active;
+            // On firmware without screen events, forget a stale side after
+            // sustained non-navigation frames. Keep opposite-side filtering in navigation.
+            if (lastCardValid || lane.appName != "unknown" || pipeline.needsConfirmation()) missingCards = 0;
+            else if (++missingCards == 3) pipeline.reset();
 
             if (lane.active != lastLaneActive || (lane.active && lane.img.hash != lastLaneHash)) {
                 if (lane.active) {
@@ -764,7 +805,14 @@ int main(int argc, char **argv) {
             : (!lastCardValid
                 ? kGrabNoCardMs
                 : (staticStreak >= 1 ? kGrabStaticMs : kGrabChangingMs));
-        nextGrabAtMs = afterGrab + grabIntervalMs;
+        diag.lockedSide = pipeline.lockedSide();
+        diag.oppositeHits = pipeline.oppositeHits();
+        if (returnStart && (cachedLane.active || afterGrab - returnStart > 15000)) {
+            if (cachedLane.active && afterGrab - returnStart <= 15000) diag.returnMs = int(afterGrab - returnStart);
+            returnStart = burstUntil = 0;
+        }
+        nextGrabAtMs = afterGrab + (ctrl.active && ctrl.needLane && afterGrab < burstUntil ? 150 :
+            (afterGrab < slowUntil && !lastCardValid ? 1000 : grabIntervalMs));
         const char *sideName = cachedSide == 2 ? "right" : (cachedSide == 1 ? "left" : "unknown");
 
         const int64_t previewIntervalMs = ctrl.calibrate ? 1000 : 4000;

@@ -953,7 +953,7 @@ function inBox(x, y, box) {
             hu.ui.comp('BTN_POS_UP').emit('action', {});
             await wait(20);
             assert.strictEqual(hu.settings.get('turnCardNudgeX'), 2);
-            assert.strictEqual(hu.settings.get('turnCardNudgeY'), -2);
+            assert.strictEqual(hu.settings.get('turnCardNudgeY'), 98);
             hu.ui.comp('SET_POSSTEP').emit('action', { row: 2 }); // Fast 30 px
             await wait(15);
             hu.ui.comp('BTN_POS_RIGHT').emit('action', {});
@@ -962,7 +962,13 @@ function inBox(x, y, box) {
             hu.ui.comp('BTN_POS_RESET_ONE').emit('action', {});
             await wait(15);
             assert.strictEqual(hu.settings.get('turnCardNudgeX'), 0);
+            assert.strictEqual(hu.settings.get('turnCardNudgeY'), 100);
+            hu.ui.comp('BTN_POS_TOP').emit('action', {});
+            await wait(20);
             assert.strictEqual(hu.settings.get('turnCardNudgeY'), 0);
+            hu.ui.comp('BTN_POS_CAMERA').emit('action', {});
+            await wait(20);
+            assert.strictEqual(hu.settings.get('turnCardNudgeY'), 100);
             hu.ui.comp('SET_POSSTEP').emit('action', { row: 1 }); // Standard 10 px
             await wait(15);
 
@@ -5178,6 +5184,19 @@ function inBox(x, y, box) {
         assert.strictEqual(stV.junction.active, true);
         assert.strictEqual(stV.junction.rgba.length, demoJunc.rgba.length);
 
+        const framePath = path.join(tmpV, 'state.json');
+        const frame = JSON.parse(fs.readFileSync(framePath, 'utf8'));
+        vc.updateControl({ active: true, needLane: true, needJunction: true,
+            screenSeq: 2, screenOwner: 'PROJECTED' }, 2100);
+        assert.strictEqual(vc.state.lane.active, false);
+        assert.strictEqual(JSON.parse(fs.readFileSync(path.join(tmpV, 'control.json'), 'utf8')).screenProjected, true);
+        frame.screenSeq = 1;
+        fs.writeFileSync(framePath, JSON.stringify(frame));
+        assert.strictEqual(vc.pollState(2450).lane.active, false);
+        frame.screenSeq = 2;
+        fs.writeFileSync(framePath, JSON.stringify(frame));
+        assert.strictEqual(vc.pollState(2750).lane.active, true);
+
         // 5. OverlayRenderer Option C arbitration:
         //    - Right-BC 3D junction takeover + BC dismiss + auto-fallback
         //    - HUD Priority 1 (CID 3D) beats Priority 2 (CarPlay 150m)
@@ -6663,6 +6682,98 @@ function inBox(x, y, box) {
         } finally {
             fs.rmSync(tmpDiag, { recursive: true, force: true });
         }
+    });
+
+    await test('v0.9.46 map card requires a user request and status confirmation', () => {
+        const { OverlayRenderer } = require(path.join(APP_DIR, 'overlay_renderer'));
+        const render = new OverlayRenderer({ allowPanel: true });
+        const net = require('net'), connect = net.createConnection;
+        const socket = new (require('events').EventEmitter)();
+        const paths = [], sent = [];
+        socket.setTimeout = () => {};
+        socket.end = msg => sent.push(JSON.parse(msg));
+        net.createConnection = file => { paths.push(file); return socket; };
+        try {
+            render.wazeStatus = { turnCard: 'top' };
+            assert.strictEqual(render.cardRequestStatus(10000), '');
+            assert.strictEqual(paths.length, 0);
+            render.requestMapCardOff(10001);
+            render.requestMapCardOff(10002);
+            socket.emit('connect');
+            assert.deepStrictEqual(paths, ['/dev/shm/waze-on-cluster/ctl.sock']);
+            assert.deepStrictEqual(sent, [{ cmd: 'turn_card', mode: 'off' }]);
+            const pending = render.cardRequestStatus(10100);
+            assert(pending && render.cardRequestStatus(13100) !== pending);
+            render.wazeStatus.turnCard = 'off';
+            assert.strictEqual(render.cardRequestStatus(13101), '');
+            render.requestMapCardOff(13102);
+            assert.strictEqual(paths.length, 1);
+        } finally {
+            net.createConnection = connect;
+            render.close();
+        }
+    });
+
+    await test('v0.9.46 stationary studio, first-install layout and live data isolation', () => {
+        const { OverlayRenderer } = require(path.join(APP_DIR, 'overlay_renderer'));
+        const defaults = {};
+        require(path.join(APP_DIR, 'app.json')).settings.forEach(x => { defaults[x.key] = x.default; });
+        const render = new OverlayRenderer({ allowPanel: true });
+        const tel = { stage: 'P', speedKmh: 0, driveMode: 'comfort' };
+        const model = { telemetry: tel, units: unitsMod.METRIC_PRESET, profile: { vehicleType: 'ice', mode: 'gas_warm' } };
+        const settings = Object.assign({}, defaults, { clusterTurnCard: false, clusterEtaPill: false, cidLaneMode: 'off' });
+        const ys = { turn_card: 118, turn_card_text: 118, eta_pill: 648, cluster_cid_lane: 578 };
+        let now = 10000;
+        for (const target of Object.keys(ys).concat(['gear_d','speed_overlay','cluster_all','hud_all'])) {
+            model.layoutTarget = target;
+            render.render(model, settings, now += 500);
+            const hint = render.layers.studio_0;
+            assert(hint && hint.visible, target);
+            assert.strictEqual(hint.target, target === 'hud_all' ? 'hud' : 'panel');
+            if (ys[target]) assert.strictEqual(hint.rect.y, ys[target], target);
+            assert(hint.cv.d.some(x => x), target);
+            assert(!tel.hudNav && !model.cidVision && !render.lastSummary.showClusterTurnCard);
+        }
+        assert.strictEqual(render._studioCount, 3);
+        for (const layout of ['standard', 'reduced']) {
+            settings.hudLayoutProfile = layout;
+            settings.hudShowVitals = false;
+            render.render(model, settings, now += 500);
+            const road = render.layers.studio_0.rect, turn = render.layers.studio_1.rect;
+            const lane = render.layers.studio_2.rect;
+            assert(road.y + road.h <= turn.y && turn.y + turn.h <= lane.y && lane.y + lane.h <= 440, layout);
+            assert.strictEqual(lane.y, Math.min(440 - lane.h, turn.y + turn.h + 10));
+        }
+        tel.speedKmh = null;
+        render.render(model, settings, now += 500);
+        assert(!render.layers.studio_0, 'Unknown speed must disable preview');
+        tel.speedKmh = 0;
+        render.render(model, settings, now += 500);
+        assert(render.layers.studio_0);
+        tel.speedKmh = 1;
+        render.render(model, settings, now += 500);
+        assert(!render.layers.studio_0 && !render.layers.studio_2);
+        tel.speedKmh = 0;
+        settings.turnCardNudgeY = 0;
+        model.layoutTarget = 'turn_card';
+        render.render(model, settings, now += 500);
+        assert.strictEqual(render.layers.studio_0.rect.y, 18);
+        model.layoutTarget = null;
+        render.render(model, settings, now += 500);
+        assert(!render.layers.studio_0);
+        render.close();
+    });
+
+    await test('v0.9.46 CarPlay owner changes are deduplicated independently of the maneuver', () => {
+        const { NavTracker } = require(path.join(APP_DIR, 'nav_tracker'));
+        const nt = new NavTracker();
+        const epoch = nt.laneEpoch;
+        for (const owner of ['NATIVE', 1, { screenOwner: 0 }, 'PROJECTED', 'invalid'])
+            nt.feedField('carplay', 'onScreenChange', owner, 1000);
+        const snap = nt.snapshot(1000, 1000);
+        assert.strictEqual(snap.screenSeq, 2);
+        assert.strictEqual(snap.screenOwner, 'PROJECTED');
+        assert.strictEqual(nt.laneEpoch, epoch);
     });
 
     await test('v0.9.45 proc counters, process restart and missing data', () => {

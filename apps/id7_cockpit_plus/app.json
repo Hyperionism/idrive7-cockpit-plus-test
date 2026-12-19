@@ -1,8 +1,8 @@
 {
   "id": "id7_cockpit_plus",
   "title": "Cockpit+",
-  "description": "Cockpit+ for BMW iDrive 7 (KOMBI4 + HUD): calibrated KOMBI4 bezel SDF FullView with 340/7 halo & custom fade width, symmetric Center Small Map (0x203), Pure Stock 0x100+0x200 mode, smooth BC card cycling, raised 5AU turn card & ETA pill, and bold HUD navigation",
-  "version": "0.9.45",
+  "description": "Cockpit+ for BMW iDrive 7 (KOMBI4 + HUD): calibrated KOMBI4 bezel SDF FullView with 340/7 halo & custom fade width, symmetric Center Small Map (0x203), Pure Stock 0x100+0x200 mode, smooth BC card cycling, camera-clearance turn card & ETA pill, and bold HUD navigation",
+  "version": "0.9.46",
   "autostart": true,
   "license": "GPL-3.0-only",
   "vendor": "idrive7-cockpit-plus",
@@ -129,8 +129,8 @@
   "mguHmi": ["ID7"],
   "requires": {
     "cluster-render": "2.9.12",
-    "waze-on-cluster": "2.9.13",
-    "cockpit-fullview": "1.2.12"
+    "waze-on-cluster": "2.9.14",
+    "cockpit-fullview": "1.2.13"
   },
   "signals": {
     "de.bmw.infotainment.vehicle.CDS": {
@@ -235,7 +235,8 @@
     "de.bmw.infotainment.a4a.carplay.CarPlayManager": {
       "_optional": "detect active Apple Maps / CarPlay route guidance",
       "_instances": "CarPlayManagerInst1",
-      "projectedGuidanceActive": "rs"
+      "projectedGuidanceActive": "rs",
+      "_broadcasts": ["onScreenChange"]
     },
     "de.bmw.infotainment.sdi.aap.androidautoprojectedmanager.AndroidAutoProjectedManager": {
       "_optional": "detect active Google Maps / Android Auto route guidance",
@@ -540,6 +541,8 @@
         "mapBezelFeather",
         "mapBezelFeatherCustomPx",
         "clusterTurnCard",
+        ["tworow", "WOC_CARD_STATUS", "Map turn card"],
+        ["button", "BTN_WOC_OFF", "Turn off map turn card"],
         "turnCardTriggerM",
         "turnCardAlign",
         "turnCardScale",
@@ -563,6 +566,8 @@
       "settings": [
         "posTarget",
         "posStep",
+        ["button", "BTN_POS_CAMERA", "Turn card: clear camera"],
+        ["button", "BTN_POS_TOP", "Turn card: top center"],
         [
           "tworow",
           "POS_STATUS",
@@ -2134,7 +2139,7 @@
       "label": "Turn card Y offset",
       "type": "number",
       "unit": "px",
-      "default": 0,
+      "default": 100,
       "steps": [
         -18,
         -10,
@@ -2143,6 +2148,7 @@
         20,
         40,
         80,
+        100,
         120
       ]
     },
@@ -2166,7 +2172,7 @@
       "label": "ETA capsule Y offset",
       "type": "number",
       "unit": "px",
-      "default": 0,
+      "default": 20,
       "steps": [
         -60,
         -40,
@@ -2199,13 +2205,14 @@
       "label": "Cluster lane bar Y offset",
       "type": "number",
       "unit": "px",
-      "default": 0,
+      "default": 20,
       "steps": [
         -500,
         -200,
         -80,
         -30,
         0,
+        20,
         30,
         60,
         100

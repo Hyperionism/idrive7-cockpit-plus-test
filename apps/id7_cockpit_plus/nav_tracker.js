@@ -776,6 +776,16 @@ class NavTracker {
 
     feedField(src, name, v, nowMs) {
         const now = typeof nowMs === 'number' ? nowMs : mono();
+        if (src === 'carplay' && name === 'onScreenChange') {
+            const owner = isObj(v) ? v.screenOwner : v;
+            const next = owner === 0 || owner === 'PROJECTED' ? 'PROJECTED' :
+                owner === 1 || owner === 'NATIVE' ? 'NATIVE' : '';
+            if (next && next !== this.screenOwner) {
+                this.screenOwner = next;
+                this.screenSeq = (this.screenSeq || 0) + 1;
+            }
+            return;
+        }
         const was = this.routing();
         const wasSure = this.routeSure();
         const oldGuide = this.guideSource();
@@ -1168,6 +1178,7 @@ class NavTracker {
             lanes,
             hasLanes,
             laneEpoch: this.laneEpoch,
+            screenOwner: this.screenOwner, screenSeq: this.screenSeq,
             routeEverHadNativeLanes: Boolean(routeActive && this.routeEverHadNativeLanes),
             hasStackedLanes,
             laneAnimating,
@@ -1212,7 +1223,7 @@ class NavTracker {
                 name: 'carplay',
                 iface: 'de.bmw.infotainment.a4a.carplay.CarPlayManager',
                 inst: 'CarPlayManagerInst1',
-                fields: ['projectedGuidanceActive'],
+                fields: ['projectedGuidanceActive', 'onScreenChange'],
             },
             {
                 name: 'androidauto',

@@ -1281,12 +1281,40 @@ class OverlayRenderer {
         return Object.keys(this.layers).length;
     }
 
+    // One user-initiated command on the upstream render socket. Only the
+    // renderer status can confirm the change, never a successful socket write.
+    requestMapCardOff(now) {
+        if (this._cardPendingUntil > now || (this.wazeStatus && this.wazeStatus.turnCard === 'off')) return;
+        this._cardPendingUntil = now + 3000;
+        const failure = () => { this._cardPendingUntil = 0; this._cardFailedUntil = Date.now() + 5000; };
+        try {
+            const sock = require('net').createConnection('/dev/shm/waze-on-cluster/ctl.sock');
+            sock.once('error', failure);
+            sock.setTimeout(1500, () => sock.destroy());
+            sock.once('connect', () => sock.end('{"cmd":"turn_card","mode":"off"}\n'));
+        } catch (e) { failure(); }
+    }
+
+    cardRequestStatus(now) {
+        if (this.wazeStatus && this.wazeStatus.turnCard === 'off') {
+            this._cardPendingUntil = this._cardFailedUntil = 0;
+            return '';
+        }
+        if (now < this._cardPendingUntil) return tr('Waiting for map confirmation');
+        if (this._cardPendingUntil) {
+            this._cardFailedUntil = now + 5000;
+            this._cardPendingUntil = 0;
+        }
+        return now < this._cardFailedUntil ? tr('Change not confirmed') : '';
+    }
+
     _readWazeStatus(nowMs) {
         if (nowMs - this.lastWazeCheck < 500) return this.wazeShowing;
         this.lastWazeCheck = nowMs;
         try {
             const st = JSON.parse(fs.readFileSync(this.wazeStatusPath, 'utf8'));
             this.wazeStatus = st && typeof st === 'object' ? {
+                turnCard: ['off', 'bottom', 'top'].indexOf(st.turn_card) >= 0 ? st.turn_card : null,
                 state: String(st.state || ''),
                 target: String(st.target || ''),
                 reason: st.reason ? String(st.reason) : '',
@@ -2028,6 +2056,19 @@ class OverlayRenderer {
             hudLine1, hudLine2, hudLine3,
         };
 
+        // Keep preview data local to the selected widget. No fake navigation
+        // or gear information may reach the telemetry, injector or fast paths.
+        const preview = enabled && t.speedKmh === 0 && !t.carLocked && !t.huPowerOff &&
+            !activeAlert && !hudPopup && !phoneCallYield && !hudCallYield && !t.callActive &&
+            !t.callHoldActive && !hudCalibActive && !hudReplayActive ? model.layoutTarget : null;
+        const previewTurn = preview === 'turn_card' || preview === 'turn_card_text';
+        const previewGear = preview === 'gear_d' && !isBevCar;
+        const previewMap = !panelAllowed && isPureNativeMode && wantCluster;
+        const parkLift = t.stage === 'P' && !preview && s.etaPillNudgeY === 20 &&
+            s.clusterCidLaneNudgeY === 20 && !(layoutState.customKeys && layoutState.customKeys.eta_pill) ? 20 : 0;
+        const samples = preview ? [] : null;
+        const mark = (target, rect, kind, live) => samples.push({ target, rect, kind, live });
+
         // 1. CLUSTER PANEL LAYERS (slot 0x203)
         if (panelAllowed) {
             // 1a. Zone 1: Below Speed Indicator (392..606, 445..529; clear gap under speed & above traffic light sign)
@@ -2044,7 +2085,7 @@ class OverlayRenderer {
             }
 
             // 1a2. Motorsport Digital Speed Overlay (334..630, 318..426 by default; OEM-style right unit + GPU text layer)
-            if (showClusterSpeed) {
+            if (showClusterSpeed || (preview === 'speed_overlay')) {
                 const spNx = clamp(Number(s.speedOverlayNudgeX) || 0, -300, 960);
                 const spNy = clamp(Number(s.speedOverlayNudgeY) || 0, -300, 220);
                 const spCustom = Boolean(layoutState && layoutState.customKeys && layoutState.customKeys.speed);
@@ -2063,61 +2104,65 @@ class OverlayRenderer {
                 const spCfg = layoutState.widgets.speed || SPEED_BASE;
                 const showSpdUnit = spCfg.showUnit !== false;
                 const effFontSz = spCustom ? (spCfg.fontSize || 84) : clamp(Math.round((spCfg.fontSize || 84) * speedScale), 48, 112);
-                const plateOnSpd = speedPlate !== 'none' && speedPlate !== 'outline_only';
-                const unitStrSpd = (showSpdUnit && spdFmt.unit) ? String(spdFmt.unit) : '';
-                const unitSzSpd = clamp(Math.round(effFontSz * 0.29), 18, 30);
-                const padXSpd = plateOnSpd ? 16 : 10;
-                const gapSpd = Math.max(8, Math.round(effFontSz * 0.11));
-                const tmpCv = (this.layers.speed && this.layers.speed.cv) || new Canvas(16, 16);
-                const unitWSpd = unitStrSpd ? Math.ceil(tmpCv.textWidth(unitStrSpd, unitSzSpd, { font: 'bold' })) : 0;
-                const digitRightX = unitStrSpd ? Math.max(48, spRect.w - padXSpd - unitWSpd - gapSpd) : spRect.w;
-                const digitAlignSpd = unitStrSpd ? 'right' : 'center';
-                const digitY = Math.round(spRect.h * 0.77);
-                const gpuTextOn = this._syncSpeedGpu(spRect, spdFmt.value, effFontSz, speedFontStyle, digitY, digitAlignSpd, digitRightX);
+                if (preview === 'speed_overlay') mark('panel', spRect, 'speed', showClusterSpeed);
+                if (showClusterSpeed) {
+                    const plateOnSpd = speedPlate !== 'none' && speedPlate !== 'outline_only';
+                    const unitStrSpd = (showSpdUnit && spdFmt.unit) ? String(spdFmt.unit) : '';
+                    const unitSzSpd = clamp(Math.round(effFontSz * 0.29), 18, 30);
+                    const padXSpd = plateOnSpd ? 16 : 10;
+                    const gapSpd = Math.max(8, Math.round(effFontSz * 0.11));
+                    const tmpCv = (this.layers.speed && this.layers.speed.cv) || new Canvas(16, 16);
+                    const unitWSpd = unitStrSpd ? Math.ceil(tmpCv.textWidth(unitStrSpd, unitSzSpd, { font: 'bold' })) : 0;
+                    const digitRightX = unitStrSpd ? Math.max(48, spRect.w - padXSpd - unitWSpd - gapSpd) : spRect.w;
+                    const digitAlignSpd = unitStrSpd ? 'right' : 'center';
+                    const digitY = Math.round(spRect.h * 0.77);
+                    const gpuTextOn = this._syncSpeedGpu(spRect, spdFmt.value, effFontSz, speedFontStyle, digitY, digitAlignSpd, digitRightX);
 
-                if (gpuTextOn) {
-                    if (speedPlate !== 'none' || showSpdUnit) {
-                        const lSpd = this._ensureOrLocal('speed', Object.assign({ target: 'panel', visible: true, z: 11 }, spRect));
-                        const spKey = ['GPU', spdFmt.unit, effFontSz, speedFontStyle, showSpdUnit ? 1 : 0, speedPlate, spRect.w, spRect.h].join('|');
+                    if (gpuTextOn) {
+                        if (speedPlate !== 'none' || showSpdUnit) {
+                            const lSpd = this._ensureOrLocal('speed', Object.assign({ target: 'panel', visible: true, z: 11 }, spRect));
+                            const spKey = ['GPU', spdFmt.unit, effFontSz, speedFontStyle, showSpdUnit ? 1 : 0, speedPlate, spRect.w, spRect.h].join('|');
+                            if (spKey !== lSpd._renderedKey || (this.cr && !lSpd.prevBuf)) {
+                                this._paintClusterSpeed(lSpd.cv, spdFmt, showSpdUnit, effFontSz, speedPlate, speedFontStyle, true);
+                                lSpd._renderedKey = spKey;
+                            }
+                            this._setVisible('speed', true);
+                            this._upload('speed');
+                        } else {
+                            this._setVisible('speed', false);
+                        }
+                    } else {
+                        this._setSpeedGpuVisible(false);
+                        const lSpd = this._ensureOrLocal('speed', Object.assign({ target: 'panel', visible: true, z: 12 }, spRect));
+                        const spKey = [spdFmt.value, spdFmt.unit, effFontSz, speedFontStyle, showSpdUnit ? 1 : 0, speedPlate, spRect.w, spRect.h].join('|');
                         if (spKey !== lSpd._renderedKey || (this.cr && !lSpd.prevBuf)) {
-                            this._paintClusterSpeed(lSpd.cv, spdFmt, showSpdUnit, effFontSz, speedPlate, speedFontStyle, true);
+                            this._paintClusterSpeed(lSpd.cv, spdFmt, showSpdUnit, effFontSz, speedPlate, speedFontStyle, false);
                             lSpd._renderedKey = spKey;
                         }
                         this._setVisible('speed', true);
                         this._upload('speed');
-                    } else {
-                        this._setVisible('speed', false);
                     }
-                } else {
-                    this._setSpeedGpuVisible(false);
-                    const lSpd = this._ensureOrLocal('speed', Object.assign({ target: 'panel', visible: true, z: 12 }, spRect));
-                    const spKey = [spdFmt.value, spdFmt.unit, effFontSz, speedFontStyle, showSpdUnit ? 1 : 0, speedPlate, spRect.w, spRect.h].join('|');
-                    if (spKey !== lSpd._renderedKey || (this.cr && !lSpd.prevBuf)) {
-                        this._paintClusterSpeed(lSpd.cv, spdFmt, showSpdUnit, effFontSz, speedPlate, speedFontStyle, false);
-                        lSpd._renderedKey = spKey;
-                    }
-                    this._setVisible('speed', true);
-                    this._upload('speed');
+                    this._lastSpeedCtx = {
+                        show: true,
+                        spRect,
+                        showUnit: showSpdUnit,
+                        effFontSz,
+                        speedPlate,
+                        speedFontStyle,
+                        gpuTextOn,
+                        valStr: spdFmt.value,
+                    };
                 }
-                this._lastSpeedCtx = {
-                    show: true,
-                    spRect,
-                    showUnit: showSpdUnit,
-                    effFontSz,
-                    speedPlate,
-                    speedFontStyle,
-                    gpuTextOn,
-                    valStr: spdFmt.value,
-                };
-            } else {
+            }
+            if (!showClusterSpeed) {
                 this._setVisible('speed', false);
                 this._setSpeedGpuVisible(false);
                 if (this._lastSpeedCtx) this._lastSpeedCtx.show = false;
             }
             this.lastSummary.speedGpuText = Boolean(this._speedGpu && this._speedGpu.visible);
 
-            // 1a3. Top-Center 5AU Pocket iOS Turn Card (760..1160, 18..114 by default; scalable & alignable above GEAR_WIN)
-            if (showPanelTurnCard) {
+            // 1a3. Turn card (760..1160, 118..214 by default; scalable & alignable above GEAR_WIN)
+            if (showPanelTurnCard || previewTurn) {
                 const tcNx = clamp(Number(s.turnCardNudgeX) || 0, -520, 520);
                 const tcNy = clamp(Number(s.turnCardNudgeY) || 0, -18, 500);
                 const tcCustom = Boolean(layoutState && layoutState.customKeys && layoutState.customKeys.guidance_turn_card);
@@ -2132,22 +2177,26 @@ class OverlayRenderer {
                 const tcRect = resolveWidgetRect(layoutState, 'guidance_turn_card', tcCustom ? TURN_CARD_BASE : tcScaledBase, cx + tcNx, cy + tcNy, {
                     minX: 220, maxX: 1740 - tcScaledBase.w, minY: 0, maxY: 540,
                 });
-                const lTc = this._ensureOrLocal('guidance_turn_card', Object.assign({ target: 'panel', visible: true, z: 15 }, tcRect));
-                const tk = [hudNavKey(turnCardGuide), turnCardPlate, turnCardAlign, turnCardTextOffsetX, tcRect.w + 'x' + tcRect.h, getLanguage()].join('|');
-                if (tk !== lTc._renderedKey || (this.cr && !lTc.prevBuf)) {
-                    this._paintClusterTurnCard(lTc.cv, turnCardGuide, units, turnCardPlate, turnCardScale, turnCardAlign, turnCardTextOffsetX);
-                    lTc._renderedKey = tk;
+                if (previewTurn) mark('panel', tcRect, 'turn', showPanelTurnCard);
+                if (showPanelTurnCard) {
+                    const lTc = this._ensureOrLocal('guidance_turn_card', Object.assign({ target: 'panel', visible: true, z: 15 }, tcRect));
+                    const tk = [hudNavKey(turnCardGuide), turnCardPlate, turnCardAlign, turnCardTextOffsetX, tcRect.w + 'x' + tcRect.h, getLanguage()].join('|');
+                    if (tk !== lTc._renderedKey || (this.cr && !lTc.prevBuf)) {
+                        this._paintClusterTurnCard(lTc.cv, turnCardGuide, units, turnCardPlate, turnCardScale, turnCardAlign, turnCardTextOffsetX);
+                        lTc._renderedKey = tk;
+                    }
+                    this._setVisible('guidance_turn_card', true);
+                    this._upload('guidance_turn_card');
                 }
-                this._setVisible('guidance_turn_card', true);
-                this._upload('guidance_turn_card');
-            } else {
+            }
+            if (!showPanelTurnCard) {
                 this._setVisible('guidance_turn_card', false);
             }
 
-            // 1a5. Bottom-Center iOS Arrival ETA Capsule (760..1160, 628..674 by default; scalable with GEAR_WIN guard)
-            if (showPanelEtaPill) {
+            // 1a5. Bottom-Center iOS Arrival ETA Capsule (760..1160, 648..694 by default; scalable with GEAR_WIN guard)
+            if (showPanelEtaPill || (preview === 'eta_pill')) {
                 const epNx = clamp(Number(s.etaPillNudgeX) || 0, -520, 520);
-                const epNy = clamp(Number(s.etaPillNudgeY) || 0, -560, 60);
+                const epNy = clamp(Number(s.etaPillNudgeY) || 0, -560, 60) - parkLift;
                 const epCustom = Boolean(layoutState && layoutState.customKeys && layoutState.customKeys.eta_pill);
                 const epW = Math.round(ETA_PILL_BASE.w * etaPillScale);
                 const epH = Math.round(ETA_PILL_BASE.h * etaPillScale);
@@ -2168,23 +2217,27 @@ class OverlayRenderer {
                 } else if (epRect.y + epRect.h > 646 && epRect.x + epRect.w > 1378) {
                     epRect.x = Math.max(220, 1378 - epRect.w);
                 }
-                const lEp = this._ensureOrLocal('eta_pill', Object.assign({ target: 'panel', visible: true, z: 14 }, epRect));
-                const remMinKey = typeof clusterEtaObj.remainSec === 'number' ? Math.round(clusterEtaObj.remainSec / 60) : -1;
-                const remKmKey = typeof clusterEtaObj.remainMeters === 'number' ? Math.round(clusterEtaObj.remainMeters / 100) : -1;
-                const epKey = [clusterEtaObj.text || '', remMinKey, remKmKey, units.distUnit, etaPillPlate, epRect.w, epRect.h, getLanguage()].join('|');
-                if (epKey !== lEp._renderedKey || (this.cr && !lEp.prevBuf)) {
-                    this._paintClusterEtaPill(lEp.cv, clusterEtaObj, units, etaPillPlate, etaPillScale);
-                    lEp._renderedKey = epKey;
+                if (preview === 'eta_pill') mark('panel', epRect, 'eta', showPanelEtaPill);
+                if (showPanelEtaPill) {
+                    const lEp = this._ensureOrLocal('eta_pill', Object.assign({ target: 'panel', visible: true, z: 14 }, epRect));
+                    const remMinKey = typeof clusterEtaObj.remainSec === 'number' ? Math.round(clusterEtaObj.remainSec / 60) : -1;
+                    const remKmKey = typeof clusterEtaObj.remainMeters === 'number' ? Math.round(clusterEtaObj.remainMeters / 100) : -1;
+                    const epKey = [clusterEtaObj.text || '', remMinKey, remKmKey, units.distUnit, etaPillPlate, epRect.w, epRect.h, getLanguage()].join('|');
+                    if (epKey !== lEp._renderedKey || (this.cr && !lEp.prevBuf)) {
+                        this._paintClusterEtaPill(lEp.cv, clusterEtaObj, units, etaPillPlate, etaPillScale);
+                        lEp._renderedKey = epKey;
+                    }
+                    this._setVisible('eta_pill', true);
+                    this._upload('eta_pill');
                 }
-                this._setVisible('eta_pill', true);
-                this._upload('eta_pill');
-            } else {
+            }
+            if (!showPanelEtaPill) {
                 this._setVisible('eta_pill', false);
             }
 
             // 1b. Zone 2: Shift Position — freely movable gear_badge in below_speed mode, or GEAR_WIN-safe next_to_d
             const showGearDigit = !autoSafeBottom && gearDisplay === 'next_to_d' && inNormalD;
-            if (showGearDigit) {
+            if (showGearDigit || (previewGear && gearDisplay === 'next_to_d')) {
                 const gdNx = clamp(gearNudgeX, 0, 240);
                 const gdNy = clamp(gearNudgeY, -160, 24);
                 const gdRect = resolveWidgetRect(layoutState, 'gear_d', GEAR_D_BASE, cx + gdNx, cy + gdNy, {
@@ -2194,15 +2247,19 @@ class OverlayRenderer {
                     maxY: gdNy !== 0 ? 672 : 654,
                 });
                 gdRect.x = Math.max(1461, gdRect.x);
-                const lGd = this._ensureOrLocal('gear_d', Object.assign({ target: 'panel', visible: true, z: 14 }, gdRect));
-                this._paintGearNextToD(lGd.cv, String(Math.round(t.gear)));
-                this._setVisible('gear_d', true);
-                this._upload('gear_d');
-            } else {
+                if (previewGear && gearDisplay === 'next_to_d') mark('panel', gdRect, 'digit', showGearDigit);
+                if (showGearDigit) {
+                    const lGd = this._ensureOrLocal('gear_d', Object.assign({ target: 'panel', visible: true, z: 14 }, gdRect));
+                    this._paintGearNextToD(lGd.cv, String(Math.round(t.gear)));
+                    this._setVisible('gear_d', true);
+                    this._upload('gear_d');
+                }
+            }
+            if (!showGearDigit) {
                 this._setVisible('gear_d', false);
             }
 
-            if (useStandaloneGearBadge) {
+            if (useStandaloneGearBadge || (previewGear && gearDisplay !== 'next_to_d')) {
                 const gbNx = clamp(gearNudgeX, -300, 1220);
                 const gbNy = clamp(gearNudgeY, -360, 230);
                 const gbRect = resolveWidgetRect(layoutState, 'gear_badge', GEAR_BADGE_BASE, cx + gbNx, cy + gbNy, {
@@ -2220,16 +2277,20 @@ class OverlayRenderer {
                         gbRect.y = 646 - gbRect.h;
                     }
                 }
-                const lGb = this._ensureOrLocal('gear_badge', Object.assign({ target: 'panel', visible: true, z: 14 }, gbRect));
-                const gbKey = dGearText + '|' + gbRect.w + 'x' + gbRect.h;
-                if (gbKey !== lGb._renderedKey || (this.cr && !lGb.prevBuf)) {
-                    lGb.cv.clear(COL.clear);
-                    drawTextBoldShadow(lGb.cv, dGearText, Math.round(lGb.cv.w / 2), 30, 26, COL.white, { font: 'bold', align: 'center' });
-                    lGb._renderedKey = gbKey;
+                if (previewGear && gearDisplay !== 'next_to_d') mark('panel', gbRect, 'gear', useStandaloneGearBadge || Boolean(bsGearStr));
+                if (useStandaloneGearBadge) {
+                    const lGb = this._ensureOrLocal('gear_badge', Object.assign({ target: 'panel', visible: true, z: 14 }, gbRect));
+                    const gbKey = dGearText + '|' + gbRect.w + 'x' + gbRect.h;
+                    if (gbKey !== lGb._renderedKey || (this.cr && !lGb.prevBuf)) {
+                        lGb.cv.clear(COL.clear);
+                        drawTextBoldShadow(lGb.cv, dGearText, Math.round(lGb.cv.w / 2), 30, 26, COL.white, { font: 'bold', align: 'center' });
+                        lGb._renderedKey = gbKey;
+                    }
+                    this._setVisible('gear_badge', true);
+                    this._upload('gear_badge');
                 }
-                this._setVisible('gear_badge', true);
-                this._upload('gear_badge');
-            } else {
+            }
+            if (!useStandaloneGearBadge) {
                 this._setVisible('gear_badge', false);
             }
 
@@ -2449,9 +2510,10 @@ class OverlayRenderer {
             }
 
             // 1g. Optional Cluster Transparent CID Lane Cutout (only when protocol lanes & Amap OEM lane injection absent)
-            if (cidLaneMode === 'both' && !lanesOn && !nativeLaneLocked && !oemAmapLaneActive && cidLaneObj) {
+            const showClusterLane = Boolean(cidLaneMode === 'both' && !lanesOn && !nativeLaneLocked && !oemAmapLaneActive && cidLaneObj);
+            if (showClusterLane || (preview === 'cluster_cid_lane' && !oemAmapLaneActive && !lanesOn)) {
                 const clNx = clamp(Number(s.clusterCidLaneNudgeX) || 0, -520, 520);
-                const clNy = clamp(Number(s.clusterCidLaneNudgeY) || 0, -500, 120);
+                const clNy = clamp(Number(s.clusterCidLaneNudgeY) || 0, -500, 120) - parkLift;
                 const clW = Math.round(CLUSTER_CID_LANE_BASE.w * clusterCidLaneScale);
                 const clH = Math.round(CLUSTER_CID_LANE_BASE.h * clusterCidLaneScale);
                 const clRect = {
@@ -2460,15 +2522,19 @@ class OverlayRenderer {
                     w: clW,
                     h: clH,
                 };
-                const lCl = this._ensureOrLocal('cluster_cid_lane', Object.assign({ target: 'panel', visible: true, z: 16 }, clRect));
-                const clk = String(cidLaneObj.hash || '') + '|' + cidLaneObj.w + 'x' + cidLaneObj.h + '|' + clW + 'x' + clH;
-                if (clk !== this.lastClusterCidLaneKey || (this.cr && !lCl.prevBuf)) {
-                    this._paintCidLaneBar(lCl.cv, cidLaneObj.rgba, cidLaneObj.w, cidLaneObj.h, { mode: 'cluster' });
-                    this.lastClusterCidLaneKey = clk;
+                if (preview === 'cluster_cid_lane' && !oemAmapLaneActive && !lanesOn) mark('panel', clRect, 'lane', showClusterLane);
+                if (showClusterLane) {
+                    const lCl = this._ensureOrLocal('cluster_cid_lane', Object.assign({ target: 'panel', visible: true, z: 16 }, clRect));
+                    const clk = String(cidLaneObj.hash || '') + '|' + cidLaneObj.w + 'x' + cidLaneObj.h + '|' + clW + 'x' + clH;
+                    if (clk !== this.lastClusterCidLaneKey || (this.cr && !lCl.prevBuf)) {
+                        this._paintCidLaneBar(lCl.cv, cidLaneObj.rgba, cidLaneObj.w, cidLaneObj.h, { mode: 'cluster' });
+                        this.lastClusterCidLaneKey = clk;
+                    }
+                    this._setVisible('cluster_cid_lane', true);
+                    this._upload('cluster_cid_lane');
                 }
-                this._setVisible('cluster_cid_lane', true);
-                this._upload('cluster_cid_lane');
-            } else {
+            }
+            if (!showClusterLane) {
                 this._setVisible('cluster_cid_lane', false);
             }
         } else {
@@ -2538,13 +2604,9 @@ class OverlayRenderer {
         }
 
         // 2a2. HUD FULL-WIDTH ROAD + HIGHWAY EXIT BADGE BANNER (544x38; tucks snugly above active right card in Reduced-Height when left telemetry is off)
+        const roadX = clamp(HUD_ROAD_BASE.x + hx, 120, 680 - HUD_ROAD_W);
+        const roadY = isReducedHud && !showHudMain ? clamp(navY - HUD_ROAD_H - 4, 92, 180) : hudTopY;
         if (showHudRoad) {
-            const roadX = clamp(HUD_ROAD_BASE.x + hx, 120, 680 - HUD_ROAD_W);
-            let roadY = hudTopY;
-            if (isReducedHud && !showHudMain) {
-                const activeRightTopY = showOwnHudNav ? navY : ((showHudCidJunc || wantCarplayHudJunc) ? hudJuncRect.y : navY);
-                roadY = clamp(activeRightTopY - HUD_ROAD_H - 4, 92, 180);
-            }
             const lHudRoad = this._ensureOrLocal('hud_road', {
                 target: 'hud', klass: 'overlay', x: roadX, y: roadY, w: HUD_ROAD_W, h: HUD_ROAD_H, visible: true, z: 14,
             });
@@ -2756,51 +2818,131 @@ class OverlayRenderer {
         }
 
         // 3b. PURE NATIVE MODE (0x100, 1088x480, contend: false) TURN CARD & ETA PILL
-        if (showNativeMapTurnCard) {
+        if (showNativeMapTurnCard || (previewMap && previewTurn)) {
             const tcNx = clamp(Number(s.turnCardNudgeX) || 0, -520, 520);
             const tcNy = clamp(Number(s.turnCardNudgeY) || 0, -18, 500);
             const tcW = Math.min(1080, Math.round(MAP_TURN_CARD_BASE.w * turnCardScale));
             const tcH = Math.min(220, Math.round(MAP_TURN_CARD_BASE.h * turnCardScale));
             const tcX = clamp(544 - Math.round(tcW / 2) + cx + tcNx, 4, 1084 - tcW);
             const tcY = clamp(MAP_TURN_CARD_BASE.y + cy + tcNy, 0, 480 - tcH);
-            const lMtc = this._ensureOrLocal('map_turn_card', {
-                target: 'map', klass: 'overlay', contend: false,
-                x: tcX, y: tcY, w: tcW, h: tcH, visible: true, z: 22,
-            });
-            const mtk = [hudNavKey(turnCardGuide), turnCardPlate, turnCardAlign, turnCardTextOffsetX, tcW + 'x' + tcH, getLanguage()].join('|');
-            if (mtk !== lMtc._renderedKey || (this.cr && !lMtc.prevBuf)) {
-                this._paintClusterTurnCard(lMtc.cv, turnCardGuide, units, turnCardPlate, turnCardScale, turnCardAlign, turnCardTextOffsetX);
-                lMtc._renderedKey = mtk;
+            if (previewMap && previewTurn) mark('map', { x: tcX, y: tcY, w: tcW, h: tcH }, 'turn', showNativeMapTurnCard);
+            if (showNativeMapTurnCard) {
+                const lMtc = this._ensureOrLocal('map_turn_card', {
+                    target: 'map', klass: 'overlay', contend: false,
+                    x: tcX, y: tcY, w: tcW, h: tcH, visible: true, z: 22,
+                });
+                const mtk = [hudNavKey(turnCardGuide), turnCardPlate, turnCardAlign, turnCardTextOffsetX, tcW + 'x' + tcH, getLanguage()].join('|');
+                if (mtk !== lMtc._renderedKey || (this.cr && !lMtc.prevBuf)) {
+                    this._paintClusterTurnCard(lMtc.cv, turnCardGuide, units, turnCardPlate, turnCardScale, turnCardAlign, turnCardTextOffsetX);
+                    lMtc._renderedKey = mtk;
+                }
+                this._setVisible('map_turn_card', true);
+                this._upload('map_turn_card');
             }
-            this._setVisible('map_turn_card', true);
-            this._upload('map_turn_card');
-        } else {
+        }
+        if (!showNativeMapTurnCard) {
             this._setVisible('map_turn_card', false);
         }
 
-        if (showNativeMapEtaPill) {
+        if (showNativeMapEtaPill || (previewMap && preview === 'eta_pill')) {
             const epNx = clamp(Number(s.etaPillNudgeX) || 0, -520, 520);
             const epNy = clamp(Number(s.etaPillNudgeY) || 0, -560, 60);
             const epW = Math.min(1080, Math.round(MAP_ETA_PILL_BASE.w * etaPillScale));
             const epH = Math.min(120, Math.round(MAP_ETA_PILL_BASE.h * etaPillScale));
             const epX = clamp(544 - Math.round(epW / 2) + cx + epNx, 4, 1084 - epW);
             const epY = clamp(MAP_ETA_PILL_BASE.y - Math.round((epH - MAP_ETA_PILL_BASE.h) / 2) + cy + epNy, 0, 480 - epH);
-            const lMep = this._ensureOrLocal('map_eta_pill', {
-                target: 'map', klass: 'overlay', contend: false,
-                x: epX, y: epY, w: epW, h: epH, visible: true, z: 21,
-            });
-            const remMinKey = typeof clusterEtaObj.remainSec === 'number' ? Math.round(clusterEtaObj.remainSec / 60) : -1;
-            const remKmKey = typeof clusterEtaObj.remainMeters === 'number' ? Math.round(clusterEtaObj.remainMeters / 100) : -1;
-            const mepk = [clusterEtaObj.text || '', remMinKey, remKmKey, units.distUnit, etaPillPlate, epW, epH, getLanguage()].join('|');
-            if (mepk !== lMep._renderedKey || (this.cr && !lMep.prevBuf)) {
-                this._paintClusterEtaPill(lMep.cv, clusterEtaObj, units, etaPillPlate, etaPillScale);
-                lMep._renderedKey = mepk;
+            if (previewMap && preview === 'eta_pill') mark('map', { x: epX, y: epY, w: epW, h: epH }, 'eta', showNativeMapEtaPill);
+            if (showNativeMapEtaPill) {
+                const lMep = this._ensureOrLocal('map_eta_pill', {
+                    target: 'map', klass: 'overlay', contend: false,
+                    x: epX, y: epY, w: epW, h: epH, visible: true, z: 21,
+                });
+                const remMinKey = typeof clusterEtaObj.remainSec === 'number' ? Math.round(clusterEtaObj.remainSec / 60) : -1;
+                const remKmKey = typeof clusterEtaObj.remainMeters === 'number' ? Math.round(clusterEtaObj.remainMeters / 100) : -1;
+                const mepk = [clusterEtaObj.text || '', remMinKey, remKmKey, units.distUnit, etaPillPlate, epW, epH, getLanguage()].join('|');
+                if (mepk !== lMep._renderedKey || (this.cr && !lMep.prevBuf)) {
+                    this._paintClusterEtaPill(lMep.cv, clusterEtaObj, units, etaPillPlate, etaPillScale);
+                    lMep._renderedKey = mepk;
+                }
+                this._setVisible('map_eta_pill', true);
+                this._upload('map_eta_pill');
             }
-            this._setVisible('map_eta_pill', true);
-            this._upload('map_eta_pill');
-        } else {
+        }
+        if (!showNativeMapEtaPill) {
             this._setVisible('map_eta_pill', false);
         }
+        if (preview === 'cluster_all' && panelAllowed) {
+            for (const x of [394, 1406]) mark('panel', { x: x + cx, y: 432 + cy, w: 120, h: 48 }, 'guide', false);
+        }
+        if (preview === 'hud_all' && !hudYieldedToNav && !wocHudOn && !hudPauseInSport && !hudJunctionActive) {
+            mark('hud', { x: roadX, y: roadY, w: HUD_ROAD_W, h: HUD_ROAD_H }, 'road', showHudRoad);
+            mark('hud', { x: navX, y: navY, w: navW, h: navH }, 'nav', showOwnHudNav);
+            // Use the same spacing as a live turn with lanes. Never move a live lane for the preview.
+            const sampleLane = showAnyHudLane ? hudLaneRect : Object.assign({}, hudLaneRect, {
+                y: clamp(navY + navH + 10, 220, 440 - hudLaneH),
+            });
+            mark('hud', sampleLane, 'lane', showAnyHudLane);
+        }
+        if (preview) this._drawStudio(samples, s, units);
+        else this.clearStudio();
+    }
+
+    clearStudio() {
+        if (this._studioCount) this._drawStudio([], {}, {});
+    }
+
+    _drawStudio(samples, s, units) {
+        const guide = { kind: 'turn', dir: 'RIGHT', road: tr('Example road'), dist: '300', unit: 'm' };
+        const count = samples.length;
+        for (let i = 0; i < Math.max(count, this._studioCount || 0); i++) {
+            const name = 'studio_' + i, item = samples[i], old = this.layers[name];
+            if (old && (!item || old.target !== item.target)) {
+                this._setVisible(name, false);
+                if (this.cr && this.cr.drop) this.cr.drop(old.ref);
+                delete this.layers[name];
+            }
+            if (!item) continue;
+            const layer = this._ensureOrLocal(name, Object.assign({ target: item.target, z: 24, visible: true }, item.rect));
+            if (!layer) continue;
+            const cv = layer.cv, kind = item.kind;
+            const key = [kind, item.live, s.turnCardTextOffsetX, s.turnCardAlign, s.turnCardScale,
+                s.turnCardPlate, s.etaPillPlate, s.etaPillScale, s.speedPlate, s.speedFontStyle,
+                units.distUnit, getLanguage()].join('|');
+            if (layer._studioKey === key) continue;
+            cv.clear(COL.clear);
+            if (!item.live) {
+                if (kind === 'turn') this._paintClusterTurnCard(cv, guide, units, s.turnCardPlate || 'glass_light',
+                    scaleFactorOf(s.turnCardScale), s.turnCardAlign, s.turnCardTextOffsetX);
+                if (kind === 'eta') this._paintClusterEtaPill(cv, { text: '18:36', remainSec: 1560, remainMeters: 18500 },
+                    units, s.etaPillPlate || 'glass_light', scaleFactorOf(s.etaPillScale));
+                if (kind === 'speed') this._paintClusterSpeed(cv, formatSpeed(0, units, 0), true,
+                    Math.round(84 * scaleFactorOf(s.speedScale)), s.speedPlate, s.speedFontStyle, false);
+                if (kind === 'digit') this._paintGearNextToD(cv, '8');
+                if (kind === 'gear') drawTextBoldShadow(cv, 'D8', cv.w / 2, 30, 26, COL.white, { font: 'bold', align: 'center' });
+                if (kind === 'road') drawHudRoadBanner(cv, guide);
+                if (kind === 'nav') drawHudNav(cv, guide, { hideRoad: true, compact: true });
+                if (kind === 'lane') drawHudLaneLayer(cv, {
+                    lanes: ['LEFT','STRAIGHT_ON','STRAIGHT_ON','STRAIGHT_ON','RIGHT'].map((dir, j) =>
+                        ({ follow: dir, follows: [dir], others: [], hi: j > 0 && j < 4 }))
+                });
+            }
+            const blue = [62,192,255,235];
+            for (let x = 0; x < cv.w; x += 10) {
+                cv.fillRect(x, 0, 6, 2, blue);
+                cv.fillRect(x, cv.h - 2, 6, 2, blue);
+            }
+            for (let y = 0; y < cv.h; y += 10) {
+                cv.fillRect(0, y, 2, 6, blue);
+                cv.fillRect(cv.w - 2, y, 2, 6, blue);
+            }
+            if (!item.live && cv.w >= 64) {
+                cv.fillRect(1, 1, 58, 16, [4,38,70,245]);
+                drawTextClean(cv, tr('Preview'), 30, 14, 12, blue, { font: 'bold', align: 'center' });
+            }
+            this._upload(name);
+            layer._studioKey = key;
+        }
+        this._studioCount = count;
     }
 
     _ensureOrLocal(name, opts) {

@@ -194,6 +194,9 @@ function blankLane(lane) {
 function buildLaneStruct(laneSchema, parsedLanes, uid) {
     const base = zeroValue(laneSchema);
     if (!laneSchema || laneSchema.t !== 'Struct' || !Array.isArray(laneSchema.e)) return null;
+    // No ego localization in the visual lane row. Test unknown (0xff)
+    // only on byte indices, including the empty row sent on shutdown.
+    if (laneSchema.e.some(m => m.n === 'carPositionLaneIndex' && m.t === 'UInt8')) base.carPositionLaneIndex = 255;
     const rowsField = laneSchema.e.filter((m) => m.n === 'rows')[0];
     if (!rowsField || rowsField.t !== 'ArrayD' || !rowsField.e) return null;
     if (!Array.isArray(parsedLanes) || !parsedLanes.length) {
@@ -248,7 +251,8 @@ function buildLaneStruct(laneSchema, parsedLanes, uid) {
     }
 
     const recField = rowFields.filter((m) => m.n === 'recommendedCarPositionLaneIndex' || m.n === 'recommendedLaneIndex')[0];
-    if (recField) {
+    if (recField && recField.t === 'UInt8') row[recField.n] = 255;
+    else if (recField) {
         let recIdx = -1;
         for (let i = 0; i < parsedLanes.length; i++) {
             if (parsedLanes[i].hi && parsedLanes[i].follows.length) { recIdx = i; break; }
@@ -361,6 +365,13 @@ function decideLaneAction(state, ctrl, visionState, foreignActive, opts) {
     const epoch = ctrl && ctrl.laneEpoch || 0;
     const changed = state.laneEpoch !== undefined && state.laneEpoch !== epoch;
     state.laneEpoch = epoch;
+    const screenSeq = (ctrl && ctrl.screenSeq) || 0;
+    if (state.screenSeq !== screenSeq) {
+        state.pendingKey = '';
+        state.pendingCount = 0;
+        state.recovering = false;
+        state.screenSeq = screenSeq;
+    }
     if (changed || !ctrl || !ctrl.active || ctrl.laneOutputMode !== 'oem') {
         state.cutoutOnly = false;
         state.pendingKey = '';
@@ -382,7 +393,8 @@ function decideLaneAction(state, ctrl, visionState, foreignActive, opts) {
     const hasLanes = Boolean(vLane && vLane.active && Array.isArray(vLane.lanes) && vLane.lanes.length > 0);
     const forceReassert = Boolean(opts && opts.forceReassert);
 
-    const sameTurn = Boolean(visionState && (visionState.laneEpoch || 0) === epoch);
+    const sameTurn = Boolean(visionState && (visionState.laneEpoch || 0) === epoch &&
+        (visionState.screenSeq === undefined || visionState.screenSeq === screenSeq));
     if (!changed && sameTurn && oemWanted && opts && opts.exhausted) state.cutoutOnly = true;
     const current = !state.cutoutOnly && oemWanted && sameTurn && isAmap && vLane && vLane.active;
     if (!current) state.recovering = false;
@@ -507,6 +519,7 @@ function runWorker(shmDir) {
     let writing = false;
     let lastReason = 'startup';
     let lastSentUid = 0;
+    let laneIndices = null;
     let verifyField = null, verifiedSeq = -1, reading = false, fieldRevision = 0;
     let lastError = '';
     let schemaHints = '';
@@ -520,8 +533,9 @@ function runWorker(shmDir) {
             endpoint: endpoint ? (endpoint.kind + ':' + endpoint.name) : 'none',
             laneCount: laneCount || 0,
             lastError,
+            indices: state.injected ? laneIndices : null,
             recovery: recovery.stats, fallback: Boolean(state.cutoutOnly),
-            schemaHints, reason: lastReason, uid: state.uid, sequence: sendSeq, laneEpoch: state.laneEpoch || 0,
+            schemaHints, reason: lastReason, uid: state.uid, sequence: sendSeq, laneEpoch: state.laneEpoch || 0, screenSeq: state.screenSeq || 0,
             ts: Date.now(),
         });
     }
@@ -715,11 +729,11 @@ function runWorker(shmDir) {
         const delay = recovery.delay(now);
         // If a vehicle cannot represent a blank, retract any previous row
         // and leave the independently verified CID cutout visible.
-        let wireKey;
+        let wireKey, body;
         if (vst && vst.lane && vst.lane.active && Array.isArray(vst.lane.lanes) && vst.lane.lanes.length) {
             // Ignore vision-only metadata when comparing the actual PMG row.
-            const wire = buildLanePayload(endpoint, vst.lane.lanes, 0);
-            if (wire) wireKey = JSON.stringify(wire);
+            body = buildLanePayload(endpoint, vst.lane.lanes, 0);
+            if (body) wireKey = JSON.stringify(body);
             else {
                 vst.lane.lanes = [];
                 lastError = 'unsupported_lane_schema';
@@ -735,6 +749,12 @@ function runWorker(shmDir) {
         }
         if (dec.action === 'send') {
             lastSentUid = dec.uid;
+            const row = body.rows && body.rows[0];
+            laneIndices = row ? {
+                carPositionLaneIndex: body.carPositionLaneIndex,
+                recommendedLaneIndex: row.recommendedCarPositionLaneIndex === undefined ?
+                    row.recommendedLaneIndex : row.recommendedCarPositionLaneIndex,
+            } : null;
             const seq = ++sendSeq;
             const laneCount = dec.lanes.length;
             writing = true;

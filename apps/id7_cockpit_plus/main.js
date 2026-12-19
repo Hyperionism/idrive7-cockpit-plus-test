@@ -304,6 +304,8 @@ function createBackgroundRuntime(bg) {
             const wantDaemon = Boolean(appOn && isProjNav && !sleeping && !cockpitMenuForeground && (wantCidJunc || wantCidLane));
             visionClient.updateControl({
                 active: wantDaemon,
+                screenOwner: hn && hn.screenOwner,
+                screenSeq: hn && hn.screenSeq,
                 laneEpoch: isProjNav ? hn.laneEpoch : 0,
                 needLane: wantDaemon && wantCidLane,
                 needJunction: wantDaemon && wantCidJunc,
@@ -342,6 +344,8 @@ function createBackgroundRuntime(bg) {
                     needJunction: wantDaemon && wantCidJunc,
                     detected: liveVision.detected,
                     laneHeld: liveVision.laneHeld,
+                    screenOwner: hn && hn.screenOwner,
+                    captureStats: liveVision.captureStats,
                     app: liveVision.app,
                     pixelFormat: liveVision.pixelFormat || '',
                     lastError: liveVision.lastError || '',
@@ -356,6 +360,8 @@ function createBackgroundRuntime(bg) {
                 units,
                 profile,
                 efficiency,
+                layoutTarget: visiblePages.LAYOUT_POS && !sleeping && appOn && !settings.get('demoMode') ?
+                    (settings.get('posTarget') || 'turn_card') : null,
                 previewAlert,
                 alertPreviewRemSec,
                 hudCalibActive,
@@ -461,6 +467,7 @@ function createBackgroundRuntime(bg) {
         } catch (e) { log.warn('speed fast: ' + (e.message || e)); }
     };
     hub.onSpeedChange = (val, nowMs) => {
+        if (val !== 0) renderer.clearStudio();
         pendingSpeedKmh = val;
         const now = typeof nowMs === 'number' ? nowMs : Date.now();
         const elapsed = now - lastSpeedFastAt;
@@ -649,7 +656,7 @@ mgu.run({
             const row2 = cfg.yKey
                 ? (tr('Step') + ': ' + step + ' px  |  X [' + cfg.minX + '..+' + cfg.maxX + '], Y [' + cfg.minY + '..+' + cfg.maxY + ']')
                 : (tr('Step') + ': ' + step + ' px  |  X [' + cfg.minX + '..+' + cfg.maxX + ']');
-            setTwoRow('POS_STATUS', row1, row2);
+            setTwoRow('POS_STATUS', row1, (renderer._studioCount ? tr('Preview') + '  |  ' : '') + row2);
         }
 
         function nudgeSelectedPos(dx, dy) {
@@ -1034,6 +1041,15 @@ mgu.run({
 
             if (alertsVisible || forceUi) syncAlertPreviewStatus(model);
             if (layoutPosVisible || forceUi) syncLayoutPosStatus();
+            if (runtime.clusterMenuShown || forceUi) {
+                const mode = renderer.wazeStatus && renderer.wazeStatus.turnCard;
+                const active = mode === 'top' || mode === 'bottom';
+                const detail = active && settings.get('clusterTurnCard') !== false ?
+                    tr('Two turn cards enabled') : tr('Map turn card');
+                setTwoRow('WOC_CARD_STATUS', detail, renderer.cardRequestStatus(now) ||
+                    tr(active ? (mode === 'top' ? 'At the top' : 'Below the arrow') :
+                        (mode === 'off' ? 'Off' : 'Status unavailable')));
+            }
             if (hudCalibVisible && (forceUi || now - lastHudCalibUpdate >= 1000)) {
                 lastHudCalibUpdate = now;
                 try { syncHudCalibStatus(model, now); } catch (e) { /* ignore */ }
@@ -1172,6 +1188,20 @@ mgu.run({
             syncHudCalibStatus(m, now);
         });
 
+        ui.onClick('BTN_WOC_OFF', () => {
+            renderer.requestMapCardOff(Date.now());
+            tick(Date.now(), true);
+        });
+        function presetTurnCard(y) {
+            settings.set('posTarget', 'turn_card');
+            settings.set('turnCardNudgeX', 0);
+            settings.set('turnCardNudgeY', y);
+            syncLayoutPosStatus();
+        }
+        ui.onClick('BTN_POS_CAMERA', () => presetTurnCard(100));
+        ui.onClick('BTN_POS_TOP', () => presetTurnCard(0));
+        const defaultY = key => key === 'turnCardNudgeY' ? 100 :
+            (key === 'etaPillNudgeY' || key === 'clusterCidLaneNudgeY' ? 20 : 0);
         ui.onClick('BTN_POS_LEFT', () => { nudgeSelectedPos(-1, 0); });
         ui.onClick('BTN_POS_RIGHT', () => { nudgeSelectedPos(1, 0); });
         ui.onClick('BTN_POS_UP', () => { nudgeSelectedPos(0, -1); });
@@ -1179,7 +1209,7 @@ mgu.run({
         ui.onClick('BTN_POS_RESET_ONE', () => {
             const cfg = currentPosTarget();
             if (cfg.xKey) settings.set(cfg.xKey, 0);
-            if (cfg.yKey) settings.set(cfg.yKey, 0);
+            if (cfg.yKey) settings.set(cfg.yKey, defaultY(cfg.yKey));
             syncLayoutPosStatus();
         });
         ui.onClick('BTN_POS_RESET_ALL', () => {
@@ -1188,7 +1218,7 @@ mgu.run({
                 const xk = POS_TARGETS[k].xKey;
                 const yk = POS_TARGETS[k].yKey;
                 if (xk && !seen[xk]) { seen[xk] = true; settings.set(xk, 0); }
-                if (yk && !seen[yk]) { seen[yk] = true; settings.set(yk, 0); }
+                if (yk && !seen[yk]) { seen[yk] = true; settings.set(yk, defaultY(yk)); }
             });
             syncLayoutPosStatus();
         });
@@ -1255,6 +1285,10 @@ mgu.run({
 
         ui.onVisible((name, shown) => {
             runtime.setPageVisible(name, shown);
+            if (name === 'COCKPIT_NAV') {
+                runtime.clusterMenuShown = shown;
+                if (shown) tick(Date.now(), true);
+            }
             if (name === 'MAIN') {
                 mainVisible = shown;
                 if (shown) tick(Date.now(), true);
@@ -1263,6 +1297,7 @@ mgu.run({
                 if (shown) syncAlertPreviewStatus(computeModel(Date.now()));
             } else if (name === 'LAYOUT_POS') {
                 layoutPosVisible = shown;
+                tick(Date.now(), true);
                 if (shown) syncLayoutPosStatus();
             } else if (name === 'HUD_CALIB') {
                 hudCalibVisible = shown;

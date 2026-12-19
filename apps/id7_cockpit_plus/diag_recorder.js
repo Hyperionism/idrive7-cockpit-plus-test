@@ -284,6 +284,7 @@ class DiagRecorder {
                 side: cv.side || 'unknown',
                 laneRoi: cv.lane && cv.lane.active ? cv.lane.roi : null,
                 juncRoi: cv.junction && cv.junction.active ? (cv.junction.roi || 'unknown') : null,
+                screenOwner: cv.screenOwner, captureStats: cv.captureStats,
                 laneHeld: cv.laneHeld || undefined, laneGrid: hud.laneGrid || undefined,
                 laneEpoch: hn.laneEpoch, sportPaused: hud.sportPaused,
                 imagePoolKB: cv.imagePoolKB, callYield: hud.phoneCallYield,

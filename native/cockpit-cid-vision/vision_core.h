@@ -127,6 +127,8 @@ class VisionPipeline {
 public:
     void reset();
     void advanceTurn();
+    int lockedSide() const { return lockedSide_; }
+    int oppositeHits() const { return oppSideStreak_; }
     bool needsConfirmation() const {
         return laneHitStreak_ == 1 || juncHitStreak_ == 1 ||
                (laneCommitted_ && laneMissStreak_ == 1) ||
