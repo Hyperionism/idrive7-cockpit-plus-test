@@ -691,10 +691,41 @@ int main() {
             fillRectBgra(img,fw,fh,tile+273,y,tile+287,y+9,210,208,210);
             fillRectBgra(img,fw,fh,tile+303,y,tile+306,y+8,210,208,210);
         }
-        step(); step(); assert(l.active && l.lanes.empty());
+        step(); step(); assert(l.active && l.lanes.size()==3);
+        assert(!l.lanes[0].hi && l.lanes[0].follows.empty() && l.lanes[0].others.empty());
+        assert(l.lanes[1].follows[0]=="STRAIGHT_ON" && l.lanes[2].follows[0]=="RIGHT");
         for (unsigned y=0; y<l.img.h; ++y)
             for (unsigned x=0; x<l.img.w/3; ++x)
                 assert(!l.img.rgba[(y*l.img.w+x)*4+3]);
+        // A single lost separator must not switch to cutout or drop the row.
+        fillRectBgra(img,fw,fh,tile+254,270,tile+257,350,116,76,60);
+        step(); assert(l.active && l.lanes.size()==3 && pipe.needsConfirmation());
+        for (int y=280; y<328; y+=16)
+            fillRectBgra(img,fw,fh,tile+254,y,tile+257,y+8,210,208,210);
+        step(); assert(l.active && l.lanes.size()==3 && !pipe.needsConfirmation());
+        fillRectBgra(img,fw,fh,tile+254,270,tile+257,350,116,76,60);
+        step(); assert(l.active && l.lanes.size()==3);
+        step(); assert(l.active && l.lanes.empty());
+        for (int y=280; y<328; y+=16)
+            fillRectBgra(img,fw,fh,tile+254,y,tile+257,y+8,210,208,210);
+        step(); assert(l.active && l.lanes.empty());
+        step(); assert(l.active && l.lanes.size()==3);
+        // Two successive empty lanes between real arrows retain both indices.
+        fillRectBgra(img,fw,fh,tile,270,tile+720,350,116,76,60);
+        drawUpArrowBgra(img,fw,fh,tile+270,280,255,255,255);
+        drawRightArrowBgra(img,fw,fh,tile+442,280,255,255,255);
+        for (int x : {330,366,402}) for (int y=280; y<328; y+=16)
+            fillRectBgra(img,fw,fh,tile+x,y,tile+x+3,y+8,210,208,210);
+        step(); step(); assert(l.active && l.lanes.size()==4);
+        for (int i : {1,2}) assert(!l.lanes[i].hi && l.lanes[i].follows.empty() && l.lanes[i].others.empty());
+        assert(l.lanes[0].follows[0]=="STRAIGHT_ON" && l.lanes[3].follows[0]=="RIGHT");
+        // A non-directional glyph with two stems is not an extra turn.
+        for (int x : {340,352})
+            fillRectBgra(img,fw,fh,tile+x,280,tile+x+5,320,210,208,210);
+        fillRectBgra(img,fw,fh,tile+340,280,tile+357,284,210,208,210);
+        step(); step(); assert(l.active && l.lanes.size()==4);
+        assert(l.lanes[1].follows.empty() && l.lanes[1].others.empty() && !l.lanes[1].hi);
+        assert(l.lanes[3].follows[0]=="RIGHT");
         fillRectBgra(img,fw,fh,tile,270,tile+720,350,116,76,60);
         step(); assert(pipe.needsConfirmation());
         step(); assert(!l.active && !pipe.needsConfirmation());

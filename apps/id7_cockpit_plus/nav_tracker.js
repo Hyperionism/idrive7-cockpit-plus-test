@@ -592,6 +592,7 @@ class NavTracker {
         this.lanePromo = null;
         this.routeEverHadNativeLanes = false;
         this.isSelfInjectingLanes = null;
+        this.laneEpoch = 1;
         this.turnKey = '';
         this.lanesSeenForTurn = false;
         this.lanesSwitchedToMiniMap = false;
@@ -660,6 +661,7 @@ class NavTracker {
             if (this.turnKey !== '' && this.lanesAt <= nowMs - 200) {
                 this.lanes = null;
             }
+            if (this.turnKey) ++this.laneEpoch;
             this.turnKey = k;
             this.lanesSeenForTurn = Boolean(this.lanes);
             this.lanesSwitchedToMiniMap = false;
@@ -667,6 +669,7 @@ class NavTracker {
     }
 
     _reset(nowMs, keepBmwDart) {
+        ++this.laneEpoch;
         this.turn = null;
         if (!keepBmwDart) {
             this.dart = null;
@@ -1158,6 +1161,7 @@ class NavTracker {
             show,
             lanes,
             hasLanes,
+            laneEpoch: this.laneEpoch,
             routeEverHadNativeLanes: Boolean(routeActive && this.routeEverHadNativeLanes),
             hasStackedLanes,
             laneAnimating,

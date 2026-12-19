@@ -183,11 +183,19 @@ function pickEnumVal(enumSchema, candidate) {
     return ks.length ? ks[0] : candidate;
 }
 
+function supportsEnum(field, name) {
+    return Boolean(field && field.t === 'Enum' && field.e && Object.prototype.hasOwnProperty.call(field.e, name));
+}
+
+function blankLane(lane) {
+    return !lane.follows.length && !lane.others.length;
+}
+
 function buildLaneStruct(laneSchema, parsedLanes, uid) {
     const base = zeroValue(laneSchema);
-    if (!laneSchema || laneSchema.t !== 'Struct' || !Array.isArray(laneSchema.e)) return base;
+    if (!laneSchema || laneSchema.t !== 'Struct' || !Array.isArray(laneSchema.e)) return null;
     const rowsField = laneSchema.e.filter((m) => m.n === 'rows')[0];
-    if (!rowsField || rowsField.t !== 'ArrayD' || !rowsField.e) return base;
+    if (!rowsField || rowsField.t !== 'ArrayD' || !rowsField.e) return null;
     if (!Array.isArray(parsedLanes) || !parsedLanes.length) {
         base.rows = [];
         return base;
@@ -199,7 +207,9 @@ function buildLaneStruct(laneSchema, parsedLanes, uid) {
     if (uidField) row.uid = (uidField.t === 'UInt64' || uidField.t === 'Int64' || uidField.t === 'Utf8D') ? String(uid) : Number(uid);
 
     const lanesField = rowFields.filter((m) => m.n === 'lanes')[0];
-    if (lanesField && lanesField.t === 'ArrayD' && lanesField.e) {
+    if (!lanesField || lanesField.t !== 'ArrayD' || !lanesField.e) return null;
+    if (parsedLanes.some(l => !l || !Array.isArray(l.follows) || !Array.isArray(l.others))) return null;
+    {
         const itemSchema = lanesField.e;
         const itemFields = Array.isArray(itemSchema.e) ? itemSchema.e : [];
         const fDir = itemFields.filter((m) => m.n === 'directionToFollow')[0];
@@ -208,15 +218,31 @@ function buildLaneStruct(laneSchema, parsedLanes, uid) {
         const fHi = itemFields.filter((m) => m.n === 'isHighlighted' || m.n === 'highlight')[0];
         const fInfo = itemFields.filter((m) => m.n === 'additionalLaneInfo')[0];
 
-        row.lanes = parsedLanes.slice(0, 8).map((pl) => {
+        // A placeholder is a physical lane. Never truncate the row or let
+        // pickEnumVal silently substitute the first (possibly directional) value.
+        if (parsedLanes.length > 8 || parsedLanes.length < lanesField.nl ||
+            (lanesField.xl && parsedLanes.length > lanesField.xl)) return null;
+        const hasBlank = parsedLanes.some(blankLane);
+        if (!fDir && !fDirs) return null;
+        if (hasBlank && !parsedLanes.some(pl => pl.hi && pl.follows.length)) return null;
+        function fits(field, dirs) {
+            return field && field.t === 'ArrayD' && !(dirs.length < field.nl) &&
+                (!field.xl || dirs.length <= field.xl) && dirs.every(d => supportsEnum(field.e, d));
+        }
+        for (const pl of parsedLanes) {
+            if (fDir && !supportsEnum(fDir, pl.follows[0] || 'NONE')) return null;
+            if (fDirs && !fits(fDirs, pl.follows)) return null;
+            if (fOthers ? !fits(fOthers, pl.others) : pl.others.length) return null;
+        }
+        if (fInfo && !supportsEnum(fInfo, 'NONE')) return null;
+        row.lanes = parsedLanes.map((pl) => {
             const it = zeroValue(itemSchema);
-            const follows = Array.isArray(pl.follows) ? pl.follows : [];
-            const others = Array.isArray(pl.others) ? pl.others : [];
-            if (fDir) it[fDir.n] = pickEnumVal(fDir, follows[0] || 'NONE');
-            if (fDirs && fDirs.e) it[fDirs.n] = follows.map((d) => pickEnumVal(fDirs.e, d));
-            if (fOthers && fOthers.e) it[fOthers.n] = others.map((d) => pickEnumVal(fOthers.e, d));
-            if (fHi) it[fHi.n] = Boolean(pl.hi);
-            if (fInfo) it[fInfo.n] = pickEnumVal(fInfo, 'NONE');
+            const follows = pl.follows;
+            if (fDir) it[fDir.n] = follows[0] || 'NONE';
+            if (fDirs) it[fDirs.n] = follows.slice();
+            if (fOthers) it[fOthers.n] = pl.others.slice();
+            if (fHi) it[fHi.n] = Boolean(pl.hi && follows.length);
+            if (fInfo) it[fInfo.n] = 'NONE';
             return it;
         });
     }
@@ -225,14 +251,15 @@ function buildLaneStruct(laneSchema, parsedLanes, uid) {
     if (recField) {
         let recIdx = -1;
         for (let i = 0; i < parsedLanes.length; i++) {
-            if (parsedLanes[i].hi) { recIdx = i; break; }
+            if (parsedLanes[i].hi && parsedLanes[i].follows.length) { recIdx = i; break; }
         }
         if (recIdx >= 0) row[recField.n] = recIdx;
     }
 
     const mkField = rowFields.filter((m) => m.n === 'laneMarkers')[0];
     if (mkField && mkField.t === 'ArrayD' && mkField.e) {
-        const count = Math.min(9, parsedLanes.length + 1);
+        const count = parsedLanes.length + 1;
+        if (count < mkField.nl || (mkField.xl && count > mkField.xl)) return null;
         const markers = [];
         for (let i = 0; i < count; i++) {
             markers.push(pickEnumVal(mkField.e, (i === 0 || i === count - 1) ? 'SOLID' : 'DASHED'));
@@ -258,10 +285,11 @@ function buildLanePayload(endpoint, parsedLanes, uid) {
             const m = s.e[i];
             if (m.t === 'Struct' && Array.isArray(m.e) && m.e.some((sub) => sub.n === 'rows')) {
                 out[m.n] = buildLaneStruct(m, parsedLanes, uid);
-                break;
+                if (!out[m.n]) return null;
+                return out;
             }
         }
-        return out;
+        return null;
     }
     return buildLaneStruct(s, parsedLanes, uid);
 }
@@ -272,8 +300,16 @@ function reassertDelay(ageMs) {
 }
 
 function decideLaneAction(state, ctrl, visionState, foreignActive, opts) {
-    const oemWanted = Boolean(ctrl && ctrl.active && ctrl.laneOutputMode === 'oem');
+    const epoch = ctrl && ctrl.laneEpoch || 0;
+    const changed = state.laneEpoch !== undefined && state.laneEpoch !== epoch;
+    state.laneEpoch = epoch;
+    if (changed) {
+        state.pendingKey = '';
+        state.recovering = false;
+    }
+    const oemWanted = Boolean(ctrl && ctrl.active && ctrl.needLane !== false && ctrl.laneOutputMode === 'oem');
     if (foreignActive) {
+        state.recovering = false;
         state.pendingKey = '';
         state.pendingCount = 0;
         if (state.injected) {
@@ -287,7 +323,11 @@ function decideLaneAction(state, ctrl, visionState, foreignActive, opts) {
     const hasLanes = Boolean(vLane && vLane.active && Array.isArray(vLane.lanes) && vLane.lanes.length > 0);
     const forceReassert = Boolean(opts && opts.forceReassert);
 
-    if (oemWanted && isAmap && hasLanes) {
+    const sameTurn = Boolean(visionState && (visionState.laneEpoch || 0) === epoch);
+    const current = oemWanted && sameTurn && isAmap && vLane && vLane.active;
+    if (!current) state.recovering = false;
+    else if (!hasLanes) state.recovering = true;
+    if (current && hasLanes && !(changed && state.injected)) {
         const key = JSON.stringify(vLane.lanes);
         if (state.injected && key === state.lastKey) {
             state.pendingKey = '';
@@ -298,7 +338,7 @@ function decideLaneAction(state, ctrl, visionState, foreignActive, opts) {
             }
             return { action: 'noop' };
         }
-        // 2-frame stability guard: require 2 consecutive identical lane-set frames before pushing to SOME/IP
+        // Require two distinct frames on acquisition, three after cutout fallback.
         const frame = visionState.frames;
         if (!Number.isSafeInteger(frame) || frame < 1) {
             state.pendingKey = '';
@@ -311,6 +351,9 @@ function decideLaneAction(state, ctrl, visionState, foreignActive, opts) {
             state.pendingCount = 1;
             return { action: 'noop' };
         }
+        state.pendingFrame = frame;
+        if (++state.pendingCount < (state.recovering ? 3 : 2)) return { action: 'noop' };
+        state.recovering = false;
         state.pendingKey = '';
         state.pendingCount = 0;
         state.injected = true;
@@ -323,7 +366,8 @@ function decideLaneAction(state, ctrl, visionState, foreignActive, opts) {
     if (state.injected) {
         state.injected = false;
         state.lastKey = '';
-        return { action: 'clear', uid: (state.uid || 0) + 1 };
+        state.uid = (state.uid || 0) + 1;
+        return { action: 'clear', uid: state.uid };
     }
     return { action: 'noop' };
 }
@@ -363,8 +407,9 @@ function connectSomeipProxy(someipMod, schema, instanceName) {
 
 function sendLanesToProxy(pmgProxy, endpoint, parsedLanes, uid) {
     if (!pmgProxy || !endpoint) return Promise.resolve({ ok: false, error: 'not_ready' });
-    const payload = buildLanePayload(endpoint, parsedLanes, uid);
     try {
+        const payload = buildLanePayload(endpoint, parsedLanes, uid);
+        if (!payload) return Promise.resolve({ ok: false, error: 'unsupported_lane_schema' });
         if (endpoint.kind === 'setter') {
             if (typeof pmgProxy.setValue === 'function') {
                 return Promise.resolve(pmgProxy.setValue(endpoint.name, payload, 2000))
@@ -412,7 +457,7 @@ function runWorker(shmDir) {
             endpoint: endpoint ? (endpoint.kind + ':' + endpoint.name) : 'none',
             laneCount: laneCount || 0,
             lastError,
-            schemaHints, reason: lastReason, uid: state.uid, sequence: sendSeq,
+            schemaHints, reason: lastReason, uid: state.uid, sequence: sendSeq, laneEpoch: state.laneEpoch || 0,
             ts: Date.now(),
         });
     }
@@ -562,6 +607,13 @@ function runWorker(shmDir) {
         const foreign = foreignBmw || foreignLanes;
         const now = Date.now();
         const keepAliveDue = Boolean(state.injected && oemConfirmed && !foreign && (now - lastSelfSendAt >= 1500));
+        // If a vehicle cannot represent a blank, retract any previous row
+        // and leave the independently verified CID cutout visible.
+        if (vst && vst.lane && vst.lane.active && Array.isArray(vst.lane.lanes) &&
+            vst.lane.lanes.length && !buildLanePayload(endpoint, vst.lane.lanes, state.uid)) {
+            vst.lane.lanes = [];
+            lastError = 'unsupported_lane_schema';
+        }
         const dec = decideLaneAction(state, ctrl, vst, foreign, { forceReassert: Boolean(needsReassert || keepAliveDue) });
         if (dec.action !== 'noop') {
             lastReason = dec.reassert ? (needsReassert ? 'gateway_clear' : 'keepalive') :

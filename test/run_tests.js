@@ -5689,6 +5689,22 @@ function inBox(x, y, box) {
         assert(!cpStOff.junction.roi);
         assert.strictEqual(cpStOff.junction.rgba, null, 'Inactive junction must release rgba Buffer for GC');
         vcCp.shutdown();
+        const ctrl = { active: true, needLane: true, laneOutputMode: 'oem', laneEpoch: 12 };
+        vcCp.updateControl(ctrl);
+        let pollTime = Date.now() + 1200;
+        function observeEpoch(epoch) {
+            fs.writeFileSync(path.join(tmpCp, 'state.json'), JSON.stringify({
+                rev: epoch, laneEpoch: epoch, ts: Date.now(), grabberAlive: true,
+                lane: { active: true, w: 64, h: 32, hash: 'same', lanes: [] },
+            }));
+            pollTime += 300;
+            return vcCp.pollState(pollTime);
+        }
+        assert(observeEpoch(12).lane.active);
+        vcCp.updateControl(Object.assign({}, ctrl, { laneEpoch: 13 }));
+        assert.strictEqual(JSON.parse(fs.readFileSync(path.join(tmpCp, 'control.json'))).laneEpoch, 13);
+        assert(!observeEpoch(12).lane.active, 'Stale lane must not survive a maneuver change');
+        assert(observeEpoch(13).lane.active);
         fs.rmSync(tmpCp, { recursive: true, force: true });
         rIat.close();
 
@@ -6116,7 +6132,9 @@ function inBox(x, y, box) {
         mockHub.stop();
 
         // 6. cockpit_lane_inject.js sendLanesToProxy must return ok=false when setField rejects (never hides HUD!)
-        const ep = { kind: 'setter', name: 'currentLaneGuiding', argSchema: { t: 'Struct', e: [{ n: 'rows', t: 'ArrayD', e: { t: 'Struct', e: [] } }] } };
+        const item = { t: 'Struct', e: [{ n: 'directionToFollow', t: 'Enum', e: { NONE: 0, STRAIGHT_ON: 1 } }] };
+        const laneRow = { t: 'Struct', e: [{ n: 'lanes', t: 'ArrayD', e: item }] };
+        const ep = { kind: 'setter', name: 'currentLaneGuiding', argSchema: { t: 'Struct', e: [{ n: 'rows', t: 'ArrayD', e: laneRow }] } };
         const badProxy = { setField() { return Promise.reject(new Error('read_only_field')); } };
         const resBad = await laneInject.sendLanesToProxy(badProxy, ep, [{ hi: true, follows: ['STRAIGHT_ON'], others: [] }], 1);
         assert.strictEqual(resBad.ok, false, 'Rejected setField must resolve ok=false');

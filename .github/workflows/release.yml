@@ -141,6 +141,9 @@ jobs:
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            if [[ -f "docs/releases/v${VER}.md" ]]; then
+              gh release edit "$TAG" --notes "$NOTES"
+            fi
           else
             gh release create "$TAG" "${ASSETS[@]}" --title "Cockpit+ v${VER} (FullView Stack)" --notes "$NOTES"
           fi

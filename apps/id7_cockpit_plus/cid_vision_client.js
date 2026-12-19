@@ -254,7 +254,13 @@ class CidVisionClient {
         const laneOutputMode = (req && req.laneOutputMode === 'oem') ? 'oem' : 'cutout';
         const calibrate = Boolean((req && req.calibrate) || (this._webInfo && this._webInfo.active));
         const recordFrames = Boolean(req && req.recordFrames);
-        const key = (active ? '1' : '0') + (needLane ? '1' : '0') + (needJunction ? '1' : '0') + (calibrate ? '1' : '0') + (recordFrames ? '1' : '0') + ':' + laneOutputMode;
+        const epoch = (req && req.laneEpoch) || 0;
+        if (epoch !== this._laneEpoch) {
+            this._laneEpoch = epoch;
+            this.state.lane.active = false;
+            this.state.oemLane.active = false;
+        }
+        const key = (active ? '1' : '0') + (needLane ? '1' : '0') + (needJunction ? '1' : '0') + (calibrate ? '1' : '0') + (recordFrames ? '1' : '0') + ':' + laneOutputMode + ':' + epoch;
         // Write immediately on state transition, or heartbeat every 3s while active/calibrating
         const due = key !== this.lastCtrlKey || ((active || calibrate) && now - this.lastCtrlWriteMs >= 3000);
         if (!due) return;
@@ -269,7 +275,7 @@ class CidVisionClient {
             active,
             needLane,
             needJunction,
-            laneOutputMode,
+            laneOutputMode, laneEpoch: epoch,
             calibrate,
             recordFrames,
             ts: now,
@@ -347,7 +353,7 @@ class CidVisionClient {
             if (now - oStat.mtimeMs < 15000) {
                 const oj = JSON.parse(fs.readFileSync(oPath, 'utf8'));
                 this.state.oemLane = {
-                    active: Boolean(oj && oj.active),
+                    active: Boolean(oj && oj.active && (oj.laneEpoch === undefined || oj.laneEpoch === this._laneEpoch)),
                     mode: String((oj && oj.mode) || 'idle'),
                     endpoint: String((oj && oj.endpoint) || 'none'),
                     laneCount: Number((oj && oj.laneCount) || 0),
@@ -361,7 +367,7 @@ class CidVisionClient {
             this.state.oemLane.active = false;
         }
 
-        const rLane = raw.lane || {};
+        const rLane = raw.laneEpoch !== undefined && raw.laneEpoch !== this._laneEpoch ? {} : (raw.lane || {});
         if (rLane.active && rLane.w > 0 && rLane.h > 0 && rLane.hash) {
             const parsedLanes = Array.isArray(rLane.lanes) ? rLane.lanes : [];
             if (rLane.hash !== this.state.lane.hash || !this.state.lane.rgba) {

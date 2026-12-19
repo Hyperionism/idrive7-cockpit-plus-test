@@ -169,6 +169,7 @@ bool parseRoiObj(const std::string &s, const char *key, cockpit_vision::RoiPct *
 }
 
 struct ControlState {
+    unsigned laneEpoch = 0;
     bool active = false;
     bool needLane = true;
     bool needJunction = true;
@@ -201,6 +202,12 @@ ControlState readControl(const std::string &shmDir, int64_t monoNowMs, ControlTr
         } else if (monoNowMs - tracker->lastSeenMonoMs > kDeadmanMs) {
             return c;  // dead-man's switch expired (monotonic)
         }
+    }
+    const size_t epoch = body.find("\"laneEpoch\"");
+    if (epoch != std::string::npos) {
+        const size_t colon = body.find(':', epoch + 11);
+        if (colon != std::string::npos)
+            c.laneEpoch = (unsigned)std::strtoul(body.c_str() + colon + 1, nullptr, 10);
     }
     c.active = jsonBool(body, "active", false);
     c.needLane = jsonBool(body, "needLane", true);
@@ -288,7 +295,7 @@ void writeStateJson(const std::string &shmDir, uint64_t rev, bool grabberAlive,
                     const cockpit_vision::JunctionResult &junc,
                     const cockpit_vision::CardBox &card,
                     const GrabDiag &diag,
-                    int64_t previewTs, uint64_t framesRead, const char *sideName) {
+                    int64_t previewTs, uint64_t framesRead, const char *sideName, unsigned laneEpoch = 0) {
     const std::string appName = lane.appName.empty() ? "unknown" : lane.appName;
     const std::string lanesJson = lane.active ? serializeLanesJson(lane.lanes) : "[]";
     const std::string escErr = jsonEscape(diag.lastError);
@@ -301,7 +308,7 @@ void writeStateJson(const std::string &shmDir, uint64_t rev, bool grabberAlive,
         head, sizeof(head),
         "{\"rev\":%llu,\"ts\":%lld,\"grabberAlive\":%s,\"frames\":%llu,\"side\":\"%s\",\"app\":\"%s\","
         "\"pixelFormat\":\"%s\",\"frameBytes\":%llu,\"exitCode\":%d,\"lastError\":\"%s\","
-        "\"detected\":%s,"
+        "\"laneEpoch\":%u,\"detected\":%s,"
         "\"lane\":{\"active\":%s,\"w\":%u,\"h\":%u,\"hash\":\"%016llx\",\"roi\":\"%s\",\"lanes\":",
         (unsigned long long)rev,
         (long long)wallMs(),
@@ -313,7 +320,7 @@ void writeStateJson(const std::string &shmDir, uint64_t rev, bool grabberAlive,
         (unsigned long long)diag.frameBytes,
         diag.exitCode,
         escErr.c_str(),
-        detJson.c_str(),
+        laneEpoch, detJson.c_str(),
         lane.active ? "true" : "false",
         lane.img.w, lane.img.h,
         (unsigned long long)lane.img.hash,
@@ -588,6 +595,7 @@ int main(int argc, char **argv) {
     uint64_t lastJuncHash = 0;
     uint64_t lastFrameFp = 0;
     int lastRequest = -1;
+    unsigned lastLaneEpoch = 0;
     int staticStreak = 0;
     bool lastCardValid = false;
     bool lastLaneActive = false;
@@ -612,6 +620,12 @@ int main(int argc, char **argv) {
         const time_t prevConfig = cfgMtime;
         reloadConfigIfChanged(&cfg, &cfgMtime);
         const int request = ctrl.active ? (ctrl.needLane ? 1 : 0) | (ctrl.needJunction ? 2 : 0) : 0;
+        if (ctrl.laneEpoch != lastLaneEpoch) {
+            pipeline.reset();
+            lastLaneEpoch = ctrl.laneEpoch;
+            lastFrameFp = 0;
+            nextGrabAtMs = 0;
+        }
         if (prevConfig != cfgMtime || lastRequest != request) {
             lastFrameFp = 0;
             lastRequest = request;
@@ -739,7 +753,7 @@ int main(int argc, char **argv) {
 
         // Write immediately on change, or heartbeat every 3s while active
         if (stateDirty || cachedLane.active || (afterGrab - lastStateWriteMs >= 3000)) {
-            writeStateJson(shmDir, ++rev, true, cachedLane, cachedJunc, cachedCard, diag, lastPreviewTs, framesRead, sideName);
+            writeStateJson(shmDir, ++rev, true, cachedLane, cachedJunc, cachedCard, diag, lastPreviewTs, framesRead, sideName, ctrl.laneEpoch);
             lastStateWriteMs = afterGrab;
         }
     }

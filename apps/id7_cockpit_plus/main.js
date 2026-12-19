@@ -302,6 +302,7 @@ function createBackgroundRuntime(bg) {
             const wantDaemon = Boolean(appOn && isProjNav && !sleeping && !cockpitMenuForeground && (wantCidJunc || wantCidLane));
             visionClient.updateControl({
                 active: wantDaemon,
+                laneEpoch: isProjNav ? hn.laneEpoch : 0,
                 needLane: wantDaemon && wantCidLane,
                 needJunction: wantDaemon && wantCidJunc,
                 calibrate: false, // active phone sessions are merged by updateControl

@@ -1078,6 +1078,31 @@ async function testAmapOemLaneInjectorLogic() {
   assert.strictEqual(payload.rows[0].lanes[1].directionToFollow, 'RIGHT');
   assert.strictEqual(payload.rows[0].lanes[1].isHighlighted, true);
 
+  const blank = { hi: false, follows: [], others: [] };
+  const mixed = [blank, lanes[0], blank, lanes[1], blank];
+  const vehicle = JSON.parse(JSON.stringify(mockIfaces));
+  vehicle.datatypes.AdditionalLaneInfo = { type: 'enum', items: { BLOCKED: 0, NONE: 1, ELLIPSIS: 2 } };
+  vehicle.datatypes.LaneItem.members.push({ name: 'additionalLaneInfo', dataRef: 'AdditionalLaneInfo' });
+  const vehicleEndpoint = () => findLaneEndpoint(buildInterfaceSchema(vehicle, 'de.bmw.ProjectedModeGuiding'));
+  const row = buildLanePayload(vehicleEndpoint(), mixed, 8).rows[0];
+  assert.strictEqual(row.recommendedCarPositionLaneIndex, 3);
+  assert.strictEqual(row.lanes[3].directionToFollow, 'RIGHT');
+  assert.deepStrictEqual(row.lanes[1].otherDirections, ['STRAIGHT_ON']);
+  assert.strictEqual(row.laneMarkers.length, mixed.length + 1);
+  for (const i of [0, 2, 4]) {
+    assert.deepStrictEqual(row.lanes[i], { directionToFollow: 'NONE', directionsToFollow: [],
+      otherDirections: [], isHighlighted: false, additionalLaneInfo: 'NONE' });
+  }
+  assert.strictEqual(buildLanePayload(ep, [blank, lanes[0]], 8), null);
+  assert.strictEqual(buildLanePayload(ep, mixed.concat(mixed), 8), null);
+  assert.strictEqual(buildLanePayload(ep, [null], 8), null);
+  delete vehicle.datatypes.AdditionalLaneInfo.items.NONE;
+  assert.strictEqual(buildLanePayload(vehicleEndpoint(), mixed, 8), null);
+  vehicle.datatypes.AdditionalLaneInfo.items.NONE = 1;
+  delete vehicle.datatypes.TurnDirection.items.NONE;
+  assert.strictEqual(buildLanePayload(vehicleEndpoint(), mixed, 8), null);
+  assert.deepStrictEqual(buildLanePayload(vehicleEndpoint(), [], 8).rows, []);
+
   // Verify real MGU someip.node async buildProxy().then(p => p.init()) + setValue() transport
   let initCalled = false;
   let setValueArgs = null;
@@ -1124,6 +1149,29 @@ async function testAmapOemLaneInjectorLogic() {
   assert.strictEqual(decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes } }, false).action, 'noop', 'Returning to stable lanes clears pending glitch without re-send');
   assert.strictEqual(decideLaneAction(st, ctrlCutout, { app: 'amap', lane: { active: true, lanes } }, false).action, 'clear', 'Switching to cutout must clear OEM lanes');
   assert.strictEqual(decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes } }, true).action, 'yield', 'Foreign active guidance must yield');
+
+  // Recovery and turn isolation use capture counters, never polling frequency.
+  const timeline = {};
+  const observe = (frames, list, epoch, controlEpoch, foreign) => decideLaneAction(timeline,
+    Object.assign({}, ctrlOem, { laneEpoch: controlEpoch || epoch }),
+    { app: 'amap', frames, laneEpoch: epoch, lane: { active: !!list, lanes: list || [] } }, !!foreign).action;
+  assert.strictEqual(observe(1, mixed, 1), 'noop');
+  assert.strictEqual(observe(2, mixed, 1), 'send');
+  assert.strictEqual(observe(3, [], 1), 'clear');
+  assert.strictEqual(observe(4, mixed, 1), 'noop');
+  assert.strictEqual(observe(5, mixed, 1), 'noop');
+  assert.strictEqual(observe(5, mixed, 1), 'noop');
+  assert.strictEqual(observe(6, mixed, 1), 'send');
+  assert.strictEqual(observe(6, mixed, 1, 2), 'clear');
+  assert.strictEqual(observe(7, mixed, 1, 2), 'noop');
+  assert.strictEqual(observe(8, mixed, 2), 'noop');
+  assert.strictEqual(observe(9, mixed, 2), 'send');
+  assert.strictEqual(observe(10, null, 2), 'clear');
+  assert.strictEqual(observe(11, mixed, 2), 'noop');
+  assert.strictEqual(observe(12, mixed, 2), 'send');
+  assert.strictEqual(observe(13, mixed, 2, 2, true), 'yield');
+  assert.strictEqual(timeline.injected, false);
+  assert.strictEqual(observe(14, mixed, 2), 'noop');
 
   // Verify cockpit-cid-vision.service uses real MGU groups (no video/mgu_wayland), Makefile sets MGU PT_INTERP, & main.cpp uses center.rgb + multi-res
   const cidSvc = fs.readFileSync(path.join(ROOT, 'tools', 'cockpit-fullview', 'units', 'cockpit-cid-vision.service'), 'utf8');
