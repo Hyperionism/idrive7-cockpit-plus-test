@@ -460,6 +460,8 @@
   "COLD": "偏冷",
   "HV": "高压",
   "3D JUNCTION": "3D 实景路口",
+  "Pause cluster map in Sport": "运动模式暂停仪表投屏",
+  "Calls on HUD only (keep cluster map)": "仅 HUD 来电时保留仪表地图",
   "Auto-pause HUD in Sport mode": "运动模式自动暂停 HUD 叠加",
   "HUD junction view": "HUD 路口放大图",
   "Auto (CID 3D + CarPlay map fallback)": "自动 (高德3D实景优先 + CarPlay兜底)",

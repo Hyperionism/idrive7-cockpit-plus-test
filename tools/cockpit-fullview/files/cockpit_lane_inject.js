@@ -295,15 +295,74 @@ function buildLanePayload(endpoint, parsedLanes, uid) {
 }
 
 // Coalesce gateway clears. A stream of empty rows cannot flood the bus.
-function reassertDelay(ageMs) {
-    return Math.max(0, 250 - Math.max(0, ageMs));
+// The PMG setter completion and its field notification are independent.
+// Only a matching, nonempty notification proves the row was echoed.
+function laneRecovery() {
+    let sentAt = null, echoedAt = null, emptyAt = null, previousClear = null;
+    let failures = 0, retry = false, writeErrors = 0, repairAt = null;
+    const stats = { clears: 0, echoes: 0, restores: 0, missed: 0, writesFailed: 0 };
+    return {
+        stats,
+        sent(now, restoring) {
+            repairAt = restoring ? emptyAt : null;
+            delete stats.echoMs;
+            if (restoring && emptyAt !== null) {
+                stats.restores++;
+                stats.dispatchMs = Math.max(0, now - emptyAt);
+            }
+            sentAt = now;
+            echoedAt = emptyAt = null;
+            retry = restoring;
+        },
+        result(ok, now) {
+            if (sentAt === null) return;
+            stats.setterMs = Math.max(0, now - sentAt);
+            if (ok) writeErrors = 0;
+            else { stats.writesFailed++; writeErrors++; }
+        },
+        empty(now) {
+            if (sentAt === null || emptyAt !== null) return false;
+            stats.clears++;
+            if (previousClear !== null) stats.periodMs = Math.max(0, now - previousClear);
+            previousClear = emptyAt = now;
+            // A periodic clear after a stable echo is recoverable. Count only
+            // restorations that disappear immediately or never echo at all.
+            if (echoedAt !== null && now - echoedAt >= 200) failures = 0;
+            else if (retry) { failures++; stats.missed++; }
+            stats.holdMs = echoedAt === null ? null : Math.max(0, now - echoedAt);
+            return true;
+        },
+        echo(now) {
+            if (sentAt === null) return;
+            if (emptyAt !== null) failures = 0; // late echo cancelled a pending repair
+            if (echoedAt === null || emptyAt !== null) {
+                echoedAt = now;
+                stats.echoes++;
+                stats.echoMs = Math.max(0, now - sentAt);
+                if (repairAt !== null) stats.repairMs = Math.max(0, now - repairAt);
+            }
+            emptyAt = null;
+        },
+        unconfirmed(now) {
+            return sentAt !== null && echoedAt === null && emptyAt === null && now - sentAt >= 300;
+        },
+        delay(now) {
+            if (emptyAt === null) return null;
+            // Restore normal spaced clears immediately.
+            // Bound rapid clear/write loops, including callbacks inside setValue.
+            return Math.max(0, Math.min(480, 120 * (1 << Math.min(failures, 2))) - Math.max(0, now - sentAt));
+        },
+        exhausted() { return failures >= 3 || writeErrors >= 3; },
+        forget() { sentAt = echoedAt = emptyAt = previousClear = null; failures = 0; retry = false; },
+    };
 }
 
 function decideLaneAction(state, ctrl, visionState, foreignActive, opts) {
     const epoch = ctrl && ctrl.laneEpoch || 0;
     const changed = state.laneEpoch !== undefined && state.laneEpoch !== epoch;
     state.laneEpoch = epoch;
-    if (changed) {
+    if (changed || !ctrl || !ctrl.active || ctrl.laneOutputMode !== 'oem') {
+        state.cutoutOnly = false;
         state.pendingKey = '';
         state.recovering = false;
     }
@@ -324,11 +383,12 @@ function decideLaneAction(state, ctrl, visionState, foreignActive, opts) {
     const forceReassert = Boolean(opts && opts.forceReassert);
 
     const sameTurn = Boolean(visionState && (visionState.laneEpoch || 0) === epoch);
-    const current = oemWanted && sameTurn && isAmap && vLane && vLane.active;
+    if (!changed && sameTurn && oemWanted && opts && opts.exhausted) state.cutoutOnly = true;
+    const current = !state.cutoutOnly && oemWanted && sameTurn && isAmap && vLane && vLane.active;
     if (!current) state.recovering = false;
     else if (!hasLanes) state.recovering = true;
     if (current && hasLanes && !(changed && state.injected)) {
-        const key = JSON.stringify(vLane.lanes);
+        const key = (opts && opts.wireKey) || JSON.stringify(vLane.lanes);
         if (state.injected && key === state.lastKey) {
             state.pendingKey = '';
             state.pendingCount = 0;
@@ -443,21 +503,24 @@ function runWorker(shmDir) {
     let oemConfirmed = false;
     let foreignBmw = false;
     let foreignLanes = false;
-    let needsReassert = false;
+    let recovery = laneRecovery();
+    let writing = false;
     let lastReason = 'startup';
     let lastSentUid = 0;
-    let echoedUid = 0;
-    let lastSelfSendAt = 0;
+    let verifyField = null, verifiedSeq = -1, reading = false, fieldRevision = 0;
     let lastError = '';
     let schemaHints = '';
 
+    let lastPublished = '';
     function publishStatus(mode, laneCount) {
+        lastPublished = mode;
         writeStatusAtomic(dir, {
             active: Boolean(oemConfirmed && state.injected && someipReady && endpoint),
             mode: mode || 'idle',
             endpoint: endpoint ? (endpoint.kind + ':' + endpoint.name) : 'none',
             laneCount: laneCount || 0,
             lastError,
+            recovery: recovery.stats, fallback: Boolean(state.cutoutOnly),
             schemaHints, reason: lastReason, uid: state.uid, sequence: sendSeq, laneEpoch: state.laneEpoch || 0,
             ts: Date.now(),
         });
@@ -504,25 +567,35 @@ function runWorker(shmDir) {
                 if (stopped) return null;
                 pmgProxy = p;
                 const onLaneEv = (v) => {
-                    const hasRows = Boolean(v && Array.isArray(v.rows) && v.rows.length > 0);
+                    if (!v || !Array.isArray(v.rows)) return;
+                    if (stopped) {
+                        // A foreign takeover during shutdown cancels the queued clear.
+                        if (v.rows.length !== 1 || !v.rows[0] || Number(v.rows[0].uid) !== lastSentUid) foreignLanes = true;
+                        return;
+                    }
+                    fieldRevision++;
                     const nowEv = Date.now();
-                    if (!hasRows) {
-                        if (!v || !Array.isArray(v.rows)) return;
+                    if (!v.rows.length) {
                         foreignLanes = false;
-                        echoedUid = 0;
-                        if (!needsReassert && state.injected && oemConfirmed && !foreignBmw) {
-                            needsReassert = true;
-                            scheduleTick(reassertDelay(nowEv - lastSelfSendAt));
+                        if (!state.injected || foreignBmw) return;
+                        if (!recovery.empty(nowEv) || writing) return;
+                        const wait = recovery.delay(nowEv);
+                        if (wait > 0) scheduleTick(wait);
+                        else {
+                            // Recheck live epoch, ownership and vision before restoring.
+                            if (timer) clearTimeout(timer);
+                            pollOnce();
                         }
+                        return;
+                    }
+                    const row = v.rows[0];
+                    foreignLanes = !state.injected || v.rows.length !== 1 || !row ||
+                        Number(row.uid) !== lastSentUid;
+                    if (foreignLanes) {
+                        recovery.forget();
+                        scheduleTick(0);
                     } else {
-                        const rowUid = Number(v.rows[0] && v.rows[0].uid);
-                        if (!state.injected || !isFinite(rowUid) || rowUid !== lastSentUid) {
-                            foreignLanes = true;
-                            needsReassert = false;
-                        } else {
-                            echoedUid = rowUid;
-                            needsReassert = false;
-                        }
+                        recovery.echo(nowEv);
                     }
                 };
                 try {
@@ -532,6 +605,27 @@ function runWorker(shmDir) {
                         pmgProxy.subscribeField('currentLaneGuiding', onLaneEv);
                     }
                 } catch (e) { /* optional */ }
+                // Some PMG variants do not notify the writer. A single readback
+                // after silence replaces periodic speculative setter calls.
+                const field = cachedPmgSchema.fields && cachedPmgSchema.fields.currentLaneGuiding;
+                if (field && field.getter && endpoint.name === 'currentLaneGuiding' &&
+                    typeof pmgProxy.getValue === 'function') {
+                    verifyField = () => {
+                        const revision = fieldRevision, seq = sendSeq, current = recovery;
+                        verifiedSeq = seq;
+                        reading = true;
+                        current.stats.reads = (current.stats.reads || 0) + 1;
+                        Promise.resolve().then(() => pmgProxy.getValue('currentLaneGuiding', 1000)).then(v => {
+                            reading = false;
+                            if (stopped || seq !== sendSeq || current !== recovery ||
+                                revision !== fieldRevision || foreignBmw || foreignLanes) return;
+                            onLaneEv(v);
+                        }, () => {
+                            reading = false;
+                            current.stats.readErrors = (current.stats.readErrors || 0) + 1;
+                        });
+                    };
+                }
                 if (cachedGSchema) {
                     const gInstKeys = cachedGSchema.instances && typeof cachedGSchema.instances === 'object'
                         ? Object.keys(cachedGSchema.instances) : [];
@@ -540,6 +634,7 @@ function runWorker(shmDir) {
                         if (stopped || !gp) return;
                         const onGuideEv = (v) => {
                             foreignBmw = (v === 'ACTIVE' || v === 'CALCULATING_ROUTE' || v === 2);
+                            if (foreignBmw) { recovery.forget(); scheduleTick(0); }
                         };
                         if (typeof gp.subscribe === 'function') {
                             gp.subscribe({ name: 'guidanceState', onReceive: onGuideEv });
@@ -578,7 +673,6 @@ function runWorker(shmDir) {
 
     function sendLanes(lanes, uid) {
         if (!someipReady || !pmgProxy || !endpoint) return Promise.resolve({ ok: false, error: 'not_ready' });
-        lastSelfSendAt = Date.now();
         return sendLanesToProxy(pmgProxy, endpoint, lanes, uid);
     }
 
@@ -586,12 +680,16 @@ function runWorker(shmDir) {
     let lastLaneCount = 0;
     let sendSeq = 0;
     let stopped = false;
-    let timer = null;
+    let timer = null, timerDue = 0;
+    let pendingWrite = Promise.resolve();
     publishStatus('idle', 0);
 
     function scheduleTick(ms) {
         if (stopped) return;
+        const due = Date.now() + ms;
+        if (timer && timerDue <= due) return;
         if (timer) clearTimeout(timer);
+        timerDue = due;
         timer = setTimeout(pollOnce, ms);
     }
 
@@ -611,27 +709,41 @@ function runWorker(shmDir) {
         const vst = readJsonSafe(path.join(dir, 'state.json'), 3000);
         const foreign = foreignBmw || foreignLanes;
         const now = Date.now();
-        const keepAliveDue = Boolean(state.injected && oemConfirmed && echoedUid !== lastSentUid && !foreign && (now - lastSelfSendAt >= 1500));
+        // Keep active writes serialized. A foreign owner always takes priority.
+        if (writing && !foreign) { scheduleTick(100); return; }
+        if (state.laneEpoch !== (ctrl.laneEpoch || 0)) recovery = laneRecovery();
+        const delay = recovery.delay(now);
         // If a vehicle cannot represent a blank, retract any previous row
         // and leave the independently verified CID cutout visible.
-        if (vst && vst.lane && vst.lane.active && Array.isArray(vst.lane.lanes) &&
-            vst.lane.lanes.length && !buildLanePayload(endpoint, vst.lane.lanes, state.uid)) {
-            vst.lane.lanes = [];
-            lastError = 'unsupported_lane_schema';
+        let wireKey;
+        if (vst && vst.lane && vst.lane.active && Array.isArray(vst.lane.lanes) && vst.lane.lanes.length) {
+            // Ignore vision-only metadata when comparing the actual PMG row.
+            const wire = buildLanePayload(endpoint, vst.lane.lanes, 0);
+            if (wire) wireKey = JSON.stringify(wire);
+            else {
+                vst.lane.lanes = [];
+                lastError = 'unsupported_lane_schema';
+            }
         }
-        const dec = decideLaneAction(state, ctrl, vst, foreign, { forceReassert: Boolean(needsReassert || keepAliveDue) });
+        const dec = decideLaneAction(state, ctrl, vst, foreign, {
+            wireKey, forceReassert: delay === 0, exhausted: delay === 0 && recovery.exhausted(),
+        });
         if (dec.action !== 'noop') {
-            lastReason = dec.reassert ? (needsReassert ? 'gateway_clear' : 'keepalive') :
+            lastReason = state.cutoutOnly && dec.action === 'clear' ? 'gateway_fallback' :
+                dec.reassert ? 'gateway_clear' :
                 (dec.action === 'clear' ? (vst ? 'lane_absent' : 'vision_stale') : dec.action);
-            needsReassert = false;
         }
         if (dec.action === 'send') {
             lastSentUid = dec.uid;
             const seq = ++sendSeq;
             const laneCount = dec.lanes.length;
-            // Only publish active=true AFTER SOME/IP write actually succeeds so HUD never goes blank!
-            sendLanes(dec.lanes, dec.uid).then((res) => {
-                if (stopped || seq !== sendSeq) return;
+            writing = true;
+            recovery.sent(Date.now(), !!dec.reassert);
+            // A PMG empty or echo may arrive before this promise resolves.
+            pendingWrite = sendLanes(dec.lanes, dec.uid).then((res) => {
+                writing = false;
+                if (stopped || seq !== sendSeq || foreignBmw || foreignLanes) return;
+                recovery.result(res && res.ok, Date.now());
                 if (res && res.ok) {
                     oemConfirmed = true;
                     lastError = '';
@@ -639,6 +751,9 @@ function runWorker(shmDir) {
                     publishStatus('active', lastLaneCount);
                 } else {
                     oemConfirmed = false;
+                    recovery.forget();
+                    state.cutoutOnly = recovery.exhausted();
+                    if (state.cutoutOnly) lastReason = 'write_fallback';
                     state.injected = false;
                     state.lastKey = '';
                     lastLaneCount = 0;
@@ -646,15 +761,27 @@ function runWorker(shmDir) {
                     publishStatus('error', 0);
                 }
                 lastStatusWriteAt = Date.now();
+                const due = recovery.delay(lastStatusWriteAt);
+                if (due !== null) scheduleTick(due);
             });
         } else if (dec.action === 'clear') {
             sendSeq++;
             oemConfirmed = false;
-            sendLanes([], dec.uid);
+            // No redundant empty setter when PMG already cleared the row.
+            if (delay === null && !state.cutoutOnly) {
+                writing = true;
+                pendingWrite = sendLanes([], dec.uid).then(() => { writing = false; });
+            }
+            recovery.forget();
             lastLaneCount = 0;
             publishStatus('idle', 0);
             lastStatusWriteAt = now;
         } else if (dec.action === 'yield') {
+            recovery.forget();
+            if (!oemConfirmed && !writing && lastPublished === 'yielded' && now - lastStatusWriteAt < 3000) {
+                scheduleTick(300);
+                return;
+            }
             sendSeq++;
             oemConfirmed = false;
             publishStatus('yielded', 0);
@@ -663,7 +790,9 @@ function runWorker(shmDir) {
             publishStatus('active', lastLaneCount);
             lastStatusWriteAt = now;
         }
-        scheduleTick(300);
+        if (dec.action === 'noop' && state.injected && oemConfirmed && verifyField &&
+            verifiedSeq !== sendSeq && !reading && recovery.unconfirmed(now)) verifyField();
+        scheduleTick(delay !== null && delay > 0 ? Math.min(300, delay) : 300);
     }
     scheduleTick(100);
 
@@ -672,10 +801,12 @@ function runWorker(shmDir) {
         stopped = true;
         if (timer) { clearTimeout(timer); timer = null; }
         oemConfirmed = false;
-        let clearPromise = Promise.resolve();
+        let clearPromise = pendingWrite;
         if (state.injected && !foreignBmw && !foreignLanes) {
             state.injected = false;
-            clearPromise = sendLanes([], ++state.uid);
+            clearPromise = pendingWrite.then(() => {
+                if (!foreignBmw && !foreignLanes) return sendLanes([], ++state.uid);
+            });
         }
         publishStatus('idle', 0);
         const guard = setTimeout(() => { process.exit(0); }, 500);
@@ -772,7 +903,7 @@ module.exports = {
     summarizeLaneSchema,
     buildLanePayload,
     decideLaneAction,
-    reassertDelay,
+    laneRecovery,
     connectSomeipProxy,
     sendLanesToProxy,
 };

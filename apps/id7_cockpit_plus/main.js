@@ -286,8 +286,10 @@ function createBackgroundRuntime(bg) {
             const laneOutputMode = settings.get('amapLaneOutput') === 'oem' ? 'oem' : 'cutout';
             const wantCidJunc = (jMode === 'auto' || jMode === 'cid_only') || (settings.get('cidJunctionCluster') !== false);
             // In OEM lane mode keep wantCidLane active so our own injected lanes don't feedback-disable capture.
-            // If this route has ever delivered native SOME/IP lanes (Google/Baidu/Apple), lock out CID lane scraping.
-            const nativeLaneLocked = Boolean(hn && hn.routeEverHadNativeLanes);
+            // Recheck the visible app after returning from a menu. The native
+            // detector only accepts Amap, and live native lanes still win.
+            const nativeLaneLocked = Boolean(hn && hn.routeEverHadNativeLanes && hn.hasLanes &&
+                !(hub.navTracker && hub.navTracker.isSelfInjectingLanes()));
             const wantCidLane = lMode !== 'off' && !nativeLaneLocked && (!(hn && hn.hasLanes) || laneOutputMode === 'oem');
             const sleeping = Boolean(telemetry && (telemetry.carLocked || telemetry.huPowerOff));
             const cockpitMenuForeground = Object.keys(visiblePages).some((k) => k !== 'HUD_CALIB' && visiblePages[k]);
@@ -316,6 +318,7 @@ function createBackgroundRuntime(bg) {
                     grabberAlive: liveVision.grabberAlive,
                     capture: 'demo',
                     frames: liveVision.frames || 0,
+                    imagePoolKB: liveVision.imagePoolKB || 0,
                     side: liveVision.side || 'unknown',
                     app: 'amap',
                     pixelFormat: liveVision.pixelFormat || '',
@@ -330,6 +333,7 @@ function createBackgroundRuntime(bg) {
                     daemonAlive: liveVision.daemonAlive,
                     grabberAlive: liveVision.grabberAlive,
                     frames: liveVision.frames || 0,
+                    imagePoolKB: liveVision.imagePoolKB || 0,
                     side: liveVision.side || 'unknown',
                     capture: sleeping ? 'sleep' : !appOn ? 'off' : !isProjNav ? 'no_projection' :
                         cockpitMenuForeground ? 'menu' : !wantDaemon ? 'disabled' :
@@ -337,6 +341,7 @@ function createBackgroundRuntime(bg) {
                     needLane: wantDaemon && wantCidLane,
                     needJunction: wantDaemon && wantCidJunc,
                     detected: liveVision.detected,
+                    laneHeld: liveVision.laneHeld,
                     app: liveVision.app,
                     pixelFormat: liveVision.pixelFormat || '',
                     lastError: liveVision.lastError || '',

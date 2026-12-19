@@ -4178,6 +4178,20 @@ function inBox(x, y, box) {
         assert.strictEqual(rClean.lastSummary.hudYieldedToNav, true, 'Incoming/dialing call must yield HUD 0x323');
         assert.strictEqual(rClean.lastSummary.hudYieldReason, 'phone_call');
 
+        rClean.render(ringModel, Object.assign({}, hudOnCfg, { callsHudOnly: true }), 6100);
+        assert(rClean.lastSummary.panelAllowed && rClean.lastSummary.hudCallYield);
+        const leaseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sport-map-'));
+        rClean.nativeZoomPath = path.join(leaseDir, 'zoom');
+        const sportCfg = Object.assign({}, hudOnCfg, { clusterPauseInSport: true });
+        const withMode = driveMode => Object.assign({}, baseModel, {
+            telemetry: Object.assign({}, baseModel.telemetry, { driveMode }),
+        });
+        rClean.render(withMode('sport'), sportCfg, 6200);
+        assert(!rClean.lastSummary.panelAllowed && rClean.lastSummary.sportPaused);
+        assert(!rClean.lastSummary.hudPauseInSport && fs.existsSync(rClean.nativeZoomPath + '-sport'));
+        rClean.render(withMode('comfort'), sportCfg, 6300);
+        assert(rClean.lastSummary.panelAllowed && !fs.existsSync(rClean.nativeZoomPath + '-sport'));
+        fs.rmSync(leaseDir, { recursive: true, force: true });
         const activeCallModel = Object.assign({}, baseModel, {
             telemetry: Object.assign({}, baseModel.telemetry, { callState: 2, callActive: true, callRinging: false, callHoldActive: true }),
         });
@@ -5388,7 +5402,29 @@ function inBox(x, y, box) {
         assert(r.layers.hud_nav.rect.y >= 200 && r.layers.hud_nav.rect.h <= 128, 'Reduced-Height regular turn must stay compact in lower half-height band');
         assert.strictEqual(rectsOverlap(r.layers.hud_road.rect, r.layers.hud_nav.rect), false, 'Reduced-Height: hud_road and hud_nav must have 0 overlap');
 
-        // Native lanes outside junctions are drawn inside hud_nav, including the next row.
+        const reducedRect = Object.assign({}, r.layers.hud_nav.rect);
+        const { canDrawCidRow } = require(path.join(APP_DIR, 'hud_nav_renderer'));
+        const arrows = ['STRAIGHT_ON','STRAIGHT_ON','STRAIGHT_ON'].map((d, i) =>
+            ({ hi: true, follows: [d], others: i === 2 ? ['RIGHT'] : [] }));
+        assert(canDrawCidRow(arrows));
+        assert(!canDrawCidRow(arrows.concat({hi:false, follows:[], others:[]})));
+        const source = mkModel();
+        source.telemetry.hudNav.hasLanes = false;
+        source.telemetry.hudNav.junctionTrigger = false;
+        source.cidVision = { app:'amap', lane:Object.assign({}, demoLane, { active:true, lanes:arrows }) };
+        const cfg = Object.assign({}, baseSettings, {hudLayoutProfile:'reduced'});
+        r.render(source, cfg, 5501);
+        assert(r.lastSummary.laneGrid);
+        const pixels = Buffer.from(r.layers.hud_cid_lane.cv.d);
+        const turnPixels = Buffer.from(r.layers.hud_nav.cv.d);
+        source.cidVision.lane.w += 20;
+        source.cidVision.lane.hash = 'changed-aspect';
+        r.lastHudCidLaneKey = '';
+        r.render(source, Object.assign({}, cfg, {hudShowRoad:false}), 5502);
+        assert(pixels.some(Boolean) && pixels.equals(Buffer.from(r.layers.hud_cid_lane.cv.d)));
+        assert(turnPixels.equals(Buffer.from(r.layers.hud_nav.cv.d)));
+        assert(!r.layers.hud_road.visible);
+        // Native single and stacked rows now use their own canvas.
         const nativeModel = mkModel();
         nativeModel.cidVision = { app: 'unknown' };
         const nav = nativeModel.telemetry.hudNav;
@@ -5399,27 +5435,27 @@ function inBox(x, y, box) {
         const row = { lanes: [{ follows: ['STRAIGHT_ON'], others: [], hi: true },
             { follows: [], others: ['RIGHT'], hi: false }], rec: 0, markers: ['SOLID','DASHED','SOLID'] };
         const nativeSettings = Object.assign({}, baseSettings, { hudNativeLaneStyle: 'redraw', hudLayoutProfile: 'reduced' });
-        const lanePixels = cv => Buffer.from(cv.d.slice(4 * cv.w * (nav.show.lanes.next ? 134 : 164)));
         for (const stacked of [false, true]) {
             nav.show.lanes = stacked ? Object.assign({}, row, { next: row }) : row;
-            r.render(nativeModel, Object.assign({}, nativeSettings, { hudLayoutProfile: 'standard' }), 5510);
-            const full = r.layers.hud_nav.cv;
-            const reference = lanePixels(full);
-            assert(reference.some(Boolean));
             r.render(nativeModel, nativeSettings, 5520);
-            assert.deepStrictEqual(r.layers.hud_nav.cv.h, full.h, 'Reduced HUD must expand for native lanes');
-            assert(lanePixels(r.layers.hud_nav.cv).equals(reference), 'Native lane pixels must match standard');
-            assert(!r.layers.hud_cid_lane.visible, 'No duplicate lane layer');
-            assert.strictEqual(r.lastSummary.hudLaneSource, 'native_inline');
+            assert.deepStrictEqual(r.layers.hud_nav.rect, reducedRect);
+            const lanes = r.layers.hud_cid_lane;
+            assert(lanes.visible && lanes.cv.d.some(Boolean));
+            if (stacked) {
+                const half = lanes.cv.d.length / 2;
+                assert(lanes.cv.d.slice(0, half).some(Boolean) && lanes.cv.d.slice(half).some(Boolean));
+            }
+            assert(!rectsOverlap(lanes.rect, reducedRect));
+            assert.strictEqual(r.lastSummary.hudLaneSource, 'native_layer');
         }
         nav.junctionTrigger = true;
         r.render(nativeModel, nativeSettings, 5540);
         assert(r.lastSummary.showHudNativeLane && r.layers.hud_cid_lane.visible);
         nav.junctionTrigger = false;
         r.render(nativeModel, nativeSettings, 5550);
-        assert(!r.layers.hud_cid_lane.visible && lanePixels(r.layers.hud_nav.cv).some(Boolean));
+        assert(r.layers.hud_cid_lane.visible && r.layers.hud_cid_lane.cv.d.some(Boolean));
 
-        // 7c. Reduced-Height mode: turn + hud_cid_lane -> lifts hud_nav & hud_road cleanly above hud_cid_lane with 0 overlap
+        // 7c. Adding CID lanes must preserve the compact card.
         r.render(mkModel({
             telemetry: {
                 speedKmh: 55, stage: 'D', driveMode: 'comfort', media: { bcStep: 1, active: false },
@@ -5431,6 +5467,7 @@ function inBox(x, y, box) {
             },
             cidVision: { daemonAlive: true, app: 'amap', lane: Object.assign({ active: true }, demoLane), junction: { active: false, rgba: null }, layout: vc.layout },
         }), Object.assign({}, baseSettings, { hudLayoutProfile: 'reduced' }), 5700);
+        assert.deepStrictEqual(r.layers.hud_nav.rect, reducedRect);
         assert.strictEqual(r.layers.hud_road.visible, true, 'Reduced-Height turn+lane must keep hud_road visible');
         assert.strictEqual(rectsOverlap(r.layers.hud_road.rect, r.layers.hud_nav.rect), false, 'Reduced-Height turn+lane: hud_road and hud_nav must have 0 overlap');
         assert.strictEqual(rectsOverlap(r.layers.hud_nav.rect, r.layers.hud_cid_lane.rect), false, 'Reduced-Height: hud_nav and hud_cid_lane must have 0 overlap');
@@ -5644,7 +5681,7 @@ function inBox(x, y, box) {
             hudShowRoad: false, hudShowTurn: true, hudShowVitals: true, hudJunctionMode: 'auto',
         }, 1850);
         assert.strictEqual(Boolean(rIat.layers.hud_nav && rIat.layers.hud_nav.visible), true, 'hudShowRoad=false with hudShowTurn=true must keep hud_nav strip visible');
-        assert.strictEqual(rIat.layers.hud_nav.rect.h, 44, 'hudShowRoad=false must shrink turn strip to 44px arrow+distance only');
+        assert.strictEqual(rIat.layers.hud_nav.rect.h, 64, 'Hiding the road must preserve strip geometry');
         assert.strictEqual(Boolean(rIat.layers.hud_road && rIat.layers.hud_road.visible), false, 'hudShowRoad=false must hide hud_road');
         rIat.render(hudModel, {
             enabled: true, hudNavMode: 'own_nav_minimap', hudLine1: 'efficiency_gear',
@@ -5848,7 +5885,7 @@ function inBox(x, y, box) {
         const laneSrc = fs.readFileSync(path.join(ROOT, 'tools', 'cockpit-fullview', 'files', 'cockpit_lane_inject.js'), 'utf8');
         assert(laneSrc.indexOf('fs.watch(dir') >= 0, 'cockpit_lane_inject must use zero-polling fs.watch when dormant');
         assert(laneSrc.indexOf('cachedPmgSchema') >= 0 && laneSrc.indexOf('initBackoffMs') >= 0, 'cockpit_lane_inject must cache schema and backoff on error');
-        assert(laneSrc.indexOf('clearPromise = sendLanes([], ++state.uid)') >= 0, 'cockpit_lane_inject shutdown must await lane clear promise');
+        assert(laneSrc.includes('clearPromise = pendingWrite.then(') && laneSrc.includes('return sendLanes([], ++state.uid)') && laneSrc.includes('clearPromise.then('), 'cockpit_lane_inject shutdown must await lane clear promise');
         assert.strictEqual(typeof laneInject.buildLanePayload, 'function');
 
         // 8. cockpit_vision_web.js timingSafeEqual, dynamic iface & clean socket close
@@ -6628,6 +6665,37 @@ function inBox(x, y, box) {
         }
     });
 
+    await test('v0.9.45 proc counters, process restart and missing data', () => {
+        const { sample } = require(path.join(APP_DIR, 'perf_sampler'));
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'perf-test-'));
+        const put = (file, data) => fs.writeFileSync(path.join(tmp, file), data);
+        const proc = (pid, name, ticks, born) => {
+            const f = Array(20).fill('0');
+            f[11] = ticks; f[19] = born;
+            put(pid + '/stat', '1 (' + name + ') ' + f.join(' '));
+        };
+        try {
+            for (const id of ['self','3']) fs.mkdirSync(path.join(tmp,id));
+            put('3/comm','cockpit-cid-vis');
+            proc('self','OAP (main)', 30, 9);
+            proc('3','cockpit-cid-vis', 11, 8);
+            put('stat', 'cpu 100 0 0 100 0 0 0 0\ncpu0 1\ncpu1 1');
+            put('meminfo','MemAvailable: 102400 kB');
+            const first = sample(null,1000,tmp);
+            assert.deepStrictEqual(first.data.cpuPct, {});
+            assert.strictEqual(first.data.busyPct, undefined);
+            put('stat', 'cpu 150 0 0 140 10 0 0 0\ncpu0 1\ncpu1 1');
+            proc('self','OAP (main)', 41, 9);
+            proc('3','cockpit-cid-vis', 13, 8);
+            const second = sample(first.next,6000,tmp);
+            assert.deepStrictEqual(second.data.cpuPct,{oap:11, vision:2});
+            assert.deepStrictEqual([second.data.busyPct,second.data.ioWaitPct,second.data.cores,second.data.availableMB],[50,10,2,100]);
+            put('stat', 'cpu 250 0 0 140 10 0 0 0\ncpu0 1\ncpu1 1');
+            proc('3','cockpit-cid-vis', 23, 10);
+            assert.strictEqual(sample(second.next,11000,tmp).data.cpuPct.vision, undefined);
+        } finally { fs.rmSync(tmp, {recursive:true,force:true}); }
+    });
+
     await test('CID stale images, recovery, control retry and origin crop', () => {
         const { CidVisionClient } = require(path.join(APP_DIR, 'cid_vision_client'));
         const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cid-retry-'));
@@ -6645,6 +6713,20 @@ function inBox(x, y, box) {
             for (const name of ['lane', 'junction']) fs.writeFileSync(path.join(tmp, name + '.rgba'), Buffer.alloc(4, 1));
             fresh(t, true);
             assert(vc.pollState(t).lane.active);
+            const original = vc.state.junction.rgba.buffer;
+            for (let i = 1; i <= 4; i++) {
+                img.hash = 'frame-' + i;
+                fresh(t + 300*i, true);
+                const st = vc.pollState(t + 300*i);
+                assert.strictEqual(st.junction.rgba.buffer === original, i % 2 === 0);
+                assert.strictEqual(st.imagePoolKB, 832);
+            }
+            img.hash = 'short';
+            fs.writeFileSync(path.join(tmp, 'junction.rgba'), Buffer.alloc(1));
+            fresh(t + 1500, true);
+            assert.strictEqual(vc.pollState(t + 1500).junction.hash, 'frame-4');
+            assert(!vc.pollState(t + 2100).junction.active);
+            img.hash = 'same';
             for (const age of [12000, 60000]) {
                 const st = vc.pollState(t + age);
                 assert(!st.grabberAlive && !st.lane.active && !st.junction.active);

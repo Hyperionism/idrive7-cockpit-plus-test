@@ -257,6 +257,10 @@ class CidVisionClient {
         const epoch = (req && req.laneEpoch) || 0;
         if (epoch !== this._laneEpoch) {
             this._laneEpoch = epoch;
+            this.state.junction.active = false;
+            this.state.junction.hash = '';
+            this._juncReadAt = 0;
+            this.lastStateReadMs = 0;
             this.state.lane.active = false;
             this.state.oemLane.active = false;
         }
@@ -268,6 +272,10 @@ class CidVisionClient {
         if (this._lastCtrlActive !== false && !requested) {
             this._resumeAfter = now;
             this._clearImages();
+        }
+        if (requested && this._lastCtrlActive === false) {
+            this.lastStateReadMs = 0;
+            this._resumeAfter = now;
         }
         this._lastCtrlActive = requested;
         if (key === this._failedKey && now < this._retryAt) return;
@@ -291,7 +299,31 @@ class CidVisionClient {
         this.lastCtrlWriteMs = now;
     }
 
+    // Two bounded slots per image. Publish the back slot only after a complete read.
+    _image(name, meta, capacity) {
+        const size = meta.w * meta.h * 4;
+        if (!Number.isSafeInteger(size) || size <= 0 || size > capacity) throw new Error('image size');
+        const pools = this._pools || (this._pools = {});
+        const pool = pools[name] || (pools[name] = { slots: [], index: 0 });
+        const i = 1 - pool.index;
+        const fd = fs.openSync(path.join(this.shmDir, name + '.rgba'), 'r');
+        try {
+            if (fs.fstatSync(fd).size !== size) throw new Error('frame changed');
+            if (!pool.slots[i]) {
+                pool.slots[i] = Buffer.allocUnsafe(capacity);
+                this.state.imagePoolKB = (this.state.imagePoolKB || 0) + capacity / 1024;
+            }
+            const buf = pool.slots[i].slice(0, size);
+            if (fs.readSync(fd, buf, 0, size, 0) !== size) throw new Error('short frame');
+            pool.index = i;
+            return buf;
+        } finally { fs.closeSync(fd); }
+    }
+
     _clearImages() {
+        this._pools = null;
+        this.state.imagePoolKB = 0;
+        this.state.laneHeld = false;
         this.state.grabberAlive = false;
         this.state.detected = null;
         this.state.oemLane.active = false;
@@ -335,6 +367,7 @@ class CidVisionClient {
 
         this.state.rev = Number(raw.rev) || 0;
         this.state.grabberAlive = Boolean(raw.grabberAlive);
+        this.state.laneHeld = Boolean(raw.laneHeld);
         this.state.frames = Number(raw.frames) || 0;
         this.state.side = typeof raw.side === 'string' && raw.side ? raw.side : 'unknown';
         this.state.app = typeof raw.app === 'string' && raw.app ? raw.app : 'unknown';
@@ -352,11 +385,20 @@ class CidVisionClient {
             const oStat = fs.statSync(oPath);
             if (now - oStat.mtimeMs < 15000) {
                 const oj = JSON.parse(fs.readFileSync(oPath, 'utf8'));
+                const recovery = {};
+                if (oj.recovery) {
+                    for (const key of ['clears', 'echoes', 'restores', 'missed', 'writesFailed',
+                        'dispatchMs', 'setterMs', 'echoMs', 'periodMs', 'holdMs', 'repairMs', 'reads', 'readErrors']) {
+                        const n = oj.recovery[key];
+                        if (Number.isSafeInteger(n) && n >= 0) recovery[key] = n;
+                    }
+                }
                 this.state.oemLane = {
                     active: Boolean(oj && oj.active && (oj.laneEpoch === undefined || oj.laneEpoch === this._laneEpoch)),
                     mode: String((oj && oj.mode) || 'idle'),
                     endpoint: String((oj && oj.endpoint) || 'none'),
                     laneCount: Number((oj && oj.laneCount) || 0),
+                    recovery, fallback: Boolean(oj.fallback),
                     sequence: Number(oj.sequence || 0), reason: String(oj.reason || ''),
                     lastError: String((oj && oj.lastError) || ''),
                 };
@@ -372,7 +414,7 @@ class CidVisionClient {
             const parsedLanes = Array.isArray(rLane.lanes) ? rLane.lanes : [];
             if (rLane.hash !== this.state.lane.hash || !this.state.lane.rgba) {
                 try {
-                    const buf = fs.readFileSync(path.join(this.shmDir, 'lane.rgba'));
+                    const buf = this._image('lane', rLane, 264 * 64 * 4);
                     if (buf.length === rLane.w * rLane.h * 4) {
                         this.state.lane = {
                             active: true,
@@ -406,36 +448,29 @@ class CidVisionClient {
             this.state.lane.rgba = null;
             this.state.lane.lanes = [];
         }
-        const rJunc = raw.junction || {};
+        const rJunc = raw.laneEpoch !== undefined && raw.laneEpoch !== this._laneEpoch ? {} : (raw.junction || {});
+        const image = this.state.junction;
         if (rJunc.active && rJunc.w > 0 && rJunc.h > 0 && rJunc.hash) {
-            if (rJunc.hash !== this.state.junction.hash || !this.state.junction.rgba) {
+            if (String(rJunc.hash) !== image.hash || !image.rgba) {
                 try {
-                    const buf = fs.readFileSync(path.join(this.shmDir, 'junction.rgba'));
-                    if (buf.length === rJunc.w * rJunc.h * 4) {
-                        this.state.junction = {
-                            active: true,
-                            w: rJunc.w,
-                            h: rJunc.h,
-                            hash: String(rJunc.hash),
-                            rgba: buf,
-                        };
-                    } else {
-                        this.state.junction.active = false;
-                        this.state.junction.rgba = null;
-                        this.state.junction.hash = '';
-                    }
+                    const rgba = this._image('junction', rJunc, 320 * 280 * 4);
+                    this.state.junction = { active: true, w: rJunc.w, h: rJunc.h, hash: String(rJunc.hash), rgba };
+                    this._juncReadAt = now;
                 } catch (e) {
-                    this.state.junction.active = false;
-                    this.state.junction.rgba = null;
-                    this.state.junction.hash = '';
+                    // A short read during atomic replacement may bridge one poll
+                    // only on this turn. Never show an old maneuver after reset.
+                    if (!this._juncReadAt || now < this._juncReadAt || now - this._juncReadAt > 500)
+                        image.active = false;
                 }
             } else {
-                this.state.junction.active = true;
+                image.active = true;
+                this._juncReadAt = now;
             }
         } else {
-            this.state.junction.active = false;
-            this.state.junction.rgba = null;
-            this.state.junction.hash = '';
+            image.active = false;
+            image.rgba = null;
+            image.hash = '';
+            this._juncReadAt = 0;
         }
 
         // A toolbar can change the ROI without changing the normalized image hash.

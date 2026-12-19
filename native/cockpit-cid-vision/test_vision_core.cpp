@@ -479,6 +479,13 @@ int main() {
         assert(side13 == 2 && card13.valid);
         assert(jr13.active && jr13.img.w == 320 && jr13.img.h == 280);
         assert(lr13.active && lr13.lanes.size() == 1 && lr13.lanes[0].hi);
+        pipe13.advanceTurn();
+        pipe13.processFrame(img.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr13, &jr13);
+        assert(jr13.active && !lr13.active);
+        pipe13.advanceTurn();
+        std::fill(img.begin(), img.end(), 0);
+        pipe13.processFrame(img.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &lr13, &jr13);
+        assert(!jr13.active && !lr13.active);
     }
 
     // 14. Negative test: Full-width dark BMW iDrive menu with multi-stroke text rows -> MUST reject card, lane & junction!

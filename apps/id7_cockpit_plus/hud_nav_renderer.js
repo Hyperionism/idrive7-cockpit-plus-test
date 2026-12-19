@@ -679,16 +679,16 @@ function drawHudNav(cv, m, opts) {
         const badgeStrip = !hideRoadStrip && m.exitBadge ? cleanDisplayText(m.exitBadge) : '';
         const shieldsStrip = (!hideRoadStrip && Array.isArray(m.shields)) ? m.shields.filter((s) => s && s.num).slice(0, 1) : [];
         const roadStrip = !hideRoadStrip && m.road ? cleanDisplayText(m.road) : '';
-        const hasRoadRow = Boolean(badgeStrip || shieldsStrip.length > 0 || roadStrip);
+        // A hidden street leaves its row clear without moving the distance.
 
         const midCy = Math.round(cv.h / 2);
         const arrowCx = 28;
-        const arrowScale = (hasRoadRow && cv.h >= 56) ? 0.68 : 0.58;
+        const arrowScale = (cv.h >= 56) ? 0.68 : 0.58;
         drawArrow(cv, m, arrowCx, midCy, arrowScale, col, dim);
 
         const rx = 58;
         const rMax = Math.max(40, cv.w - rx - 6);
-        if (hasRoadRow && cv.h >= 56) {
+        if (cv.h >= 56) {
             let distEndX = rx;
             if (rawDist) {
                 let dSz = 24, uSz = 14;
@@ -879,79 +879,7 @@ function drawHudNav(cv, m, opts) {
             }
         }
 
-        if (anim) {
-            const t = Math.max(0, Math.min(1, anim.t));
-            const slideT = Math.max(0, Math.min(1, (t - 0.15) / 0.85));
-            const ease = 1 - Math.pow(1 - slideT, 3); // smooth cubic ease-out after outgoing row clears
-
-            // 1. Outgoing lower lane row swiftly fades & drops away over first 30% so promoted row never collides
-            if (anim.droppedRow && t < 0.30) {
-                const dFrac = t / 0.30;
-                drawLaneRow(cv, anim.droppedRow, midX, botLaneCy + 16 * dFrac, col, dim, ACCENT_BLUE, {
-                    maxW: cv.w - 16,
-                    cellMaxW: 38,
-                    h: 44,
-                    kScale: 1.28,
-                    alpha: (1 - dFrac) * 0.90,
-                    underlineAlpha: (1 - dFrac),
-                });
-            }
-
-            // 2. If a brand-new upper tier is queued behind the promoted row, fade & tuck it in smoothly
-            if (nextRow && t > 0.44) {
-                const nFrac = Math.min(1, (t - 0.44) / 0.52);
-                drawLaneRow(cv, nextRow, midX, topLaneCy - 8 * (1 - nFrac), col, dim, ACCENT_BLUE, {
-                    maxW: 204,
-                    cellMaxW: 30,
-                    h: 28,
-                    kScale: 0.86,
-                    alpha: 0.74 * nFrac,
-                    isBack: true,
-                    underlineAlpha: 0,
-                });
-            }
-
-            // 3. Promoted lane row glides down and enlarges from upper tucked tier into primary foreground tier
-            const tgtCy = nextRow ? botLaneCy : (cv.h - 38);
-            const tgtH = nextRow ? 44 : LANE_H;
-            const tgtCellW = nextRow ? 38 : LANE_W;
-            drawLaneRow(cv, m.lanes, midX, topLaneCy + (tgtCy - topLaneCy) * ease, col, dim, ACCENT_BLUE, {
-                maxW: 204 + ((cv.w - 16) - 204) * ease,
-                cellMaxW: 30 + (tgtCellW - 30) * ease,
-                h: 28 + (tgtH - 28) * ease,
-                alpha: 0.74 + 0.26 * ease,
-                isBack: ease < 0.20,
-                underlineAlpha: Math.max(0, (ease - 0.20) / 0.80),
-            });
-        } else if (nextRow) {
-            // Two-level stacked BMW lane guidance: compact dimmer upper row tucked behind larger primary lower row
-            drawLaneRow(cv, nextRow, midX, topLaneCy, col, dim, ACCENT_BLUE, {
-                maxW: 204,
-                cellMaxW: 30,
-                h: 28,
-                kScale: 0.86,
-                alpha: 0.74,
-                isBack: true,
-                underlineAlpha: 0,
-            });
-            const botW = drawLaneRow(cv, m.lanes, midX, botLaneCy, col, dim, ACCENT_BLUE, {
-                maxW: cv.w - 16,
-                cellMaxW: 38,
-                h: 44,
-                kScale: 1.28,
-                alpha: 1,
-                underlineAlpha: 1,
-            });
-            // Subtle crisp horizon bar separating foreground primary tier from tucked upper tier
-            if (botW > 0) {
-                const sepW = Math.min(cv.w - 12, Math.round(botW + 6));
-                cv.fillRect(Math.round(midX - sepW / 2), Math.round(botLaneCy - 26), sepW, 2, [110, 148, 186, 130]);
-            }
-        } else {
-            const lw = laneW(nL, cv.w - 16);
-            const lx = Math.round((cv.w - nL * lw) / 2);
-            drawLanes(cv, m.lanes, lx, botLaneCy, lw, col, dim, ACCENT_BLUE);
-        }
+        drawGuidanceRows(cv, m, midX, col, dim, nL, nextRow, anim, topLaneCy, botLaneCy);
     } else {
         const heroTop = hasInlineHeader ? 46 : 8;
         const heroBot = botY - 40;
@@ -1006,6 +934,104 @@ function laneKeyPart(row) {
         '|' + (row.markers || []).join(',') + '|' + row.rec;
 }
 
+// Use a fixed grid only for complete, supported rows. Preserve unmarked
+// positions and ambiguous glyphs in the original cutout.
+function canDrawCidRow(lanes) {
+    return Array.isArray(lanes) && lanes.length > 0 && lanes.length <= LANES_MAX &&
+        lanes.every(l => l && Array.isArray(l.follows) && Array.isArray(l.others) &&
+            l.hi === (l.follows.length > 0) && l.follows.length + l.others.length > 0 &&
+            l.follows.concat(l.others).every(d => LANE_TURN_DIRECTIONS.indexOf(d) >= 0));
+}
+
+function drawHudLaneLayer(cv, row) {
+    cv.clear([0, 0, 0, 0]);
+    const mid = Math.round(cv.w / 2);
+    const col = [242,245,250,255], dim = [130,142,158,210];
+    if (cv.h >= 96 && (row.next || row.anim)) {
+        drawGuidanceRows(cv, { lanes: row }, mid, col, dim, row.lanes.length,
+            row.next, row.anim, 16, cv.h - 30);
+    } else {
+        drawLaneRow(cv, row, mid, Math.round((cv.h - 6) / 2), col, dim, ACCENT_BLUE,
+            { maxW: cv.w - 12, cellMaxW: 42, h: Math.max(24, Math.min(38, cv.h - 10)), alpha: 1, underlineAlpha: 1 });
+    }
+}
+
+function drawGuidanceRows(cv, m, midX, col, dim, nL, nextRow, anim, topLaneCy, botLaneCy) {
+    if (anim) {
+        const t = Math.max(0, Math.min(1, anim.t));
+        const slideT = Math.max(0, Math.min(1, (t - 0.15) / 0.85));
+        const ease = 1 - Math.pow(1 - slideT, 3); // smooth cubic ease-out after outgoing row clears
+
+        // 1. Outgoing lower lane row swiftly fades & drops away over first 30% so promoted row never collides
+        if (anim.droppedRow && t < 0.30) {
+            const dFrac = t / 0.30;
+            drawLaneRow(cv, anim.droppedRow, midX, botLaneCy + 16 * dFrac, col, dim, ACCENT_BLUE, {
+                maxW: cv.w - 16,
+                cellMaxW: 38,
+                h: 44,
+                kScale: 1.28,
+                alpha: (1 - dFrac) * 0.90,
+                underlineAlpha: (1 - dFrac),
+            });
+        }
+
+        // 2. If a brand-new upper tier is queued behind the promoted row, fade & tuck it in smoothly
+        if (nextRow && t > 0.44) {
+            const nFrac = Math.min(1, (t - 0.44) / 0.52);
+            drawLaneRow(cv, nextRow, midX, topLaneCy - 8 * (1 - nFrac), col, dim, ACCENT_BLUE, {
+                maxW: 204,
+                cellMaxW: 30,
+                h: 28,
+                kScale: 0.86,
+                alpha: 0.74 * nFrac,
+                isBack: true,
+                underlineAlpha: 0,
+            });
+        }
+
+        // 3. Promoted lane row glides down and enlarges from upper tucked tier into primary foreground tier
+        const tgtCy = nextRow ? botLaneCy : (cv.h - 38);
+        const tgtH = nextRow ? 44 : LANE_H;
+        const tgtCellW = nextRow ? 38 : LANE_W;
+        drawLaneRow(cv, m.lanes, midX, topLaneCy + (tgtCy - topLaneCy) * ease, col, dim, ACCENT_BLUE, {
+            maxW: 204 + ((cv.w - 16) - 204) * ease,
+            cellMaxW: 30 + (tgtCellW - 30) * ease,
+            h: 28 + (tgtH - 28) * ease,
+            alpha: 0.74 + 0.26 * ease,
+            isBack: ease < 0.20,
+            underlineAlpha: Math.max(0, (ease - 0.20) / 0.80),
+        });
+    } else if (nextRow) {
+        // Two-level stacked BMW lane guidance: compact dimmer upper row tucked behind larger primary lower row
+        drawLaneRow(cv, nextRow, midX, topLaneCy, col, dim, ACCENT_BLUE, {
+            maxW: 204,
+            cellMaxW: 30,
+            h: 28,
+            kScale: 0.86,
+            alpha: 0.74,
+            isBack: true,
+            underlineAlpha: 0,
+        });
+        const botW = drawLaneRow(cv, m.lanes, midX, botLaneCy, col, dim, ACCENT_BLUE, {
+            maxW: cv.w - 16,
+            cellMaxW: 38,
+            h: 44,
+            kScale: 1.28,
+            alpha: 1,
+            underlineAlpha: 1,
+        });
+        // Subtle crisp horizon bar separating foreground primary tier from tucked upper tier
+        if (botW > 0) {
+            const sepW = Math.min(cv.w - 12, Math.round(botW + 6));
+            cv.fillRect(Math.round(midX - sepW / 2), Math.round(botLaneCy - 26), sepW, 2, [110, 148, 186, 130]);
+        }
+    } else {
+        const lw = laneW(nL, cv.w - 16);
+        const lx = Math.round((cv.w - nL * lw) / 2);
+        drawLanes(cv, m.lanes, lx, botLaneCy, lw, col, dim, ACCENT_BLUE);
+    }
+}
+
 function hudNavKey(m) {
     if (!m) return '';
     const L = m.lanes && m.lanes.lanes
@@ -1031,7 +1057,7 @@ module.exports = {
     measureRoadShield,
     drawHudNav,
     drawArrow,
-    drawLaneRow,
+    drawLaneRow, drawHudLaneLayer, canDrawCidRow,
     laneWindow,
     hudRoadKey,
     hudNavKey,

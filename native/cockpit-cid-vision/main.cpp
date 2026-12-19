@@ -32,7 +32,7 @@ namespace {
 constexpr int64_t kDeadmanMs = 15000;
 constexpr int64_t kGrabChangingMs = 350;
 constexpr int64_t kGrabStaticMs = 700;
-constexpr int64_t kGrabNoCardMs = 1000;
+constexpr int64_t kGrabNoCardMs = 700;
 constexpr int64_t kGrabGoogleMs = 3000;
 constexpr int64_t kGrabTimeoutMs = 2500;
 
@@ -295,7 +295,7 @@ void writeStateJson(const std::string &shmDir, uint64_t rev, bool grabberAlive,
                     const cockpit_vision::JunctionResult &junc,
                     const cockpit_vision::CardBox &card,
                     const GrabDiag &diag,
-                    int64_t previewTs, uint64_t framesRead, const char *sideName, unsigned laneEpoch = 0) {
+                    int64_t previewTs, uint64_t framesRead, const char *sideName, unsigned laneEpoch = 0, bool laneHeld = false) {
     const std::string appName = lane.appName.empty() ? "unknown" : lane.appName;
     const std::string lanesJson = lane.active ? serializeLanesJson(lane.lanes) : "[]";
     const std::string escErr = jsonEscape(diag.lastError);
@@ -308,7 +308,7 @@ void writeStateJson(const std::string &shmDir, uint64_t rev, bool grabberAlive,
         head, sizeof(head),
         "{\"rev\":%llu,\"ts\":%lld,\"grabberAlive\":%s,\"frames\":%llu,\"side\":\"%s\",\"app\":\"%s\","
         "\"pixelFormat\":\"%s\",\"frameBytes\":%llu,\"exitCode\":%d,\"lastError\":\"%s\","
-        "\"laneEpoch\":%u,\"detected\":%s,"
+        "\"laneEpoch\":%u,\"laneHeld\":%s,\"detected\":%s,"
         "\"lane\":{\"active\":%s,\"w\":%u,\"h\":%u,\"hash\":\"%016llx\",\"roi\":\"%s\",\"lanes\":",
         (unsigned long long)rev,
         (long long)wallMs(),
@@ -320,7 +320,7 @@ void writeStateJson(const std::string &shmDir, uint64_t rev, bool grabberAlive,
         (unsigned long long)diag.frameBytes,
         diag.exitCode,
         escErr.c_str(),
-        laneEpoch, detJson.c_str(),
+        laneEpoch, laneHeld ? "true" : "false", detJson.c_str(),
         lane.active ? "true" : "false",
         lane.img.w, lane.img.h,
         (unsigned long long)lane.img.hash,
@@ -598,6 +598,8 @@ int main(int argc, char **argv) {
     unsigned lastLaneEpoch = 0;
     int staticStreak = 0;
     bool lastCardValid = false;
+    bool bridging = false;
+    int64_t laneDeadline = 0;
     bool lastLaneActive = false;
     bool lastJuncActive = false;
     bool wasActive = false;
@@ -621,14 +623,21 @@ int main(int argc, char **argv) {
         reloadConfigIfChanged(&cfg, &cfgMtime);
         const int request = ctrl.active ? (ctrl.needLane ? 1 : 0) | (ctrl.needJunction ? 2 : 0) : 0;
         if (ctrl.laneEpoch != lastLaneEpoch) {
-            pipeline.reset();
+            pipeline.advanceTurn();
+            lastStateWriteMs = 0;
+            bridging = false;
+            laneDeadline = 0;
             lastLaneEpoch = ctrl.laneEpoch;
             lastFrameFp = 0;
             nextGrabAtMs = 0;
         }
         if (prevConfig != cfgMtime || lastRequest != request) {
             lastFrameFp = 0;
+            laneDeadline = 0;
+            bridging = false;
             lastRequest = request;
+            nextGrabAtMs = 0;
+            staticStreak = 0;
         }
 
         const bool wantGrab = ctrl.active || ctrl.calibrate;
@@ -673,6 +682,7 @@ int main(int argc, char **argv) {
         if (!captureSingleFrame(shmDir, &frameBuf, &frameW, &frameH, &pixFmt, &diag)) {
             lastFrameFp = 0;
             pipeline.reset();
+            laneDeadline = 0;
             failStreak++;
             static const int64_t kBackoffsMs[4] = {3000, 10000, 30000, 60000};
             const int64_t delay = kBackoffsMs[std::min(3, failStreak - 1)];
@@ -693,7 +703,9 @@ int main(int argc, char **argv) {
 
         bool stateDirty = false;
         // Static images still need a second sample to confirm a transition.
-        if (fpUnchanged && !pipeline.needsConfirmation()) {
+        if (fpUnchanged && lastCardValid && !pipeline.needsConfirmation() && !bridging &&
+            (cachedLane.active || !ctrl.needLane || staticStreak < 1)) {
+            if (cachedLane.active) laneDeadline = afterGrab + 1500;
             staticStreak++;
         } else {
             staticStreak = 0;
@@ -704,6 +716,21 @@ int main(int argc, char **argv) {
             pipeline.processFrame(frameBuf.data(), frameW, frameH, pixFmt,
                                   cfg, ctrl.active && ctrl.needLane, ctrl.active && ctrl.needJunction,
                                   &lane, &junc, &detectedSide, &card);
+            // During a layout transition the intermediate animation can be
+            // classified as unknown or Baidu. Never refresh a held row's TTL.
+            const bool wasBridging = bridging;
+            bridging = false;
+            if (lane.active && !pipeline.needsConfirmation()) {
+                laneDeadline = afterGrab + 1500;
+            } else if (!lane.active && cachedLane.active && ctrl.needLane &&
+                       afterGrab < laneDeadline && lane.appName != "google" &&
+                       (wasBridging || !card.valid || card.dashboard != cachedCard.dashboard ||
+                        pipeline.needsConfirmation() || lane.appName == "unknown")) {
+                bridging = true;
+                lane = cachedLane;
+            } else if (!lane.active) {
+                laneDeadline = 0;
+            }
             cachedLane = lane;
             cachedJunc = junc;
             cachedCard = card;
@@ -732,7 +759,7 @@ int main(int argc, char **argv) {
             }
         }
 
-        const int64_t grabIntervalMs = (cachedLane.appName == "google")
+        const int64_t grabIntervalMs = (bridging || pipeline.needsConfirmation()) ? 150 : (cachedLane.appName == "google")
             ? kGrabGoogleMs
             : (!lastCardValid
                 ? kGrabNoCardMs
@@ -753,7 +780,7 @@ int main(int argc, char **argv) {
 
         // Write immediately on change, or heartbeat every 3s while active
         if (stateDirty || cachedLane.active || (afterGrab - lastStateWriteMs >= 3000)) {
-            writeStateJson(shmDir, ++rev, true, cachedLane, cachedJunc, cachedCard, diag, lastPreviewTs, framesRead, sideName, ctrl.laneEpoch);
+            writeStateJson(shmDir, ++rev, true, cachedLane, cachedJunc, cachedCard, diag, lastPreviewTs, framesRead, sideName, ctrl.laneEpoch, bridging);
             lastStateWriteMs = afterGrab;
         }
     }

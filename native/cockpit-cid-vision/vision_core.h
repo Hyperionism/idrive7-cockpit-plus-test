@@ -126,6 +126,7 @@ void makePreviewRgb24(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForma
 class VisionPipeline {
 public:
     void reset();
+    void advanceTurn();
     bool needsConfirmation() const {
         return laneHitStreak_ == 1 || juncHitStreak_ == 1 ||
                (laneCommitted_ && laneMissStreak_ == 1) ||
@@ -139,6 +140,7 @@ public:
 private:
     int pendingSide_ = 0;
     bool dashboard_ = false;
+    bool freshJunction_ = false;
     RoiPct pendingLane_, pendingJunction_;
     std::string laneSignature_;
     int lockedSide_ = 0;

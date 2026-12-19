@@ -1674,7 +1674,20 @@ void makePreviewRgb24(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForma
     }
 }
 
+// Retain card side and confirmed geometry across turns, never the old pixels.
+void VisionPipeline::advanceTurn() {
+    laneHitStreak_ = laneMissStreak_ = 0;
+    laneCommitted_ = false;
+    laneSignature_.clear();
+    lastLane_ = LaneResult();
+    freshJunction_ = juncCommitted_;
+    juncCommitted_ = false;
+    juncHitStreak_ = juncMissStreak_ = 0;
+    lastJunc_ = JunctionResult();
+}
+
 void VisionPipeline::reset() {
+    freshJunction_ = false;
     pendingSide_ = 0;
     dashboard_ = false;
     laneSignature_.clear();
@@ -1735,7 +1748,8 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
             card = tile;
     }
     if (card.dashboard != dashboard_) {
-        reset();
+        // Reacquire the card without invalidating a verified row or junction.
+        lockedSide_ = pendingSide_ = sideConfirmStreak_ = oppSideStreak_ = 0;
         dashboard_ = card.dashboard;
     }
     if (!card.valid) sideConfirmStreak_ = 0;
@@ -1780,6 +1794,7 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
     JunctionResult curJunc;
     if (allowJunc) {
         if (extractJunction3d(frame, fw, fh, fmt, cfg, &curJunc, side, card.valid ? &card : nullptr)) {
+            if (freshJunction_ && sameBox(curJunc.box, pendingJunction_)) juncHitStreak_ = 1;
             if (!sameBox(curJunc.box,pendingJunction_)) {
                 juncHitStreak_ = juncCommitted_ && sameMovedJunction(lastJunc_, curJunc) ? 1 : 0;
                 juncCommitted_ = false;
@@ -1808,6 +1823,7 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
         }
     }
 
+    freshJunction_ = false;
     if (allowLane) {
         LaneResult cur;
         const JunctionResult *jRef = curJunc.active ? &curJunc : (juncCommitted_ ? &lastJunc_ : nullptr);
@@ -1825,8 +1841,7 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
             const std::string signature = rowKey(cur);
             if (!sameBox(cur.box,pendingLane_) || signature != laneSignature_) {
                 const bool shifted = laneCommitted_ && !signature.empty() &&
-                    signature == rowKey(lastLane_) && std::fabs(cur.box.x - lastLane_.box.x) < 2 &&
-                    std::fabs(cur.box.y - lastLane_.box.y) <= 22;
+                    signature == rowKey(lastLane_);
                 // A missing divider may make only the OEM row ambiguous.
                 // Bridge one sample at the same location, never a new turn
                 // or a sustained sequence of inconsistent detections.
@@ -1837,7 +1852,7 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
                 const bool restored = laneCommitted_ && laneHitStreak_ == 1 &&
                     sameBox(cur.box, lastLane_.box) && signature == rowKey(lastLane_);
                 laneHitStreak_ = (shifted || restored) ? 1 : 0;
-                laneCommitted_ = bridge;
+                laneCommitted_ = bridge || shifted || restored;
             }
             pendingLane_ = cur.box;
             laneSignature_ = signature;
@@ -1848,8 +1863,7 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
                 // JPEG noise, distance changes and shorter fallback crops must
                 // not resize or rewrite the HUD texture on every capture.
                 if (laneCommitted_ && !signature.empty() && signature == rowKey(lastLane_) &&
-                    cur.img.h <= lastLane_.img.h + 2 &&
-                    std::abs(int(cur.img.w) - int(lastLane_.img.w)) < 8)
+                    lastLane_.img.h > 0)
                     cur.img = lastLane_.img;
                 laneCommitted_ = true;
                 lastLane_ = cur;

@@ -521,6 +521,10 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
       'MapFeeds::MapFeeds(const FeedConfig &base, bool cluster, bool hud, unsigned hud_fps)',
       '    : base_(base), hud_fps_(hud_fps), cluster_on_(cluster), hud_on_(hud) {}',
       'void MapFeeds::follow() {',
+      '    if (cluster_on_ != !!cluster_) {',
+      '        if (cluster_on_) {',
+      '        }',
+      '    }',
       '    if (hud_on_ && !hud_) {',
       '        FeedConfig fc = base_;',
       '        fc.target = "hud";',
@@ -1138,12 +1142,138 @@ async function testAmapOemLaneInjectorLogic() {
   assert.strictEqual(d1.action, 'send', 'Second consecutive identical Amap lane frame must send');
   assert.strictEqual(decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes } }, false).action, 'noop', 'Identical lanes must not re-send without forceReassert');
   const dRe = decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes } }, false, { forceReassert: true });
-  assert.strictEqual(dRe.action, 'send', 'Keep-alive / anti-wipe forceReassert must re-send identical Amap lanes');
+  assert.strictEqual(dRe.action, 'send', 'Event-triggered forceReassert must re-send identical Amap lanes');
   assert.strictEqual(dRe.reassert, true);
-  const { reassertDelay } = require('../tools/cockpit-fullview/files/cockpit_lane_inject');
-  assert.strictEqual(dRe.uid, d1.uid, 'A gateway clear must not create a new lane identity');
-  assert.strictEqual(reassertDelay(1000), 0);
-  assert.strictEqual(reassertDelay(20), 230);
+  assert.strictEqual(dRe.uid, d1.uid);
+  const fighting = Object.assign({}, st);
+  assert.strictEqual(decideLaneAction(fighting, ctrlOem, sample, false, { exhausted: true }).action, 'clear');
+  assert(fighting.cutoutOnly);
+  decideLaneAction(fighting, Object.assign({}, ctrlOem, { laneEpoch: 1 }), sample, false);
+  assert(!fighting.cutoutOnly);
+
+  // Exercise the worker itself with independent field callbacks, setter ACKs and timers.
+  const file = path.join(ROOT, 'tools/cockpit-fullview/files/cockpit_lane_inject.js');
+  const fakeModule = {};
+  const writes = [], statuses = [], reads = [];
+  const workerCtrl = Object.assign({}, ctrlOem);
+  const signals = {};
+  let exited = false;
+  let now = 10000, timer, receive, ack, frame = 1;
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const proxy = {
+    subscribe(opts) { receive = opts.onReceive; },
+    getValue() { return new Promise(resolve => reads.push(resolve)); },
+    setValue(name, value) {
+      assert.strictEqual(name, 'currentLaneGuiding');
+      assert(!ack, 'never overlap setters');
+      writes.push(value);
+      return new Promise(resolve => { ack = () => { ack = null; resolve(); }; });
+    }
+  };
+  const fakeFs = {
+    existsSync: () => true, statSync: () => ({ mtimeMs: now }),
+    readFileSync(name) {
+      if (name.endsWith('interfaces.json')) return JSON.stringify(mockIfaces).split('de.bmw.ProjectedModeGuiding')
+        .join('de.bmw.infotainment.navigation.projectedmodeguiding.ProjectedModeGuiding');
+      if (name.endsWith('control.json')) return JSON.stringify(workerCtrl);
+      return JSON.stringify({ app: 'amap', laneEpoch: workerCtrl.laneEpoch, frames: frame++, lane: { active: true,
+        lanes: lanes.map(l => Object.assign({ confidence: frame }, l)) } });
+    },
+    writeFileSync(name, value) { statuses.push(JSON.parse(value)); },
+    chmodSync() {}, renameSync() {}
+  };
+  const fakeRequire = name => name === 'fs' ? fakeFs :
+    name.endsWith('someip.node') ? { buildProxy: () => proxy } : require(name);
+  fakeRequire.main = fakeModule;
+  require('vm').runInNewContext(fs.readFileSync(file, 'utf8'), {
+    module: fakeModule, require: fakeRequire, Date: { now: () => now },
+    process: { argv: ['', '', '--worker', '/tmp'], on(k, fn) { signals[k] = fn; }, exit() { exited = true; } },
+    setTimeout(fn, ms) { timer = { fn, due: now + ms }; return timer; },
+    clearTimeout(t) { if (timer === t) timer = null; }
+  });
+  async function tick() {
+    const t = timer;
+    timer = null;
+    now = Math.max(now, t.due);
+    t.fn();
+    await flush();
+  }
+  await tick(); await tick(); await tick();
+  assert.strictEqual(writes.length, 1, JSON.stringify(statuses));
+  const empty = { rows: [] };
+  receive(empty); receive(empty);
+  await tick();
+  assert.strictEqual(writes.length, 1);
+  ack(); await flush(); await tick();
+  assert.strictEqual(writes.length, 2);
+  receive(writes[1]); ack(); await flush();
+  // Synthetic cadence approximates the 17:08:41–56 snapshot window.
+  for (let i = 0; i < 23; i++) {
+    now += 660;
+    receive(empty);
+    assert.strictEqual(writes.length, i + 3);
+    assert.strictEqual(writes[i + 2].rows[0].uid, writes[0].rows[0].uid);
+    receive(writes[i + 2]);
+    ack(); await flush();
+  }
+  const latest = () => statuses[statuses.length - 1];
+  assert.strictEqual(latest().recovery.restores, 24);
+  assert.strictEqual(latest().recovery.missed, 0);
+  assert.strictEqual(latest().recovery.dispatchMs, 0);
+  for (let i = 0; i < 8; i++) await tick();
+  assert.strictEqual(writes.length, 25, 'no blind refresh or confidence-only writes');
+  receive(empty); receive(empty); receive(writes[25]);
+  ack(); await flush(); await tick();
+  assert.strictEqual(writes.length, 26, 'late echo cancels queued restore');
+  for (let i = 0; i < 3; i++) {
+    now += 600;
+    receive(empty);
+    ack(); await flush();
+  }
+  now += 600;
+  receive(empty);
+  assert(latest().fallback && !latest().active);
+  assert.strictEqual(writes.length, 29, 'no further writes to an already empty field');
+  await tick();
+  assert.strictEqual(writes.length, 29);
+  assert.strictEqual(reads.length, 0);
+  workerCtrl.laneEpoch = 2;
+  await tick(); await tick();
+  ack(); await flush(); await tick();
+  assert.strictEqual(reads.length, 1, 'verify a silent setter once');
+  receive(writes[29]);
+  reads.shift()(empty);
+  await flush(); await tick();
+  assert.strictEqual(writes.length, 30, 'ignore readback overtaken by a notification');
+  receive(empty);
+  ack(); await flush(); await tick();
+  reads.shift()(empty);
+  await flush();
+  assert.strictEqual(writes.length, 32, 'confirmed empty readback triggers recovery');
+  receive({ rows: [{ uid: '99999' }] });
+  await tick();
+  ack(); await flush(); await tick();
+  assert.strictEqual(latest().mode, 'yielded');
+  assert.strictEqual(writes.length, 32, 'late ACK cannot reclaim a foreign row');
+  receive(empty);
+  await tick(); await tick();
+  ack(); await flush(); await tick();
+  assert.strictEqual(reads.length, 1);
+  workerCtrl.laneEpoch++;
+  await tick();
+  assert.strictEqual(writes[33].rows.length, 0);
+  reads.shift()(empty);
+  ack(); await flush();
+  assert.strictEqual(writes.length, 34, 'old readback cannot restore a previous maneuver');
+  await tick(); await tick();
+  assert.strictEqual(writes.length, 35);
+  signals.SIGTERM();
+  await flush();
+  assert(!exited && writes.length === 35, 'shutdown waits for outstanding setter');
+  ack(); await flush();
+  assert(!exited && writes[35].rows.length === 0, 'shutdown waits for final clear');
+  ack(); await flush();
+  assert(exited);
   // Single-frame glitch to different lanes must NOT immediately overwrite OEM lanes
   const glitchLanes = [{ hi: true, follows: ['STRAIGHT_ON'], others: [] }];
   assert.strictEqual(decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes: glitchLanes } }, false).action, 'noop', 'Single-frame glitch must be debounced');

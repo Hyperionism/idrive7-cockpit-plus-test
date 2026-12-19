@@ -17,7 +17,7 @@ const UPSTREAM_PINS = {
   idriveAppsRepo: 'robertnisipeanu/idrive-apps',
   idriveAppsCommit: '2cafdd61153b2b285aa34c2ba6c79347f2b53926',
   clusterRenderVersion: '2.9.12',
-  wazeOnClusterVersion: '2.9.12',
+  wazeOnClusterVersion: '2.9.13',
   robertnWazeAppVersion: '0.7.1'
 };
 
@@ -1273,6 +1273,7 @@ function patchHudJunctionOverlay(wocDir) {
           '    void poll_hud_junction(int64_t now_ms);',
           '    void maybe_export_preview(int64_t now_ms);',
           '    bool cluster_on_, hud_on_;',
+          '    bool sport_pause_ = false;',
           '    bool user_hud_on_ = false;',
           '    HudJunctionSpec hud_junc_;',
           '    int64_t last_hud_junc_ms_ = 0;',
@@ -1395,7 +1396,13 @@ function patchHudJunctionOverlay(wocDir) {
           '        return;',
           '    last_hud_junc_ms_ = now_ms;',
           '    const HudJunctionSpec next = read_cockpit_hud_junction();',
-          '    if (next != hud_junc_) {',
+          '    struct stat st{};',
+          '    const time_t t = std::time(nullptr);',
+          '    bool paused = false;',
+          '    for (const char *p : {"/dev/shm/cockpit-native-zoom-sport", "/tmp/cockpit-native-zoom-sport"})',
+          '        if (::stat(p, &st) == 0 && t >= st.st_mtime && t - st.st_mtime < 6) paused = true;',
+          '    if (next != hud_junc_ || paused != sport_pause_) {',
+          '        sport_pause_ = paused;',
           '        hud_junc_ = next;',
           '        follow();',
           '        if (hud_ && !user_hud_on_)',
@@ -1466,6 +1473,12 @@ function patchHudJunctionOverlay(wocDir) {
         '    s.cluster = cluster_on_;\n    s.hud = user_hud_on_;\n    if (!hud_ || !user_hud_on_) {',
         'waze-on-cluster/src/map_feeds.cpp status'
       );
+      // Keep the user's cluster request intact. follow() owns both feed lifetimes.
+      mfsc = '#include <ctime>\n' + mfsc;
+      mfsc = replaceExactOrThrow(mfsc, 'if (cluster_on_ != !!cluster_) {',
+        'const bool show_cluster = cluster_on_ && !sport_pause_;\n    if (show_cluster != !!cluster_) {', 'sport gate');
+      mfsc = replaceExactOrThrow(mfsc, 'if (cluster_on_) {', 'if (show_cluster) {', 'sport follow');
+      mfsc = replaceExactOrThrow(mfsc, 's.cluster = cluster_on_;', 's.cluster = !!cluster_;', 'sport status');
       fs.writeFileSync(mfscPath, mfsc, 'utf8');
     }
   }

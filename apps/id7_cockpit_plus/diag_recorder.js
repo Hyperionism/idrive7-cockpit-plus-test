@@ -10,6 +10,7 @@ const fs = require('fs');
 const net = require('net');
 const path = require('path');
 const zlib = require('zlib');
+const perfSampler = require('./perf_sampler');
 const { renderQrPng } = require('./qr_gen');
 
 const DEFAULT_TRACE_PATH = '/tmp/cockpit-plus-trace.jsonl';
@@ -145,6 +146,8 @@ class DiagRecorder {
         if (this.active) return true;
         this.active = true;
         this.startedAt = now;
+        this._perf = null;
+        this._nextPerf = now;
         this._lastNavSig = '';
         this._lastMediaSource = '';
         this.framesWritten = 0;
@@ -169,6 +172,7 @@ class DiagRecorder {
     stop(reason, nowMs) {
         const now = typeof nowMs === 'number' ? nowMs : Date.now();
         if (!this.active) return false;
+        this._preview = this._perf = null;
         this.recordEvent('rec_stop', { reason: reason || 'manual', events: this.eventsWritten, frames: this.framesWritten }, now);
         this.flush(now);
         this.active = false;
@@ -214,6 +218,16 @@ class DiagRecorder {
 
         const t = (model && model.telemetry) || {};
         const hn = t.hudNav || {};
+        if (now >= this._nextPerf) {
+            this._nextPerf = now + 5000;
+            const perf = perfSampler.sample(this._perf, now);
+            this._perf = perf && perf.next;
+            if (perf) {
+                perf.data.resident = perfSampler.resident();
+                perf.data.uploadKB = sum && sum.uploadKB;
+                this.recordEvent('perf', perf.data, now);
+            }
+        }
         const cv = (model && model.cidVision) || {};
         // Only record the transition, never the media source label or metadata.
         const source = (t.media && t.media.source) || '';
@@ -227,7 +241,7 @@ class DiagRecorder {
             hudSlots, hud.hudLayoutProfile, hud.hudYieldReason, hud.hudLaneSource, hudJunction,
             hud.showHudMain, hud.showOwnHudNav, hud.turnCardReason, hud.mapHeld, hud.mapSlotLocked,
             hud.hostingState, hud.wazeStatus && hud.wazeStatus.state, hud.independentPanel, cv.capture,
-            cv.oemLane && cv.oemLane.sequence,
+            cv.oemLane && cv.oemLane.sequence, hn.laneEpoch, cv.laneHeld, hud.sportPaused, hud.phoneCallYield,
             hn.routeActive ? 1 : 0,
             hn.guide || '',
             hn.hasLanes ? 1 : 0,
@@ -270,9 +284,13 @@ class DiagRecorder {
                 side: cv.side || 'unknown',
                 laneRoi: cv.lane && cv.lane.active ? cv.lane.roi : null,
                 juncRoi: cv.junction && cv.junction.active ? (cv.junction.roi || 'unknown') : null,
+                laneHeld: cv.laneHeld || undefined, laneGrid: hud.laneGrid || undefined,
+                laneEpoch: hn.laneEpoch, sportPaused: hud.sportPaused,
+                imagePoolKB: cv.imagePoolKB, callYield: hud.phoneCallYield,
                 oem: cv.oemLane || null,
                 err: cv.lastError || '',
                 rw: sum ? sum.rightWidgetPage : 'off',
+                peakDetail: mem.rss >= 175 * 1048576 ? perfSampler.resident() : undefined,
                 rssMB: Math.round(mem.rss / 1048576), heapMB: Math.round(mem.heapUsed / 1048576),
                 externalMB: Math.round((mem.external || 0) / 1048576),
                 coverKB: Math.round((t.media && t.media.coverCacheBytes || 0) / 1024),
@@ -303,7 +321,12 @@ class DiagRecorder {
             ensureDir(this.framesDir);
 
             const stamp = String(now) + '_' + this.session;
-            const rgb = fs.readFileSync(pPath);
+            if (!this._preview) this._preview = Buffer.allocUnsafe(st.size);
+            const rgb = this._preview;
+            const fd = fs.openSync(pPath, 'r');
+            try {
+                if (fs.readSync(fd, rgb, 0, rgb.length, 0) !== rgb.length) return;
+            } finally { fs.closeSync(fd); }
             const png = encodeRgb24HalfSizePng(rgb, 640, 240);
             if (png) {
                 fs.writeFileSync(path.join(this.framesDir, 'cid_' + stamp + '.png'), png);
