@@ -296,7 +296,7 @@ function buildLanePayload(endpoint, parsedLanes, uid) {
 
 // Coalesce gateway clears. A stream of empty rows cannot flood the bus.
 function reassertDelay(ageMs) {
-    return Math.max(40, 250 - Math.max(0, ageMs));
+    return Math.max(0, 250 - Math.max(0, ageMs));
 }
 
 function decideLaneAction(state, ctrl, visionState, foreignActive, opts) {
@@ -333,7 +333,7 @@ function decideLaneAction(state, ctrl, visionState, foreignActive, opts) {
             state.pendingKey = '';
             state.pendingCount = 0;
             if (forceReassert) {
-                state.uid = (state.uid || 0) + 1;
+                // A reassertion restores the same physical row, not a new maneuver.
                 return { action: 'send', lanes: vLane.lanes, uid: state.uid, reassert: true };
             }
             return { action: 'noop' };
@@ -446,6 +446,7 @@ function runWorker(shmDir) {
     let needsReassert = false;
     let lastReason = 'startup';
     let lastSentUid = 0;
+    let echoedUid = 0;
     let lastSelfSendAt = 0;
     let lastError = '';
     let schemaHints = '';
@@ -508,6 +509,7 @@ function runWorker(shmDir) {
                     if (!hasRows) {
                         if (!v || !Array.isArray(v.rows)) return;
                         foreignLanes = false;
+                        echoedUid = 0;
                         if (!needsReassert && state.injected && oemConfirmed && !foreignBmw) {
                             needsReassert = true;
                             scheduleTick(reassertDelay(nowEv - lastSelfSendAt));
@@ -517,7 +519,10 @@ function runWorker(shmDir) {
                         if (!state.injected || !isFinite(rowUid) || rowUid !== lastSentUid) {
                             foreignLanes = true;
                             needsReassert = false;
-                        } else needsReassert = false;
+                        } else {
+                            echoedUid = rowUid;
+                            needsReassert = false;
+                        }
                     }
                 };
                 try {
@@ -606,7 +611,7 @@ function runWorker(shmDir) {
         const vst = readJsonSafe(path.join(dir, 'state.json'), 3000);
         const foreign = foreignBmw || foreignLanes;
         const now = Date.now();
-        const keepAliveDue = Boolean(state.injected && oemConfirmed && !foreign && (now - lastSelfSendAt >= 1500));
+        const keepAliveDue = Boolean(state.injected && oemConfirmed && echoedUid !== lastSentUid && !foreign && (now - lastSelfSendAt >= 1500));
         // If a vehicle cannot represent a blank, retract any previous row
         // and leave the independently verified CID cutout visible.
         if (vst && vst.lane && vst.lane.active && Array.isArray(vst.lane.lanes) &&

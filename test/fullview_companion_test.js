@@ -1141,7 +1141,8 @@ async function testAmapOemLaneInjectorLogic() {
   assert.strictEqual(dRe.action, 'send', 'Keep-alive / anti-wipe forceReassert must re-send identical Amap lanes');
   assert.strictEqual(dRe.reassert, true);
   const { reassertDelay } = require('../tools/cockpit-fullview/files/cockpit_lane_inject');
-  assert.strictEqual(reassertDelay(1000), 40);
+  assert.strictEqual(dRe.uid, d1.uid, 'A gateway clear must not create a new lane identity');
+  assert.strictEqual(reassertDelay(1000), 0);
   assert.strictEqual(reassertDelay(20), 230);
   // Single-frame glitch to different lanes must NOT immediately overwrite OEM lanes
   const glitchLanes = [{ hi: true, follows: ['STRAIGHT_ON'], others: [] }];

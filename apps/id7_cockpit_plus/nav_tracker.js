@@ -661,7 +661,6 @@ class NavTracker {
             if (this.turnKey !== '' && this.lanesAt <= nowMs - 200) {
                 this.lanes = null;
             }
-            if (this.turnKey) ++this.laneEpoch;
             this.turnKey = k;
             this.lanesSeenForTurn = Boolean(this.lanes);
             this.lanesSwitchedToMiniMap = false;
@@ -670,6 +669,7 @@ class NavTracker {
 
     _reset(nowMs, keepBmwDart) {
         ++this.laneEpoch;
+        this.displayLaneKey = '';
         this.turn = null;
         if (!keepBmwDart) {
             this.dart = null;
@@ -1109,6 +1109,12 @@ class NavTracker {
             )
         );
         const curJuncKey = show ? this._keyOf(show) : '';
+        // Several maneuver feeds may alternate between events. Invalidate
+        // the lane strip only when the selected projected maneuver changes.
+        if (isProjected && curJuncKey) {
+            if (this.displayLaneKey && curJuncKey !== this.displayLaneKey) ++this.laneEpoch;
+            this.displayLaneKey = curJuncKey;
+        }
         if (!isProjected) {
             this.junctionHoldUntilMs = 0;
             this.lastTurnDistForJunc = null;

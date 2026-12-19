@@ -378,14 +378,17 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     int fgRows = 0;
     int skippedFgRows = 0;
     for (int y = 0; y < validRows; y++) {
-        int rowFg = 0;
+        int rowFg = 0, run = 0, longestRun = 0;
         for (int x = 0; x < rw; x++) {
             const size_t idx = (size_t)y * rw + x;
-            if (!bgMask[idx] && distMap[idx] > bgTol) rowFg++;
+            if (!bgMask[idx] && distMap[idx] > bgTol) {
+                ++rowFg;
+                longestRun = std::max(longestRun, ++run);
+            } else run = 0;
         }
         if (rowFg > 0) {
             fgRows++;
-            if (rowFg > rimWidthThresh) {
+            if (longestRun > rimWidthThresh) {
                 skipRow[(size_t)y] = 1;
                 skippedFgRows++;
             }
@@ -1567,6 +1570,12 @@ bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
 
     // 2. Dynamic anchor to detected guidance card bottom (adapts to 10.25" & 12.3", LHD & RHD, normal & shifted cards)
     if (card && card->valid && card->pct.w >= 14.0f) {
+        // The toolbar moves the whole card by 18% of screen height.
+        // On highways the service banner can truncate the detected card.
+        if (card->pct.y >= 16 && card->pct.y <= 23 &&
+            card->pct.y + card->pct.h < 60 && (!juncPtr || !juncPtr->active) &&
+            acceptLane(adj(RoiPct{10.5f,49.7f,29.0f,10.8f}),
+                       rhd ? "laneUpperShifted_rhd" : "laneUpperShifted", true)) return true;
         const float botPct = card->pct.y + card->pct.h;
         // Inset x by 2.0% and bottom by 1.2% so rounded bottom corners never touch bright daytime map!
         const float safeBot = botPct - 1.2f;
@@ -1592,7 +1601,10 @@ bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
         if (card && card->valid && card->pct.y < 10.0f &&
             acceptLane(adj(RoiPct{10.5f,32.8f,29.0f,9.0f}), rhd ? "laneUpper_rhd" : "laneUpper", true)) return true;
         if (acceptLane(adj(cfg.laneUpper), rhd ? "laneUpper_rhd" : "laneUpper", true)) return true;
-        if (acceptLane(adj(cfg.laneUpperShifted), rhd ? "laneUpperShifted_rhd" : "laneUpperShifted", true)) return true;
+        // Respect explicit custom crops, but expand the old default past the arrow stems.
+        RoiPct shifted = cfg.laneUpperShifted;
+        if (shifted.y == 45 && shifted.h == 10.8f) shifted.y = 49.7f;
+        if (acceptLane(adj(shifted), rhd ? "laneUpperShifted_rhd" : "laneUpperShifted", true)) return true;
         if (acceptLane(adj(cfg.laneLower), rhd ? "laneLower_rhd" : "laneLower", true)) return true;
         if (acceptLane(adj(cfg.laneLowerMid), rhd ? "laneLowerMid_rhd" : "laneLowerMid", true)) return true;
     }
@@ -1718,7 +1730,8 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
         LaneResult check;
         if (hasCarplayDock(frame, fw, fh, fmt, tile.side) &&
             extractLaneCutout(frame, fw, fh, fmt, cfg, &check, tile.side, &tile) &&
-            check.roiName == lastLane_.roiName && check.img.hash == lastLane_.img.hash)
+            check.roiName == lastLane_.roiName &&
+            (!check.lanes.empty() || check.img.hash == lastLane_.img.hash))
             card = tile;
     }
     if (card.dashboard != dashboard_) {
@@ -1811,15 +1824,16 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
             };
             const std::string signature = rowKey(cur);
             if (!sameBox(cur.box,pendingLane_) || signature != laneSignature_) {
-                const bool shifted = laneCommitted_ && signature == laneSignature_ &&
-                    cur.img.hash == lastLane_.img.hash && std::fabs(cur.box.x - lastLane_.box.x) < 2 &&
+                const bool shifted = laneCommitted_ && !signature.empty() &&
+                    signature == rowKey(lastLane_) && std::fabs(cur.box.x - lastLane_.box.x) < 2 &&
                     std::fabs(cur.box.y - lastLane_.box.y) <= 22;
                 // A missing divider may make only the OEM row ambiguous.
                 // Bridge one sample at the same location, never a new turn
                 // or a sustained sequence of inconsistent detections.
                 const bool bridge = laneCommitted_ && laneHitStreak_ >= 2 &&
-                    sameBox(cur.box, lastLane_.box) &&
-                    (cur.lanes.empty() || lastLane_.lanes.empty());
+                    std::fabs(cur.box.x - lastLane_.box.x) < 2 &&
+                    (cur.lanes.empty() || lastLane_.lanes.empty() ||
+                     std::fabs(cur.box.y - lastLane_.box.y) > 10);
                 const bool restored = laneCommitted_ && laneHitStreak_ == 1 &&
                     sameBox(cur.box, lastLane_.box) && signature == rowKey(lastLane_);
                 laneHitStreak_ = (shifted || restored) ? 1 : 0;
@@ -1830,6 +1844,13 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
             laneHitStreak_++;
             laneMissStreak_ = 0;
             if (laneHitStreak_ >= 2) {
+                // Preserve the best full-height strip for the same maneuver.
+                // JPEG noise, distance changes and shorter fallback crops must
+                // not resize or rewrite the HUD texture on every capture.
+                if (laneCommitted_ && !signature.empty() && signature == rowKey(lastLane_) &&
+                    cur.img.h <= lastLane_.img.h + 2 &&
+                    std::abs(int(cur.img.w) - int(lastLane_.img.w)) < 8)
+                    cur.img = lastLane_.img;
                 laneCommitted_ = true;
                 lastLane_ = cur;
             }

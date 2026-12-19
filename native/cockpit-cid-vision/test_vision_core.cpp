@@ -682,9 +682,21 @@ int main() {
         // Occlude the map badge as a volume toast would. Only current verified
         // arrows can keep the dashboard active during the occlusion.
         fillRectBgra(img,fw,fh,badge,544,badge+34,578,64,64,64);
-        step(); step(); assert(l.active && l.lanes.size()==2);
+        drawUpArrowBgra(img,fw,fh,tile+360,280,245,245,245);
+        step(); assert(l.active && l.lanes.size()==2);
+        step(); assert(l.active && l.lanes.size()==2);
         fillRectBgra(img,fw,fh,badge,544,badge+34,578,10,120,230);
         fillRectBgra(img,fw,fh,badge+8,548,badge+22,570,255,255,255);
+        // Seven arrowheads together exceed the old rim threshold. Every
+        // centreline must remain connected from head to stem.
+        fillRectBgra(img,fw,fh,tile,270,tile+720,350,116,76,60);
+        for (int i=-3;i<=3;++i) drawUpArrowBgra(img,fw,fh,tile+360+i*52,280,255,255,255);
+        step(); step(); assert(l.active && l.lanes.size()==7);
+        for (unsigned y=5;y+5<l.img.h;++y)
+            assert(l.img.rgba[(y*l.img.w+l.img.w/2)*4+3]);
+        fillRectBgra(img,fw,fh,tile,270,tile+720,350,116,76,60);
+        drawUpArrowBgra(img,fw,fh,tile+360,280,255,255,255);
+        drawRightArrowBgra(img,fw,fh,tile+424,280,255,255,255);
         // Three vertically stacked short glyphs between dashed separators.
         for (int y=280; y<328; y+=16) {
             fillRectBgra(img,fw,fh,tile+254,y,tile+257,y+8,210,208,210);
