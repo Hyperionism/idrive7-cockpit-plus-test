@@ -1427,7 +1427,7 @@ static std::vector<ParsedLane> classifyLaneSpans(const ImageRgba &cutout, bool k
     int maxSpanH = 0;
     int globalMaxLum = 1;
     for (size_t i = 0; i < spans.size(); i++) {
-        int peak = 0;
+        int hist[256] = {};
         for (int y = 0; y < h; y++) {
             for (int x = spans[i].x0; x <= spans[i].x1; x++) {
                 const size_t o = ((size_t)y * w + x) * 4;
@@ -1437,9 +1437,12 @@ static std::vector<ParsedLane> classifyLaneSpans(const ImageRgba &cutout, bool k
                 }
                 if (cutout.rgba[o + 3] < 100) continue;
                 const int lum = lumaOf(cutout.rgba[o], cutout.rgba[o + 1], cutout.rgba[o + 2]);
-                if (lum > peak) peak = lum;
+                ++hist[lum];
             }
         }
+        // Ignore isolated compression highlights in both local and row references.
+        int peak = 255, remaining = 4;
+        while (peak && (remaining -= hist[peak]) > 0) --peak;
         spans[i].maxLum = peak;
         const int sh = (spanYMax[i] >= spanYMin[i]) ? (spanYMax[i] - spanYMin[i] + 1) : 0;
         if (sh > maxSpanH) maxSpanH = sh;
@@ -1474,26 +1477,60 @@ static std::vector<ParsedLane> classifyLaneSpans(const ImageRgba &cutout, bool k
             }
         }
         if (!stemCount || sw < sh * 0.22f) continue;
-        const float stem = (float)stemSum / stemCount;
+        float stem = (float)stemSum / stemCount;
+        // Prefer a continuous bottom stem when a second lobe biases the mean.
+        int best = 0, run = 0, bestEnd = x0, second = 0;
+        for (int x = x0; x <= x1; ++x) {
+            int hits = 0;
+            for (int y = yMax - sh / 4; y <= yMax; ++y) hits += ink(x,y);
+            if (hits >= sh * 0.21f) { ++run; continue; }
+            if (run > best) { second = best; best = run; bestEnd = x - 1; }
+            else second = std::max(second, run);
+            run = 0;
+        }
+        if (run > best) { second = best; best = run; bestEnd = x1; }
+        else second = std::max(second, run);
+        // Two comparable full-length stems are ambiguous (e.g. a text glyph).
+        if (second && second * 3 >= best * 2) continue;
+        if (best && (stem < bestEnd - best || stem > bestEnd + 1))
+            stem = bestEnd - (best - 1) * 0.5f;
         int stemRows = 0;
         for (int y = yMax - sh / 4; y <= yMax; ++y) {
             if (ink((int)std::lround(stem), y)) ++stemRows;
         }
         if (stemRows < sh * 0.20f) continue;
+        // Limit the influence of unusually tall labels in a neighbouring column.
+        const int normH = std::max(sh, std::min(sh * 4 / 3, (int)std::lround(maxSpanH * 0.92f)));
         const float arm = std::max(3.0f, sh * 0.32f);
+        int brightCount = 0, headCount = 0, wings = 0;
+        int gaps[2] = {}, solid[2] = {}, diagonal[2] = {}, highOuter[2] = {};
         int left = 0, right = 0, tip = 0, hiL = 0, hiC = 0, hiR = 0;
         int returnL = 0, returnR = 0, crownL = 0, crownR = 0;
         for (int y = yMin; y <= yMax; ++y) {
-            const float ny = (float)(y - yMin) / sh;
+            const float ny = (float)(y - yMin) / normH;
+            int middle[2] = {}, outer[2] = {}, shoulder[2] = {};
             for (int x = x0; x <= x1; ++x) {
                 if (!ink(x,y)) continue;
                 const size_t o = ((size_t)y * w + x) * 4;
-                const bool bright = lumaOf(cutout.rgba[o], cutout.rgba[o+1], cutout.rgba[o+2]) >= globalMaxLum * 0.75f;
+                const int lum = lumaOf(cutout.rgba[o], cutout.rgba[o+1], cutout.rgba[o+2]);
+                const bool bright = lum >= std::max(145.0f, globalMaxLum * 0.75f);
+                if (lum >= std::max(145.0f, globalMaxLum * 0.72f)) ++brightCount;
                 const float dx = x - stem;
                 if (ny < 0.08f && std::fabs(dx) <= sh * 0.10f) ++tip;
                 // Read the colour inside the arrowhead; a few antialiased
                 // pixels at the very tip alone may be too dim.
-                if (ny < 0.20f && std::fabs(dx) <= sh * 0.10f && bright) ++hiC;
+                const int side = dx > 0;
+                const float ax = std::fabs(dx) / normH;
+                if (ny < 0.20f && std::fabs(dx) <= sh * 0.10f) {
+                    ++headCount;
+                    if (bright) ++hiC;
+                }
+                if (ax > 0.13f && ax < 0.31f) ++middle[side];
+                if (ax >= 0.32f) ++outer[side];
+                if (ax > 0.10f && ax < 0.24f) ++shoulder[side];
+                if (ny < 0.13f && ax > 0.39f) ++highOuter[side];
+                if (ny > 0.28f && ny < 0.52f && ax > 0.12f && ax < 0.33f &&
+                    std::fabs(ax + ny - 0.55f) < 0.10f) ++diagonal[side];
                 if (ny < 0.75f && dx < -arm) { ++left; if (bright) ++hiL; }
                 if (ny < 0.75f && dx > arm) { ++right; if (bright) ++hiR; }
                 if (ny < 0.20f && dx < -arm) ++crownL;
@@ -1501,21 +1538,38 @@ static std::vector<ParsedLane> classifyLaneSpans(const ImageRgba &cutout, bool k
                 if (ny > 0.51f && ny < 0.76f && dx < -arm) ++returnL;
                 if (ny > 0.51f && ny < 0.76f && dx > arm) ++returnR;
             }
+            if (ny < 0.30f && shoulder[0] && shoulder[1]) ++wings;
+            for (int side = 0; side < 2; ++side) {
+                if (ny >= 0.22f && ny <= 0.54f && outer[side] && middle[side] <= normH / 16)
+                    ++gaps[side];
+                if (ny < 0.50f && outer[side] && middle[side] >= normH * 0.14f)
+                    ++solid[side];
+            }
         }
         const int minArm = std::max(5, sh * sh / 105);
         const bool hasLeft = left >= minArm;
         const bool hasRight = right >= minArm;
         // A U-turn crown can cover the stem tip, but its outer leg
         // reaches both the top and lower half. A compound branch does not.
-        const bool uLeft = crownL >= minArm && returnL >= minArm;
-        const bool uRight = crownR >= minArm && returnR >= minArm;
-        const bool straight = !uLeft && !uRight && tip >= std::max(3, sh / 7);
+        const bool upTip = tip >= std::max(3, sh / 7);
+        const bool upHead = upTip && wings >= std::max(2, sh / 13);
+        auto hook = [&](int side, int crown, int back) {
+            return back >= minArm && gaps[side] >= std::max(2, normH / 9) &&
+                (crown >= minArm || (upHead && solid[side] >= 2));
+        };
+        const bool uLeft = hook(0, crownL, returnL);
+        const bool uRight = hook(1, crownR, returnR);
+        const bool straight = upTip && ((!uLeft && !uRight) || upHead);
+        auto slight = [&](int side) {
+            return highOuter[side] >= minArm && diagonal[side] >= minArm &&
+                solid[side] <= normH / 5 && diagonal[side] > solid[side] * 6;
+        };
         ParsedLane pl;
-        pl.hi = spans[i].maxLum >= globalMaxLum * 0.72f;
+        pl.hi = brightCount >= std::max(4, normH * normH / 150);
         std::vector<std::string> dirs;
         if (straight) dirs.push_back("STRAIGHT_ON");
-        if (hasLeft) dirs.push_back(uLeft ? "UTURN_LEFT" : "LEFT");
-        if (hasRight) dirs.push_back(uRight ? "UTURN_RIGHT" : "RIGHT");
+        if (hasLeft) dirs.push_back(uLeft ? "UTURN_LEFT" : slight(0) ? "SLIGHT_LEFT" : "LEFT");
+        if (hasRight) dirs.push_back(uRight ? "UTURN_RIGHT" : slight(1) ? "SLIGHT_RIGHT" : "RIGHT");
         if (dirs.empty()) continue;
 
         if (pl.hi) {
@@ -1523,9 +1577,12 @@ static std::vector<ParsedLane> classifyLaneSpans(const ImageRgba &cutout, bool k
                 // Separate bright recommended branch from dim non-recommended branch in compound lane
                 for (size_t d = 0; d < dirs.size(); d++) {
                     const std::string &dn = dirs[d];
-                    const bool branchHi = (dn == "LEFT" && hiL >= 6 && hiL * 3 >= left) ||
-                                          (dn == "RIGHT" && hiR >= 6 && hiR * 3 >= right) ||
-                                          (dn == "STRAIGHT_ON" && hiC >= 3 && hiC * 3 >= tip);
+                    const int minBright = std::max(4, normH * normH / 220);
+                    const bool branchHi = dn == "STRAIGHT_ON"
+                        ? hiC >= std::max(3, minBright / 2) && hiC * 3 >= headCount
+                        : dn.find("LEFT") != std::string::npos
+                            ? hiL >= minBright && hiL * 3 >= left
+                            : hiR >= minBright && hiR * 3 >= right;
                     if (branchHi) pl.follows.push_back(dn);
                     else pl.others.push_back(dn);
                 }

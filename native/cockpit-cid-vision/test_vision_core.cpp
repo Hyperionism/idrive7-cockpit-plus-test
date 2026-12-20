@@ -675,6 +675,53 @@ int main() {
         assert(turns[0].follows[0] == (dir < 0 ? "UTURN_LEFT" : "UTURN_RIGHT"));
     }
 
+    // Mirror each case. Keep a full-height reference arrow next to the grey turn.
+    for (int dir : {-1, 1}) {
+        const std::string turn = dir < 0 ? "LEFT" : "RIGHT";
+        ImageRgba g;
+        g.w = 144; g.h = 64;
+        auto reset = [&]() {
+            g.rgba.assign(144*64*4, 0);
+            drawUpArrowBgra(g.rgba,144,64,120,4,255,255,255);
+        };
+        auto box = [&](int x, int y, int end, int bottom, int level) {
+            const int a = 45 + dir*x, b = 45 + dir*end;
+            fillRectBgra(g.rgba,144,64,std::min(a,b),y,std::max(a,b)+1,bottom,level,level,level);
+        };
+        for (int cut : {0, 8, 10, 12}) {
+            reset();
+            box(-4,14,4,52-cut,82);
+            box(0,12,16,20,82);
+            for (int k=0;k<13;++k) box(14+k,4+k,14+k,29-k,82);
+            box(-1,32,1,33,255);
+            auto lanes = classifyLaneArrows(g,true);
+            assert(lanes.size()==2 && !lanes[0].hi && lanes[0].others==std::vector<std::string>{turn});
+        }
+        for (bool diagonal : {false,true}) for (int light=0;light<4;++light) {
+            reset();
+            const int side = (light & 1) ? 255 : 82, up = (light & 2) ? 255 : 82;
+            if (diagonal) {
+                for (int k=0;k<25;++k) box(k-3,28-k,k+3,34-k,side);
+                for (int k=0;k<14;++k) box(13+k,4+k,27,5+k,side);
+                box(-4,30,4,52,side);
+                const auto simple = classifyLaneArrows(g,true);
+                assert(simple.size()==2 && (simple[0].hi ? simple[0].follows : simple[0].others)
+                    == std::vector<std::string>{"SLIGHT_"+turn});
+            } else {
+                box(0,14,26,20,side);
+                box(22,15,30,34,side);
+                for(int k=0;k<10;++k) box(16+k,33+k,36-k,34+k,side);
+            }
+            drawUpArrowBgra(g.rgba,144,64,45,4,up,up,up);
+            const auto lanes = classifyLaneArrows(g,true);
+            assert(lanes.size()==2 && lanes[0].hi==(light!=0));
+            std::vector<std::string> yes,no;
+            ((light & 2) ? yes : no).push_back("STRAIGHT_ON");
+            ((light & 1) ? yes : no).push_back((diagonal ? "SLIGHT_" : "UTURN_")+turn);
+            assert(lanes[0].follows==yes && lanes[0].others==no);
+        }
+    }
+
     // 20. Dashboard: the badge stays on the left of the map. Only the
     // card position mirrors, and a bright half-map never becomes a junction.
     for (bool rhd : {false,true}) {

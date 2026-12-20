@@ -5,8 +5,7 @@
 // Clean-room on-demand BMW OEM native lane injector for Amap (AutoNavi).
 // Runs as User=cia_13002 (CarPlay UID) so BMW's ProjectedModeGuiding service
 // accepts lane guidance updates when the user explicitly selects OEM lane mode.
-// Dormant (0% CPU, zero SOME/IP calls) unless control.json sets
-// laneOutputMode="oem" AND state.json reports app="amap" with valid lanes.
+// Explicit diagnostic sessions may also observe lane fields without injection.
 // Strict Node 8.16.2 / ES2017, zero external dependencies, zero BMW schema shipped.
 'use strict';
 
@@ -234,6 +233,8 @@ function buildLaneStruct(laneSchema, parsedLanes, uid) {
         }
         for (const pl of parsedLanes) {
             if (fDir && !supportsEnum(fDir, pl.follows[0] || 'NONE')) return null;
+            // A single-direction schema cannot preserve two recommended branches.
+            if (!fDirs && pl.follows.length > 1) return null;
             if (fDirs && !fits(fDirs, pl.follows)) return null;
             if (fOthers ? !fits(fOthers, pl.others) : pl.others.length) return null;
         }
@@ -488,11 +489,12 @@ function connectSomeipProxy(someipMod, schema, instanceName) {
     });
 }
 
-function sendLanesToProxy(pmgProxy, endpoint, parsedLanes, uid) {
+function sendLanesToProxy(pmgProxy, endpoint, parsedLanes, uid, onPayload) {
     if (!pmgProxy || !endpoint) return Promise.resolve({ ok: false, error: 'not_ready' });
     try {
         const payload = buildLanePayload(endpoint, parsedLanes, uid);
         if (!payload) return Promise.resolve({ ok: false, error: 'unsupported_lane_schema' });
+        if (onPayload) onPayload(payload);
         if (endpoint.kind === 'setter') {
             if (typeof pmgProxy.setValue === 'function') {
                 return Promise.resolve(pmgProxy.setValue(endpoint.name, payload, 2000))
@@ -516,10 +518,101 @@ function sendLanesToProxy(pmgProxy, endpoint, parsedLanes, uid) {
     return Promise.resolve({ ok: false, error: 'no_transport_fn' });
 }
 
+function wantsInjection(c) {
+    return Boolean(c && c.active && c.needLane !== false && c.laneOutputMode === 'oem');
+}
+
+function traceSession(c) {
+    return c && /^[a-f0-9]{16}$/.test(c.laneTrace) ? c.laneTrace : '';
+}
+
+// One bounded journal shared across worker restarts. Only decoded lane structures
+// and numeric/enum guidance metadata are recorded, never routes or descriptions.
+function laneJournal(dir) {
+    const file = path.join(dir, 'lane_protocol.jsonl');
+    let session = '', mode = '', epoch = 0, pending = '', index = 0;
+    function flush() {
+        if (!pending) return;
+        const lines = pending;
+        pending = '';
+        try {
+            if (fs.existsSync(file) && fs.lstatSync(file).size + Buffer.byteLength(lines) > 1024 * 1024)
+                fs.renameSync(file, file + '.1');
+            fs.appendFileSync(file, lines, { mode: 0o644, flag: fs.constants.O_WRONLY |
+                fs.constants.O_CREAT | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW });
+        } catch (e) { /* diagnostics must not interfere with writes */ }
+    }
+    function event(kind, data) {
+        if (!session) return;
+        try {
+            const t = process.hrtime();
+            const entry = { ts: Date.now(), monoUs: t[0] * 1e6 + Math.floor(t[1] / 1000),
+                session, mode, epoch, index: ++index, kind, data };
+            let line = JSON.stringify(entry);
+            if (line.length > 32768) {
+                entry.data = { oversized: true };
+                line = JSON.stringify(entry);
+            }
+            pending += line + '\n';
+            if (pending.length >= 16384) flush();
+        } catch (e) { /* malformed optional field */ }
+    }
+    function sync(ctrl) {
+        flush();
+        const next = traceSession(ctrl);
+        const nextMode = wantsInjection(ctrl) ? 'inject' : 'observe';
+        const changed = session !== next || mode !== nextMode;
+        session = next;
+        mode = nextMode;
+        epoch = ctrl && ctrl.laneEpoch || 0;
+        if (changed) event('start', { output: ctrl && ctrl.laneOutputMode });
+        return changed;
+    }
+    return { sync, event, flush, active: () => !!session };
+}
+
 function runWorker(shmDir) {
     const dir = shmDir || DEFAULT_SHM_DIR;
     const state = { injected: false, lastKey: '', pendingKey: '', pendingCount: 0, uid: 100 };
-    let pmgProxy = null;
+    const journal = laneJournal(dir);
+    let pmgProxy = null, guideProxy = null, guideBound = false;
+    let snapshotDue = false, activeSession = '';
+    function observeGuidance() {
+        if (!guideProxy || guideBound || !journal.active()) return;
+        guideBound = true;
+        ['currentLaneGuiding', 'nextIntersection', 'conclusiveDart', 'guidingProvider'].forEach(name => {
+            if (!cachedGSchema.fields[name]) return;
+            const receive = value => {
+                if (!journal.active()) return;
+                let data = value;
+                if (name === 'nextIntersection') {
+                    const d = value && value.distance;
+                    data = { rawDistance: d && d.rawDistance, unit: d && d.unit };
+                } else if (name === 'conclusiveDart') {
+                    // Keep maneuver changes without street names, coordinates or icon URLs.
+                    const values = [];
+                    function visit(obj, depth) {
+                        if (!obj || typeof obj !== 'object' || depth > 5 || values.length >= 12) return;
+                        Object.keys(obj).forEach(key => {
+                            const v = obj[key];
+                            if (/^(direction|rawDistance|distanceToDestination|combinedManeuverType)$/.test(key) &&
+                                (typeof v === 'number' || (typeof v === 'string' && /^[A-Z0-9_]{1,48}$/.test(v))))
+                                values.push([key,v]);
+                            else if (depth < 5 && !Array.isArray(v)) visit(v,depth+1);
+                        });
+                    }
+                    visit(value,0);
+                    data = values;
+                }
+                journal.event('guidance.' + name, data);
+            };
+            try {
+                const sub = guideProxy.subscribe ? guideProxy.subscribe({ name, onReceive: receive }) :
+                    guideProxy.subscribeField(name, receive);
+                Promise.resolve(sub).catch(() => journal.event('subscribe_error', name));
+            } catch (e) { journal.event('subscribe_error', name); }
+        });
+    }
     let endpoint = null;
     let someipReady = false;
     let initPending = false;
@@ -570,7 +663,7 @@ function runWorker(shmDir) {
                 schemaLoaded = true;
             }
             endpoint = findLaneEndpoint(cachedPmgSchema);
-            if (!endpoint) {
+            if (!endpoint && !(cachedPmgSchema && cachedPmgSchema.fields.currentLaneGuiding && journal.active())) {
                 lastError = 'unsupported_schema';
                 publishStatus('unsupported', 0);
                 return;
@@ -593,6 +686,7 @@ function runWorker(shmDir) {
                 pmgProxy = p;
                 const onLaneEv = (v, readback) => {
                     if (!v || !Array.isArray(v.rows)) return;
+                    if (readback !== true) journal.event('pmg.notify', v);
                     if (stopped) {
                         // A foreign takeover during shutdown cancels the queued clear.
                         if (v.rows.length !== 1 || !v.rows[0] || Number(v.rows[0].uid) !== lastSentUid) foreignLanes = true;
@@ -624,16 +718,15 @@ function runWorker(shmDir) {
                     }
                 };
                 try {
-                    if (typeof pmgProxy.subscribe === 'function') {
-                        pmgProxy.subscribe({ name: 'currentLaneGuiding', onReceive: onLaneEv });
-                    } else if (typeof pmgProxy.subscribeField === 'function') {
+                    const sub = typeof pmgProxy.subscribe === 'function' ?
+                        pmgProxy.subscribe({ name: 'currentLaneGuiding', onReceive: onLaneEv }) :
                         pmgProxy.subscribeField('currentLaneGuiding', onLaneEv);
-                    }
-                } catch (e) { /* optional */ }
+                    Promise.resolve(sub).catch(() => journal.event('subscribe_error', 'pmg'));
+                } catch (e) { journal.event('subscribe_error', 'pmg'); }
                 // Some PMG variants do not notify the writer. A single readback
                 // after silence replaces periodic speculative setter calls.
                 const field = cachedPmgSchema.fields && cachedPmgSchema.fields.currentLaneGuiding;
-                if (field && field.getter && endpoint.name === 'currentLaneGuiding' &&
+                if (field && field.getter && endpoint && endpoint.name === 'currentLaneGuiding' &&
                     typeof pmgProxy.getValue === 'function') {
                     verifyField = () => {
                         const revision = fieldRevision, seq = sendSeq, current = recovery;
@@ -642,11 +735,13 @@ function runWorker(shmDir) {
                         current.stats.reads = (current.stats.reads || 0) + 1;
                         Promise.resolve().then(() => pmgProxy.getValue('currentLaneGuiding', 1000)).then(v => {
                             reading = false;
+                            journal.event('pmg.verify', { seq, value: v });
                             if (stopped || seq !== sendSeq || current !== recovery ||
                                 revision !== fieldRevision || foreignBmw || foreignLanes) return;
                             onLaneEv(v, true);
                         }, () => {
                             reading = false;
+                            journal.event('pmg.verify_error', { seq });
                             current.stats.readErrors = (current.stats.readErrors || 0) + 1;
                         });
                     };
@@ -657,16 +752,18 @@ function runWorker(shmDir) {
                     const gInst = gInstKeys.length ? gInstKeys[0] : 'Main_Instance';
                     return connectSomeipProxy(someip, cachedGSchema, gInst).then((gp) => {
                         if (stopped || !gp) return;
+                        guideProxy = gp;
+                        observeGuidance();
                         const onGuideEv = (v) => {
+                            journal.event('guidance.state', v);
                             foreignBmw = (v === 'ACTIVE' || v === 'CALCULATING_ROUTE' || v === 2);
                             if (foreignBmw) { recovery.forget(); scheduleTick(0); }
                         };
-                        if (typeof gp.subscribe === 'function') {
-                            gp.subscribe({ name: 'guidanceState', onReceive: onGuideEv });
-                        } else if (typeof gp.subscribeField === 'function') {
+                        const subscription = typeof gp.subscribe === 'function' ?
+                            gp.subscribe({ name: 'guidanceState', onReceive: onGuideEv }) :
                             gp.subscribeField('guidanceState', onGuideEv);
-                        }
-                    }).catch(() => { /* optional */ });
+                        Promise.resolve(subscription).catch(() => journal.event('subscribe_error', 'guidanceState'));
+                    }).catch(() => { journal.event('subscribe_error', 'guidance'); });
                 }
                 return null;
             }).then(() => {
@@ -698,7 +795,14 @@ function runWorker(shmDir) {
 
     function sendLanes(lanes, uid) {
         if (!someipReady || !pmgProxy || !endpoint) return Promise.resolve({ ok: false, error: 'not_ready' });
-        return sendLanesToProxy(pmgProxy, endpoint, lanes, uid);
+        if (!journal.active()) return sendLanesToProxy(pmgProxy, endpoint, lanes, uid);
+        const seq = sendSeq, session = activeSession;
+        return sendLanesToProxy(pmgProxy, endpoint, lanes, uid, value =>
+            journal.event('pmg.write', { seq, reason: stopped ? 'shutdown' : lastReason, value })
+        ).then(result => {
+            if (session === activeSession) journal.event('pmg.result', { seq, ok: result.ok });
+            return result;
+        });
     }
 
     let lastStatusWriteAt = 0;
@@ -722,12 +826,29 @@ function runWorker(shmDir) {
         timer = null;
         if (stopped) return;
         const ctrl = readJsonSafe(path.join(dir, 'control.json'), 15000);
-        if (!ctrl || !ctrl.active || ctrl.needLane === false || ctrl.laneOutputMode !== 'oem') {
+        const inject = wantsInjection(ctrl);
+        if (!inject && (!traceSession(ctrl) || state.injected || writing || state.pendingKey)) {
             shutdown();
             return;
         }
+        activeSession = ctrl.laneTrace;
+        if (journal.sync(ctrl)) snapshotDue = journal.active();
         initSomeipIfNeeded();
-        if (!someipReady || !endpoint) {
+        if (someipReady && journal.active()) {
+            observeGuidance();
+            if (snapshotDue) {
+                snapshotDue = false;
+                const field = cachedPmgSchema.fields.currentLaneGuiding;
+                if (field && field.getter && typeof pmgProxy.getValue === 'function') {
+                    // Diagnostic snapshots never feed recovery or alter ownership.
+                    const session = ctrl.laneTrace;
+                    Promise.resolve().then(() => pmgProxy.getValue('currentLaneGuiding', 1000))
+                        .then(value => { if (!stopped && session === activeSession) journal.event('pmg.snapshot', value); },
+                            () => journal.event('pmg.snapshot_error'));
+                }
+            }
+        }
+        if (!inject || !someipReady || !endpoint) {
             scheduleTick(500);
             return;
         }
@@ -850,20 +971,22 @@ function runWorker(shmDir) {
         if (state.injected && !foreignBmw && !foreignLanes) {
             state.injected = false;
             clearPromise = pendingWrite.then(() => {
-                if (!foreignBmw && !foreignLanes) return sendLanes([], ++state.uid);
+                if (!foreignBmw && !foreignLanes) { ++sendSeq; return sendLanes([], ++state.uid); }
             });
         }
         publishStatus('idle', 0);
-        const guard = setTimeout(() => { process.exit(0); }, 500);
+        journal.flush();
+        const guard = setTimeout(() => { journal.flush(); process.exit(0); }, 500);
         if (guard && typeof guard.unref === 'function') guard.unref();
-        clearPromise.then(() => { clearTimeout(guard); process.exit(0); }, () => { clearTimeout(guard); process.exit(0); });
+        const finish = () => { journal.flush(); clearTimeout(guard); process.exit(0); };
+        clearPromise.then(finish, finish);
     }
     process.on('SIGTERM', shutdown);
     process.on('SIGINT', shutdown);
 }
 
 // Zero-polling dormant supervisor: uses kernel fs.watch (0 timers, 0 SOME/IP connections when idle/parked)
-// and spawns the SOME/IP worker child ONLY when control.json explicitly activates laneOutputMode="oem".
+// A manual diagnostic session can also request a read-only observer.
 function runService(shmDir) {
     const dir = shmDir || DEFAULT_SHM_DIR;
     try { if (!fs.existsSync(dir)) fs.mkdirSync(dir); } catch (e) { /* ignore */ }
@@ -885,7 +1008,7 @@ function runService(shmDir) {
         checkScheduled = false;
         if (stopped) return;
         const ctrl = readJsonSafe(path.join(dir, 'control.json'), 15000);
-        const wantWorker = Boolean(ctrl && ctrl.active && ctrl.needLane !== false && ctrl.laneOutputMode === 'oem');
+        const wantWorker = wantsInjection(ctrl) || !!traceSession(ctrl);
         if (wantWorker && !worker) {
             try {
                 const child = childProcess.fork(__filename, ['--worker', dir], { stdio: 'ignore' });
@@ -942,6 +1065,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+    laneJournal, wantsInjection, traceSession,
     buildInterfaceSchema,
     zeroValue,
     findLaneEndpoint,

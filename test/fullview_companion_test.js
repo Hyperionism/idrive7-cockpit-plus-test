@@ -1024,7 +1024,7 @@ async function testVisionCalibrationWebServer() {
 async function testAmapOemLaneInjectorLogic() {
   const {
     buildInterfaceSchema, findLaneEndpoint, summarizeLaneSchema,
-    buildLanePayload, decideLaneAction, laneRecovery, connectSomeipProxy, sendLanesToProxy,
+    buildLanePayload, decideLaneAction, laneRecovery, connectSomeipProxy, sendLanesToProxy, laneJournal,
   } = require(path.join(ROOT, 'tools', 'cockpit-fullview', 'files', 'cockpit_lane_inject.js'));
   const mockIfaces = {
     datatypes: {
@@ -1095,6 +1095,17 @@ async function testAmapOemLaneInjectorLogic() {
   vehicle.datatypes.AdditionalLaneInfo = { type: 'enum', items: { BLOCKED: 0, NONE: 1, ELLIPSIS: 2 } };
   vehicle.datatypes.LaneItem.members.push({ name: 'additionalLaneInfo', dataRef: 'AdditionalLaneInfo' });
   const vehicleEndpoint = () => findLaneEndpoint(buildInterfaceSchema(vehicle, 'de.bmw.ProjectedModeGuiding'));
+  const arrows = JSON.parse(JSON.stringify(vehicle));
+  Object.assign(arrows.datatypes.TurnDirection.items, { SLIGHT_LEFT: 4, SLIGHT_RIGHT: 5, UTURN_LEFT: 6, UTURN_RIGHT: 7 });
+  arrows.datatypes.LaneItem.members = arrows.datatypes.LaneItem.members.filter(m => m.name !== 'directionsToFollow');
+  const singleDir = findLaneEndpoint(buildInterfaceSchema(arrows, 'de.bmw.ProjectedModeGuiding'));
+  for (const dir of ['SLIGHT_LEFT','SLIGHT_RIGHT','UTURN_LEFT','UTURN_RIGHT']) {
+    const testLane = { hi: true, follows: [dir], others: ['STRAIGHT_ON'] };
+    const item = buildLanePayload(singleDir, [testLane], 3).rows[0].lanes[0];
+    assert.strictEqual(item.directionToFollow, dir);
+    assert.deepStrictEqual(item.otherDirections, ['STRAIGHT_ON']);
+    assert.strictEqual(buildLanePayload(singleDir, [{hi:true,follows:['STRAIGHT_ON',dir],others:[]}], 3), null);
+  }
   const row = buildLanePayload(vehicleEndpoint(), mixed, 8).rows[0];
   const withLabel = mixed.map(l => l === blank ? Object.assign({glyphX:3, glyphW:12}, l) : l);
   assert.deepStrictEqual(buildLanePayload(vehicleEndpoint(), withLabel, 8).rows[0], row);
@@ -1190,7 +1201,22 @@ async function testAmapOemLaneInjectorLogic() {
   const file = path.join(ROOT, 'tools/cockpit-fullview/files/cockpit_lane_inject.js');
   const fakeModule = {};
   const writes = [], statuses = [], reads = [];
-  const workerCtrl = Object.assign({}, ctrlOem);
+  const session = '1234567890abcdef';
+  const journalDir = mkTempDir();
+  const journalFile = path.join(journalDir, 'lane_protocol.jsonl');
+  const journal = laneJournal(journalDir);
+  journal.event('disabled', {});
+  journal.flush();
+  assert(!fs.existsSync(journalFile));
+  fs.writeFileSync(journalFile, Buffer.alloc(1024 * 1024));
+  journal.sync({ laneTrace: session });
+  journal.event('pmg.notify', payload);
+  journal.sync(null);
+  assert(fs.existsSync(journalFile + '.1'));
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(journalFile, 'utf8').trim().split('\n')[1]).data, payload);
+  fs.rmSync(journalDir, {recursive:true,force:true});
+  const recorded = [];
+  const workerCtrl = Object.assign({}, ctrlOem, {laneTrace:session,laneOutputMode:'cutout'});
   const signals = {};
   let exited = false;
   let now = 10000, timer, receive, ack, frame = 1;
@@ -1206,6 +1232,8 @@ async function testAmapOemLaneInjectorLogic() {
     }
   };
   const fakeFs = {
+    constants: fs.constants, lstatSync: () => ({size:0}),
+    appendFileSync(name, value) { recorded.push(...value.trim().split('\n').map(line => JSON.parse(line))); },
     existsSync: () => true, statSync: () => ({ mtimeMs: now }),
     readFileSync(name) {
       if (name.endsWith('interfaces.json')) return JSON.stringify(mockIfaces).split('de.bmw.ProjectedModeGuiding')
@@ -1222,7 +1250,7 @@ async function testAmapOemLaneInjectorLogic() {
   fakeRequire.main = fakeModule;
   require('vm').runInNewContext(fs.readFileSync(file, 'utf8'), {
     module: fakeModule, require: fakeRequire, Date: { now: () => now },
-    process: { argv: ['', '', '--worker', '/tmp'], on(k, fn) { signals[k] = fn; }, exit() { exited = true; } },
+    Buffer, process: { hrtime: process.hrtime, argv: ['', '', '--worker', '/tmp'], on(k, fn) { signals[k] = fn; }, exit() { exited = true; } },
     setTimeout(fn, ms) { timer = { fn, due: now + ms }; return timer; },
     clearTimeout(t) { if (timer === t) timer = null; }
   });
@@ -1233,7 +1261,20 @@ async function testAmapOemLaneInjectorLogic() {
     t.fn();
     await flush();
   }
-  await tick(); await tick(); await tick();
+  await tick(); await tick();
+  assert.strictEqual(reads.length, 1);
+  reads.shift()(payload);
+  await flush();
+  receive(payload);
+  receive({rows:[]});
+  await tick(); await tick();
+  assert.strictEqual(writes.length, 0, 'observation must never write');
+  assert(recorded.some(e => e.kind === 'pmg.snapshot' && e.mode === 'observe'));
+  assert(recorded.some(e => e.kind === 'pmg.notify' && e.data.rows.length === 0));
+  workerCtrl.laneOutputMode = 'oem';
+  await tick(); await tick();
+  reads.shift()(payload);
+  await flush();
   assert.strictEqual(writes.length, 1, JSON.stringify(statuses));
   const empty = { rows: [] };
   receive(empty); receive(empty);
@@ -1309,6 +1350,10 @@ async function testAmapOemLaneInjectorLogic() {
   assert(!exited && writes[35].rows.length === 0, 'shutdown waits for final clear');
   ack(); await flush();
   assert(exited);
+  assert(recorded.every(e => e.session === session && e.monoUs > 0));
+  assert(recorded.some(e => e.kind === 'pmg.write' && e.data.reason === 'shutdown' && !e.data.value.rows.length));
+  assert(recorded.some(e => e.kind === 'pmg.verify'));
+  assert(recorded.some(e => e.kind === 'pmg.result' && e.data.ok));
   // Single-frame glitch to different lanes must NOT immediately overwrite OEM lanes
   const glitchLanes = [{ hi: true, follows: ['STRAIGHT_ON'], others: [] }];
   assert.strictEqual(decideLaneAction(st, ctrlOem, { app: 'amap', lane: { active: true, lanes: glitchLanes } }, false).action, 'noop', 'Single-frame glitch must be debounced');

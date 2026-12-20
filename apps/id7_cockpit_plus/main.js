@@ -312,6 +312,7 @@ function createBackgroundRuntime(bg) {
                 calibrate: false, // active phone sessions are merged by updateControl
                 laneOutputMode: sleeping ? 'cutout' : laneOutputMode,
                 recordFrames: Boolean(wantDaemon && diagRecorder.active),
+                laneTrace: !sleeping && appOn && diagRecorder.active ? diagRecorder.session : '',
             }, now);
             const liveVision = visionClient.pollState(now);
             const cidVision = hudReplayActive

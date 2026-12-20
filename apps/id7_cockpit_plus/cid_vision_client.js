@@ -254,6 +254,7 @@ class CidVisionClient {
         const laneOutputMode = (req && req.laneOutputMode === 'oem') ? 'oem' : 'cutout';
         const calibrate = Boolean((req && req.calibrate) || (this._webInfo && this._webInfo.active));
         const recordFrames = Boolean(req && req.recordFrames);
+        const laneTrace = (req && req.laneTrace) || '';
         const epoch = (req && req.laneEpoch) || 0;
         if (epoch !== this._laneEpoch) {
             this._laneEpoch = epoch;
@@ -271,9 +272,9 @@ class CidVisionClient {
             this._clearImages();
         }
         this._screenSeq = screenSeq;
-        const key = (active ? '1' : '0') + (needLane ? '1' : '0') + (needJunction ? '1' : '0') + (calibrate ? '1' : '0') + (recordFrames ? '1' : '0') + ':' + laneOutputMode + ':' + epoch + ':' + screenSeq;
+        const key = (active ? '1' : '0') + (needLane ? '1' : '0') + (needJunction ? '1' : '0') + (calibrate ? '1' : '0') + (recordFrames ? '1' : '0') + ':' + laneOutputMode + ':' + epoch + ':' + screenSeq + ':' + laneTrace;
         // Write immediately on state transition, or heartbeat every 3s while active/calibrating
-        const due = key !== this.lastCtrlKey || ((active || calibrate) && now - this.lastCtrlWriteMs >= 3000);
+        const due = key !== this.lastCtrlKey || ((active || calibrate || laneTrace) && now - this.lastCtrlWriteMs >= 3000);
         if (!due) return;
         const requested = Boolean(active || calibrate);
         if (this._lastCtrlActive !== false && !requested) {
@@ -293,7 +294,7 @@ class CidVisionClient {
             laneOutputMode, laneEpoch: epoch, screenSeq,
             screenProjected: !!(req && req.screenOwner === 'PROJECTED'),
             calibrate,
-            recordFrames,
+            recordFrames, laneTrace,
             ts: now,
         }) + '\n';
         if (!writeAtomic(path.join(this.shmDir, 'control.json'), payload)) {

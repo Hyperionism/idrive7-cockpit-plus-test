@@ -206,11 +206,18 @@ function rmDirSync(dirPath) {
     } catch (e) { /* ignore */ }
 }
 
-function sessionImages(dir) {
+function sessionId(dir) {
     const marker = path.join(dir, 'session');
-    if (!fs.lstatSync(marker).isFile() || fs.statSync(marker).size !== 16) return [];
-    const id = fs.readFileSync(marker, 'utf8');
-    if (!/^[a-f0-9]{16}$/.test(id)) return [];
+    try {
+        if (!fs.lstatSync(marker).isFile() || fs.statSync(marker).size !== 16) return '';
+        const id = fs.readFileSync(marker, 'utf8');
+        return /^[a-f0-9]{16}$/.test(id) ? id : '';
+    } catch (e) { return ''; }
+}
+
+function sessionImages(dir) {
+    const id = sessionId(dir);
+    if (!id) return [];
     return fs.readdirSync(dir).filter(n => /^(cid|junc|lane)_\d+_[0-9a-f]{16}\.png$/.test(n) &&
         n.endsWith('_' + id + '.png') && fs.lstatSync(path.join(dir, n)).isFile()).sort();
 }
@@ -263,6 +270,17 @@ function collectAndPack(opts) {
         safeCopyScrubbed(path.join(diagDir, 'driver_profiles.json'), path.join(stageDir, 'driver_profiles.json'));
         safeCopyScrubbed(path.join(shmDir, 'state.json'), path.join(stageDir, 'cid_vision_state.json'));
         safeCopyScrubbed(path.join(shmDir, 'control.json'), path.join(stageDir, 'cid_vision_control.json'));
+        const id = sessionId(framesDir);
+        if (id) for (const name of ['lane_protocol.jsonl', 'lane_protocol.jsonl.1']) {
+            try {
+                const src = path.join(shmDir, name);
+                const st = fs.lstatSync(src);
+                if (!st.isFile() || st.size > 1024 * 1024) continue;
+                const rows = fs.readFileSync(src, 'utf8').split('\n').filter(line =>
+                    line.indexOf('"session":"' + id + '"') >= 0);
+                if (rows.length) fs.writeFileSync(path.join(stageDir, name), scrubText(rows.join('\n')) + '\n');
+            } catch (e) { /* optional lane recording */ }
+        }
         safeCopyScrubbed(path.join(shmDir, 'oem_lane_status.json'), path.join(stageDir, 'oem_lane_status.json'));
         safeCopyScrubbed('/var/opt/cockpit-fullview/vision_config.json', path.join(stageDir, 'vision_config.json'));
         safeCopyScrubbed('/run/cluster-render/status.txt', path.join(stageDir, 'cluster_render_status.txt'));

@@ -5227,6 +5227,10 @@ function inBox(x, y, box) {
         vc.updateControl({ active: true, needLane: true, needJunction: true }, 1000);
         const ctrlJson = JSON.parse(fs.readFileSync(path.join(tmpV, 'control.json'), 'utf8'));
         assert.strictEqual(ctrlJson.active, true);
+        vc.updateControl({active:false,laneTrace:'0123456789abcdef'}, 1001);
+        const observeControl = JSON.parse(fs.readFileSync(path.join(tmpV,'control.json')));
+        assert(!observeControl.active && !observeControl.needLane && observeControl.laneTrace==='0123456789abcdef');
+        vc.updateControl({active:true,needLane:true,needJunction:true},1002);
         fs.writeFileSync(path.join(tmpV, 'lane.rgba'), demoLane.rgba);
         fs.writeFileSync(path.join(tmpV, 'junction.rgba'), demoJunc.rgba);
         fs.writeFileSync(path.join(tmpV, 'state.json'), JSON.stringify({
@@ -6576,6 +6580,9 @@ function inBox(x, y, box) {
                 if (daemon && typeof daemon.shutdownDaemon === 'function') daemon.shutdownDaemon();
             }
 
+            const currentId = fs.readFileSync(path.join(framesDir, 'session'), 'utf8');
+            for (const suffix of ['', '.1']) fs.writeFileSync(path.join(shmMock,'lane_protocol.jsonl'+suffix),
+                JSON.stringify({session:currentId,kind:'pmg.notify'})+'\n'+JSON.stringify({session:'old',kind:'stale_lane_event'})+'\n');
             const packed = cockpitLogs.collectAndPack({
                 logsDir: outDir,
                 shmDir: shmMock,
@@ -6586,6 +6593,8 @@ function inBox(x, y, box) {
             assert.strictEqual(packed.error, null, 'collectAndPack must succeed without error: ' + packed.error);
             assert(packed.saved && fs.existsSync(path.join(outDir, packed.saved)) && packed.savedSize > 100,
                 'collectAndPack must emit non-empty .tar.gz');
+            const archive = require('zlib').gunzipSync(fs.readFileSync(path.join(outDir, packed.saved))).toString('utf8');
+            assert(archive.includes('lane_protocol.jsonl.1') && archive.includes('pmg.notify') && !archive.includes('stale_lane_event'));
 
             await new Promise((resolve, reject) => {
                 const srv = cockpitLogs.createLogExportServer({
