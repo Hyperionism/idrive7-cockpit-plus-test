@@ -185,6 +185,25 @@ bool hasBlueMapBadge(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat
 // Preserve physical columns before removing labels and separators from the HUD.
 struct LaneColumns {
     std::vector<int> separators, arrows, labels;
+    struct Glyph { int x, w; };
+    std::vector<Glyph> glyphs;
+    std::vector<uint8_t> display;
+    // Keep the source strip out of direction classification and brightness
+    // voting. Only commit it when restore() validates every cell boundary.
+    void isolate(ImageRgba &image, int cropX, int cropW) {
+        if (glyphs.empty() || separators.size() < 2) return;
+        display = image.rgba; // bounded by the existing 264 x 64 cutout
+        for (auto &g : glyphs) {
+            int left = (g.x - cropX) * image.w / cropW;
+            int right = ((g.x + g.w - cropX) * image.w + cropW - 1) / cropW;
+            g.x = left;
+            g.w = right - left;
+            for (unsigned y = 0; y < image.h; ++y) {
+                auto start = image.rgba.begin() + (y * image.w + left) * 4;
+                std::fill(start, start + g.w * 4, 0);
+            }
+        }
+    }
     bool restore(std::vector<ParsedLane> &lanes) const {
         if (lanes.size() != arrows.size() || arrows.empty()) return false;
         for (size_t i = 0; i < lanes.size(); ++i) {
@@ -213,6 +232,10 @@ struct LaneColumns {
                 if (width < height * 0.45f || width > height * 1.32f) return false;
                 if (label > startLabel + 1) return false;
                 row.emplace_back(); // NONE, no highlighted or other directions
+                if (label != startLabel && !display.empty()) {
+                    row.back().glyphX = glyphs[startLabel].x;
+                    row.back().glyphW = glyphs[startLabel].w;
+                }
             } else if (label != startLabel || width < (arrow-first)*height*0.45f ||
                        width > (arrow-first)*height*1.55f) return false;
         }
@@ -474,7 +497,7 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
 
     if (columns) columns->height = fgH;
     std::vector<uint8_t> arrowCol(rw, 0);
-    int totalRuns = 0, validArrows = 0;
+    int totalRuns = 0, validArrows = 0, anchors = 0, squareSpans = 0;
     int activeSpanRows = 0;
     const int minSpanH = std::max(8, (int)(fgH * 0.55f));
     for (size_t si = 0; si < fgSpans.size(); si++) {
@@ -493,8 +516,7 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
                 }
             }
         }
-        // A dashed separator or stacked 未划线 label has no continuous
-        // lower stem. Remove it from the HUD pixels as well as the classifier.
+        // Dashed dividers are position evidence, never arrow pixels.
         const int height = syMax - syMin + 1;
         const int width = fgSpans[si].x1 - fgSpans[si].x0 + 1;
         const int center = (fgSpans[si].x0 + fgSpans[si].x1) / 2;
@@ -513,30 +535,58 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
             }
             longest = std::max(longest, length);
         }
-        if (height < minSpanH || width < height * 0.20f || longest < height * 0.32f) {
-            if (columns && width >= 6 && height >= minSpanH) columns->labels.push_back(center);
+        if (height < minSpanH || width < height * 0.20f || longest < height * 0.32f ||
+            (bands >= 3 && width < height * 0.48f)) {
+            if (columns && width >= 6 && height >= minSpanH) {
+                columns->labels.push_back(center);
+                columns->glyphs.push_back({fgSpans[si].x0, width});
+            }
             continue;
         }
         std::fill(arrowCol.begin()+fgSpans[si].x0, arrowCol.begin()+fgSpans[si].x1+1, 1);
         if (columns) columns->arrows.push_back(center);
         ++validArrows;
+        // Road names can contain long vertical strokes. Require an arrow
+        // head over a narrow, single stem somewhere in the same row.
+        int stemRows = 0, headWidth = 0;
+        if (width >= height * 0.80f) ++squareSpans;
         for (int y = syMin; y <= syMax; y++) {
             if (skipRow[(size_t)y]) continue;
-            int runs = 0;
+            int runs = 0, inkWidth = 0;
             bool inRun = false;
             for (int x = fgSpans[si].x0; x <= fgSpans[si].x1; x++) {
                 const size_t idx = (size_t)y * rw + x;
                 const bool on = (!bgMask[idx] && distMap[idx] > bgTol);
+                if (on) ++inkWidth;
                 if (on && !inRun) { runs++; inRun = true; }
                 else if (!on) { inRun = false; }
             }
+            if (y >= syMax - height / 4 && runs == 1 && inkWidth <= height * 0.36f)
+                ++stemRows;
+            if (y <= syMin + height * 0.66f) headWidth = std::max(headWidth, inkWidth);
             if (runs > 0) {
                 totalRuns += runs;
                 activeSpanRows++;
             }
         }
+        if (stemRows >= height * 0.16f && headWidth >= height * 0.36f) ++anchors;
     }
     if (!validArrows || validArrows > 8) return false;
+    if (columns && columns->separators.empty()) {
+        // A compact turn card ends at its road-name baseline. CJK glyphs
+        // there are nearly square and shorter than a lane arrow. Use the
+        // card-relative offset so this also covers the shifted toolbar.
+        if (refCard && refCard->valid && !dashboard && validArrows >= 2 &&
+            squareSpans * 2 >= validArrows && fgH < fh * 0.075f &&
+            r.y0 + maxY < refCard->y0 + fh * 0.30f) return false;
+        if (!anchors && validArrows >= 2) return false;
+        if (validArrows >= 3 && squareSpans * 4 >= validArrows * 3 &&
+            anchors * 2 < validArrows) return false;
+    }
+    if (columns && columns->separators.size() >= 2) {
+        for (const auto &g : columns->glyphs)
+            std::fill(arrowCol.begin() + g.x, arrowCol.begin() + g.x + g.w, 1);
+    }
     // Isolated speed discs have a wide base, unlike a narrow lane stem.
     if (fgSpans.size() == 1 && fgW > fgH * 0.8f) {
         int base = 0;
@@ -593,6 +643,7 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     }
     out->w = (uint32_t)outW;
     out->h = (uint32_t)outH;
+    if (columns) columns->isolate(*out, cx0, cw);
     out->hash = fnv1a_64(out->rgba.data(), out->rgba.size());
     if (boxOut && fw > 0 && fh > 0) {
         boxOut->x = (float)(r.x0 + cx0) * 100.0f / (float)fw;
@@ -1529,6 +1580,10 @@ bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
             out->lanes = classifyLaneSpans(out->img, true);
             if (out->lanes.empty()) return false;
             if (!columns.restore(out->lanes)) out->lanes.clear();
+            else if (!columns.display.empty()) {
+                out->img.rgba.swap(columns.display);
+                out->img.hash = fnv1a_64(out->img.rgba.data(), out->img.rgba.size());
+            }
             out->active = true;
             out->roiName = tag;
             return true;
@@ -1832,7 +1887,7 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
             auto rowKey = [](const LaneResult &result) {
                 std::string key;
                 for (const auto &lane : result.lanes) {
-                    key += '|';
+                    key += lane.glyphW ? '#' : '|';
                     for (const auto &d : lane.follows) key += "+" + d;
                     for (const auto &d : lane.others) key += "-" + d;
                 }
@@ -1862,7 +1917,8 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
                 // Preserve the best full-height strip for the same maneuver.
                 // JPEG noise, distance changes and shorter fallback crops must
                 // not resize or rewrite the HUD texture on every capture.
-                if (laneCommitted_ && !signature.empty() && signature == rowKey(lastLane_) &&
+                if (laneCommitted_ && !signature.empty() && signature.find('#') == std::string::npos &&
+                    signature == rowKey(lastLane_) &&
                     lastLane_.img.h > 0)
                     cur.img = lastLane_.img;
                 laneCommitted_ = true;

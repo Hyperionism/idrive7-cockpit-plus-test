@@ -336,8 +336,8 @@ function drawHovDiamond(cv, cx, cy, s, col) {
 function drawLaneRow(cv, L, cx, cy, col, dim, accent, opts) {
     if (!L || !L.lanes || !L.lanes.length) return 0;
     const o = opts || {};
-    const win = laneWindow(L);
-    const n = Math.min(win.lanes.length, LANES_MAX);
+    const win = L.cid ? L : laneWindow(L);
+    const n = Math.min(win.lanes.length, L.cid ? 8 : LANES_MAX);
     const maxW = typeof o.maxW === 'number' ? o.maxW : (cv.w - 16);
     const cellMaxW = typeof o.cellMaxW === 'number' ? o.cellMaxW : LANE_W;
     const w = Math.min(cellMaxW, maxW / Math.max(1, n));
@@ -380,6 +380,10 @@ function drawLaneRow(cv, L, cx, cy, col, dim, accent, opts) {
         const ln = win.lanes[i];
         const lcx = x + (i + 0.5) * w;
         const hasArrows = Boolean((ln.follows && ln.follows.length) || (ln.others && ln.others.length));
+        if (!hasArrows && L.cid) {
+            if (validGlyph(ln, L.cid)) drawCidGlyph(cv, L.cid, ln, lcx, cy, w, h);
+            continue;
+        }
         if (ln.info === 'HOV' && !hasArrows) {
             drawHovDiamond(cv, lcx, cy, hovS, ln.hi ? cCol : cDim);
         } else {
@@ -936,10 +940,45 @@ function laneKeyPart(row) {
 
 // Use a fixed grid only for complete, supported rows. Preserve unmarked
 // positions and ambiguous glyphs in the original cutout.
-function canDrawCidRow(lanes) {
-    return Array.isArray(lanes) && lanes.length > 0 && lanes.length <= LANES_MAX &&
+function validGlyph(lane, src) {
+    return src && src.rgba && src.w > 0 && src.w <= 264 && src.h > 0 && src.h <= 64 &&
+        src.rgba.length === src.w * src.h * 4 && Number.isInteger(lane.glyphX) &&
+        Number.isInteger(lane.glyphW) && lane.glyphX >= 0 && lane.glyphW > 0 &&
+        lane.glyphX + lane.glyphW <= src.w;
+}
+
+// Copy only the verified cell, with area sampling to retain thin glyph strokes.
+// The CID cutout is shared with the panel. No per-cell image buffer or OCR.
+function drawCidGlyph(cv, src, lane, cx, cy, w, h) {
+    const scale = Math.min((w - 6) / lane.glyphW, (h + 4) / src.h);
+    const dw = Math.max(1, Math.round(lane.glyphW * scale));
+    const dh = Math.max(1, Math.round(src.h * scale));
+    const left = Math.round(cx - dw / 2), top = Math.round(cy - dh / 2);
+    for (let y = 0; y < dh; ++y) {
+        if (top + y < 0 || top + y >= cv.h) continue;
+        const y0 = Math.floor(y * src.h / dh), y1 = Math.ceil((y + 1) * src.h / dh);
+        for (let x = 0; x < dw; ++x) {
+            if (left + x < 0 || left + x >= cv.w) continue;
+            const x0 = Math.floor(x * lane.glyphW / dw), x1 = Math.ceil((x + 1) * lane.glyphW / dw);
+            let alpha = 0;
+            for (let sy = y0; sy < y1; ++sy)
+                for (let sx = x0; sx < x1; ++sx)
+                    alpha += src.rgba[4 * (sy * src.w + lane.glyphX + sx) + 3];
+            const p = ((top + y) * cv.w + left + x) * 4;
+            if (!alpha) continue;
+            cv.d[p] = 205; cv.d[p + 1] = 216; cv.d[p + 2] = 230;
+            cv.d[p + 3] = Math.round(alpha / ((x1 - x0) * (y1 - y0)));
+        }
+    }
+}
+
+function canDrawCidRow(lanes, src) {
+    if (!Array.isArray(lanes) || !lanes.length || lanes.length > 8) return false;
+    const mixed = lanes.some(l => l && validGlyph(l, src));
+    return (mixed || lanes.length <= LANES_MAX) && lanes.some(l => l && ((l.follows || []).length || (l.others || []).length)) &&
         lanes.every(l => l && Array.isArray(l.follows) && Array.isArray(l.others) &&
-            l.hi === (l.follows.length > 0) && l.follows.length + l.others.length > 0 &&
+            l.hi === (l.follows.length > 0) && (l.follows.length + l.others.length > 0 ||
+                (mixed && (l.glyphW === undefined || validGlyph(l, src)))) &&
             l.follows.concat(l.others).every(d => LANE_TURN_DIRECTIONS.indexOf(d) >= 0));
 }
 

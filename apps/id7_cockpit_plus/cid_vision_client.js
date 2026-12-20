@@ -397,7 +397,7 @@ class CidVisionClient {
                 const oj = JSON.parse(fs.readFileSync(oPath, 'utf8'));
                 const recovery = {};
                 if (oj.recovery) {
-                    for (const key of ['clears', 'echoes', 'restores', 'missed', 'writesFailed',
+                    for (const key of ['clears', 'echoes', 'restores', 'missed', 'writesFailed', 'fastRepairs', 'backoffs', 'readClears',
                         'dispatchMs', 'setterMs', 'echoMs', 'periodMs', 'holdMs', 'repairMs', 'reads', 'readErrors']) {
                         const n = oj.recovery[key];
                         if (Number.isSafeInteger(n) && n >= 0) recovery[key] = n;

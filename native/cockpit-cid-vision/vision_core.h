@@ -61,6 +61,8 @@ struct ImageRgba {
 
 struct ParsedLane {
     bool hi = false;
+    // Display-only strip in lane.rgba. Never a PMG direction or recommendation.
+    int glyphX = 0, glyphW = 0;
     std::vector<std::string> follows; // BMW TurnDirection enums
     std::vector<std::string> others;
 };

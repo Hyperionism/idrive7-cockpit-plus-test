@@ -304,11 +304,15 @@ function buildLanePayload(endpoint, parsedLanes, uid) {
 function laneRecovery() {
     let sentAt = null, echoedAt = null, emptyAt = null, previousClear = null;
     let failures = 0, retry = false, writeErrors = 0, repairAt = null;
-    const stats = { clears: 0, echoes: 0, restores: 0, missed: 0, writesFailed: 0 };
+    let fast = false, lastFast = null;
+    const stats = { fastRepairs: 0, backoffs: 0, readClears: 0, clears: 0, echoes: 0, restores: 0, missed: 0, writesFailed: 0 };
     return {
         stats,
         sent(now, restoring) {
             repairAt = restoring ? emptyAt : null;
+            if (restoring && fast) { lastFast = now; stats.fastRepairs++; }
+            if (!restoring) { failures = 0; lastFast = null; }
+            fast = false;
             delete stats.echoMs;
             if (restoring && emptyAt !== null) {
                 stats.restores++;
@@ -324,15 +328,21 @@ function laneRecovery() {
             if (ok) writeErrors = 0;
             else { stats.writesFailed++; writeErrors++; }
         },
-        empty(now) {
+        empty(now, readback) {
             if (sentAt === null || emptyAt !== null) return false;
             stats.clears++;
+            if (readback) stats.readClears++;
             if (previousClear !== null) stats.periodMs = Math.max(0, now - previousClear);
             previousClear = emptyAt = now;
             // A periodic clear after a stable echo is recoverable. Count only
             // restorations that disappear immediately or never echo at all.
             if (echoedAt !== null && now - echoedAt >= 200) failures = 0;
             else if (retry) { failures++; stats.missed++; }
+            // A pair of clears 16–30 ms apart can straddle a successful
+            // echo. Allow one early retry per 500 ms, never on a silent write.
+            fast = retry && failures === 1 && echoedAt !== null && !readback &&
+                (lastFast === null || now - lastFast >= 500);
+            if (failures && !fast) stats.backoffs++;
             stats.holdMs = echoedAt === null ? null : Math.max(0, now - echoedAt);
             return true;
         },
@@ -354,7 +364,8 @@ function laneRecovery() {
             if (emptyAt === null) return null;
             // Restore normal spaced clears immediately.
             // Bound rapid clear/write loops, including callbacks inside setValue.
-            return Math.max(0, Math.min(480, 120 * (1 << Math.min(failures, 2))) - Math.max(0, now - sentAt));
+            const floor = fast ? 32 : Math.min(480, 120 * (1 << Math.min(failures, 2)));
+            return Math.max(0, floor - Math.max(0, now - sentAt));
         },
         exhausted() { return failures >= 3 || writeErrors >= 3; },
         forget() { sentAt = echoedAt = emptyAt = previousClear = null; failures = 0; retry = false; },
@@ -580,7 +591,7 @@ function runWorker(shmDir) {
             connectSomeipProxy(someip, cachedPmgSchema, pmgInst).then((p) => {
                 if (stopped) return null;
                 pmgProxy = p;
-                const onLaneEv = (v) => {
+                const onLaneEv = (v, readback) => {
                     if (!v || !Array.isArray(v.rows)) return;
                     if (stopped) {
                         // A foreign takeover during shutdown cancels the queued clear.
@@ -592,7 +603,7 @@ function runWorker(shmDir) {
                     if (!v.rows.length) {
                         foreignLanes = false;
                         if (!state.injected || foreignBmw) return;
-                        if (!recovery.empty(nowEv) || writing) return;
+                        if (!recovery.empty(nowEv, readback === true) || writing) return;
                         const wait = recovery.delay(nowEv);
                         if (wait > 0) scheduleTick(wait);
                         else {
@@ -633,7 +644,7 @@ function runWorker(shmDir) {
                             reading = false;
                             if (stopped || seq !== sendSeq || current !== recovery ||
                                 revision !== fieldRevision || foreignBmw || foreignLanes) return;
-                            onLaneEv(v);
+                            onLaneEv(v, true);
                         }, () => {
                             reading = false;
                             current.stats.readErrors = (current.stats.readErrors || 0) + 1;
@@ -730,6 +741,7 @@ function runWorker(shmDir) {
         // If a vehicle cannot represent a blank, retract any previous row
         // and leave the independently verified CID cutout visible.
         let wireKey, body;
+        if (lastError === 'unsupported_lane_schema') lastError = '';
         if (vst && vst.lane && vst.lane.active && Array.isArray(vst.lane.lanes) && vst.lane.lanes.length) {
             // Ignore vision-only metadata when comparing the actual PMG row.
             body = buildLanePayload(endpoint, vst.lane.lanes, 0);
@@ -742,11 +754,18 @@ function runWorker(shmDir) {
         const dec = decideLaneAction(state, ctrl, vst, foreign, {
             wireKey, forceReassert: delay === 0, exhausted: delay === 0 && recovery.exhausted(),
         });
+        const waiting = !state.injected && state.pendingKey;
+        const diagnostic = foreign ? 'native_owner' : state.cutoutOnly ?
+            (lastReason === 'write_fallback' ? 'write_fallback' : 'gateway_fallback') :
+            vst && vst.lane && vst.lane.active && !wireKey ?
+                (lastError === 'unsupported_lane_schema' ? 'unsupported_lane_schema' : 'cutout_only') :
+                waiting ? 'confirming' : '';
         if (dec.action !== 'noop') {
             lastReason = state.cutoutOnly && dec.action === 'clear' ? 'gateway_fallback' :
                 dec.reassert ? 'gateway_clear' :
                 (dec.action === 'clear' ? (vst ? 'lane_absent' : 'vision_stale') : dec.action);
         }
+        if (diagnostic) lastReason = diagnostic;
         if (dec.action === 'send') {
             lastSentUid = dec.uid;
             const row = body.rows && body.rows[0];
@@ -805,6 +824,12 @@ function runWorker(shmDir) {
             sendSeq++;
             oemConfirmed = false;
             publishStatus('yielded', 0);
+            lastStatusWriteAt = now;
+        } else if (!state.injected && !state.cutoutOnly && (diagnostic || lastPublished === 'confirming' ||
+            lastPublished === 'unsupported_lane_schema' || lastPublished === 'cutout_only') &&
+            lastPublished !== (diagnostic || 'idle')) {
+            if (!diagnostic) lastReason = 'lane_absent';
+            publishStatus(diagnostic || 'idle', 0);
             lastStatusWriteAt = now;
         } else if (oemConfirmed && state.injected && (now - lastStatusWriteAt >= 3000)) {
             publishStatus('active', lastLaneCount);

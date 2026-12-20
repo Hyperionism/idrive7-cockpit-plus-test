@@ -275,7 +275,12 @@ class ClusterRender extends EventEmitter {
         [true, false].forEach((assets) => this.layers.forEach((l, ref) => {
             if (ClusterRender._late(l) !== canvases || (canvases && this._held(ref)) ||
                 (l.kind === 'asset' || l.kind === 'canvas' || l.kind === 'value' || l.kind === 'font') !== assets) return;
-            this._send(this._layerMsg(ref, l));
+            const create = this._layerMsg(ref, l);
+            if (l.opts.showAfterPixels && l.have && l.opts.visible) {
+                create.visible = 0;
+                l.pendingShow = true;
+            }
+            this._send(create);
                 if (l.edits.size) this._send({ op: 'edit', ref: ref, lines: Array.from(l.edits.values()).join('\n') });
                 l.hosts.forEach((m) => this._send(m));
                 l.parts.forEach((p) => {
@@ -413,6 +418,12 @@ class ClusterRender extends EventEmitter {
             l.dirty = [];
             l.dirtyBytes = 0;
             if (!this.sock.write(frameMessage(ref, 0, rects, px))) this.blocked = true;
+            // write(false) still queues the frame. The show must follow it on
+            // this socket, even if the next drain is delayed.
+            if (l.pendingShow) {
+                l.pendingShow = false;
+                this._send({ op: 'set', ref: ref, visible: 1 });
+            }
         });
         for (const ref of Array.from(this.pendingFrames.keys())) {
             if (this.blocked) break;
@@ -788,6 +799,13 @@ class ClusterRender extends EventEmitter {
         if (l.kind === 'effect') setLook(l.opts, opts);
         const m = { op: 'set', ref: ref };
         this._setFields(m, opts);
+        if (l.opts.showAfterPixels && opts.visible !== undefined) {
+            l.pendingShow = !!opts.visible && (l.whole || l.dirty.length > 0);
+            if (l.pendingShow) {
+                delete m.visible;
+                if (Object.keys(m).length === 2) return;
+            }
+        }
         own.forEach((k) => { if (opts[k] !== undefined) m[k] = opts[k]; });
         this._send(m);
     }

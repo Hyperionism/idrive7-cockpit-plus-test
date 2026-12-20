@@ -1024,7 +1024,7 @@ async function testVisionCalibrationWebServer() {
 async function testAmapOemLaneInjectorLogic() {
   const {
     buildInterfaceSchema, findLaneEndpoint, summarizeLaneSchema,
-    buildLanePayload, decideLaneAction, connectSomeipProxy, sendLanesToProxy,
+    buildLanePayload, decideLaneAction, laneRecovery, connectSomeipProxy, sendLanesToProxy,
   } = require(path.join(ROOT, 'tools', 'cockpit-fullview', 'files', 'cockpit_lane_inject.js'));
   const mockIfaces = {
     datatypes: {
@@ -1096,6 +1096,24 @@ async function testAmapOemLaneInjectorLogic() {
   vehicle.datatypes.LaneItem.members.push({ name: 'additionalLaneInfo', dataRef: 'AdditionalLaneInfo' });
   const vehicleEndpoint = () => findLaneEndpoint(buildInterfaceSchema(vehicle, 'de.bmw.ProjectedModeGuiding'));
   const row = buildLanePayload(vehicleEndpoint(), mixed, 8).rows[0];
+  const withLabel = mixed.map(l => l === blank ? Object.assign({glyphX:3, glyphW:12}, l) : l);
+  assert.deepStrictEqual(buildLanePayload(vehicleEndpoint(), withLabel, 8).rows[0], row);
+  // Log 1: a second empty notification 30 ms after an echoed restore.
+  const paired = laneRecovery();
+  paired.sent(0, false); paired.echo(5); paired.empty(1000);
+  assert.strictEqual(paired.delay(1000), 0);
+  paired.sent(1000, true); paired.echo(1006); paired.empty(1030);
+  assert.strictEqual(paired.delay(1030), 2);
+  assert.strictEqual(paired.empty(1031), false);
+  paired.sent(1032, true); paired.echo(1035); paired.empty(1048);
+  assert.strictEqual(paired.stats.fastRepairs, 1);
+  assert(paired.delay(1048) > 200, 'third clear still backs off');
+  paired.echo(1050);
+  assert.strictEqual(paired.delay(1051), null);
+  paired.empty(2010); paired.sent(2010, true); paired.empty(2040);
+  assert.strictEqual(paired.delay(2040), 210, 'silent writes do not get fast retries');
+  paired.forget();
+  assert.strictEqual(paired.delay(2041), null);
   assert.strictEqual(row.recommendedCarPositionLaneIndex, 255);
   assert.strictEqual(row.lanes[3].directionToFollow, 'RIGHT');
   assert.deepStrictEqual(row.lanes[1].otherDirections, ['STRAIGHT_ON']);

@@ -256,6 +256,10 @@ std::string serializeLanesJson(const std::vector<cockpit_vision::ParsedLane> &la
         if (i > 0) out += ",";
         out += "{\"hi\":";
         out += lanes[i].hi ? "true" : "false";
+        if (lanes[i].glyphW > 0) {
+            out += ",\"glyphX\":" + std::to_string(lanes[i].glyphX) +
+                   ",\"glyphW\":" + std::to_string(lanes[i].glyphW);
+        }
         out += ",\"follows\":[";
         for (size_t j = 0; j < lanes[i].follows.size(); j++) {
             if (j > 0) out += ",";

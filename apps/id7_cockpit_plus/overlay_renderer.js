@@ -1367,6 +1367,7 @@ class OverlayRenderer {
         }
         if (!this.cr) return null;
         const ref = this.cr.image({
+            showAfterPixels: name === 'right_widget',
             target: opts.target,
             klass: opts.klass || 'overlay',
             z: opts.z || 10,
@@ -1660,7 +1661,7 @@ class OverlayRenderer {
             showHud && !hudPauseInSport && cidLaneMode !== 'off' && (!lanesOn || selfEchoedOemLanes) && !nativeLaneLocked && cidLaneObj
         );
         const showAnyHudLane = showHudNativeLane || showHudCidLane;
-        const laneGrid = Boolean(showHudCidLane && canDrawCidRow(cidLaneObj.lanes));
+        const laneGrid = Boolean(showHudCidLane && canDrawCidRow(cidLaneObj.lanes, cidLaneObj));
         const hudLayoutProfile = s.hudLayoutProfile === 'reduced' ? 'reduced' : 'standard';
         const smallTurn = hudLayoutProfile === 'reduced';
         const isReducedHud = smallTurn && !hudJunctionActive;
@@ -2721,8 +2722,9 @@ class OverlayRenderer {
                 target: 'hud', klass: 'overlay', contend: false, visible: true, z: 15,
             }, hudLaneRect));
             const fixed = laneGrid;
-            const row = fixed ? { lanes: cidLaneObj.lanes } : null;
-            const lk = (fixed ? 'grid|' + hudNavKey({ lanes: row }) : String(cidLaneObj.hash || '')) +
+            const mixed = fixed && cidLaneObj.lanes.some(l => l.glyphW > 0);
+            const row = fixed ? { lanes: cidLaneObj.lanes, cid: mixed ? cidLaneObj : null } : null;
+            const lk = (fixed ? 'grid|' + hudNavKey({ lanes: row }) + (mixed ? '|' + cidLaneObj.hash : '') : String(cidLaneObj.hash || '')) +
                 '|' + hudLaneRect.w + 'x' + hudLaneRect.h;
             if (lk !== this.lastHudCidLaneKey || !lHudL.prevBuf) {
                 if (fixed) drawHudLaneLayer(lHudL.cv, row);

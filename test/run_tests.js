@@ -85,6 +85,36 @@ function inBox(x, y, box) {
 }
 
 (async () => {
+    await test('BC image follows the latest page pixels on drain and reconnect', () => {
+        const cr = new ClusterRender('bc-order'), sent = [];
+        const ref = cr.image({ target:'panel', w:4, h:4, visible:false, showAfterPixels:true });
+        cr.sock = { write(m) {
+            const body = m.slice(5);
+            sent.push(body[0] === 123 ? JSON.parse(body.toString()).visible : 'pixels-' + body[14]);
+            return true;
+        } };
+        cr.ready = cr.connected = true;
+        const page = n => { cr.pixels(ref, null, Buffer.alloc(64,n)); cr.set(ref,{visible:true}); };
+        page(1);
+        cr.set(ref,{visible:false});
+        assert.deepStrictEqual(sent, ['pixels-1',1,0]);
+        sent.length = 0;
+        cr.blocked = true;
+        page(2); page(3);
+        assert.deepStrictEqual(sent, []);
+        cr.blocked = false; cr._pump();
+        assert.deepStrictEqual(sent, ['pixels-3',1]);
+        sent.length = 0;
+        cr._replay(false); cr._pump();
+        assert.deepStrictEqual(sent, [0,'pixels-3',1]);
+        sent.length = 0;
+        cr.blocked = true; page(4); cr.set(ref,{visible:false});
+        cr.blocked = false; cr._pump();
+        assert.deepStrictEqual(sent, [0,'pixels-4']);
+        cr.blocked = true; page(5); cr.drop(ref);
+        cr.blocked = false; cr._pump();
+        assert.strictEqual(sent.indexOf('pixels-5'), -1);
+    });
     /* 1. ES2017 / Node 8.16.2 Syntax & Font Charset Check */
     await test('Node 8.16.2 (ES2017) syntax & baked font ASCII+degree check', () => {
         const files = fs.readdirSync(APP_DIR).filter((f) => f.endsWith('.js'));
@@ -5443,6 +5473,28 @@ function inBox(x, y, box) {
         assert(pixels.some(Boolean) && pixels.equals(Buffer.from(r.layers.hud_cid_lane.cv.d)));
         assert(turnPixels.equals(Buffer.from(r.layers.hud_nav.cv.d)));
         assert(!r.layers.hud_road.visible);
+        const glyph = {hi:false, follows:[], others:[], glyphX:2, glyphW:10};
+        const mixed = {active:true, w:120, h:40, hash:'glyph1', rgba:Buffer.alloc(120*40*4),
+            lanes:[glyph].concat(arrows)};
+        for (let y=2; y<38; y++) {
+            if (y%12 < 9) mixed.rgba.fill(255, (y*120+2)*4, (y*120+12)*4);
+            for (let x=32;x<110;x+=30) mixed.rgba.fill(255, (y*120+x)*4, (y*120+x+6)*4);
+        }
+        assert(canDrawCidRow(mixed.lanes, mixed));
+        assert(!canDrawCidRow([glyph], mixed));
+        assert(!canDrawCidRow([Object.assign({},glyph,{glyphX:119})].concat(arrows), mixed));
+        source.cidVision.lane = mixed;
+        const both = Object.assign({}, cfg, {cidLaneMode:'both', amapLaneOutput:'redraw'});
+        r.render(source, both, 5503);
+        assert(r.lastSummary.laneGrid && r.layers.cluster_cid_lane.visible);
+        const hudMixed = Buffer.from(r.layers.hud_cid_lane.cv.d);
+        const panelMixed = Buffer.from(r.layers.cluster_cid_lane.cv.d);
+        assert(hudMixed.some((n,i) => !(i%4) && n===205 && hudMixed[i+1]===216));
+        mixed.hash = 'glyph2';
+        for (let y=2;y<12;++y) mixed.rgba.fill(0,(y*120+2)*4,(y*120+12)*4);
+        r.render(source,both,5504);
+        assert(!hudMixed.equals(Buffer.from(r.layers.hud_cid_lane.cv.d)));
+        assert(!panelMixed.equals(Buffer.from(r.layers.cluster_cid_lane.cv.d)));
         // Native single and stacked rows now use their own canvas.
         const nativeModel = mkModel();
         nativeModel.cidVision = { app: 'unknown' };

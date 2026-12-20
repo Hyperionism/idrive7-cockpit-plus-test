@@ -531,6 +531,17 @@ int main() {
         assert(!extractLaneCutout(txt.data(), fw, fh, PixelFormat::BGRA32, cfg, &lr15));
     }
 
+    // Sparse square road-name fragments can pass the old run-count check.
+    {
+        auto txt = makeNightAmapBgra(false, false, 0);
+        for (int x=376; x<590; x+=45) {
+            fillRectBgra(txt,fw,fh,x,242,x+32,246,240,240,240);
+            for (int d : {0,28}) fillRectBgra(txt,fw,fh,x+d,242,x+d+4,278,240,240,240);
+        }
+        LaneResult result;
+        assert(!extractLaneCutout(txt.data(),fw,fh,PixelFormat::BGRA32,cfg,&result));
+    }
+
     // 16. Google Maps teal-green card RGB(1,97,99) + sub-bar RGB(1,67,69) -> MUST identify app="google" & skip both junction & lane!
     {
         std::vector<uint8_t> img((size_t)fw * fh * 4, 255);
@@ -713,9 +724,17 @@ int main() {
         step(); step(); assert(l.active && l.lanes.size()==3);
         assert(!l.lanes[0].hi && l.lanes[0].follows.empty() && l.lanes[0].others.empty());
         assert(l.lanes[1].follows[0]=="STRAIGHT_ON" && l.lanes[2].follows[0]=="RIGHT");
-        for (unsigned y=0; y<l.img.h; ++y)
-            for (unsigned x=0; x<l.img.w/3; ++x)
-                assert(!l.img.rgba[(y*l.img.w+x)*4+3]);
+        const auto glyph = l.lanes[0];
+        assert(glyph.glyphW > 0 && glyph.glyphX + glyph.glyphW < (int)l.img.w/3);
+        int visibleRows = 0;
+        for (unsigned y=0; y<l.img.h; ++y) {
+            const auto offset = (y*l.img.w+glyph.glyphX+glyph.glyphW/2)*4;
+            if (l.img.rgba[offset+3]) ++visibleRows;
+        }
+        assert(visibleRows >= 20);
+        const auto oldHash = l.img.hash;
+        fillRectBgra(img,fw,fh,tile+273,280,tile+287,289,240,240,240);
+        step(); assert(l.img.hash != oldHash && l.lanes.size()==3 && !l.lanes[0].hi);
         // A single lost separator must not switch to cutout or drop the row.
         fillRectBgra(img,fw,fh,tile+254,270,tile+257,350,116,76,60);
         step(); assert(l.active && l.lanes.size()==3 && pipe.needsConfirmation());
