@@ -15,6 +15,15 @@ const names = {
     record: ['Record logs (30 min)','录制日志（30 分钟）','錄製日誌（30 分鐘）'],
     stop: ['Stop recording','停止录制','停止錄製'],
     exportLogs: ['Export via phone QR','扫码导出日志','掃碼匯出日誌'],
+    finish: ['Stop recording and export','停止录制并导出','停止錄製並匯出'],
+    refreshLogs: ['Update download archive','更新下载包','更新下載包'],
+    stopExport: ['Stop sharing','关闭扫码下载','關閉掃碼下載'],
+    packing: ['Packing logs...','正在打包…','正在打包…'],
+    scan: ['Scan to download','扫码下载最新日志','掃碼下載最新日誌'],
+    failed: ['Export failed','导出失败','匯出失敗'],
+    xAxis: ['Horizontal','水平位置','水平位置'],
+    yAxis: ['Vertical','垂直位置','垂直位置'],
+    adjust: ['Turn to adjust, press to finish','旋转微调，按下完成','旋轉微調，按下完成'],
     read: ['Read UDS sensors','读取 UDS 传感器','讀取 UDS 感測器'],
     details: ['All sensor details','全部传感器详情','全部感測器詳情'],
     alerts: ['Alert previews','预警演示','警示預覽'],
@@ -39,17 +48,17 @@ const names = {
 const pages = {
     home: 'cluster nav hud layout system diagnostics',
     system: 'enabled driverProfileOwn displayTarget vehicle uiLanguage smartAlerts unitSystem tempUnit fuelEffUnit evEffUnit pressUnit coldOilC oilWarnC coolantWarnC gearboxWarnC',
-    diagnostics: 'record exportLogs read details alerts',
+    diagnostics: 'record exportLogs stopExport read details alerts',
     cluster: 'clusterSpeedOverlay speedFontStyle speedScale speedPlate speedDisplayOffset ' +
         'widgetMedia mediaBackdrop mediaShowAlbum widgetTrip tripArcTheme widgetTpms ' +
         'gearDisplay brakeIndicator cabinTempDisplay hvSocGauge iceChargeBar cornerLeftDisplay cornerRightDisplay ' +
         'belowSpeedLine1 belowSpeedLine2 belowSpeedPlate',
     nav: 'mapHostMode nativeMapZoom mapBezelFeather mapBezelFeatherCustomPx clusterPauseInSport ' +
         'clusterTurnCard turnCardTriggerM turnCardAlign turnCardScale turnCardPlate ' +
-        'clusterEtaPill etaPillScale etaPillPlate cidJunctionCluster clusterCidLaneScale cidLaneMode amapLaneOutput callsHudOnly',
+        'clusterEtaPill etaPillScale etaPillPlate cidJunctionCluster amapLaneOutput clusterCidLaneScale callsHudOnly',
     hud: 'scene hudNavMode hudLayoutProfile hudShowRoad hudShowTurn hudJunctionMode hudJunctionTriggerM ' +
-        'hudNativeLaneStyle cidLaneMode amapLaneOutput hudHeadway hudShowVitals hudLine1 hudLine2 hudLine3 hudPauseInSport',
-    layout: 'posTarget posStep left right up down reset camera top',
+        'hudShowLanes hudHeadway hudShowVitals hudLine1 hudLine2 hudLine3 hudPauseInSport',
+    layout: 'posTarget posStep xAxis yAxis reset',
 };
 const scenes = ['ordinary','junction','highway','lanes'];
 function word(key) {
@@ -65,8 +74,8 @@ function fitPage(cv) {
     function points(list) { return list.map(p=>[ox+p[0]*scale,oy+p[1]*scale]); }
     return {
         clear: c=>cv.clear(c),
-        text: (str,x,y,size,c,o)=>cv.text(str,ox+x*scale,oy+y*scale,size*scale,c,o),
-        textWidth: (str,size,o)=>cv.textWidth(str,size*scale,o)/scale,
+        text: (str,x,y,size,c,o)=>cv.text(str,Math.round(ox+x*scale),Math.round(oy+y*scale),Math.round(size*scale),c,o),
+        textWidth: (str,size,o)=>cv.textWidth(str,Math.round(size*scale),o)/scale,
         line: (x,y,u,v,w,c)=>cv.line(ox+x*scale,oy+y*scale,ox+u*scale,oy+v*scale,w*scale,c),
         polyline: (list,w,c)=>cv.polyline(points(list),w*scale,c),
         quad: (list,c)=>cv.quad(points(list),c),
@@ -86,7 +95,54 @@ function createMenu(ctx, actions) {
     let shown = false, focus = true, asleep = false, stopped = false, editing = false;
     let page = 'home', index = 0, scene = 0, surface = null, dirty = true, pending = false;
     let language, generation = 0, nextSample = 0, telemetry, reading = false;
-    let lastSnapshot = '';
+    let lastSnapshot = '', choice = null, axis = '', qr = null, bridge = null;
+    // Some touch renderers cannot own the controller. Observe only while this
+    // page owns the display. Never force a global grab or handle both paths.
+    function wantsBridge() {
+        const d = ctx.display;
+        return active() && ctx.signals && ctx.signals.watch && d && d.own && d.own() &&
+            d.active('STUDIO') && d.gpu && d.gpu.info && d.gpu.info.controller === false;
+    }
+    function syncController() {
+        if (!wantsBridge()) {
+            if (!bridge) return;
+            const old = bridge;
+            bridge = null;
+            if (old && old.sub) old.sub.shutdown();
+            return;
+        }
+        if (bridge) return;
+        const owner = bridge = {};
+        let prev;
+        function receive(v) {
+            if (owner !== bridge || !wantsBridge() || !v) return;
+            const n = v.frontRotaryEncoderOperation;
+            if (!Number.isInteger(n) || n < 0 || n > 65535) return;
+            const pb = v.frontRotaryEncoderPushButton, def = v.frontRotaryEncoderDeflection;
+            const pressed = pb === 1 || pb === 2 || /^DREHGEBER_(KURZ|LANG)_GEDRUECKT$/.test(pb);
+            let dir = '';
+            ['NORD','OST','SUED','WEST'].forEach((name,j)=>{
+                if (def === 1+j*3 || def === 2+j*3 || String(def).indexOf(name+'_')===0 &&
+                    /_(KURZ|LANG)_GEDRUECKT$/.test(def)) dir=name;
+            });
+            const old = prev;
+            prev = {n,pressed,dir};
+            if (!old) return;
+            const delta = ((n-old.n+32768)&65535)-32768;
+            if (pb===15 && def===15) return;
+            if (pressed && !old.pressed) go(keys()[index]);
+            else if (dir && dir!==old.dir) {
+                if (dir==='WEST') go('back');
+                else if (dir==='OST') go(keys()[index]);
+                else move(dir==='NORD'?-1:1);
+            } else if (delta && Math.abs(delta)<=64) move(Math.sign(delta)*Math.min(5,Math.abs(delta)));
+        }
+        ctx.signals.watch('de.bmw.infotainment.controlelements.FrontCCU','1',
+            {statusRotaryEncoderState:receive},ctx.log).then(sub=>{
+            if (bridge!==owner) sub.shutdown();
+            else owner.sub=sub;
+        }).catch(err=>ctx.log.warn('Menu controller: '+err));
+    }
     function snapshot(view) {
         const data = {};
         if (view === 'system') {
@@ -98,6 +154,11 @@ function createMenu(ctx, actions) {
             data.rss=mb(mem.rss); data.heap=mb(mem.heapUsed); data.external=mb(mem.external);
             const st=actions.recording();
             data.active=st.active;
+            const ex=st.exportState || {};
+            data.busy=!!ex.busy; data.failed=!!ex.error;
+            data.url=!st.active && ex.active && !ex.busy && !ex.error ? ex.url : '';
+            data.archive=ex.archiveName || '';
+            data.kb=Math.ceil((ex.archiveSize||0)/1024);
             data.log=st.active ? Math.ceil(st.remainSec/60)+' min   /   '+st.events+' + '+st.frames : word('off');
             const v=telemetry || {};
             data.temps=[v.oilTempC,v.coolantTempC,v.gearboxOilC].map(n=>Number.isFinite(n)?Math.round(n):'--').join(' / ')+' C';
@@ -108,11 +169,26 @@ function createMenu(ctx, actions) {
     function active() { return shown && focus && !asleep; }
     function target() { return actions.targets[settings.get('posTarget')] || actions.targets.turn_card; }
     function keys() {
-        return pages[page].split(' ').filter(k => page !== 'layout' ||
-            ((target().yKey || (k !== 'up' && k !== 'down')) &&
-             (settings.get('posTarget') === 'turn_card' || (k !== 'camera' && k !== 'top'))));
+        if (choice) return choice.options.map((v,i)=>'option'+i);
+        return pages[page].split(' ').filter(k=>{
+            if (k==='yAxis') return !!target().yKey;
+            if (k==='stopExport') {
+                const ex=actions.recording().exportState;
+                return ex && (ex.active || ex.busy);
+            }
+            if (page==='hud' && settings.get('hudNavMode')==='oem_nav_vision' && (k==='hudShowTurn'||k==='hudShowRoad')) return false;
+            if (page==='hud' && settings.get('hudNavMode')==='yield_route')
+                return !/^(scene|hudShowLanes|hudShowRoad|hudShowTurn|hudJunctionMode|hudJunctionTriggerM)$/.test(k);
+            return true;
+        });
     }
     function sync() {
+        syncController();
+        if (!active() || !stopped) {
+            axis='';
+            if (page==='layout' && choice) { index=choice.parent; choice=null; }
+        }
+        if (!active() || page!=='diagnostics') qr=null;
         const next = active() && stopped && page === 'layout';
         if (editing !== next) { editing = next; actions.editing(next); }
     }
@@ -137,7 +213,7 @@ function createMenu(ctx, actions) {
         focus = true;
         generation++;
         if (!on) {
-            surface = null;
+            surface = null; choice=null; axis='';
             page = 'home'; index = 0;
         }
         sync(); refresh();
@@ -145,6 +221,7 @@ function createMenu(ctx, actions) {
     function update(model) {
         const v = model.telemetry || {};
         if (shown) telemetry = v;
+        syncController();
         const sleep = !!(v.carLocked || v.huPowerOff);
         const stationary = v.speedKmh === 0 && !v.demo;
         if (active() && !sleep && page === 'diagnostics' && Date.now() >= nextSample) {
@@ -158,6 +235,18 @@ function createMenu(ctx, actions) {
     }
     function go(key) {
         if (!active() || !key) return;
+        if (pages[key]) { choice=null; axis=''; }
+        if (choice) {
+            const pick=choice.options[keys().indexOf(key)];
+            if (pick && (page!=='layout' || stopped)) {
+                if (choice.key==='scene') scene=pick[0];
+                else settings.set(choice.key,pick[0]);
+            }
+            index=choice.parent; choice=null;
+            generation++; sync(); refresh(); return;
+        }
+        if (axis && key==='back') { axis=''; generation++; refresh(); return; }
+        if (key!=='xAxis' && key!=='yAxis') axis='';
         const selected = keys().indexOf(key);
         if (selected >= 0) index = selected;
         if (key === 'back' && page === 'home') return ui.close('STUDIO');
@@ -172,27 +261,41 @@ function createMenu(ctx, actions) {
                 const done=()=>{ reading=false; refresh(); };
                 Promise.resolve(actions.read()).then(done,done);
             } else actions[key]();
-        } else if (key === 'scene') scene = (scene + 1) % scenes.length;
-        else if (page === 'layout' && !stopped) return;
+        } else if (page === 'layout' && !stopped) return;
         else if (key === 'reset') actions.reset();
-        else if (key === 'camera' || key === 'top') actions.preset(key === 'camera' ? 100 : 0);
+        else if (key === 'xAxis' || key === 'yAxis') axis=axis===key?'':key;
         else if (key === 'left' || key === 'right') actions.nudge(key === 'left' ? -1 : 1, 0);
         else if (key === 'up' || key === 'down') actions.nudge(0, key === 'up' ? -1 : 1);
-        else if (settings.item(key)) settings.cycle(key);
+        else {
+            const it=settings.item(key);
+            const options=key==='scene'?scenes.map((v,i)=>[i,word(v)]) :
+                it && (it.options || (it.steps && it.steps.map(v=>[v,(it.labels && it.labels[v]) || String(v)+(it.unit?' '+it.unit:'')])));
+            if (options && options.length) {
+                const value=key==='scene'?scene:settings.get(key);
+                choice={key,parent:index,options,value};
+                index=Math.max(0,options.findIndex(v=>v[0]===value));
+            } else if (it) settings.cycle(key);
+        }
         generation++; sync(); refresh();
     }
     function move(delta) {
         if (!active()) return;
+        if (axis && stopped) {
+            actions.nudge(axis==='xAxis'?delta:0,axis==='yAxis'?delta:0);
+            generation++; refresh(); return;
+        }
         const n = keys().length;
-        index = (index + delta + n) % n; generation++; refresh();
+        index = (index + delta % n + n) % n; generation++; refresh();
     }
     function paint() {
+        syncController();
         const list = keys();
         index = Math.min(index, list.length - 1);
         const size = page==='home'?6:COUNT;
         const start = Math.floor(index / size) * size;
         const view = page === 'home' ? list[index] : page;
         const data = snapshot(view);
+        if (choice) data.title=choice.key==='scene'?word('scene'):t(settings.item(choice.key).label);
         if (page==='diagnostics') {
             const key = JSON.stringify([generation,index,language,data]);
             if (key===lastSnapshot) return;
@@ -212,21 +315,36 @@ function createMenu(ctx, actions) {
             },page + '-' + key);
         }
         const rows = list.slice(start,start+size).map((key,i) => {
+            if (choice) {
+                const opt=choice.options[i+start];
+                return {key,label:t(opt[1]),checked:opt[0]===choice.value,selected:index===i+start};
+            }
+            if (key==='xAxis'||key==='yAxis') {
+                const n=settings.get(key==='xAxis'?target().xKey:target().yKey);
+                return {key,label:word(key),value:axis===key?word('adjust'):n+' px',selected:index===i+start};
+            }
+            if (key==='exportLogs') return {key,label:word(data.busy?'packing':data.active?'finish':data.url?'refreshLogs':key),selected:index===i+start};
             const item = settings.item(key);
             const value = key === 'scene' ? word(scenes[scene]) : !item ? '' :
                 item.type === 'bool' ? word(settings.get(key) ? 'on' : 'off') : t(settings.display(key));
             return { key, toggle: item && item.type === 'bool', label: item ? t(item.label) : word(key==='record' && data.active?'stop':key), value, selected: index === i+start };
         });
         draw(cv, settings.values, data, page, view, rows, index, list.length, scene, stopped, target(), hit, go, move);
+        if (page==='diagnostics' && data.url) {
+            if (!qr || qr.url!==data.url) qr={url:data.url,m:require('./qr_gen').makeMatrix(data.url)};
+            if (qr.m) drawCode(output,qr.m);
+        } else qr=null;
         Promise.resolve(ui.image('STUDIO_GFX',output)).catch(err => { if (generation === token) fail(err); });
     }
     ui.onClick('BTN_STUDIO', () => ui.open('STUDIO'));
-    ui.onClick('ST_PREV', () => move(-1));
-    ui.onClick('ST_NEXT', () => move(1));
-    ui.onClick('ST_OK', () => go(keys()[index]));
+    // RHMI can forward the same physical press while the CCU is observed.
+    function usingCcu() { return bridge && bridge.sub && bridge.sub.available; }
+    ui.onClick('ST_PREV', () => { if (!usingCcu()) move(-1); });
+    ui.onClick('ST_NEXT', () => { if (!usingCcu()) move(1); });
+    ui.onClick('ST_OK', () => { if (!usingCcu()) go(keys()[index]); });
     ui.onClick('ST_BACK', () => go('back'));
     if (ctx.onTab) ctx.onTab(i => { if (tabs[i]) go(tabs[i]); });
-    if (ctx.onLayout) ctx.onLayout(()=>{ lastSnapshot=''; refresh(); });
+    if (ctx.onLayout) ctx.onLayout(()=>{ syncController(); lastSnapshot=''; refresh(); });
     if (ui.onFocus) ui.onFocus((name,on) => {
         if (name === 'STUDIO') { focus = on; generation++; sync(); refresh(); }
     });
@@ -234,11 +352,27 @@ function createMenu(ctx, actions) {
     return { visible, update };
 }
 
+// Integer module pitch, four modules of white margin. No additional RGBA image.
+function drawCode(out,m) {
+    const p=Math.floor(285/(m.size+8)), w=p*(m.size+8);
+    const x=1255-Math.floor(w/2), y=262-Math.floor(w/2);
+    out.fillRect(x,y,w,w,'#ffffff');
+    for (let r=0;r<m.size;r++) {
+        let c=0;
+        while (c<m.size) {
+            if (!m.modules[r*m.size+c]) { c++; continue; }
+            const a=c++;
+            while (c<m.size && m.modules[r*m.size+c]) c++;
+            out.fillRect(x+(a+4)*p,y+(r+4)*p,(c-a)*p,p,'#000000');
+        }
+    }
+}
+
 const ink = '#f5f9ff', muted = '#9eb5ce', aqua = '#66e5fa', red = '#ff5545';
 function draw(cv,s,data,page,view,rows,index,count,scene,stopped,cfg,hit,go,move) {
     cv.clear('#050a12');
     function text(str,x,y,size,color,align,max) {
-        const opt = { literal:true, align:align || 'left', font:'label' };
+        const opt = { literal:true, align:align || 'left', font:'studio' };
         if (max && cv.textWidth(str,size,opt) > max) {
             size = Math.max(18,Math.floor(size * max / cv.textWidth(str,size,opt)));
             if (cv.textWidth(str,size,opt) > max) {
@@ -251,9 +385,9 @@ function draw(cv,s,data,page,view,rows,index,count,scene,stopped,cfg,hit,go,move
     function chevron(x,y,d,color) {
         cv.polyline([[x-8*d,y-10],[x+2*d,y],[x-8*d,y+10]],3,color);
     }
-    const home = page === 'home', layout = page === 'layout';
+    const home = page === 'home', layout = page === 'layout' && !data.title;
     if (!home) { chevron(33,31,-1,red); hit('back',0,0,348,60,()=>go('back')); }
-    text(word(page),home ? 22 : 60,42,32,ink,'left',310);
+    text(data.title || word(page),home ? 22 : 60,42,32,ink,'left',310);
     if (!home && count > COUNT) {
         text((Math.floor(index/COUNT)+1)+' / '+Math.ceil(count/COUNT),447,40,23,muted,'center');
         [-1,1].forEach(d=>{
@@ -291,7 +425,10 @@ function draw(cv,s,data,page,view,rows,index,count,scene,stopped,cfg,hit,go,move
         }
         text(r.label,home?91:22,y+(home?38:r.value?28:44),home?29:25,ink,'left',home?400:r.toggle?425:476);
         if (r.value) text(r.value,22,y+56,22,r.selected?'#ffded2':aqua,'left',478);
-        if (r.toggle) {
+        if (r.checked!==undefined) {
+            cv.circle(510,y+34,11,muted);
+            cv.circle(510,y+34,8,r.checked?aqua:'#101928');
+        } else if (r.toggle) {
             cv.roundRect(460,y+20,60,28,14,s[r.key]?aqua:'#46576b');
             cv.circle(s[r.key]?506:474,y+34,11,s[r.key]?'#07121d':ink);
         } else chevron(516,y+height/2,1,r.selected?ink:muted);
@@ -302,6 +439,17 @@ function draw(cv,s,data,page,view,rows,index,count,scene,stopped,cfg,hit,go,move
         const diag = view==='diagnostics';
         text(word(view),583,41,24,muted);
         text(diag ? 'OAP' : 'Cockpit+',1238,41,23,aqua,'right');
+        if (!home && diag && data.url) {
+            text(word('scan'),585,130,29,aqua,'left',280);
+            text(data.kb+' KB',585,178,24,ink);
+            text(word('record'),585,239,21,muted,'left',270);
+            text(data.log,585,276,23,ink,'left',270);
+            text(data.archive,585,345,22,ink,'left',625);
+            text(word('back'),1233,397,24,ink,'right');
+            hit('return',1110,359,165,56,()=>go('back'));
+            return;
+        }
+        if (diag && data.failed && !data.busy) text(word('failed'),585,393,22,red);
         const metrics = diag ? [
             ['RSS',data.rss,'MB',180],['JS',data.heap,'MB',50],['External',data.external,'MB',20]
         ] : [];
@@ -330,7 +478,7 @@ function draw(cv,s,data,page,view,rows,index,count,scene,stopped,cfg,hit,go,move
     const selected = layout ? s.posTarget : '';
     text(word('sample'),583,41,24,muted);
     text(hud ? word(scenes[scene]) : 'KOMBI',1238,41,23,aqua,'right');
-    if (page==='hud') hit('scene-switch',1040,0,230,63,()=>go('scene'));
+    if (page==='hud' && !data.title && s.hudNavMode!=='yield_route') hit('scene-switch',1040,0,230,63,()=>go('scene'));
     function lanes(x,y,n) {
         for (let i=0;i<n;i++) {
             const u=x+(i-(n-1)/2)*34, c=i===0?muted:ink;
@@ -349,8 +497,8 @@ function draw(cv,s,data,page,view,rows,index,count,scene,stopped,cfg,hit,go,move
         const junction=view==='hud' && scene===1 && s.hudJunctionMode!=='off';
         cv.polyline([[578,319],[610,90],[1203,90],[1240,319]],2,'#314559');
         if (s.hudNavMode!=='yield_route' || layout) {
-            if (s.hudShowRoad || layout) text(word('road'),x+36,y-56,compact?21:26,ink,'center');
-            if (s.hudShowTurn || layout) {
+            if ((s.hudShowRoad && s.hudNavMode!=='oem_nav_vision') || layout) text(word('road'),x+36,y-56,compact?21:26,ink,'center');
+            if ((s.hudShowTurn && s.hudNavMode!=='oem_nav_vision') || layout) {
                 turn(x-42,y-21,'#ffeeb8');
                 text(scene===2?'1.2 km':'350 m',x+4,y-9,31,'#ffeeb8');
             }
@@ -358,7 +506,7 @@ function draw(cv,s,data,page,view,rows,index,count,scene,stopped,cfg,hit,go,move
                 cv.quad([[x-63,y+63],[x+106,y+63],[x+58,y+6],[x-5,y+6]],'#254666');
                 cv.polyline([[x+13,y+58],[x+20,y+35],[x+74,y+20]],8,'#4ef3b5');
             }
-            if (s.cidLaneMode!=='off' || layout) lanes(x+24,y+(junction?85:42),scene===3?6:3);
+            if (s.hudShowLanes!==false || layout) lanes(x+24,y+(junction?85:42),scene===3?6:3);
         }
         if (s.hudShowVitals || layout) {
             text(scene===2?'110':'68',x-183,y+61,52,ink,'right');
@@ -408,7 +556,7 @@ function draw(cv,s,data,page,view,rows,index,count,scene,stopped,cfg,hit,go,move
             badge('turn_card',cx+s.turnCardNudgeX*.3,cy-132+s.turnCardNudgeY*.35,194*scale('turnCardScale'),48,(x,y)=>{
                 turn(x-66,y,aqua); text('350 m',x+18+s.turnCardTextOffsetX*.3,y+10,27,ink,'center');
             });
-        if(s.cidLaneMode==='both'||selected==='cluster_cid_lane')
+        if(s.amapLaneOutput!=='off'||selected==='cluster_cid_lane')
             badge('cluster_cid_lane',cx+s.clusterCidLaneNudgeX*.3,cy+61+s.clusterCidLaneNudgeY*.31,158*scale('clusterCidLaneScale'),42,(x,y)=>lanes(x,y-2,4));
         if(s.clusterEtaPill||selected==='eta_pill')
             badge('eta_pill',cx+s.etaPillNudgeX*.3,cy+111+s.etaPillNudgeY*.34,219*scale('etaPillScale'),34,(x,y)=>text('17:50   |   33 km',x,y+8,21,aqua,'center'));
@@ -417,7 +565,7 @@ function draw(cv,s,data,page,view,rows,index,count,scene,stopped,cfg,hit,go,move
     }
     cv.fillRect(580,358,660,1,'#2b4057');
     if (layout) {
-        text(stopped?'X   '+s[cfg.xKey]+(cfg.yKey?'      Y   '+s[cfg.yKey]:'')+'      /      '+s.posStep+' px':word('parked'),587,397,25,stopped?aqua:red);
+        text(stopped?'X   '+s[cfg.xKey]+(cfg.yKey?'      Y   '+s[cfg.yKey]:'')+'      /      '+s.posStep+' px':word('parked'),575,397,21,stopped?aqua:red,'left',287);
         if (stopped) ['left','up','down','right'].forEach((key,i)=>{
             if (!cfg.yKey && (i===1 || i===2)) return;
             const x=875+i*58;

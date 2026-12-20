@@ -302,17 +302,31 @@ function buildLanePayload(endpoint, parsedLanes, uid) {
 // Coalesce gateway clears. A stream of empty rows cannot flood the bus.
 // The PMG setter completion and its field notification are independent.
 // Only a matching, nonempty notification proves the row was echoed.
+function applyLaneRange(value, ctrl, now) {
+    const r = ctrl && ctrl.laneRange;
+    const row = value && value.rows && value.rows.length === 1 && value.rows[0];
+    if (!row || !r || !Number.isFinite(ctrl.ts) || now < ctrl.ts || now - ctrl.ts > 1500 ||
+        r.epoch !== ctrl.laneEpoch || typeof row.distanceToDestination !== 'number' ||
+        typeof row.length !== 'number' || !Number.isSafeInteger(r.total) || !Number.isSafeInteger(r.span) ||
+        r.span <= 0 || r.total < r.span || r.total > 1000000 || r.span > 65535) return;
+    row.distanceToDestination = r.total;
+    row.length = r.span;
+}
+
 function laneRecovery() {
     let sentAt = null, echoedAt = null, emptyAt = null, previousClear = null;
     let failures = 0, retry = false, writeErrors = 0, repairAt = null;
-    let fast = false, lastFast = null;
+    let fast = false, fastAt = null, burst = 0;
     const stats = { fastRepairs: 0, backoffs: 0, readClears: 0, clears: 0, echoes: 0, restores: 0, missed: 0, writesFailed: 0 };
     return {
         stats,
         sent(now, restoring) {
             repairAt = restoring ? emptyAt : null;
-            if (restoring && fast) { lastFast = now; stats.fastRepairs++; }
-            if (!restoring) { failures = 0; lastFast = null; }
+            if (restoring && fast) {
+                if (!burst) fastAt = now;
+                burst++; stats.fastRepairs++;
+            }
+            if (!restoring) { failures = 0; fastAt = null; burst = 0; }
             fast = false;
             delete stats.echoMs;
             if (restoring && emptyAt !== null) {
@@ -339,10 +353,11 @@ function laneRecovery() {
             // restorations that disappear immediately or never echo at all.
             if (echoedAt !== null && now - echoedAt >= 200) failures = 0;
             else if (retry) { failures++; stats.missed++; }
-            // A pair of clears 16–30 ms apart can straddle a successful
-            // echo. Allow one early retry per 500 ms, never on a silent write.
-            fast = retry && failures === 1 && echoedAt !== null && !readback &&
-                (lastFast === null || now - lastFast >= 500);
+            // The gateway can issue a triplet of clears. Only a confirmed
+            // row earns the two bounded early repairs in this 500 ms window.
+            if (fastAt !== null && now - fastAt >= 500) burst = 0;
+            fast = retry && failures > 0 && failures <= 2 && echoedAt !== null &&
+                !readback && burst < 2;
             if (failures && !fast) stats.backoffs++;
             stats.holdMs = echoedAt === null ? null : Math.max(0, now - echoedAt);
             return true;
@@ -365,11 +380,11 @@ function laneRecovery() {
             if (emptyAt === null) return null;
             // Restore normal spaced clears immediately.
             // Bound rapid clear/write loops, including callbacks inside setValue.
-            const floor = fast ? 32 : Math.min(480, 120 * (1 << Math.min(failures, 2)));
+            const floor = fast ? (failures === 1 ? 32 : 64) : Math.min(480, 120 * (1 << Math.min(failures, 2)));
             return Math.max(0, floor - Math.max(0, now - sentAt));
         },
         exhausted() { return failures >= 3 || writeErrors >= 3; },
-        forget() { sentAt = echoedAt = emptyAt = previousClear = null; failures = 0; retry = false; },
+        forget() { fast = false; burst = 0; fastAt = null; sentAt = echoedAt = emptyAt = previousClear = null; failures = 0; retry = false; },
     };
 }
 
@@ -793,14 +808,16 @@ function runWorker(shmDir) {
         }
     }
 
-    function sendLanes(lanes, uid) {
+    function sendLanes(lanes, uid, ctrl) {
         if (!someipReady || !pmgProxy || !endpoint) return Promise.resolve({ ok: false, error: 'not_ready' });
-        if (!journal.active()) return sendLanesToProxy(pmgProxy, endpoint, lanes, uid);
-        const seq = sendSeq, session = activeSession;
-        return sendLanesToProxy(pmgProxy, endpoint, lanes, uid, value =>
-            journal.event('pmg.write', { seq, reason: stopped ? 'shutdown' : lastReason, value })
-        ).then(result => {
-            if (session === activeSession) journal.event('pmg.result', { seq, ok: result.ok });
+        const seq = sendSeq, session = activeSession, trace = journal.active();
+        return sendLanesToProxy(pmgProxy, endpoint, lanes, uid, value => {
+            // Attach live distances only at dispatch. Never churn the UID or
+            // wireKey on every metre, or apply a range to an empty setter.
+            applyLaneRange(value, ctrl, Date.now());
+            if (trace) journal.event('pmg.write', { seq, reason: stopped ? 'shutdown' : lastReason, value });
+        }).then(result => {
+            if (trace && session === activeSession) journal.event('pmg.result', { seq, ok: result.ok });
             return result;
         });
     }
@@ -900,7 +917,7 @@ function runWorker(shmDir) {
             writing = true;
             recovery.sent(Date.now(), !!dec.reassert);
             // A PMG empty or echo may arrive before this promise resolves.
-            pendingWrite = sendLanes(dec.lanes, dec.uid).then((res) => {
+            pendingWrite = sendLanes(dec.lanes, dec.uid, ctrl).then((res) => {
                 writing = false;
                 if (stopped || seq !== sendSeq || foreignBmw || foreignLanes) return;
                 recovery.result(res && res.ok, Date.now());
@@ -1070,7 +1087,7 @@ module.exports = {
     zeroValue,
     findLaneEndpoint,
     summarizeLaneSchema,
-    buildLanePayload,
+    applyLaneRange, buildLanePayload,
     decideLaneAction,
     laneRecovery,
     connectSomeipProxy,

@@ -584,6 +584,31 @@ int main() {
         assert(!jr17.active && !lr17.active);
     }
 
+    // A CarPlay player (unlike BMW Home) still has the Dock. The textured
+    // square itself passes the night-photo test. Require playback controls.
+    for (bool mirror : {false,true}) {
+        std::vector<uint8_t> img(fw*fh*4,255);
+        auto block = [&](int x,int y,int w,int h,int r,int g,int b) {
+            if (mirror) x=fw-x-w;
+            fillRectBgra(img,fw,fh,x,y,x+w,y+h,r,g,b);
+        };
+        block(0,0,fw,fh,36,28,41);
+        block(0,0,144,720,235,236,240);
+        block(220,16,420,148,10,14,24);
+        for (int q=0;q<8;q++) block(258+q*31,50,24,24,238,237,236);
+        for (int x=0;x<420;x+=8) for (int y=0;y<420;y+=8) {
+            const int l=65+((x/8+y/8)%4)*26;
+            block(220+x,164+y,8,8,l,l+3,l+7);
+        }
+        VisionPipeline p; LaneResult l; JunctionResult j;
+        auto feed=[&]() {p.processFrame(img.data(),fw,fh,PixelFormat::BGRA32,cfg,true,true,&l,&j);};
+        feed(); feed(); assert(j.active);
+        block(960,392,640,6,180,180,180);
+        for(int k=0;k<3;++k) block(1110+145*k,468,46,44,239,239,239);
+        feed(); assert(!j.active && j.media);
+        feed(); assert(!j.active && !l.active);
+    }
+
     // 18. UI-shifted RHD Amap 2D junction (top toolbar y=0..20%, header 20..32%, green junction 32..91%, bottom 1-lane 91..99%)
     {
         std::vector<uint8_t> img((size_t)fw * fh * 4, 255);
@@ -741,6 +766,20 @@ int main() {
         drawUpArrowBgra(img,fw,fh,tile+360,280,255,255,255);
         step(); assert(!l.active && pipe.needsConfirmation());
         step(); assert(l.active && l.lanes.size()==1 && !pipe.needsConfirmation());
+        const auto plain = img;
+        for (int type : {0,1}) {
+            img = plain;
+            for (int x=0; x<720; ++x) {
+                const int k=(x-360)/64;
+                const int g=type ? k*6 : 0;
+                fillRectBgra(img,fw,fh,tile+x,270,tile+x+1,349,
+                             116+g+(type?0:11*k),76+g-(type?0:7*k),60+g+(type?0:7*k));
+            }
+            drawUpArrowBgra(img,fw,fh,tile+360,280,255,255,255);
+            step(); step(); step();
+            assert(l.active && l.lanes.size()==1 && l.lanes[0].hi);
+        }
+        img = plain;
         drawRightArrowBgra(img,fw,fh,tile+424,280,255,255,255);
         step(); assert(!l.active);
         step(); assert(l.active && l.lanes.size()==2);

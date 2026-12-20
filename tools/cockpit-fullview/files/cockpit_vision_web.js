@@ -29,7 +29,7 @@ const DEFAULT_CONFIG = {
     junction3dDashboard: { x: 68.5, y: 11.5, w: 30.5, h: 48.0 },
     carplayJunction: { x: 32.0, y: 22.0, w: 36.0, h: 56.0 },
     hudJunction: { x: 446, y: 142, w: 208, h: 160 },
-    hudLane: { x: 426, y: 332, w: 248, h: 48 },
+    hudLane: { x: 426, y: 332, w: 248, h: 52 },
 };
 
 function cloneDefaults() {
@@ -76,7 +76,7 @@ function sanitizeConfig(raw) {
         junction3dDashboard: sanitizeRoi(s.junction3dDashboard, d.junction3dDashboard),
         carplayJunction: sanitizeRoi(s.carplayJunction, d.carplayJunction),
         hudJunction: sanitizeHudRect(s.hudJunction, d.hudJunction, 120, 100, 320, 240),
-        hudLane: sanitizeHudRect(s.hudLane, d.hudLane, 140, 32, 320, 96),
+        hudLane: sanitizeHudRect(s.hudLane, d.hudLane, 140, 52, 320, 96),
     };
 }
 
@@ -283,7 +283,7 @@ const CALIB_HTML = [
     '<label>X: <span id="vLx"></span></label><input type="range" id="rLx" min="140" max="580" step="2">',
     '<label>Y: <span id="vLy"></span></label><input type="range" id="rLy" min="240" max="400" step="2">',
     '<label>最大宽 W: <span id="vLw"></span></label><input type="range" id="rLw" min="160" max="300" step="4">',
-    '<label>最大高 H: <span id="vLh"></span></label><input type="range" id="rLh" min="40" max="88" step="4">',
+    '<label>最大高 H: <span id="vLh"></span></label><input type="range" id="rLh" min="52" max="96" step="4">',
     '</div></div>',
     '<script>',
     'var tok=(new URLSearchParams(location.search)).get("t")||"";',

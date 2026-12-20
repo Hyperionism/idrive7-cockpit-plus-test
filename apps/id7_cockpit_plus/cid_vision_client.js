@@ -26,7 +26,7 @@ const DEFAULT_CFG_PATHS = [
 const DEFAULT_LAYOUT = {
     carplayJunction: { x: 32.0, y: 22.0, w: 36.0, h: 56.0 },
     hudJunction: { x: 446, y: 142, w: 208, h: 160 },
-    hudLane: { x: 426, y: 332, w: 248, h: 48 },
+    hudLane: { x: 426, y: 332, w: 248, h: 52 },
 };
 
 function writeAtomic(filePath, content) {
@@ -272,7 +272,8 @@ class CidVisionClient {
             this._clearImages();
         }
         this._screenSeq = screenSeq;
-        const key = (active ? '1' : '0') + (needLane ? '1' : '0') + (needJunction ? '1' : '0') + (calibrate ? '1' : '0') + (recordFrames ? '1' : '0') + ':' + laneOutputMode + ':' + epoch + ':' + screenSeq + ':' + laneTrace;
+        const range = active && needLane && laneOutputMode === 'oem' && req.laneRange || null;
+        const key = (active ? '1' : '0') + (needLane ? '1' : '0') + (needJunction ? '1' : '0') + (calibrate ? '1' : '0') + (recordFrames ? '1' : '0') + ':' + laneOutputMode + ':' + epoch + ':' + screenSeq + ':' + laneTrace + (range ? ':' + range.total + '/' + range.span : '');
         // Write immediately on state transition, or heartbeat every 3s while active/calibrating
         const due = key !== this.lastCtrlKey || ((active || calibrate || laneTrace) && now - this.lastCtrlWriteMs >= 3000);
         if (!due) return;
@@ -291,7 +292,7 @@ class CidVisionClient {
             active,
             needLane,
             needJunction,
-            laneOutputMode, laneEpoch: epoch, screenSeq,
+            laneOutputMode, laneEpoch: epoch, screenSeq, laneRange: range,
             screenProjected: !!(req && req.screenOwner === 'PROJECTED'),
             calibrate,
             recordFrames, laneTrace,

@@ -1118,7 +1118,14 @@ async function testAmapOemLaneInjectorLogic() {
   assert.strictEqual(paired.empty(1031), false);
   paired.sent(1032, true); paired.echo(1035); paired.empty(1048);
   assert.strictEqual(paired.stats.fastRepairs, 1);
-  assert(paired.delay(1048) > 200, 'third clear still backs off');
+  assert.strictEqual(paired.delay(1048), 48, 'third echoed clear has bounded delay');
+  const inject = require('../tools/cockpit-fullview/files/cockpit_lane_inject');
+  const testRow = {rows:[{distanceToDestination:0,length:0}]};
+  const ctl = {ts:1000,laneEpoch:3,laneRange:{epoch:3,total:6324,span:729}};
+  inject.applyLaneRange(testRow,ctl,3000);
+  assert.strictEqual(testRow.rows[0].length,0);
+  inject.applyLaneRange(testRow,ctl,1100);
+  assert.deepStrictEqual(testRow.rows[0],{distanceToDestination:6324,length:729});
   paired.echo(1050);
   assert.strictEqual(paired.delay(1051), null);
   paired.empty(2010); paired.sent(2010, true); paired.empty(2040);

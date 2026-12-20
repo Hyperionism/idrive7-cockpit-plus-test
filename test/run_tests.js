@@ -4111,7 +4111,7 @@ function inBox(x, y, box) {
         const { EfficiencyTracker } = require(path.join(APP_DIR, 'efficiency'));
         const { EventEmitter } = require('events');
 
-        // 1. Clean minimal defaults: belowSpeedLine1/2, hudLine1/2/3 & gearDisplay default to 'off', cidLaneMode defaults to 'both'
+        // 1. Clean minimal defaults: belowSpeedLine1/2, hudLine1/2/3 & gearDisplay default to 'off', HUD lanes default on
         const appSpec = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'app.json'), 'utf8'));
         const settingDefault = (k) => appSpec.settings.find((x) => x.key === k).default;
         assert.strictEqual(settingDefault('belowSpeedLine1'), 'off');
@@ -4120,7 +4120,7 @@ function inBox(x, y, box) {
         assert.strictEqual(settingDefault('hudLine2'), 'off');
         assert.strictEqual(settingDefault('hudLine3'), 'off');
         assert.strictEqual(settingDefault('gearDisplay'), 'off');
-        assert.strictEqual(settingDefault('cidLaneMode'), 'both');
+        assert.strictEqual(settingDefault('hudShowLanes'), true);
 
         const createdLayers = [];
         class ContendCheckCR extends EventEmitter {
@@ -5291,6 +5291,29 @@ function inBox(x, y, box) {
             syncHudJunctionCrop: (spec) => vc.syncHudJunctionCrop(spec),
         }, overrides);
 
+        const migrate=require(path.join(APP_DIR,'driver_profile')).migrateLaneSettings;
+        const legacy={cidLaneMode:'hud',amapLaneOutput:'oem',hudNativeLaneStyle:'oem',hudNavMode:'own_nav_minimap'};
+        assert(migrate(legacy));
+        assert.deepStrictEqual(legacy,{hudShowLanes:true,amapLaneOutput:'off',hudNavMode:'own_nav_minimap'});
+        assert(!migrate(legacy));
+        const rangeOf = require('../apps/id7_cockpit_plus/nav_tracker').laneRange;
+        const tracker = {laneEpoch:1,nextInt:{rawMeters:300},nextIntAt:0,rawFinal:{epoch:1,at:0,total:4200}};
+        assert.strictEqual(rangeOf(tracker,0,true),null);
+        tracker.rawFinal={epoch:1,at:900,total:4190};
+        tracker.nextIntAt=900; tracker.nextInt.rawMeters=290;
+        assert.deepStrictEqual(rangeOf(tracker,1000,true),{epoch:1,total:4190,span:290});
+        assert.strictEqual(rangeOf(tracker,2900,true),null);
+        const player=mkModel();
+        const coverPixels=Buffer.alloc(32*32*4);
+        for(let i=0;i<coverPixels.length;i++) coverPixels[i]=(i*43)&255;
+        player.telemetry.media.cover={id:'demo',w:32,h:32,d:coverPixels};
+        player.cidVision.junction={w:32,h:32,rgba:coverPixels,hash:'cover',active:true};
+        player.cidVision.captureStats={junctionAspect:1};
+        r.render(player,baseSettings,1800);
+        assert(r.lastSummary.coverRejected && !r.lastSummary.hudCidJuncActive && !r.lastSummary.rightBcJunctionActive);
+        player.cidVision.junction=Object.assign({active:true},demoJunc);
+        r.render(player,baseSettings,1900);
+        assert(!r.lastSummary.coverRejected && r.lastSummary.hudCidJuncActive);
         const popupModel = mkModel();
         popupModel.telemetry.hudNav.popupSlot = '0x322';
         popupModel.hudCalibActive = true;
@@ -5382,7 +5405,7 @@ function inBox(x, y, box) {
 
         // 6. Dual Lane Mode (amapLaneOutput === 'oem', decoupled Cluster + HUD):
         //    - Amap + OEM active + default hudNativeLaneStyle='redraw' -> Cluster uses BMW OEM (hides cluster_cid_lane), HUD keeps Cockpit+ lane bar!
-        //    - Amap + OEM active + hudNativeLaneStyle='oem' -> HUD yields cleanly to BMW OEM too
+        //    - Amap + OEM active + hudNavMode='yield_route' -> HUD yields cleanly to BMW OEM too
         //    - Baidu + OEM active -> Amap-only rule keeps oemAmapLaneActive=false
         //    - Amap + OEM inactive -> fallback cleanly to cutout on Cluster & HUD
         const oemSettings = Object.assign({}, baseSettings, { amapLaneOutput: 'oem', cidLaneMode: 'both' });
@@ -5400,7 +5423,7 @@ function inBox(x, y, box) {
         assert.strictEqual(r.lastSummary.hudYieldedToNav, false, 'Default hudNativeLaneStyle=redraw must keep Cockpit+ HUD active even when Cluster uses OEM lanes');
         assert.strictEqual(r.lastSummary.hudCidLaneActive, true, 'HUD must keep Cockpit+ lane bar under default hudNativeLaneStyle=redraw');
 
-        const oemBothSettings = Object.assign({}, oemSettings, { hudNativeLaneStyle: 'oem' });
+        const oemBothSettings = Object.assign({}, oemSettings, { hudNavMode: 'yield_route' });
         r.render(mkModel({
             cidVision: {
                 daemonAlive: true, app: 'amap',
@@ -5411,7 +5434,7 @@ function inBox(x, y, box) {
             },
         }), oemBothSettings, 4800);
         assert.strictEqual(r.lastSummary.oemAmapLaneActive, true);
-        assert.strictEqual(r.lastSummary.hudYieldedToNav, true, 'When hudNativeLaneStyle=oem and OEM Amap lanes active, HUD must yield cleanly to BMW OEM');
+        assert.strictEqual(r.lastSummary.hudYieldedToNav, true, 'When BMW navigation is selected and OEM Amap lanes active, HUD must yield cleanly to BMW OEM');
         assert.strictEqual(r.lastSummary.hudCidLaneActive, false, 'When HUD yields to BMW OEM, HUD cutout must hide');
 
         r.render(mkModel({
@@ -5917,6 +5940,7 @@ function inBox(x, y, box) {
 
         // 1. Default HUD layout parity between cid_vision_client.js and cockpit_vision_web.js
         assert.deepStrictEqual(visionWeb.DEFAULT_CONFIG.hudJunction, DEFAULT_LAYOUT.hudJunction, 'hudJunction defaults must match');
+        assert.strictEqual(visionWeb.DEFAULT_CONFIG.hudLane.h,52);
         assert.deepStrictEqual(visionWeb.DEFAULT_CONFIG.hudLane, DEFAULT_LAYOUT.hudLane, 'hudLane defaults must match');
 
         // 2. detectHotspotInfo returns { ip, iface }
@@ -6117,6 +6141,8 @@ function inBox(x, y, box) {
             enabled: true, hudNavMode: 'own_nav_minimap', hudJunctionMode: 'auto',
             hudShowRoad: true, hudShowTurn: true, hudShowVitals: true, cidLaneMode: 'hud',
         }, 2000);
+        const rect=r.lastSummary.hudLaneRect;
+        assert(rect.h>=52 && rect.y+rect.h<=440);
         assert.strictEqual(r.lastSummary.hudNativeLaneStyle, 'redraw', 'Default hudNativeLaneStyle must be redraw');
         assert.strictEqual(r.lastSummary.hudYieldedToNav, false, 'Default hudNativeLaneStyle=redraw must keep HUD active');
         assert.strictEqual(Boolean(r.layers.hud_nav && r.layers.hud_nav.visible), true, 'HUD turn strip must stay visible during junction');
@@ -6136,15 +6162,15 @@ function inBox(x, y, box) {
         assert(brightWhiteInk >= 40, 'Recommended (hi=true) lane arrow must render in bright white, got ' + brightWhiteInk);
         assert(blueUnderlineInk >= 20, 'Recommended (hi=true) lane must render cyan/blue highlight underline, got ' + blueUnderlineInk);
 
-        // 1b. Explicit hudNativeLaneStyle='oem' yields HUD to BMW OEM native lanes when hasLanes=true,
-        //     but keeps HUD active when hasLanes=false (Amap).
+        // 1b. A retired lane preference cannot change the selected HUD navigation style.
         r.render(juncWithNativeLanesModel, {
             enabled: true, hudNavMode: 'own_nav_minimap', hudNativeLaneStyle: 'oem', hudJunctionMode: 'auto',
             hudShowRoad: true, hudShowTurn: true, hudShowVitals: true, cidLaneMode: 'hud',
         }, 2100);
-        assert.strictEqual(r.lastSummary.hudNativeLaneStyle, 'oem');
-        assert.strictEqual(r.lastSummary.hudYieldedToNav, true, 'Explicit hudNativeLaneStyle=oem must yield HUD to BMW OEM lanes when hasLanes=true');
-        assert.strictEqual(r.lastSummary.hudYieldReason, 'lanes');
+        assert.strictEqual(r.lastSummary.hudNativeLaneStyle, 'redraw');
+        assert.strictEqual(r.lastSummary.hudYieldedToNav, false);
+        r.render(juncWithNativeLanesModel, { enabled:true, hudShowLanes:false }, 2150);
+        assert.strictEqual(r.lastSummary.hudLaneSource, 'none');
 
         const amapNoNativeLanesModel = Object.assign({}, juncWithNativeLanesModel, {
             telemetry: Object.assign({}, juncWithNativeLanesModel.telemetry, {
@@ -6563,6 +6589,10 @@ function inBox(x, y, box) {
                     'prepareSnapshot must strip raw Buffer arrays to [Binary NB]');
                 assert(fs.existsSync(path.join(diagDir, 'id7_cockpit_plus.log')), 'prepareSnapshot must stage real OAP app log');
 
+                const firstUrl = st1.url;
+                const refreshed = await ipcRec.requestExport(snapWithBins);
+                assert.strictEqual(refreshed.url, firstUrl);
+                assert.strictEqual(await getCode(firstUrl),200);
                 // Trigger web POST /<token>/stop and verify a 2nd export restarts web cleanly (web = null fix)
                 await new Promise((resolve, reject) => {
                     const u = new URL(st1.url + 'stop');
@@ -6573,6 +6603,7 @@ function inBox(x, y, box) {
                     reqPost.on('error', reject);
                     reqPost.end();
                 });
+                assert(!ipcRec.getStatus().exportState.active,'Phone stop must revoke the old QR');
                 const st2 = await ipcRec.requestExport(snapWithBins);
                 assert.strictEqual(st2.active, true, 'Second requestExport after web stop must restart HTTP server');
                 assert(st2.url && st2.url.indexOf('http://127.0.0.1:') === 0);

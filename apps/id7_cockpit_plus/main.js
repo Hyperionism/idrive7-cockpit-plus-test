@@ -18,7 +18,7 @@ const { EfficiencyTracker } = require('./efficiency');
 const { VehicleProfile } = require('./vehicle_profile');
 const { OverlayRenderer } = require('./overlay_renderer');
 const { CidVisionClient } = require('./cid_vision_client');
-const { DriverProfileStore } = require('./driver_profile');
+const { DriverProfileStore, migrateLaneSettings } = require('./driver_profile');
 const { DiagRecorder } = require('./diag_recorder');
 const { formatTemp, formatSpeed } = require('./units');
 
@@ -151,6 +151,11 @@ function createBackgroundRuntime(bg) {
     setLanguage(settings.get('uiLanguage') || 'auto');
     installStockBmwFonts(fontsMod, { cacheDir: dataDir, log });
 
+    if (migrateLaneSettings(settings.values)) {
+        // Persist all migrated keys in a single write, including retired fields.
+        settings.set('hudShowLanes', settings.values.hudShowLanes !== false);
+    }
+
     // Migrate legacy v0.6/v0.7.0 rightWidgetMode dropdown into widgetMedia + widgetTrip checkboxes once
     if (settings.values && settings.values.rightWidgetMode !== undefined) {
         const leg = settings.values.rightWidgetMode;
@@ -282,15 +287,18 @@ function createBackgroundRuntime(bg) {
             const isProjNav = Boolean(hn && hn.routeActive && hn.guide !== 'BMW' && hn.guide !== 'NONE');
             const appOn = settings.get('enabled') !== false;
             const jMode = settings.get('hudJunctionMode') || 'auto';
-            const lMode = settings.get('cidLaneMode') || 'both';
-            const laneOutputMode = settings.get('amapLaneOutput') === 'oem' ? 'oem' : 'cutout';
-            const wantCidJunc = (jMode === 'auto' || jMode === 'cid_only') || (settings.get('cidJunctionCluster') !== false);
+            const cluster = settings.get('displayTarget') !== 'hud';
+            const customHud = settings.get('displayTarget') !== 'cluster' && settings.get('hudNavMode') !== 'yield_route';
+            const clusterLane = cluster && settings.get('amapLaneOutput') !== 'off';
+            const laneOutputMode = clusterLane && settings.get('amapLaneOutput') === 'oem' ? 'oem' : 'cutout';
+            const wantCidJunc = (customHud && (jMode === 'auto' || jMode === 'cid_only')) ||
+                (cluster && settings.get('cidJunctionCluster') !== false);
             // In OEM lane mode keep wantCidLane active so our own injected lanes don't feedback-disable capture.
             // Recheck the visible app after returning from a menu. The native
             // detector only accepts Amap, and live native lanes still win.
             const nativeLaneLocked = Boolean(hn && hn.routeEverHadNativeLanes && hn.hasLanes &&
                 !(hub.navTracker && hub.navTracker.isSelfInjectingLanes()));
-            const wantCidLane = lMode !== 'off' && !nativeLaneLocked && (!(hn && hn.hasLanes) || laneOutputMode === 'oem');
+            const wantCidLane = (clusterLane || (customHud && settings.get('hudShowLanes') !== false)) && !nativeLaneLocked && (!(hn && hn.hasLanes) || laneOutputMode === 'oem');
             const sleeping = Boolean(telemetry && (telemetry.carLocked || telemetry.huPowerOff));
             const cockpitMenuForeground = Object.keys(visiblePages).some((k) => k !== 'HUD_CALIB' && visiblePages[k]);
             if (sleeping) {
@@ -306,7 +314,7 @@ function createBackgroundRuntime(bg) {
                 active: wantDaemon,
                 screenOwner: hn && hn.screenOwner,
                 screenSeq: hn && hn.screenSeq,
-                laneEpoch: isProjNav ? hn.laneEpoch : 0,
+                laneEpoch: isProjNav ? hn.laneEpoch : 0, laneRange: hn && hn.laneRange,
                 needLane: wantDaemon && wantCidLane,
                 needJunction: wantDaemon && wantCidJunc,
                 calibrate: false, // active phone sessions are merged by updateControl
@@ -595,15 +603,27 @@ mgu.run({
             try { ui.text('BTN_READ_NOW', tr('Read UDS Sensors Now')); } catch (e) { /* ignore */ }
             try { syncDiagRecordStatus(Date.now()); } catch (e) { /* ignore */ }
         };
+        function syncHudControls() {
+            if (!ui.visible) return;
+            const mode=settings.get('hudNavMode');
+            const custom=mode!=='yield_route';
+            ['hudShowLanes','hudJunctionMode','hudJunctionTriggerM','hudShowTurn','hudShowRoad'].forEach(k=>{
+                const overlayOnly=mode==='oem_nav_vision' && (k==='hudShowTurn' || k==='hudShowRoad');
+                ui.visible('SET_'+k.toUpperCase(),custom && !overlayOnly);
+            });
+        }
         syncUiLanguage(true);
+        syncHudControls();
         settings.onChange((key, value) => {
             driverProfiles.onSettingChanged(key, value);
+            if (key==='hudNavMode') syncHudControls();
             if (key === 'uiLanguage') {
                 syncUiLanguage(true);
                 tick(Date.now(), true);
             }
         });
         runtime.setOnProfileApplied(() => {
+            syncHudControls();
             syncUiLanguage(true);
             tick(Date.now(), true);
         });
@@ -787,19 +807,24 @@ mgu.run({
             try {
                 if (exp.busy) {
                     ui.text('BTN_EXPORT_LOGS', tr('Packing & Starting Log Server...'));
-                } else if (exp.active) {
-                    ui.text('BTN_EXPORT_LOGS', tr('Stop Log Download') + ' (' + exp.url + ')');
+                } else if (st.active || exp.active) {
+                    ui.text('BTN_EXPORT_LOGS', tr(st.active ? 'Stop recording and export' : 'Update download archive'));
                 } else {
                     ui.text('BTN_EXPORT_LOGS', tr('Export Logs via Phone QR'));
                 }
             } catch (e) { /* ignore */ }
+            if (ui.visible) {
+                ui.visible('BTN_STOP_EXPORT', Boolean(exp.active || exp.busy));
+                ui.visible('DIAG_LOG_QR', Boolean(!st.active && exp.active && !exp.busy && !exp.error && exp.qrPng));
+            }
             const recDesc = st.active
                 ? (tr('Recording') + ' (' + Math.ceil(st.remainSec / 60) + 'm | ' + st.events + ' ev / ' + st.frames + ' img)')
                 : tr('Recording Idle');
             let expDesc = tr('Phone QR idle');
             if (exp.busy) expDesc = tr('Packing logs...');
-            else if (exp.active) expDesc = exp.url + (exp.archiveSize ? (' (' + Math.round(exp.archiveSize / 1024) + ' KB)') : '');
-            else if (exp.error) expDesc = tr('Export Error') + ': ' + exp.error;
+            else if (exp.error) expDesc = tr('Export Error') + ' ' + exp.error;
+            else if (exp.active && st.active) expDesc = tr('Stop recording and export');
+            else if (exp.active) expDesc = exp.archiveName + ' (' + Math.round(exp.archiveSize / 1024) + ' KB)';
             setTwoRow('DIAG_LOG_STATUS', tr('Diagnostic Log Recording & Export'), recDesc + ' | ' + expDesc);
         }
 
@@ -1037,11 +1062,7 @@ mgu.run({
             recording: () => diagRecorder.getStatus(Date.now()),
             record: toggleRecording, read: readSensors, details: openDiagnostics,
             alerts: openAlerts,
-            exportLogs() {
-                openDiagnostics();
-                const exp = diagRecorder.getStatus(Date.now()).exportState;
-                if (!exp.active && !exp.busy) exportLogs();
-            },
+            exportLogs, stopExport,
             editing(active) { runtime.studioEditing = active; },
         });
 
@@ -1280,14 +1301,16 @@ mgu.run({
         }
 
         ui.onClick('BTN_EXPORT_LOGS', exportLogs);
+        ui.onClick('BTN_STOP_EXPORT', stopExport);
+        function stopExport() {
+            diagRecorder.stopExportServer();
+            syncDiagRecordStatus(Date.now());
+        }
         function exportLogs() {
             const now = Date.now();
             const cur = diagRecorder.getStatus(now).exportState;
-            if (cur.active || cur.busy) {
-                diagRecorder.stopExportServer();
-                syncDiagRecordStatus(now);
-                return;
-            }
+            if (cur.busy) return;
+            if (diagRecorder.active) diagRecorder.stop('manual', now);
             const m = computeModel(now);
             const snap = {
                 version: (ctx.spec && ctx.spec.version) || '',

@@ -21,6 +21,7 @@ module.exports = async function testMenu(save) {
             const it = this.item(k);
             return it.options ? it.options.find(v=>v[0]===values[k])[1] : String(values[k]);
         },
+        set(k,v) { values[k]=v; changes.forEach(f=>f(k)); },
         cycle(k) {
             const it = this.item(k);
             const choices = it.options ? it.options.map(v=>v[0]) : it.steps || [true,false];
@@ -39,9 +40,11 @@ module.exports = async function testMenu(save) {
     };
     assert.strictEqual(spec.screens[0].name,'MAIN');
     assert.strictEqual(spec.screens[0].items[0][1],'BTN_STUDIO');
-    let recording=false, reads=0;
+    let recording=false, reads=0, exportState={};
     const menu = createMenu(ctx,{
-        recording:()=>({active:recording,remainSec:1800,events:3,frames:1}),
+        recording:()=>({active:recording,exportState,remainSec:1800,events:3,frames:1}),
+        exportLogs(){recording=false;exportState={active:true,url:'http://127.0.0.1:18777/abc/',archiveName:'test.tar.gz'};},
+        stopExport(){exportState={};},
         record(){recording=!recording;},read(){reads++;},
         targets:{turn_card:{xKey:'turnCardNudgeX',yKey:'turnCardNudgeY'},turn_card_text:{xKey:'turnCardTextOffsetX'}},
         editing:v=>{editing=v;}, nudge:(x,y)=>{values.turnCardNudgeX+=x*10;values.turnCardNudgeY+=y*10;},
@@ -57,7 +60,7 @@ module.exports = async function testMenu(save) {
         assert.strictEqual(frame.chrome.tabs.tabs.length,4);
         frame.targets.forEach(r=>assert(r.x>=12 && r.y>=38 && r.x+r.w<=1588 && r.y+r.h<=520,r.key));
         assert.strictEqual(frame.images.size,0);
-        assert(Array.from(frame.atlases).some(id=>atlasById(id).family==='cjk'));
+        assert(Array.from(frame.atlases).some(id=>atlasById(id).family==='studio' && atlasById(id).glyphs['阈'.charCodeAt(0)][2]>0));
         if (!save) return;
         const c = new Canvas(frame.w,frame.h);
         play(frame.words(),c);
@@ -74,16 +77,20 @@ module.exports = async function testMenu(save) {
         await tap('system-enabled'); await tap('system-back');
         await tap('home-diagnostics'); snapshot('diagnostics');
         await tap('diagnostics-record'); assert(recording);
+        await tap('diagnostics-exportLogs'); assert(!recording && exportState.active);
+        snapshot('qr');
+        await tap('diagnostics-stopExport'); assert(!exportState.active);
         await tap('diagnostics-read'); assert.strictEqual(reads,1);
         menu.update({telemetry:{carLocked:true}}); handlers.ST_OK(); assert.strictEqual(reads,1);
         update(0); await wait();
         await tap('diagnostics-back');
         await tap('home-cluster'); snapshot('cluster');
-        await tap('cluster-clusterSpeedOverlay'); assert.notStrictEqual(values.clusterSpeedOverlay,'auto');
+        await tap('cluster-clusterSpeedOverlay'); assert.strictEqual(values.clusterSpeedOverlay,'auto');
+        await tap('cluster-option1'); assert.notStrictEqual(values.clusterSpeedOverlay,'auto');
         await tap('cluster-page1'); await tap('cluster-widgetMedia'); assert.strictEqual(values.widgetMedia,false);
         await tap('cluster-back'); tab(1); await wait(); snapshot('nav');
         await tap('nav-page1'); await tap('nav-clusterTurnCard'); assert.strictEqual(values.clusterTurnCard,false);
-        await tap('nav-return'); await tap('home-hud'); await tap('hud-scene'); snapshot('hud');
+        await tap('nav-return'); await tap('home-hud'); await tap('hud-scene'); await tap('hud-option1'); snapshot('hud');
         await tap('hud-hudShowTurn'); assert.strictEqual(values.hudShowTurn,false);
         await tap('hud-back'); await tap('home-layout'); assert(editing); snapshot('layout');
         await tap('layout-pad-left'); assert.strictEqual(values.turnCardNudgeX,-10);
@@ -91,13 +98,27 @@ module.exports = async function testMenu(save) {
         handlers.ST_OK(); assert.strictEqual(values.turnCardNudgeX,-10);
         update(0); await wait(); assert(editing);
         focus('STUDIO',false); assert(!editing); focus('STUDIO',true); await wait();
-        await tap('layout-posTarget'); assert(!frame.targets.some(x=>x.key==='layout-up'));
+        assert(!frame.targets.some(x=>x.key==='layout-page1'));
+        await tap('layout-xAxis'); handlers.ST_NEXT(); handlers.ST_OK(); await wait();
+        assert.strictEqual(values.turnCardNudgeX,0);
+        await tap('layout-posTarget'); await tap('layout-option1');
+        assert(!frame.targets.some(x=>x.key==='layout-yAxis'));
         menu.update({telemetry:{huPowerOff:true,speedKmh:0}}); assert(!editing);
         update(0); await wait(); assert(editing);
         menu.visible(false); assert(!editing);
+        let input, released=0;
+        ctx.display.own=()=>true; ctx.display.gpu={info:{controller:false}};
+        ctx.signals={watch(iface,id,h){input=h.statusRotaryEncoderState;return Promise.resolve({shutdown(){released++;}});}};
+        menu.visible(true); await wait();
+        const push=(n,b)=>input({frontRotaryEncoderOperation:n,frontRotaryEncoderPushButton:b});
+        push(65535,0); push(0,0); push(0,'DREHGEBER_KURZ_GEDRUECKT'); push(0,2); await wait();
+        assert(frame.targets.some(x=>x.key==='nav-mapHostMode'));
+        focus('STUDIO',false); assert.strictEqual(released,1);
+        menu.visible(false); ctx.display.gpu=null;
         gpu=false; lang.setLanguage('zh-TW'); menu.visible(true); await wait();
         assert(frame instanceof Canvas);
         handlers.ST_NEXT(); handlers.ST_OK(); handlers.ST_OK(); await wait();
+        handlers.ST_NEXT(); handlers.ST_OK(); await wait();
         assert.notStrictEqual(values.mapHostMode,'fullview_dials');
         handlers.ST_BACK(); handlers.ST_BACK(); assert.strictEqual(closed,'STUDIO');
         menu.visible(false);

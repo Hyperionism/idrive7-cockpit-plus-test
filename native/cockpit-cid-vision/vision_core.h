@@ -68,6 +68,8 @@ struct ParsedLane {
 };
 
 struct LaneResult {
+    int backgroundPct = -1, searchOffset = 0;
+    const char *detail = "";
     bool active = false;
     std::string appName;              // "amap", "baidu", or "unknown"
     std::string roiName;
@@ -77,6 +79,8 @@ struct LaneResult {
 };
 
 struct JunctionResult {
+    bool media = false;
+    float aspect = 0;
     bool active = false;
     std::string roiName;
     RoiPct box;                       // Frame-% bounding box of detected junction diagram

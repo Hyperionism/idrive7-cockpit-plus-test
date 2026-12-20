@@ -173,7 +173,7 @@ function drawBoldLaneArrows(cv, lane, cx, cy, cellW, cellH, col, dim) {
         if (!d || d === 'NONE' || LANE_TURN_DIRECTIONS.indexOf(d) < 0) return;
         const g = laneGlyphSpec(d, hasStraight, stemX, isMulti);
         const X = (p) => cx + p[0] * g.mir * s;
-        const Y = (p) => cy + p[1] * s;
+        const Y = (p) => cy + p[1] * (cellH / 78);
         const pts = g.round ? roundLanePath(g.path, g.round, 15 * (g.head || 1)) : g.path;
         drawLaneArrowPath(cv, pts, X, Y, s, W * (g.widthScale || 1), c, g.head || 1);
     };
@@ -991,7 +991,7 @@ function drawHudLaneLayer(cv, row) {
             row.next, row.anim, 16, cv.h - 30);
     } else {
         drawLaneRow(cv, row, mid, Math.round((cv.h - 6) / 2), col, dim, ACCENT_BLUE,
-            { maxW: cv.w - 12, cellMaxW: 42, h: Math.max(24, Math.min(38, cv.h - 10)), alpha: 1, underlineAlpha: 1 });
+            { maxW: cv.w - 12, cellMaxW: 42, h: Math.max(16, Math.min(38, cv.h - 14)), alpha: 1, underlineAlpha: 1 });
     }
 }
 

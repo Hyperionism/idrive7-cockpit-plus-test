@@ -135,7 +135,10 @@ RectPx roiToPx(const RoiPct &roi, uint32_t fw, uint32_t fh) {
 }
 
 void bilinearScaleRgba(const uint8_t *src, int sw, int sh,
-                       int dw, int dh, std::vector<uint8_t> *dst) {
+                       int dw, int dh, std::vector<uint8_t> *dst,
+                       size_t stride = 0, int channels = 4, bool bgra = false) {
+    const bool opaque = stride != 0;
+    if (!stride) stride = size_t(sw) * 4;
     dst->assign((size_t)dw * (size_t)dh * 4, 0);
     if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
     const float sxScale = (float)sw / (float)dw;
@@ -150,16 +153,18 @@ void bilinearScaleRgba(const uint8_t *src, int sw, int sh,
             const int x0 = std::max(0, std::min(sw - 1, (int)std::floor(fx)));
             const int x1 = std::min(sw - 1, x0 + 1);
             const float wx = std::max(0.0f, std::min(1.0f, fx - (float)x0));
-            const size_t o00 = ((size_t)y0 * sw + x0) * 4;
-            const size_t o10 = ((size_t)y0 * sw + x1) * 4;
-            const size_t o01 = ((size_t)y1 * sw + x0) * 4;
-            const size_t o11 = ((size_t)y1 * sw + x1) * 4;
+            const size_t o00 = y0*stride + x0*channels;
+            const size_t o10 = y0*stride + x1*channels;
+            const size_t o01 = y1*stride + x0*channels;
+            const size_t o11 = y1*stride + x1*channels;
             const size_t od = ((size_t)dy * dw + dx) * 4;
-            for (int c = 0; c < 4; c++) {
+            if (opaque) (*dst)[od+3] = 255;
+            for (int k=0; k<(opaque ? 3 : 4); ++k) {
+                const int c = bgra ? 2-k : k;
                 const float top = src[o00 + c] * (1.0f - wx) + src[o10 + c] * wx;
                 const float bot = src[o01 + c] * (1.0f - wx) + src[o11 + c] * wx;
                 const int v = (int)std::lround(top * (1.0f - wy) + bot * wy);
-                (*dst)[od + c] = (uint8_t)std::max(0, std::min(255, v));
+                (*dst)[od + k] = (uint8_t)std::max(0, std::min(255, v));
             }
         }
     }
@@ -250,7 +255,7 @@ struct LaneColumns {
 bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
                        const RoiPct &roi, ImageRgba *out, bool *isDarkCardOut, RoiPct *boxOut = nullptr,
                        const CardBox *refCard = nullptr, bool requireCardBgMatch = false, bool dashboard = false,
-                       LaneColumns *columns = nullptr) {
+                       LaneColumns *columns = nullptr, LaneResult *diag = nullptr) {
     const RectPx r = roiToPx(roi, fw, fh);
     const int rw = r.w();
     const int rh = r.h();
@@ -303,7 +308,12 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
         if (colorDistL1((uint8_t)br[i], (uint8_t)bg[i], (uint8_t)bb[i], medR, medG, medB) <= 38)
             perimMatch++;
     }
-    if ((float)perimMatch / (float)br.size() < 0.58f) return false;
+    if (diag) {
+        diag->backgroundPct = int(100 * perimMatch / br.size());
+        diag->detail = "perimeter";
+    }
+    if (!dashboard && (float)perimMatch / br.size() < 0.58f) return false;
+    if (diag) diag->detail = "card_edge";
 
     // 2. Top-down row median check: stop scanning if we cross >=4 consecutive rows outside card
     //    (prevents bleeding across card bottom seam into CarPlay media/lyric tiles!)
@@ -334,6 +344,31 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     if (validRows < 18) return false;
 
     // 3. Build foreground distance map with polarity-aware tolerance (preserving daylight gray arrows)
+    // A translucent Dashboard can have a different wallpaper tint at each end.
+    // Estimate the dark background in each column, ignoring narrow bright stems.
+    std::vector<int> local;
+    if (dashboard) {
+        if (diag) diag->detail = "dashboard_texture";
+        std::vector<int> low(rw);
+        local.resize(rw);
+        int noisy = 0;
+        for (int x = 0; x < rw; ++x) {
+            rowLumas.clear();
+            for (int y = 0; y < validRows; y += 3) {
+                uint8_t a,b,c;
+                readRgb(frame,fw,fmt,r.x0+x,r.y0+y,a,b,c);
+                rowLumas.push_back(lumaOf(a,b,c));
+            }
+            std::sort(rowLumas.begin(),rowLumas.end());
+            low[x] = rowLumas[rowLumas.size()/6];
+            if (rowLumas[rowLumas.size()*2/3] - low[x] > 32) ++noisy;
+        }
+        if (noisy * 2 > rw) return false;
+        const int radius = std::max(5,rh*18/100);
+        for (int x = 0; x < rw; ++x)
+            local[x] = *std::min_element(low.begin()+std::max(0,x-radius),low.begin()+std::min(rw,x+radius+1));
+    }
+    if (diag) diag->detail = "foreground";
     const int nPix = rw * validRows;
     std::vector<uint8_t> bgMask((size_t)nPix, 0);
     std::vector<uint8_t> distMap((size_t)nPix, 0);
@@ -352,7 +387,7 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
             }
             // Dashboard glass takes its tint from the wallpaper. Ignore its
             // horizontal colour gradient but retain dim, non-recommended arrows.
-            if (dashboard) d = std::max(0, lumaOf(cR,cG,cB) - bgLuma) * 3;
+            if (dashboard) d = std::max(0, lumaOf(cR,cG,cB) - local[x]) * 3;
             distMap[(size_t)y * rw + x] = (uint8_t)std::max(0, std::min(255, d));
         }
     }
@@ -493,6 +528,7 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
         }
     }
     if (sStart >= 0) fgSpans.push_back({minX + sStart, minX + fgW - 1});
+    if (diag) diag->detail = "arrow_shape";
     if (fgSpans.empty() || fgSpans.size() > 17) return false;
 
     if (columns) columns->height = fgH;
@@ -801,21 +837,11 @@ bool tryExtractJunctionRect(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixe
     }
     if (top < 0.32f || bottom < 0.32f || minSideBorder < 0.24f) return false;
 
-    std::vector<uint8_t> srcRgba((size_t)rw * (size_t)rh * 4);
-    for (int y = 0; y < rh; y++) {
-        for (int x = 0; x < rw; x++) {
-            uint8_t cR, cG, cB;
-            readRgb(frame, fw, fmt, r.x0 + x, r.y0 + y, cR, cG, cB);
-            const size_t o = ((size_t)y * rw + x) * 4;
-            srcRgba[o] = cR;
-            srcRgba[o + 1] = cG;
-            srcRgba[o + 2] = cB;
-            srcRgba[o + 3] = 255;
-        }
-    }
-    const int dstW = 320;
-    const int dstH = 280;
-    bilinearScaleRgba(srcRgba.data(), rw, rh, dstW, dstH, &out->rgba);
+    // Read the capture directly. Avoid a second full resolution RGBA crop.
+    const int dstW = 320, dstH = 280;
+    const int channels = fmt == PixelFormat::RGB24 ? 3 : 4;
+    const auto *first = frame + (size_t(r.y0)*fw+r.x0)*channels;
+    bilinearScaleRgba(first,rw,rh,dstW,dstH,&out->rgba,size_t(fw)*channels,channels,channels==4);
     out->w = (uint32_t)dstW;
     out->h = (uint32_t)dstH;
     out->hash = fnv1a_64(out->rgba.data(), out->rgba.size());
@@ -1633,7 +1659,8 @@ bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     auto acceptLane = [&](const RoiPct &roi, const char *tag, bool matchCardBg = false) -> bool {
         if (roi.w < 6.0f || roi.h < 4.0f || roi.y >= 96.0f) return false;
         LaneColumns columns;
-        if (tryExtractLaneRoi(frame, fw, fh, fmt, roi, &out->img, &isDark, &out->box, card, matchCardBg, card && card->dashboard, &columns)) {
+        if (tryExtractLaneRoi(frame, fw, fh, fmt, roi, &out->img, &isDark, &out->box, card, matchCardBg, card && card->dashboard, &columns, card && card->dashboard ? out : nullptr)) {
+            out->detail = "classify";
             out->lanes = classifyLaneSpans(out->img, true);
             if (out->lanes.empty()) return false;
             if (!columns.restore(out->lanes)) out->lanes.clear();
@@ -1641,6 +1668,7 @@ bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
                 out->img.rgba.swap(columns.display);
                 out->img.hash = fnv1a_64(out->img.rgba.data(), out->img.rgba.size());
             }
+            out->detail = "";
             out->active = true;
             out->roiName = tag;
             return true;
@@ -1652,8 +1680,29 @@ bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
         // Old web calibrations stored the previous default, above the lane strip.
         const RoiPct &r = cfg.laneDashboard;
         const bool legacy = r.x == 71 && r.y == 26 && r.w == 22 && r.h == 11;
-        return acceptLane(adj(legacy ? VisionConfig().laneDashboard : r),
-                          rhd ? "laneDashboard_rhd" : "laneDashboard");
+        RoiPct base = adj(legacy ? VisionConfig().laneDashboard : r);
+        const char *tag = rhd ? "laneDashboard_rhd" : "laneDashboard";
+        if (acceptLane(base,tag)) return true;
+        // Stay inside the tile. Never widen the search into the lyrics row.
+        const auto reason = out->detail;
+        const int match = out->backgroundPct;
+        for (int offset : {-8,8,-16}) {
+            RoiPct probe = base;
+            probe.y += offset / 7.2f;
+            if (probe.y < 32 || probe.y + probe.h > 50) continue;
+            if (acceptLane(probe,tag)) {
+                if (!out->lanes.empty() && out->box.h >= 6.0f) {
+                    out->searchOffset = int(std::lround(offset*int(fh)/720.0));
+                    return true;
+                }
+                out->active = false;
+                out->roiName.clear();
+                out->lanes.clear();
+            }
+        }
+        out->detail = reason;
+        out->backgroundPct = match;
+        return false;
     }
 
     // 1. Dynamic anchor below detected 2D/3D junction diagram (handles normal AND UI-shifted bottom lane bars)
@@ -1723,6 +1772,43 @@ bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     return false;
 }
 
+// Test the opposite panel only for near-square candidates. Music playing
+// in the background, a square map or a lone horizontal line is insufficient.
+static bool playerPanel(const uint8_t *frame,int w,int h,PixelFormat fmt,int side) {
+    const int x0 = side==1 ? w/2 : w/7, x1 = side==1 ? w*6/7 : w/2;
+    const int gap = std::max(4,h/90), step = std::max(2,w/480);
+    auto lum = [&](int x,int y) {
+        uint8_t r,g,b;
+        readRgb(frame,w,fmt,x,y,r,g,b);
+        return lumaOf(r,g,b);
+    };
+    int peak = 0, bar = 0;
+    for (int y=h/4; y<h*4/5; y+=2) {
+        int run = 0;
+        for (int x=x0; x<x1; x+=step) {
+            const int mid = lum(x,y);
+            if (mid>lum(x,y-gap)+30 && mid>lum(x,y+gap)+30) run+=step;
+            else run=0;
+            if (run>peak) { peak=run; bar=y; }
+        }
+    }
+    if (peak<w/6) return false;
+    int hits=0;
+    for (int y=std::max(0,bar-h/4); y<std::min(h,bar+h/4); y+=2) {
+        if (std::abs(y-bar)<h/24) continue;
+        int n=0, len=0, prev=-w;
+        for (int x=x0; x<x1; x+=step) {
+            if (lum(x,y)>185) len+=step;
+            else {
+                if (len>=w/175 && len<=w/20 && x-prev>w/24) { ++n; prev=x; }
+                len=0;
+            }
+        }
+        if (n>=3 && n<=5 && ++hits>=3) return true;
+    }
+    return false;
+}
+
 bool extractJunction3d(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
                        const VisionConfig &cfg, JunctionResult *out, int precomputedSide,
                        const CardBox *cardPtr) {
@@ -1730,6 +1816,8 @@ bool extractJunction3d(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     out->roiName.clear();
     out->box = RoiPct();
     out->img = ImageRgba();
+    out->media = false;
+    out->aspect = 0;
     if (!frame || !cfg.junctionEnabled) return false;
 
     CardBox localCard;
@@ -1743,12 +1831,24 @@ bool extractJunction3d(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     auto adj = [&](const RoiPct &r) -> RoiPct { return rhd ? mirrorRoiX(r) : r; };
 
     if (card && card->dashboard) return false;
+    auto accept = [&]() {
+        const auto &b = out->box;
+        out->aspect = b.w*fw/std::max(1.f,b.h*fh);
+        if (std::fabs(out->aspect-1.f)<0.16f && playerPanel(frame,fw,fh,fmt,side)) {
+            out->media = true;
+            out->active = false;
+            out->roiName.clear();
+            out->img = ImageRgba();
+            return false;
+        }
+        return true;
+    };
     // 1. Adaptive connected-band search inside dynamically anchored guidance card (handles night teal/cyan & shifted headers)
     if (card && card->valid) {
         if (findAdaptiveJunctionInCard(frame, fw, fh, fmt, *card, &out->img, &out->box)) {
             out->active = true;
             out->roiName = rhd ? "junctionAdaptive_rhd" : "junctionAdaptive";
-            return true;
+            return accept();
         }
     }
 
@@ -1757,12 +1857,12 @@ bool extractJunction3d(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
         if (tryExtractJunctionRoi(frame, fw, fh, fmt, adj(cfg.junction3d), rhd, &out->img, &out->box)) {
             out->active = true;
             out->roiName = rhd ? "junction3d_rhd" : "junction3d";
-            return true;
+            return accept();
         }
         if (tryExtractJunctionRoi(frame, fw, fh, fmt, adj(cfg.junction3dShifted), rhd, &out->img, &out->box)) {
             out->active = true;
             out->roiName = rhd ? "junction3dShifted_rhd" : "junction3dShifted";
-            return true;
+            return accept();
         }
     }
     return false;
@@ -1921,7 +2021,7 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
         } else {
             juncMissStreak_++;
             juncHitStreak_ = 0;
-            if (juncMissStreak_ >= 2) {
+            if (curJunc.media || juncMissStreak_ >= 2) {
                 juncCommitted_ = false;
                 lastJunc_ = JunctionResult();
             }
@@ -1936,8 +2036,9 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
     }
 
     freshJunction_ = false;
-    if (allowLane) {
-        LaneResult cur;
+    LaneResult sample;
+    if (allowLane && !curJunc.media) {
+        LaneResult &cur = sample;
         const JunctionResult *jRef = curJunc.active ? &curJunc : (juncCommitted_ ? &lastJunc_ : nullptr);
         if (extractLaneCutout(frame, fw, fh, fmt, cfg, &cur, side, card.valid ? &card : nullptr, jRef)) {
             cur.appName = appName;
@@ -1992,7 +2093,7 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
     } else {
         laneHitStreak_ = 0;
         laneMissStreak_++;
-        if (!needLane || appName != "unknown" || laneMissStreak_ >= 2) {
+        if (curJunc.media || !needLane || appName != "unknown" || laneMissStreak_ >= 2) {
             laneCommitted_ = false;
             lastLane_ = LaneResult();
         }
@@ -2000,9 +2101,17 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
 
     if (laneOut) {
         *laneOut = laneCommitted_ ? lastLane_ : LaneResult();
+        if (card.dashboard) {
+            laneOut->backgroundPct = sample.backgroundPct;
+            laneOut->searchOffset = sample.searchOffset;
+            laneOut->detail = sample.detail;
+        }
         if (laneOut->appName.empty() || laneOut->appName == "unknown") laneOut->appName = appName;
     }
-    if (juncOut) *juncOut = juncCommitted_ ? lastJunc_ : JunctionResult();
+    if (juncOut) {
+        *juncOut = juncCommitted_ ? lastJunc_ : JunctionResult();
+        juncOut->media = curJunc.media;
+    }
 }
 
 }  // namespace cockpit_vision

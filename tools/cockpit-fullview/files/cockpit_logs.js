@@ -419,7 +419,8 @@ function createLogExportServer(opts) {
             const rows = list.map((a) => {
                 const kb = Math.max(1, Math.round(a.size / 1024));
                 return '<li><div><a href="/' + escHtml(token) + '/' + escHtml(a.name) + '" download>' + escHtml(a.name) + '</a></div>' +
-                    '<span class="sz">' + kb + ' KB</span></li>';
+                    '<span class="sz">' + (o.recent && o.recent.name===a.name && o.recent.seconds ?
+                        o.recent.seconds+' s · ' : '') + kb + ' KB</span></li>';
             }).join('');
             const html = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' +
                 '<meta name="viewport" content="width=device-width,initial-scale=1">' +
@@ -431,6 +432,7 @@ function createLogExportServer(opts) {
                 'button{margin-top:16px;padding:10px 16px;border-radius:8px;border:1px solid #8c3434;background:#541e1e;color:#fff;font-size:14px}</style>' +
                 '</head><body><h1>Cockpit+ 诊断日志导出</h1>' +
                 '<div class="st">' + escHtml(diagSummary) + '</div>' +
+                '<p><a href="">刷新列表 / Refresh</a> · 录制后请在车机上更新下载包</p>' +
                 (rows ? '<ul>' + rows + '</ul>' : '<p>暂无可下载的日志归档</p>') +
                 '<form method="POST" action="/' + escHtml(token) + '/stop"><button type="submit">下载完成，关闭共享</button></form>' +
                 '</body></html>';
@@ -533,6 +535,7 @@ function runDaemon(opts) {
     const httpPort = typeof o.httpPort === 'number' ? o.httpPort : DEFAULT_PORT;
     const noProcessExit = o.noProcessExit === true;
     let web = null;
+    const recent = {name:'', seconds:0};
     let calibration = null;
     function startCalibration(sock) {
         // Only this connection owns the session. Never accept paths, ports or
@@ -647,10 +650,14 @@ function runDaemon(opts) {
                         if (pk.archiveDir) activeLogsDir = pk.archiveDir;
                         lastErr = pk.error;
                         lastSaved = pk.saved;
+                        if (pk.saved) {
+                            recent.name = pk.saved;
+                            recent.seconds = Math.max(0,Math.min(1800,Math.round(Number(req.durationSec)||0)));
+                        }
                         lastSavedSize = pk.savedSize;
                         if (!web && !pk.error) {
                             web = createLogExportServer({
-                                logsDir: activeLogsDir,
+                                logsDir: activeLogsDir, recent,
                                 shmDir,
                                 host: httpHost,
                                 listenHost: httpHost,

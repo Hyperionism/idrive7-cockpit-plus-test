@@ -356,6 +356,32 @@ function decodeNextIntersection(v) {
     };
 }
 
+// A formatted turn label can lag a maneuver by one intersection. Require
+// two distinct pairs of fresh raw distances with the same downstream offset.
+function laneRange(tracker, now, projected) {
+    const dest = tracker.rawFinal, turn = tracker.nextInt;
+    const span = turn && turn.rawMeters;
+    if (!projected || !dest || !Number.isFinite(span) || span<=0 || !Number.isFinite(tracker.nextIntAt) || dest.epoch !== tracker.laneEpoch ||
+        now < dest.at || now < tracker.nextIntAt || now - dest.at > 1800 || now - tracker.nextIntAt > 1800 ||
+        Math.abs(dest.at - tracker.nextIntAt) > 1100 || span > dest.total || span > 65535) {
+        tracker.rangeSample = null;
+        return null;
+    }
+    const prev = tracker.rangeSample;
+    // The destination and next turn arrive independently. Wait for both
+    // members of the next pair instead of consuming a fresh total too soon.
+    if (!prev || (prev.at !== dest.at && prev.turnAt !== tracker.nextIntAt)) {
+        const offset = dest.total - span;
+        const ok = prev && prev.epoch === dest.epoch && prev.turnAt !== tracker.nextIntAt &&
+            dest.at > prev.at && dest.at-prev.at < 3000 && Math.abs(prev.offset-offset)<=12 &&
+            dest.total <= prev.total && span <= prev.span;
+        tracker.rangeSample = {epoch:dest.epoch, at:dest.at, turnAt:tracker.nextIntAt, total:dest.total, span, offset, ok};
+    }
+    const sample = tracker.rangeSample;
+    return sample.ok && sample.at === dest.at && sample.turnAt === tracker.nextIntAt ?
+        {epoch:dest.epoch,total:sample.total,span:sample.span} : null;
+}
+
 function decodeDestinationInfo(v) {
     if (!v || typeof v !== 'object') return null;
     const list = Array.isArray(v) ? v : [v];
@@ -669,6 +695,7 @@ class NavTracker {
 
     _reset(nowMs, keepBmwDart) {
         ++this.laneEpoch;
+        this.rawFinal = this.rangeSample = null;
         this.displayLaneKey = '';
         this.turn = null;
         if (!keepBmwDart) {
@@ -875,6 +902,13 @@ class NavTracker {
             }
         } else if (name === 'waypoints' || name === 'finalDestinationInfo' || name === 'nextDestinationInfo') {
             if (!this.routing() || this.phonesMismatch()) return;
+            if (name !== 'nextDestinationInfo') {
+                const last = Array.isArray(v) ? v[v.length-1] : v;
+                const dist = last && (last.formattedDistance || last.distanceToDestination);
+                const metresLeft = dist && dist.rawDistance;
+                this.rawFinal = Number.isFinite(metresLeft) && metresLeft>0 && metresLeft<=1000000 ?
+                    {at:now,epoch:this.laneEpoch,total:Math.round(metresLeft)} : null;
+            }
             const di = decodeDestinationInfo(v);
             if (di) {
                 if (src === 'guidance' && name === 'nextDestinationInfo' && this.dest && (now - this.destAt < 3000)) {
@@ -1183,6 +1217,7 @@ class NavTracker {
             hasStackedLanes,
             laneAnimating,
             turnDistMeters,
+            laneRange: laneRange(this,mNow,isProjected),
             needsJunction: maneuverNeedsJunction,
             junctionTrigger,
             junctionDistMeters: junctionTrigger ? turnDistMeters : null,
@@ -1404,7 +1439,7 @@ module.exports = {
     decodeLanes,
     decodeDart,
     decodeNextIntersection,
-    decodeDestinationInfo,
+    laneRange, decodeDestinationInfo,
     decodeRenderedContent,
     parseHudStatusText,
     parseWazeHudShowing,

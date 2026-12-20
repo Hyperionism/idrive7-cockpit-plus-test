@@ -147,6 +147,7 @@ class DiagRecorder {
         if (this.active) return true;
         this.active = true;
         this.startedAt = now;
+        this._junctionStart = 0; this._junctionEpoch = null;
         setCoverProbe(data => this.recordEvent('cover_decode', data, Date.now()));
         this._perf = null;
         this._nextPerf = now;
@@ -176,6 +177,7 @@ class DiagRecorder {
         if (!this.active) return false;
         setCoverProbe(null);
         this._preview = this._perf = null;
+        this._durationSec = Math.max(0,Math.round((now-this.startedAt)/1000));
         this.recordEvent('rec_stop', { reason: reason || 'manual', events: this.eventsWritten, frames: this.framesWritten }, now);
         this.flush(now);
         this.active = false;
@@ -242,7 +244,13 @@ class DiagRecorder {
         const hudJunction = sum && sum.hudCidJuncActive ? 'cid' :
             (sum && sum.hudCarplayJuncActive ? 'carplay_requested' : 'none');
         const hud = sum || {};
+        if (!hn.junctionTrigger || this._junctionEpoch !== hn.laneEpoch) {
+            this._junctionStart = 0;
+            this._junctionEpoch = hn.laneEpoch;
+        }
+        if (hn.junctionTrigger && !this._junctionStart) this._junctionStart=now;
         const navSig = [
+            hud.hudJunctionMode, hud.hudNavMode, hud.coverRejected,
             hudSlots, hud.hudLayoutProfile, hud.hudYieldReason, hud.hudLaneSource, hudJunction,
             hud.showHudMain, hud.showOwnHudNav, hud.turnCardReason, hud.mapHeld, hud.mapSlotLocked,
             hud.hostingState, hud.wazeStatus && hud.wazeStatus.state, hud.independentPanel, cv.capture,
@@ -274,6 +282,10 @@ class DiagRecorder {
                 jTrig: Boolean(hn.junctionTrigger),
                 hasLanes: Boolean(hn.hasLanes),
                 hudSlots, mediaSourceChanged, hudJunction,
+                hudNavMode:hud.hudNavMode, hudLaneRect:hud.hudLaneRect,
+                junctionMode:hud.hudJunctionMode, cidCandidate:!!(cv.junction && cv.junction.active),
+                coverRejected:hud.coverRejected, junctionElapsedMs:this._junctionStart ? now-this._junctionStart : null,
+                junctionSubmitted:!!hud.junctionSubmitted, laneRangeValid:!!hn.laneRange,
                 hudProfile: hud.hudLayoutProfile || null,
                 hudYield: hud.hudYieldReason || '',
                 hudLane: hud.hudLaneSource || null,
@@ -423,6 +435,8 @@ class DiagRecorder {
     }
 
     requestExport(snapshotInfo, onUpdate) {
+        if (this._exportState.busy) return Promise.resolve(this._exportState);
+        this._disconnectExport();
         this.flush(Date.now());
         this.prepareSnapshot(snapshotInfo);
         this._exportState.busy = true;
@@ -435,10 +449,19 @@ class DiagRecorder {
             const finish = (st) => {
                 if (done) return;
                 done = true;
+                this._cancelExport = null;
                 resolve(st);
             };
             try {
-                const sock = net.createConnection(this.logsSock);
+                const sock = this._sock = net.createConnection(this.logsSock);
+                sock.on('close', () => {
+                    if (this._sock !== sock) return;
+                    this._sock=null;
+                    clearTimeout(timer);
+                    this._applyRemoteState({error:this._exportState.error || (done ? '' : 'disconnected')});
+                    finish(this._exportState);
+                    if (typeof onUpdate==='function') onUpdate(this._exportState);
+                });
                 let buf = '';
                 const timer = setTimeout(() => {
                     try { sock.destroy(); } catch (e) { /* ignore */ }
@@ -450,10 +473,17 @@ class DiagRecorder {
                     finish(this._exportState);
                 }, 40000);
 
+                this._cancelExport = () => {
+                    clearTimeout(timer);
+                    sock.destroy();
+                    finish(this._exportState);
+                };
                 sock.on('connect', () => {
-                    sock.write(JSON.stringify({ cmd: 'export' }) + '\n');
+                    if (done) return;
+                    sock.write(JSON.stringify({ cmd: 'export', durationSec:this._durationSec }) + '\n');
                 });
                 sock.on('data', (chunk) => {
+                    if (this._sock!==sock) return;
                     buf += chunk.toString('utf8');
                     let nl;
                     while ((nl = buf.indexOf('\n')) >= 0) {
@@ -464,6 +494,10 @@ class DiagRecorder {
                             const msg = JSON.parse(line);
                             if (msg && msg.ev === 'state') {
                                 if (msg.reason === 'connect') continue;
+                                if (done) {
+                                    if (msg.reason==='stopped') sock.destroy();
+                                    continue;
+                                }
                                 if (msg.saving || msg.reason === 'export_start') {
                                     sawExportStart = true;
                                     this._applyRemoteState(msg);
@@ -473,7 +507,9 @@ class DiagRecorder {
                                 if (msg.reason === 'export_done' || sawExportStart) {
                                     this._applyRemoteState(msg);
                                     clearTimeout(timer);
-                                    try { sock.end(); } catch (e) { /* ignore */ }
+                                    // Keep one idle subscription so a phone-side stop or TTL
+                                    // immediately hides the code. Repacking replaces it.
+                                    if (!this._exportState.active) sock.end();
                                     if (typeof onUpdate === 'function') onUpdate(this._exportState);
                                     finish(this._exportState);
                                 }
@@ -482,6 +518,7 @@ class DiagRecorder {
                     }
                 });
                 sock.on('error', (err) => {
+                    if (done) return;
                     clearTimeout(timer);
                     this._exportState.busy = false;
                     this._exportState.error = (err && err.code) ? String(err.code) : 'sock_error';
@@ -497,7 +534,14 @@ class DiagRecorder {
         });
     }
 
+    _disconnectExport() {
+        if (this._cancelExport) this._cancelExport();
+        if (this._sock) this._sock.destroy();
+        this._sock=null;
+    }
+
     stopExportServer() {
+        this._disconnectExport();
         this._exportState.busy = false;
         this._exportState.active = false;
         this._exportState.error = '';
@@ -533,7 +577,7 @@ class DiagRecorder {
 
     shutdown() {
         this.stop('shutdown', Date.now());
-        if (this._exportState.active) {
+        if (this._exportState.active || this._exportState.busy) {
             this.stopExportServer();
         }
     }

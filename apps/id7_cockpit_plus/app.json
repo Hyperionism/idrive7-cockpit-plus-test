@@ -2,7 +2,7 @@
   "id": "id7_cockpit_plus",
   "title": "Cockpit+",
   "description": "Cockpit+ for BMW iDrive 7 (KOMBI4 + HUD): calibrated KOMBI4 bezel SDF FullView with 340/7 halo & custom fade width, symmetric Center Small Map (0x203), Pure Stock 0x100+0x200 mode, smooth BC card cycling, camera-clearance turn card & ETA pill, and bold HUD navigation",
-  "version": "0.9.49",
+  "version": "0.9.50",
   "autostart": true,
   "license": "GPL-3.0-only",
   "vendor": "idrive7-cockpit-plus",
@@ -130,9 +130,13 @@
   "requires": {
     "cluster-render": "2.9.12",
     "waze-on-cluster": "2.9.14",
-    "cockpit-fullview": "1.2.15"
+    "cockpit-fullview": "1.2.16"
   },
   "signals": {
+    "de.bmw.infotainment.controlelements.FrontCCU": {
+      "_optional": "Read rotary input only while the graphical menu has focus without a renderer controller",
+      "statusRotaryEncoderState": "rs"
+    },
     "de.bmw.infotainment.vehicle.CDS": {
       "statusEngineSpeed2": "rs",
       "statusEngineTemperature": "rs",
@@ -575,6 +579,7 @@
         "clusterEtaPill",
         "etaPillScale",
         "etaPillPlate",
+        "amapLaneOutput",
         "clusterCidLaneScale",
         "clusterSpeedOverlay",
         "speedDisplayOffset",
@@ -643,9 +648,7 @@
         "hudShowTurn",
         "hudJunctionMode",
         "hudJunctionTriggerM",
-        "hudNativeLaneStyle",
-        "amapLaneOutput",
-        "cidLaneMode",
+        "hudShowLanes",
         "hudHeadway",
         "hudShowVitals",
         "hudLine1",
@@ -715,6 +718,11 @@
           "button",
           "BTN_EXPORT_LOGS",
           "Export Logs via Phone QR"
+        ],
+        [
+          "button",
+          "BTN_STOP_EXPORT",
+          "Stop Log Download"
         ],
         [
           "tworow",
@@ -908,22 +916,22 @@
     },
     {
       "key": "hudNavMode",
-      "label": "HUD nav mode",
+      "label": "HUD navigation style",
       "type": "choice",
       "default": "own_nav_minimap",
       "reset": 2,
       "options": [
         [
           "own_nav_minimap",
-          "Cockpit+ Enhanced (yield OEM map)"
+          "Cockpit+ navigation"
         ],
         [
           "oem_nav_vision",
-          "OEM HUD + Overlay Vision"
+          "BMW with overlays (advanced)"
         ],
         [
           "yield_route",
-          "Hide Cockpit+ during nav"
+          "BMW original navigation"
         ]
       ]
     },
@@ -1026,27 +1034,6 @@
       "default": true
     },
     {
-      "key": "cidLaneMode",
-      "label": "Amap lane position",
-      "type": "choice",
-      "default": "both",
-      "reset": 1,
-      "options": [
-        [
-          "both",
-          "HUD + Cluster (default)"
-        ],
-        [
-          "hud",
-          "HUD only"
-        ],
-        [
-          "off",
-          "Off"
-        ]
-      ]
-    },
-    {
       "key": "clusterCidLaneScale",
       "label": "Cluster lane bar size",
       "type": "choice",
@@ -1071,24 +1058,14 @@
       ]
     },
     {
-      "key": "hudNativeLaneStyle",
-      "label": "Universal lane style",
-      "type": "choice",
-      "default": "redraw",
-      "options": [
-        [
-          "redraw",
-          "Cockpit+ Redrawn (default)"
-        ],
-        [
-          "oem",
-          "BMW OEM native"
-        ]
-      ]
+      "key": "hudShowLanes",
+      "label": "Show lanes in Cockpit+ HUD",
+      "type": "bool",
+      "default": true
     },
     {
       "key": "amapLaneOutput",
-      "label": "Amap lane style",
+      "label": "Amap cluster lanes",
       "type": "choice",
       "default": "cutout",
       "options": [
@@ -1098,7 +1075,11 @@
         ],
         [
           "oem",
-          "Use OEM lanes"
+          "OEM injection (shared signal)"
+        ],
+        [
+          "off",
+          "Off"
         ]
       ]
     },

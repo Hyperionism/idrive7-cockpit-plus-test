@@ -324,6 +324,7 @@ void writeStateJson(const std::string &shmDir, uint64_t rev, bool grabberAlive,
         "{\"rev\":%llu,\"ts\":%lld,\"grabberAlive\":%s,\"frames\":%llu,\"side\":\"%s\",\"app\":\"%s\","
         "\"pixelFormat\":\"%s\",\"frameBytes\":%llu,\"exitCode\":%d,\"lastError\":\"%s\","
         "\"screenSeq\":%u,\"captureStats\":{\"captureMs\":%d,\"captureFailStreak\":%d,\"captureBackoffMs\":%d,"
+        "\"laneBgPct\":%d,\"laneDy\":%d,\"laneReject\":\"%s\",\"mediaPanel\":%d,\"junctionAspect\":%.3f,"
         "\"lockedSide\":%d,\"oppSideStreak\":%d,\"screenReturnMs\":%d},"
         "\"laneEpoch\":%u,\"laneHeld\":%s,\"detected\":%s,"
         "\"lane\":{\"active\":%s,\"w\":%u,\"h\":%u,\"hash\":\"%016llx\",\"roi\":\"%s\",\"lanes\":",
@@ -337,7 +338,7 @@ void writeStateJson(const std::string &shmDir, uint64_t rev, bool grabberAlive,
         (unsigned long long)diag.frameBytes,
         diag.exitCode,
         escErr.c_str(),
-        diag.screenSeq, diag.captureMs, diag.failStreak, diag.backoffMs, diag.lockedSide, diag.oppositeHits, diag.returnMs,
+        diag.screenSeq, diag.captureMs, diag.failStreak, diag.backoffMs, lane.backgroundPct, lane.searchOffset, lane.detail, int(junc.media), junc.aspect, diag.lockedSide, diag.oppositeHits, diag.returnMs,
         laneEpoch, laneHeld ? "true" : "false", detJson.c_str(),
         lane.active ? "true" : "false",
         lane.img.w, lane.img.h,
@@ -763,7 +764,7 @@ int main(int argc, char **argv) {
             bridging = false;
             if (lane.active && !pipeline.needsConfirmation()) {
                 laneDeadline = afterGrab + 1500;
-            } else if (!lane.active && cachedLane.active && ctrl.needLane &&
+            } else if (!lane.active && !junc.media && cachedLane.active && ctrl.needLane &&
                        afterGrab < laneDeadline && lane.appName != "google" &&
                        (wasBridging || !card.valid || card.dashboard != cachedCard.dashboard ||
                         pipeline.needsConfirmation() || lane.appName == "unknown")) {

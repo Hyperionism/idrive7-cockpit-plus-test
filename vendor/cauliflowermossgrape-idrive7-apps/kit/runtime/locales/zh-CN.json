@@ -1,4 +1,13 @@
 {
+  "HUD navigation style": "HUD 导航样式",
+  "Cockpit+ navigation": "Cockpit+ 导航",
+  "BMW original navigation": "原厂导航（全程让位）",
+  "BMW with overlays (advanced)": "原厂导航叠加视觉组件（高级）",
+  "Show lanes in Cockpit+ HUD": "Cockpit+ HUD 显示车道",
+  "Amap cluster lanes": "仪表高德车道",
+  "OEM injection (shared signal)": "原厂注入（共享信号）",
+  "Stop recording and export": "停止录制并导出",
+  "Update download archive": "更新下载包",
   "Graphical menu (experimental)": "图形化菜单（实验性）",
   "Previous item": "上一项",
   "Next item": "下一项",

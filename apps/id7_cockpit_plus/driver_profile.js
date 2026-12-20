@@ -29,6 +29,22 @@ function extractProfileId(v) {
     return PROFILE_ID_RE.test(s) ? s : null;
 }
 
+// Driver profiles are applied after boot and can still contain v0.9.49 keys.
+function migrateLaneSettings(values) {
+    if (!values) return false;
+    const mode=values.cidLaneMode;
+    const legacy=mode!==undefined || values.hudNativeLaneStyle!==undefined;
+    if (mode==='hud' || mode==='off') values.amapLaneOutput='off';
+    if (mode!==undefined) values.hudShowLanes=mode!=='off';
+    delete values.cidLaneMode;
+    delete values.hudNativeLaneStyle;
+    if (values.hudNavMode==='yield_lanes') {
+        values.hudNavMode='yield_route';
+        return true;
+    }
+    return legacy;
+}
+
 function clonePlainSettings(values) {
     const out = {};
     if (!values || typeof values !== 'object') return out;
@@ -144,6 +160,7 @@ class DriverProfileStore {
     _applyValuesToSettings(sourceValues, ownFlag) {
         if (!this.settings || !this.settings.values) return;
         const vals = sourceValues && typeof sourceValues === 'object' ? sourceValues : {};
+        migrateLaneSettings(vals);
         this._applying = true;
         try {
             const schema = Array.isArray(this.settings.schema) ? this.settings.schema : [];
@@ -320,7 +337,7 @@ class DriverProfileStore {
 }
 
 module.exports = {
-    DriverProfileStore,
+    DriverProfileStore, migrateLaneSettings,
     extractProfileId,
     SESSION_IFACE,
     SESSION_INSTANCE,
