@@ -314,19 +314,35 @@ function applyLaneRange(value, ctrl, now) {
 }
 
 function laneRecovery() {
+    const WINDOW_MS = 10000;
+    const WINDOW_BACKOFF = 24;
+    const WINDOW_LIMIT = 32;
     let sentAt = null, echoedAt = null, emptyAt = null, previousClear = null;
     let failures = 0, retry = false, writeErrors = 0, repairAt = null;
     let fast = false, fastAt = null, burst = 0;
-    const stats = { fastRepairs: 0, backoffs: 0, readClears: 0, clears: 0, echoes: 0, restores: 0, missed: 0, writesFailed: 0 };
+    let repairTimes = [], windowExhausted = false;
+    const stats = { fastRepairs: 0, backoffs: 0, windowBackoffs: 0, readClears: 0, clears: 0, echoes: 0, restores: 0, missed: 0, writesFailed: 0 };
+    function pruneWindow(now) {
+        if (!repairTimes.length) return;
+        const cutoff = now - WINDOW_MS;
+        let keep = 0;
+        while (keep < repairTimes.length && repairTimes[keep] <= cutoff) keep++;
+        if (keep > 0) repairTimes = repairTimes.slice(keep);
+    }
     return {
         stats,
         sent(now, restoring) {
             repairAt = restoring ? emptyAt : null;
+            if (restoring) {
+                pruneWindow(now);
+                repairTimes.push(now);
+                if (repairTimes.length >= WINDOW_LIMIT) windowExhausted = true;
+            }
             if (restoring && fast) {
                 if (!burst) fastAt = now;
                 burst++; stats.fastRepairs++;
             }
-            if (!restoring) { failures = 0; fastAt = null; burst = 0; }
+            if (!restoring) { failures = 0; fastAt = null; burst = 0; repairTimes = []; windowExhausted = false; }
             fast = false;
             delete stats.echoMs;
             if (restoring && emptyAt !== null) {
@@ -347,18 +363,25 @@ function laneRecovery() {
             if (sentAt === null || emptyAt !== null) return false;
             stats.clears++;
             if (readback) stats.readClears++;
-            if (previousClear !== null) stats.periodMs = Math.max(0, now - previousClear);
+            const clearGap = previousClear !== null ? Math.max(0, now - previousClear) : null;
+            if (clearGap !== null) stats.periodMs = clearGap;
             previousClear = emptyAt = now;
-            // A periodic clear after a stable echo is recoverable. Count only
-            // restorations that disappear immediately or never echo at all.
-            if (echoedAt !== null && now - echoedAt >= 200) failures = 0;
-            else if (retry) { failures++; stats.missed++; }
-            // The gateway can issue a triplet of clears. Only a confirmed
-            // row earns the two bounded early repairs in this 500 ms window.
             if (fastAt !== null && now - fastAt >= 500) burst = 0;
-            fast = retry && failures > 0 && failures <= 2 && echoedAt !== null &&
-                !readback && burst < 2;
-            if (failures && !fast) stats.backoffs++;
+            pruneWindow(now);
+            const windowHot = repairTimes.length >= WINDOW_BACKOFF;
+            if (repairTimes.length >= WINDOW_LIMIT) windowExhausted = true;
+            // CarPlay iAP2 gateway emits paired clears (17-80ms apart) every ~1s, and a slow
+            // setter can leave holdMs around 150-180ms. Reset failures once echoed >= 120ms,
+            // and do not let a confirmed paired clear exhaust into permanent gateway_fallback,
+            // while still bounding continuous high-frequency loops via the 10s sliding window.
+            const pairedEchoed = !readback && echoedAt !== null && clearGap !== null && clearGap <= 90 && burst < 3;
+            if (echoedAt !== null && now - echoedAt >= 120) failures = 0;
+            else if (pairedEchoed) { failures = Math.min(failures + 1, 2); stats.missed++; }
+            else if (retry) { failures++; stats.missed++; }
+            fast = !windowHot && (retry || pairedEchoed) && failures > 0 && failures <= 2 && echoedAt !== null &&
+                !readback && burst < 3;
+            if (windowHot) stats.windowBackoffs++;
+            else if (failures && !fast) stats.backoffs++;
             stats.holdMs = echoedAt === null ? null : Math.max(0, now - echoedAt);
             return true;
         },
@@ -378,13 +401,16 @@ function laneRecovery() {
         },
         delay(now) {
             if (emptyAt === null) return null;
+            pruneWindow(now);
             // Restore normal spaced clears immediately.
             // Bound rapid clear/write loops, including callbacks inside setValue.
-            const floor = fast ? (failures === 1 ? 32 : 64) : Math.min(480, 120 * (1 << Math.min(failures, 2)));
+            const floor = repairTimes.length >= WINDOW_BACKOFF
+                ? 480
+                : (fast ? (failures === 1 ? 32 : 64) : Math.min(480, 120 * (1 << Math.min(failures, 2))));
             return Math.max(0, floor - Math.max(0, now - sentAt));
         },
-        exhausted() { return failures >= 3 || writeErrors >= 3; },
-        forget() { fast = false; burst = 0; fastAt = null; sentAt = echoedAt = emptyAt = previousClear = null; failures = 0; retry = false; },
+        exhausted() { return failures >= 3 || writeErrors >= 3 || windowExhausted; },
+        forget() { fast = false; burst = 0; fastAt = null; sentAt = echoedAt = emptyAt = previousClear = null; failures = 0; retry = false; repairTimes = []; windowExhausted = false; },
     };
 }
 

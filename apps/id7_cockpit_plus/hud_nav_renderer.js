@@ -686,58 +686,62 @@ function drawHudNav(cv, m, opts) {
         // A hidden street leaves its row clear without moving the distance.
 
         const midCy = Math.round(cv.h / 2);
-        const arrowCx = 28;
-        const arrowScale = (cv.h >= 56) ? 0.68 : 0.58;
+        const tallStrip = cv.h >= 70;
+        const arrowCx = tallStrip ? 26 : 28;
+        const arrowScale = tallStrip ? 0.72 : (cv.h >= 56 ? 0.68 : 0.58);
         drawArrow(cv, m, arrowCx, midCy, arrowScale, col, dim);
 
-        const rx = 58;
+        const rx = tallStrip ? 52 : 58;
         const rMax = Math.max(40, cv.w - rx - 6);
         if (cv.h >= 56) {
             let distEndX = rx;
             if (rawDist) {
-                let dSz = 24, uSz = 14;
+                let dSz = tallStrip ? 30 : 24, uSz = tallStrip ? 16 : 14;
                 let uW = unit ? cv.textWidth(unit, uSz, UOPTS) : 0;
                 let dW = cv.textWidth(rawDist, dSz, DOPTS);
                 if (dW + (uW ? 4 + uW : 0) > rMax) {
-                    dSz = 20; uSz = 13;
+                    dSz = tallStrip ? 24 : 20; uSz = tallStrip ? 14 : 13;
                     uW = unit ? cv.textWidth(unit, uSz, UOPTS) : 0;
                     dW = cv.textWidth(rawDist, dSz, DOPTS);
                 }
                 const dStr = fitAscii(cv, rawDist, dSz, Math.max(24, rMax - (uW ? 4 + uW : 0)), DOPTS);
-                const drawnW = textOutline(cv, dStr, rx, 26, dSz, col, DOPTS);
+                const dBaseY = tallStrip ? 32 : 26;
+                const drawnW = textOutline(cv, dStr, rx, dBaseY, dSz, col, DOPTS);
                 distEndX = rx + drawnW;
                 if (unit) {
-                    const uwDrawn = textOutline(cv, unit, distEndX + 4, 25, uSz, unitCol, UOPTS);
+                    const uwDrawn = textOutline(cv, unit, distEndX + 4, dBaseY - 1, uSz, unitCol, UOPTS);
                     distEndX += 4 + uwDrawn;
                 }
             }
             let badgeOnRow1 = false;
+            const badgeH = tallStrip ? 24 : 22;
+            const badgeFs = tallStrip ? 15 : 14;
             if (badgeStrip) {
-                const bw = measureExitBadge(cv, badgeStrip, 14);
+                const bw = measureExitBadge(cv, badgeStrip, badgeFs);
                 if (distEndX + 8 + bw <= cv.w - 4) {
-                    drawExitBadge(cv, badgeStrip, distEndX + 8, 5, 22, 14);
+                    drawExitBadge(cv, badgeStrip, distEndX + 8, tallStrip ? 6 : 5, badgeH, badgeFs);
                     badgeOnRow1 = true;
                 }
             }
             let curX = rx;
             if (badgeStrip && !badgeOnRow1) {
-                const bw = measureExitBadge(cv, badgeStrip, 14);
-                drawExitBadge(cv, badgeStrip, curX, 34, 22, 14);
+                const bw = measureExitBadge(cv, badgeStrip, badgeFs);
+                drawExitBadge(cv, badgeStrip, curX, tallStrip ? 42 : 34, badgeH, badgeFs);
                 curX += bw + 6;
             }
             if (shieldsStrip.length) {
                 const sw = measureRoadShield(cv, shieldsStrip[0], 24);
                 if (curX + sw + 6 < cv.w - 30) {
-                    drawRoadShield(cv, shieldsStrip[0], curX, 33, 24);
+                    drawRoadShield(cv, shieldsStrip[0], curX, tallStrip ? 41 : 33, 24);
                     curX += sw + 6;
                 }
             }
             if (roadStrip) {
                 const availRoadW = Math.max(36, cv.w - curX - 4);
-                let rSz = 19;
-                if (cv.textWidth(roadStrip, rSz, ROPTS) > availRoadW) rSz = 17;
+                let rSz = tallStrip ? 23 : 19;
+                if (cv.textWidth(roadStrip, rSz, ROPTS) > availRoadW) rSz = tallStrip ? 19 : 17;
                 const rFit = fitDisplayText(cv, roadStrip, rSz, availRoadW, ROPTS);
-                textOutline(cv, rFit, curX, 53, rSz, col, ROPTS);
+                textOutline(cv, rFit, curX, tallStrip ? 64 : 53, rSz, col, ROPTS);
             }
         } else if (rawDist) {
             let dSz = 28, uSz = 16;
@@ -788,23 +792,25 @@ function drawHudNav(cv, m, opts) {
     const botY = effH - (compact ? 10 : 14);
     if (compact) {
         // Sleek horizontal BMW-proportioned turn card for Reduced-Height mode or above CID lane bar
+        const small = Boolean(o.smallTurn);
         const topPad = hasInlineHeader ? (roadLines.length >= 2 ? 48 : 28) : 6;
         const midCy = Math.round((topPad + effH - 6) / 2);
-        const arrowCx = 46;
-        drawArrow(cv, m, arrowCx, midCy, hasInlineHeader ? 0.86 : 0.96, col, dim);
-        const rx = 96;
+        const arrowCx = small ? 42 : 46;
+        const arrowScale = small ? (hasInlineHeader ? 0.72 : 0.78) : (hasInlineHeader ? 0.86 : 0.96);
+        drawArrow(cv, m, arrowCx, midCy, arrowScale, col, dim);
+        const rx = small ? 76 : 96;
         const rMax = Math.max(40, cv.w - rx - 6);
         if (rawDist) {
-            let dSz = 36, uSz = 19;
+            let dSz = small ? 34 : 36, uSz = small ? 18 : 19;
             let uW = unit ? cv.textWidth(unit, uSz, UOPTS) : 0;
             let dW = cv.textWidth(rawDist, dSz, DOPTS);
             if (dW + (uW ? 5 + uW : 0) > rMax) {
-                dSz = 30; uSz = 17;
+                dSz = small ? 28 : 30; uSz = small ? 16 : 17;
                 uW = unit ? cv.textWidth(unit, uSz, UOPTS) : 0;
                 dW = cv.textWidth(rawDist, dSz, DOPTS);
             }
             const dStr = fitAscii(cv, rawDist, dSz, Math.max(30, rMax - (uW ? 5 + uW : 0)), DOPTS);
-            const dy = th ? (midCy - 4) : (midCy + 12);
+            const dy = th ? (midCy - 4) : (midCy + (small ? 11 : 12));
             const drawnW = textOutline(cv, dStr, rx, dy, dSz, col, DOPTS);
             if (unit) textOutline(cv, unit, rx + drawnW + 5, dy - 2, uSz, unitCol, UOPTS);
         }
@@ -982,8 +988,11 @@ function canDrawCidRow(lanes, src) {
             l.follows.concat(l.others).every(d => LANE_TURN_DIRECTIONS.indexOf(d) >= 0));
 }
 
-function drawHudLaneLayer(cv, row) {
+function drawHudLaneLayer(cv, row, opts) {
     cv.clear([0, 0, 0, 0]);
+    if (opts && opts.pillBg) {
+        cv.roundRect(4, 2, Math.max(8, cv.w - 8), Math.max(8, cv.h - 4), 10, [6, 14, 26, 178]);
+    }
     const mid = Math.round(cv.w / 2);
     const col = [242,245,250,255], dim = [130,142,158,210];
     if (cv.h >= 96 && (row.next || row.anim)) {

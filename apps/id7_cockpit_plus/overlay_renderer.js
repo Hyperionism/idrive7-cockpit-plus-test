@@ -268,6 +268,7 @@ const HUD_NAV_BASE = { x: 412, y: 140, w: HUD_NAV_W, h: HUD_NAV_H };
 // Option C HUD 3D Junction Box (above lane bar) & Transparent CID Lane Cutout (below junction box)
 const HUD_JUNCTION_BASE = { x: 446, y: 142, w: 208, h: 160 };
 const HUD_CID_LANE_BASE = { x: 426, y: 332, w: 248, h: 52 };
+const HUD_OPTICAL_BOTTOM = 384;
 // Optional Cluster transparent CID lane bar (bottom center OEM lane slot, above ETA pill)
 const CLUSTER_CID_LANE_BASE = { x: 828, y: 558, w: 264, h: 60 };
 
@@ -2569,9 +2570,16 @@ class OverlayRenderer {
                 if (preview === 'cluster_cid_lane' && !oemAmapLaneActive && !lanesOn) mark('panel', clRect, 'lane', showClusterLane);
                 if (showClusterLane) {
                     const lCl = this._ensureOrLocal('cluster_cid_lane', Object.assign({ target: 'panel', visible: true, z: 16 }, clRect));
-                    const clk = String(cidLaneObj.hash || '') + '|' + cidLaneObj.w + 'x' + cidLaneObj.h + '|' + clW + 'x' + clH;
+                    const clGrid = canDrawCidRow(cidLaneObj.lanes, cidLaneObj);
+                    const clMixed = clGrid && cidLaneObj.lanes.some((l) => l && l.glyphW > 0);
+                    const clRow = clGrid ? { lanes: cidLaneObj.lanes, cid: clMixed ? cidLaneObj : null } : null;
+                    const clk = (clGrid ? ('grid|' + hudNavKey({ lanes: clRow }) + (clMixed ? '|' + cidLaneObj.hash : '')) : (String(cidLaneObj.hash || '') + '|' + cidLaneObj.w + 'x' + cidLaneObj.h)) + '|' + clW + 'x' + clH;
                     if (clk !== this.lastClusterCidLaneKey || (this.cr && !lCl.prevBuf)) {
-                        this._paintCidLaneBar(lCl.cv, cidLaneObj.rgba, cidLaneObj.w, cidLaneObj.h, { mode: 'cluster' });
+                        if (clGrid) {
+                            drawHudLaneLayer(lCl.cv, clRow, { pillBg: true });
+                        } else {
+                            this._paintCidLaneBar(lCl.cv, cidLaneObj.rgba, cidLaneObj.w, cidLaneObj.h, { mode: 'cluster' });
+                        }
                         this.lastClusterCidLaneKey = clk;
                     }
                     this._setVisible('cluster_cid_lane', true);
@@ -2589,48 +2597,59 @@ class OverlayRenderer {
         }
         this.lastSummary.speedGpuText = Boolean(this._speedGpu && this._speedGpu.visible);
 
-        // 2a. HUD GEOMETRY PRE-COMPUTATION (0-pixel overlap across hud_road, hud_main, hud_nav, hud_junction, hud_cid_lane)
+        // 2a. HUD GEOMETRY PRE-COMPUTATION (0-pixel overlap, unified optical bottom y=384, zero lane jump)
         const hudTopY = clamp(HUD_BASE.y + hy, 100, 102);
         const lCfg = (visionLayout && visionLayout.hudLane) || HUD_CID_LANE_BASE;
         const hudLaneW = clamp(Math.round(lCfg.w) & ~3, 140, 320);
         const stackedNative = showHudNativeLane && !hudJunctionActive && (hn.show.lanes.next || hn.show.lanes.anim);
         const hudLaneH = stackedNative ? 96 : clamp(Math.round(lCfg.h) & ~3, 52, 96);
-        const hudLaneRect = {
-            x: clamp(Math.round(lCfg.x) + hx, 120, 800 - hudLaneW),
-            y: clamp(Math.round(lCfg.y) + hy, 220, 440 - hudLaneH),
-            w: hudLaneW,
-            h: hudLaneH,
-        };
-
         const minRightTopY = (!isReducedHud || showHudMain) ? (hudTopY + HUD_ROAD_H + 2) : 92;
         const navCompact = !hudNavStripMode;
         const navW = hudNavStripMode ? 268 : (isReducedHud ? 224 : HUD_NAV_W);
         const navH = hudNavStripMode
-            ? 64
+            ? 76
             : (isReducedHud
-                ? 124
+                ? 90
                 : 136);
         const navX = clamp((hudNavStripMode ? 412 : (isReducedHud ? 436 : HUD_NAV_BASE.x)) + hx, 406, 680 - navW);
+        const minNavY = hudNavStripMode ? 100 : (hudTopY + HUD_ROAD_H + 1);
+        // Reserve top-down minimum clearance before clamping hudLaneRect.y so custom hy/hudLane.y/h never overlap
+        const minLaneY = hudNavStripMode
+            ? (minNavY + navH + 4 + 96 + 8)
+            : (hudJunctionActive
+                ? (minRightTopY + 96 + 8)
+                : (showOwnHudNav ? (minNavY + navH + 8) : 220));
+        const maxLaneY = HUD_OPTICAL_BOTTOM - hudLaneH;
+        const laneFloorY = Math.max(220, Math.min(minLaneY, maxLaneY));
+        const baseLaneY = stackedNative
+            ? maxLaneY
+            : Math.min(Math.round(lCfg.y), maxLaneY);
+        const hudLaneRect = {
+            x: clamp(Math.round(lCfg.x) + hx, 120, 800 - hudLaneW),
+            y: clamp(baseLaneY + hy, laneFloorY, maxLaneY),
+            w: hudLaneW,
+            h: hudLaneH,
+        };
+
         const baseNavY = hudNavStripMode
-            ? 104
+            ? 100
             : (isReducedHud
-                ? 212
+                ? (stackedNative ? 186 : 232)
                 : HUD_NAV_BASE.y);
-        const minNavY = hudNavStripMode ? 100 : hudTopY + HUD_ROAD_H + 1;
-        // Reserve the tallest lane row even while it is hidden. A user nudge
-        // cannot push the minimum 96px junction below the HUD boundary.
-        const maxNavY = Math.max(minNavY, 440 - 96 - 8 - navH - (hudNavStripMode ? 100 : 0));
+        const maxNavY = hudNavStripMode
+            ? Math.max(minNavY, hudLaneRect.y - 8 - 96 - 4 - navH)
+            : Math.max(minNavY, hudLaneRect.y - 8 - navH);
         const navY = clamp(baseNavY + hy, minNavY, maxNavY);
 
         const jCfg = (visionLayout && visionLayout.hudJunction) || HUD_JUNCTION_BASE;
         const juncMinY = hudNavStripMode ? (navY + navH + 4) : minRightTopY;
         const hudJuncW = clamp(Math.round(hudNavStripMode ? 204 : jCfg.w) & ~3, 120, 320);
-        const maxJuncH = Math.max(96, 440 - hudLaneH - 8 - juncMinY);
+        const maxJuncH = Math.max(96, hudLaneRect.y - 8 - juncMinY);
         const rawJuncH = hudNavStripMode
-            ? 152
+            ? 144
             : jCfg.h;
         const hudJuncH = clamp(Math.round(rawJuncH) & ~3, 96, Math.max(96, maxJuncH & ~3));
-        const maxJuncY = Math.max(juncMinY, 440 - hudLaneH - hudJuncH - 8);
+        const maxJuncY = Math.max(juncMinY, hudLaneRect.y - 8 - hudJuncH);
         const baseJuncY = hudNavStripMode ? juncMinY : (Math.round(jCfg.y) + hy);
         const hudJuncRect = {
             x: clamp(Math.round(jCfg.x) + hx, 120, 800 - hudJuncW),
@@ -2638,21 +2657,13 @@ class OverlayRenderer {
             w: hudJuncW,
             h: hudJuncH,
         };
-        // Dynamically tuck HUD lane bar tightly below junction box (8px) or hud_nav (10px) so no awkward empty gap appears
-        if (showAnyHudLane && !hudCalibActive) {
-            if (hudJunctionActive) {
-                hudLaneRect.y = clamp(hudJuncRect.y + hudJuncRect.h + 8, 220, 440 - hudLaneH);
-            } else if (showOwnHudNav) {
-                hudLaneRect.y = clamp(navY + navH + 10, 220, 440 - hudLaneH);
-            }
-        }
 
         this.lastSummary.hudLaneRect = showAnyHudLane ? hudLaneRect : null;
         this.lastSummary.hudJunctionMode = hudJunctionMode;
         this.lastSummary.hudNavMode = hudNavMode;
         // 2a2. HUD FULL-WIDTH ROAD + HIGHWAY EXIT BADGE BANNER (544x38; tucks snugly above active right card in Reduced-Height when left telemetry is off)
         const roadX = clamp(HUD_ROAD_BASE.x + hx, 120, 680 - HUD_ROAD_W);
-        const roadY = isReducedHud && !showHudMain ? clamp(navY - HUD_ROAD_H - 4, 92, 180) : hudTopY;
+        const roadY = isReducedHud && !showHudMain ? clamp(navY - HUD_ROAD_H - 2, 92, 200) : hudTopY;
         if (showHudRoad) {
             const lHudRoad = this._ensureOrLocal('hud_road', {
                 target: 'hud', klass: 'overlay', x: roadX, y: roadY, w: HUD_ROAD_W, h: HUD_ROAD_H, visible: true, z: 14,
@@ -5200,6 +5211,9 @@ class OverlayRenderer {
         drawBox(hudX, hudTopY, HUD_BASE.w, HUD_BASE.h, [255, 255, 255, 225], 'HUD');
         drawBox(juncRect.x, juncRect.y, juncRect.w, juncRect.h, [96, 195, 255, 240], 'JUNCTION');
         drawBox(laneRect.x, laneRect.y, laneRect.w, laneRect.h, [74, 240, 148, 240], 'LANES');
+        const botLineY = clamp(HUD_OPTICAL_BOTTOM - oy, 4, cv.h - 4);
+        cv.line(4, botLineY, cv.w - 4, botLineY, 2, [255, 196, 80, 220]);
+        drawTextOutline(cv, 'SAFE BOTTOM 384', 8, Math.max(4, botLineY - 16), 12, '#ffc450', { font: 'label' });
     }
 }
 

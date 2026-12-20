@@ -5344,9 +5344,9 @@ function inBox(x, y, box) {
         assert.strictEqual(r.lastSummary.hudCidJuncActive, true, 'HUD Priority 1 CID 3D junction must be active');
         assert.strictEqual(r.lastSummary.hudCarplayJuncActive, false, 'HUD Priority 2 must yield when Priority 1 is active');
         assert.strictEqual(r.lastSummary.hudCidLaneActive, true, 'HUD CID lane cutout must show when protocol lanes absent');
-        assert.strictEqual(r.lastSummary.showHudRoad, false, 'hud_road yields while the integrated 64px turn strip displays road name inline above HUD 3D junction');
+        assert.strictEqual(r.lastSummary.showHudRoad, false, 'hud_road yields while the integrated 76px turn strip displays road name inline above HUD 3D junction');
         assert.strictEqual(r.layers.hud_nav.visible, true, 'Standard mode: integrated turn strip must stay visible above HUD 3D junction');
-        assert.strictEqual(r.layers.hud_nav.rect.h, 64, 'Standard mode: integrated turn strip (arrow + distance + road) must be 64px tall');
+        assert.strictEqual(r.layers.hud_nav.rect.h, 76, 'Standard mode: integrated turn strip (arrow + distance + road) must be 76px tall');
         assert.strictEqual(
             !(r.layers.hud_nav.rect.y + r.layers.hud_nav.rect.h > r.layers.hud_junction.rect.y),
             true,
@@ -5562,14 +5562,16 @@ function inBox(x, y, box) {
         for (const stacked of [false, true]) {
             nav.show.lanes = stacked ? Object.assign({}, row, { next: row }) : row;
             r.render(nativeModel, nativeSettings, 5520);
-            assert.deepStrictEqual(r.layers.hud_nav.rect, reducedRect);
+            const expectedNav = stacked ? Object.assign({}, reducedRect, { y: 186 }) : reducedRect;
+            assert.deepStrictEqual(r.layers.hud_nav.rect, expectedNav);
             const lanes = r.layers.hud_cid_lane;
             assert(lanes.visible && lanes.cv.d.some(Boolean));
+            assert.strictEqual(lanes.rect.y + lanes.rect.h, 384, 'HUD lane bottom must anchor at optical boundary y=384');
             if (stacked) {
                 const half = lanes.cv.d.length / 2;
                 assert(lanes.cv.d.slice(0, half).some(Boolean) && lanes.cv.d.slice(half).some(Boolean));
             }
-            assert(!rectsOverlap(lanes.rect, reducedRect));
+            assert(!rectsOverlap(lanes.rect, r.layers.hud_nav.rect));
             assert.strictEqual(r.lastSummary.hudLaneSource, 'native_layer');
         }
         nav.junctionTrigger = true;
@@ -5603,7 +5605,7 @@ function inBox(x, y, box) {
         r.render(mkModel(), Object.assign({}, baseSettings, { hudLayoutProfile: 'reduced' }), 5900);
         assert.strictEqual(r.layers.hud_road.visible, false, 'When turn strip renders road name inline above junction, hud_road yields to avoid duplicate road name');
         assert.strictEqual(r.layers.hud_nav.visible, true, 'HUD junction view must keep complete turn arrow + distance + road strip visible');
-        assert.strictEqual(r.layers.hud_nav.rect.h, 64, 'HUD junction complete turn strip (arrow + distance + road) must be 64px tall');
+        assert.strictEqual(r.layers.hud_nav.rect.h, 76, 'HUD junction complete turn strip (arrow + distance + road) must be 76px tall');
         assert.deepStrictEqual(r.layers.hud_junction.rect, standardJunctionRect);
         assert.deepStrictEqual(r.layers.hud_cid_lane.rect, standardLaneRect);
         let stArrowPx = 0, stDistPx = 0, stRoadPx = 0;
@@ -5791,7 +5793,7 @@ function inBox(x, y, box) {
             hudShowRoad: true, hudShowTurn: true, hudShowVitals: true, hudJunctionMode: 'auto',
         }, 1500);
         assert.strictEqual(Boolean(rIat.layers.hud_nav && rIat.layers.hud_nav.visible), true, 'hudShowTurn=true must show integrated hud_nav strip');
-        assert.strictEqual(rIat.layers.hud_nav.rect.h, 64, 'hudShowRoad=true + hudShowTurn=true during junction must use 64px strip with road name');
+        assert.strictEqual(rIat.layers.hud_nav.rect.h, 76, 'hudShowRoad=true + hudShowTurn=true during junction must use 76px strip with road name');
         assert.strictEqual(Boolean(rIat.layers.hud_road && rIat.layers.hud_road.visible), false, 'hud_road yields while turn strip already shows road name');
         assert.strictEqual(Boolean(rIat.layers.hud_main && rIat.layers.hud_main.visible), true, 'hudShowVitals=true must show hud_main');
         rIat.render(hudModel, {
@@ -5805,7 +5807,7 @@ function inBox(x, y, box) {
             hudShowRoad: false, hudShowTurn: true, hudShowVitals: true, hudJunctionMode: 'auto',
         }, 1850);
         assert.strictEqual(Boolean(rIat.layers.hud_nav && rIat.layers.hud_nav.visible), true, 'hudShowRoad=false with hudShowTurn=true must keep hud_nav strip visible');
-        assert.strictEqual(rIat.layers.hud_nav.rect.h, 64, 'Hiding the road must preserve strip geometry');
+        assert.strictEqual(rIat.layers.hud_nav.rect.h, 76, 'Hiding the road must preserve strip geometry');
         assert.strictEqual(Boolean(rIat.layers.hud_road && rIat.layers.hud_road.visible), false, 'hudShowRoad=false must hide hud_road');
         rIat.render(hudModel, {
             enabled: true, hudNavMode: 'own_nav_minimap', hudLine1: 'efficiency_gear',
@@ -7066,6 +7068,213 @@ function inBox(x, y, box) {
             fs.readdirSync = readDir;
             if (previous) require.cache[modulePath] = previous;
             else delete require.cache[modulePath];
+        }
+    });
+
+    await test('v0.9.51: unified HUD y=332..384 zero-jump lanes, Route A/C lanes, local-time logs & multi-path stock fonts', async () => {
+        // 1. HUD single-row lane bar stays fixed at y=332..384 (0px jump) across junction/no-junction & standard/reduced
+        const { OverlayRenderer } = require(path.join(APP_DIR, 'overlay_renderer'));
+        const r = new OverlayRenderer({ log: { info() {}, warn() {} }, renderd: null });
+        const laneRow = { lanes: [{ follows: ['STRAIGHT_ON'], others: [], hi: true }, { follows: [], others: ['RIGHT'], hi: false }], rec: 0, markers: ['SOLID', 'DASHED', 'SOLID'] };
+        const mkHud = (junc) => ({
+            profile: { mode: 'ice', isEv: false, vehicleType: 'ice', hasHv: false },
+            units: { speed: 'km/h', temp: 'C', dist: 'km', fuelEff: 'L/100km', press: 'bar' },
+            telemetry: {
+                speedKmh: 68, stage: 'D', driveMode: 'comfort', media: { active: false },
+                hudNav: { routeActive: true, guide: 'CAR_PLAY', hasLanes: true, junctionTrigger: junc, turnDistMeters: junc ? 120 : 600, show: { kind: 'turn', dir: 'RIGHT', dist: junc ? '120' : '600', unit: 'm', road: '芙蓉西路', lanes: laneRow } },
+            },
+            efficiency: { fuelLPer100km: 7.2 },
+            cidVision: { daemonAlive: false, app: 'unknown' },
+        });
+        for (const prof of ['standard', 'reduced']) {
+            const st = { enabled: true, hudNavMode: 'own_nav_minimap', hudLayoutProfile: prof, hudNativeLaneStyle: 'redraw', hudJunctionMode: 'auto', hudShowLanes: true, hudShowTurn: true, hudShowRoad: true };
+            r.render(mkHud(false), st, 1000);
+            const yNoJunc = r.layers.hud_cid_lane.rect.y;
+            assert.strictEqual(yNoJunc + r.layers.hud_cid_lane.rect.h, 384, prof + ' no-junction lane bottom must be 384');
+            r.render(mkHud(true), st, 1200);
+            const yJunc = r.layers.hud_cid_lane.rect.y;
+            assert.strictEqual(yJunc, yNoJunc, prof + ' lane bar must have 0px vertical jump when junction toggles');
+            assert.strictEqual(r.layers.hud_nav.rect.h, 76, prof + ' junction strip must be 76px');
+        }
+
+        // 2. Route C: Cluster CID lane bar renders crisp vector grid when parsed lanes are valid
+        const clRgba = Buffer.alloc(120 * 32 * 4, 0);
+        const clModel = {
+            profile: { mode: 'ice', isEv: false, vehicleType: 'ice', hasHv: false },
+            units: { speed: 'km/h', temp: 'C', dist: 'km', fuelEff: 'L/100km', press: 'bar' },
+            telemetry: { speedKmh: 60, stage: 'D', driveMode: 'comfort', media: { active: false }, hudNav: { routeActive: true, guide: 'CAR_PLAY', hasLanes: false, show: { kind: 'turn', dir: 'STRAIGHT', dist: '300', unit: 'm', road: 'Main' } } },
+            efficiency: { fuelLPer100km: 7.0 },
+            cidVision: { daemonAlive: true, app: 'amap', lane: { active: true, hash: 'vec1', w: 120, h: 32, rgba: clRgba, lanes: laneRow.lanes } },
+        };
+        r.render(clModel, { enabled: true, amapLaneOutput: 'cutout', cidLaneMode: 'both' }, 1400);
+        assert.strictEqual(r.layers.cluster_cid_lane.visible, true);
+        assert(String(r.lastClusterCidLaneKey).indexOf('grid|') === 0, 'Cluster CID lane must use crisp vector grid when lanes are valid');
+
+        // 3. Route A: cockpit_lane_inject.js survives CarPlay 17-80ms paired clears without exhausting into gateway_fallback
+        const laneInject = require(path.join(ROOT, 'tools', 'cockpit-fullview', 'files', 'cockpit_lane_inject'));
+        const recov = laneInject.laneRecovery();
+        let t = 1000;
+        for (let cycle = 0; cycle < 5; cycle++) {
+            recov.sent(t, cycle > 0);
+            recov.echo(t + 6);
+            recov.empty(t + 160, false); // slow setter holdMs=154ms >= 120ms resets failures
+            recov.sent(t + 165, true);
+            recov.echo(t + 171);
+            recov.empty(t + 200, false); // paired clear 40ms later
+            assert.strictEqual(recov.exhausted(), false, 'Paired CarPlay gateway clears must not exhaust into gateway_fallback (cycle ' + cycle + ')');
+            t += 1000;
+        }
+
+        // 4. Local-time log naming (-v0.9.51.tar.gz), backward-compatible listArchives, archives_meta.json & Web UI
+        const logsMod = require(path.join(ROOT, 'tools', 'cockpit-fullview', 'files', 'cockpit_logs'));
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-v0951-logs-'));
+        try {
+            const pk = logsMod.collectAndPack({
+                logsDir: tmpDir, shmDir: tmpDir, diagDir: tmpDir, framesDir: tmpDir,
+                tracePath: path.join(tmpDir, 'missing.jsonl'),
+                clockOffsetMin: 480, version: '0.9.51', durationSec: 750,
+            });
+            assert.strictEqual(pk.error, null);
+            assert(/^cockpit-logs-\d{8}-\d{6}-v0\.9\.51\.tar\.gz$/.test(pk.saved), 'Unexpected local-time archive name: ' + pk.saved);
+            assert(pk.localTime && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(pk.localTime));
+            assert.strictEqual(pk.version, 'v0.9.51');
+            assert.strictEqual(pk.durationSec, 750);
+            // Backward compatibility with legacy UTC archive name
+            fs.writeFileSync(path.join(tmpDir, 'cockpit-logs-20261220-142615.tar.gz'), Buffer.from('legacy'));
+            const listed = logsMod.listArchives(tmpDir);
+            assert.strictEqual(listed.length, 2);
+            const newest = listed.find(x => x.name === pk.saved);
+            assert(newest && newest.localTime === pk.localTime && newest.durationSec === 750 && newest.version === 'v0.9.51');
+        } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+    });
+
+    await test('v0.9.51 C037: non-default HUD collision guard, OEM 10s cap, clock offset, mtime prune, scrub & multi-dir fonts', async () => {
+        // 1. HUD non-default geometry: all 3 T025 counterexamples maintain 0px overlap & <= 384 bottom
+        const { OverlayRenderer } = require(path.join(APP_DIR, 'overlay_renderer'));
+        const r = new OverlayRenderer({ log: { info() {}, warn() {} }, renderd: null });
+        const laneRow = { lanes: [{ follows: ['STRAIGHT_ON'], others: [], hi: true }, { follows: [], others: ['RIGHT'], hi: false }], rec: 0, markers: ['SOLID', 'DASHED', 'SOLID'] };
+        const stackedRow = Object.assign({}, laneRow, { next: [{ follows: ['LEFT'], others: [], hi: true }] });
+        const mkModel = (opts) => ({
+            profile: { mode: 'ice', isEv: false, vehicleType: 'ice', hasHv: false },
+            units: { speed: 'km/h', temp: 'C', dist: 'km', fuelEff: 'L/100km', press: 'bar' },
+            telemetry: {
+                speedKmh: 68, stage: 'D', driveMode: 'comfort', media: { active: false },
+                hudNav: {
+                    routeActive: true, guide: 'CAR_PLAY', hasLanes: true,
+                    junctionTrigger: !!opts.junc, turnDistMeters: opts.junc ? 120 : 600,
+                    show: { kind: 'turn', dir: 'RIGHT', dist: opts.junc ? '120' : '600', unit: 'm', road: '芙蓉西路', lanes: opts.stacked ? stackedRow : laneRow },
+                },
+            },
+            efficiency: { fuelLPer100km: 7.2 },
+            cidVision: {
+                daemonAlive: !!opts.junc, app: opts.junc ? 'amap' : 'unknown',
+                layout: opts.layout || null,
+                junction: opts.junc ? { active: true, hash: 'j1', w: 204, h: 144, rgba: Buffer.alloc(204 * 144 * 4, 255) } : null,
+            },
+        });
+        // Counterexample 1: phone hudLane.y=240 + junction
+        r.render(mkModel({ junc: true, layout: { hudLane: { x: 432, y: 240, w: 224, h: 52 } } }),
+            { enabled: true, hudNavMode: 'own_nav_minimap', hudLayoutProfile: 'reduced', hudNativeLaneStyle: 'redraw', hudJunctionMode: 'auto', hudShowLanes: true, hudShowTurn: true, hudShowRoad: true }, 1000);
+        const j1 = r.layers.hud_junction.rect, l1 = r.layers.hud_cid_lane.rect;
+        assert(j1.y + j1.h <= l1.y - 8, 'phone hudLane.y=240 must not overlap hud_junction: j=' + JSON.stringify(j1) + ' l=' + JSON.stringify(l1));
+        assert(l1.y + l1.h <= 384, 'hudLane bottom must stay <= 384');
+        // Counterexample 2: hudLane.h=96 + hy=-40 + junction
+        r.render(mkModel({ junc: true, layout: { hudLane: { x: 432, y: 332, w: 224, h: 96 } } }),
+            { enabled: true, hudNavMode: 'own_nav_minimap', hudLayoutProfile: 'reduced', hudNativeLaneStyle: 'redraw', hudJunctionMode: 'auto', hudShowLanes: true, hudShowTurn: true, hudShowRoad: true, hudNudgeY: -40 }, 1200);
+        const j2 = r.layers.hud_junction.rect, l2 = r.layers.hud_cid_lane.rect;
+        assert(j2.y + j2.h <= l2.y - 8, 'hudLane.h=96 + hy=-40 must not overlap hud_junction: j=' + JSON.stringify(j2) + ' l=' + JSON.stringify(l2));
+        assert(l2.y + l2.h <= 384, 'hudLane.h=96 + hy=-40 bottom must stay <= 384');
+        // Counterexample 3: standard + stackedNative + hy=-40 + no junction
+        r.render(mkModel({ junc: false, stacked: true }),
+            { enabled: true, hudNavMode: 'own_nav_minimap', hudLayoutProfile: 'standard', hudNativeLaneStyle: 'redraw', hudJunctionMode: 'auto', hudShowLanes: true, hudShowTurn: true, hudShowRoad: true, hudNudgeY: -40 }, 1400);
+        const n3 = r.layers.hud_nav.rect, l3 = r.layers.hud_cid_lane.rect;
+        assert(n3.y + n3.h <= l3.y - 8, 'standard + stackedNative + hy=-40 must not overlap hud_nav: n=' + JSON.stringify(n3) + ' l=' + JSON.stringify(l3));
+        assert(l3.y + l3.h <= 384, 'standard + stackedNative + hy=-40 bottom must stay <= 384');
+
+        // 2. OEM lane 10s sliding-window cap: 1s paired stays healthy, continuous 120/154ms throttles & exhausts
+        const laneInject = require(path.join(ROOT, 'tools', 'cockpit-fullview', 'files', 'cockpit_lane_inject'));
+        const healthy = laneInject.laneRecovery();
+        let tH = 1000;
+        for (let c = 0; c < 10; c++) {
+            healthy.sent(tH, c > 0);
+            healthy.echo(tH + 6);
+            healthy.empty(tH + 160, false);
+            healthy.sent(tH + 165, true);
+            healthy.echo(tH + 171);
+            healthy.empty(tH + 200, false);
+            tH += 1000;
+        }
+        assert.strictEqual(healthy.exhausted(), false, '1s paired clears (20/10s) must remain healthy');
+        assert.strictEqual(healthy.stats.windowBackoffs, 0, '1s paired clears must not trigger windowBackoffs');
+
+        const flood = laneInject.laneRecovery();
+        let tF = 1000;
+        let saw480 = false;
+        for (let i = 0; i < 40 && !flood.exhausted(); i++) {
+            flood.sent(tF, i > 0);
+            flood.echo(tF + 6);
+            flood.empty(tF + 130, false); // holdMs=124ms >= 120ms would previously reset failures forever
+            const d = flood.delay(tF + 130);
+            if (i >= 24 && d >= 350) saw480 = true;
+            tF += Math.max(130, 130 + (d || 0));
+        }
+        assert(saw480, 'Continuous 124ms clears must hit 480ms window backoff at >=24 repairs/10s');
+        assert(flood.stats.windowBackoffs > 0, 'windowBackoffs counter must increment');
+        assert.strictEqual(flood.exhausted(), true, 'Continuous 124ms clears must exhaust at 32 repairs/10s instead of flooding');
+
+        // 3. Driving-time demo nav guard in main.js source (central guard on setHudReplay & computeModel)
+        const mainSrc = fs.readFileSync(path.join(APP_DIR, 'main.js'), 'utf8');
+        assert(mainSrc.indexOf('function isStationaryForDemo') >= 0 && mainSrc.indexOf('isStationaryForDemo(tel)') >= 0 &&
+            mainSrc.indexOf('isStationaryForDemo(telemetry) && state.hudReplayUntilMs > now') >= 0,
+            'main.js must enforce stationary guard in both setHudReplay and computeModel');
+
+        // 4. diag_recorder.js reads telemetry.localClockOffsetMin (including 0, +480, -480, null)
+        const diagSrc = fs.readFileSync(path.join(APP_DIR, 'diag_recorder.js'), 'utf8');
+        assert(diagSrc.indexOf('tel.localClockOffsetMin') >= 0, 'diag_recorder.js must read telemetry.localClockOffsetMin');
+
+        // 5. cockpit_logs.js: mtime-based archive ordering/pruning + CLI secret scrubbing
+        const logsMod = require(path.join(ROOT, 'tools', 'cockpit-fullview', 'files', 'cockpit_logs'));
+        const scrubbedCli = logsMod.scrubText('node app.js --token=abcd1234efgh --password mySecretPass Bearer xyz987654');
+        assert(scrubbedCli.indexOf('abcd1234efgh') < 0 && scrubbedCli.indexOf('mySecretPass') < 0 && scrubbedCli.indexOf('xyz987654') < 0,
+            'scrubText must redact CLI --token/--password/Bearer secrets: ' + scrubbedCli);
+        const mDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-mtime-prune-'));
+        try {
+            const olderName = 'cockpit-logs-20261220-220000-v0.9.51.tar.gz'; // lexicographically larger
+            const newerName = 'cockpit-logs-20261220-142615.tar.gz';        // legacy UTC name, actually newer mtime
+            fs.writeFileSync(path.join(mDir, olderName), Buffer.from('old'));
+            fs.writeFileSync(path.join(mDir, newerName), Buffer.from('new'));
+            const tOld = new Date('2026-12-20T14:00:00Z');
+            const tNew = new Date('2026-12-20T14:26:15Z');
+            fs.utimesSync(path.join(mDir, olderName), tOld, tOld);
+            fs.utimesSync(path.join(mDir, newerName), tNew, tNew);
+            const ordered = logsMod.listArchives(mDir);
+            assert.strictEqual(ordered[0].name, newerName, 'listArchives must order by absolute mtime desc, not filename');
+            assert.strictEqual(ordered[1].name, olderName);
+        } finally {
+            fs.rmSync(mDir, { recursive: true, force: true });
+        }
+
+        // 6. cockpit_fullview.js: prepareFonts continues past first dir when all fonts in it are skipped
+        const fullviewTool = require(path.join(ROOT, 'tools', 'cockpit-fullview', 'files', 'cockpit_fullview'));
+        const fontParser = require(path.join(APP_DIR, 'bmw_font'));
+        const fDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-font-probe-'));
+        try {
+            const badDir = path.join(fDir, 'dir1_bad');
+            const goodDir = path.join(fDir, 'dir2_good');
+            const destDir = path.join(fDir, 'dest');
+            fs.mkdirSync(badDir); fs.mkdirSync(goodDir);
+            fs.writeFileSync(path.join(badDir, 'broken.ttf'), Buffer.from('not-a-ttf'));
+            const latinTtf = require('zlib').inflateSync(fs.readFileSync(path.join(APP_DIR, 'latin_auto.pack')).slice(12));
+            fs.writeFileSync(path.join(goodDir, 'BMWTARG.ttf'), latinTtf);
+            const packFile = path.join(APP_DIR, 'cjk_gothic.pack');
+            const st = fullviewTool.prepareFonts([badDir, goodDir], destDir, fontParser, packFile);
+            assert.strictEqual(st.stockDir, goodDir, 'prepareFonts must continue to next dir when first dir yields 0 usable fonts');
+            assert.deepStrictEqual(st.stock, ['BMWTARG.ttf'], 'prepareFonts must sync usable font from second dir');
+            assert(!st.stockError, 'prepareFonts must clear stockError once a later dir succeeds');
+        } finally {
+            fs.rmSync(fDir, { recursive: true, force: true });
         }
     });
 

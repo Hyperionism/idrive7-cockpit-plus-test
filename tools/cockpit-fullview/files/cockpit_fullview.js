@@ -337,11 +337,67 @@ function writeFontFile(file, data) {
   } finally { safeUnlink(tmp); }
 }
 
+const MGU_FONT_CANDIDATES = [
+  '/mnt/dataro/dataro2/hmi/common/font',
+  '/mnt/dataro/hmi/common/font',
+  '/mnt/dataro2/hmi/common/font',
+  '/opt/hmi/data/font',
+  '/usr/share/fonts/bmw',
+];
+
+function listStockFontCandidates(src) {
+  const candidates = [];
+  const extra = Array.isArray(src) ? src : (src ? [src] : []);
+  for (let i = 0; i < extra.length; i++) {
+    if (extra[i] && candidates.indexOf(extra[i]) < 0) candidates.push(extra[i]);
+  }
+  for (let i = 0; i < MGU_FONT_CANDIDATES.length; i++) {
+    if (candidates.indexOf(MGU_FONT_CANDIDATES[i]) < 0) candidates.push(MGU_FONT_CANDIDATES[i]);
+  }
+  return candidates;
+}
+
+function resolveStockFontDir(src) {
+  const candidates = listStockFontCandidates(src);
+  for (let i = 0; i < candidates.length; i++) {
+    const dir = candidates[i];
+    try {
+      const files = fs.readdirSync(dir).filter(n => /\.tt[fc]$/i.test(n));
+      if (files.length) return { dir, candidates };
+    } catch (e) { /* try next candidate */ }
+  }
+  return { dir: null, candidates };
+}
+
 // Expand the bundled pack only in the short-lived companion, outside the OAP quota.
 function prepareFonts(src, dest, parser, pack) {
   ensureFontDir(dest);
   const status = { stock: [], skipped: [], cache: false };
-  try { status.stock = syncStockFonts(src, dest, parser, status.skipped); }
+  try {
+    const candidates = listStockFontCandidates(src);
+    let sawAnyDir = false;
+    for (let i = 0; i < candidates.length; i++) {
+      const dir = candidates[i];
+      let hasFontFiles = false;
+      try {
+        hasFontFiles = fs.readdirSync(dir).some(n => /\.tt[fc]$/i.test(n));
+      } catch (e) { continue; }
+      if (!hasFontFiles) continue;
+      sawAnyDir = true;
+      const dirSkipped = [];
+      const selected = syncStockFonts(dir, dest, parser, dirSkipped);
+      if (dirSkipped.length) status.skipped = status.skipped.concat(dirSkipped);
+      if (selected.length) {
+        status.stockDir = dir;
+        status.stock = selected;
+        break;
+      }
+    }
+    if (!status.stock.length) {
+      status.stockError = sawAnyDir ? 'NO_USABLE_FONTS' : 'ENOENT';
+      status.probedDirs = candidates;
+    }
+  }
   catch (e) { status.stockError = e.code || e.message; }
   try {
     const dir = path.join(dest, 'cache');

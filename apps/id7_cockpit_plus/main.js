@@ -216,6 +216,11 @@ function createBackgroundRuntime(bg) {
     if (bg && bg.signals) driverProfiles.attach(bg.signals, log);
     let prevEnabled = settings.get('enabled') !== false;
 
+function isStationaryForDemo(tel) {
+    return Boolean(tel && typeof tel.speedKmh === 'number' && isFinite(tel.speedKmh) &&
+        tel.speedKmh === 0 && !tel.demo && !tel.carLocked && !tel.huPowerOff);
+}
+
     const state = {
         hub,
         effTracker,
@@ -240,8 +245,17 @@ function createBackgroundRuntime(bg) {
         },
         setHudReplay(sec, nowMs) {
             const now = typeof nowMs === 'number' ? nowMs : Date.now();
-            state.hudReplayUntilMs = sec > 0 ? (now + sec * 1000) : 0;
-            return state.hudReplayUntilMs > now;
+            if (!(sec > 0)) {
+                state.hudReplayUntilMs = 0;
+                return false;
+            }
+            const tel = hub.snapshot(now);
+            if (!isStationaryForDemo(tel)) {
+                state.hudReplayUntilMs = 0;
+                return false;
+            }
+            state.hudReplayUntilMs = now + sec * 1000;
+            return true;
         },
         setAlertPreview(key, nowMs) {
             const now = typeof nowMs === 'number' ? nowMs : Date.now();
@@ -280,7 +294,7 @@ function createBackgroundRuntime(bg) {
             }
             const hudCalibActive = state.hudCalibUntilMs > now;
             if (!hudCalibActive && state.hudCalibUntilMs > 0) state.hudCalibUntilMs = 0;
-            const hudReplayActive = state.hudReplayUntilMs > now;
+            const hudReplayActive = isStationaryForDemo(telemetry) && state.hudReplayUntilMs > now;
             if (!hudReplayActive && state.hudReplayUntilMs > 0) state.hudReplayUntilMs = 0;
 
             const hn = telemetry.hudNav || null;
@@ -824,7 +838,16 @@ mgu.run({
             if (exp.busy) expDesc = tr('Packing logs...');
             else if (exp.error) expDesc = tr('Export Error') + ' ' + exp.error;
             else if (exp.active && st.active) expDesc = tr('Stop recording and export');
-            else if (exp.active) expDesc = exp.archiveName + ' (' + Math.round(exp.archiveSize / 1024) + ' KB)';
+            else if (exp.active) {
+                const parts = [];
+                if (exp.localTime) parts.push(exp.localTime);
+                else if (exp.archiveName) parts.push(exp.archiveName);
+                if (exp.durationSec > 0) {
+                    parts.push(exp.durationSec < 60 ? (exp.durationSec + 's') : (Math.ceil(exp.durationSec / 60) + 'm'));
+                }
+                parts.push(Math.max(1, Math.round((exp.archiveSize || 0) / 1024)) + ' KB');
+                expDesc = parts.join(' | ');
+            }
             setTwoRow('DIAG_LOG_STATUS', tr('Diagnostic Log Recording & Export'), recDesc + ' | ' + expDesc);
         }
 
@@ -1063,6 +1086,31 @@ mgu.run({
             record: toggleRecording, read: readSensors, details: openDiagnostics,
             alerts: openAlerts,
             exportLogs, stopExport,
+            hudCalib() {
+                const now = Date.now();
+                return {
+                    boxSec: runtime.hudCalibUntilMs > now ? Math.ceil((runtime.hudCalibUntilMs - now) / 1000) : 0,
+                    demoSec: runtime.hudReplayUntilMs > now ? Math.ceil((runtime.hudReplayUntilMs - now) / 1000) : 0,
+                    phone: visionClient.getPhoneCalibrationStatus(now),
+                };
+            },
+            calibBox() {
+                const now = Date.now();
+                runtime.setHudCalib(runtime.hudCalibUntilMs > now ? 0 : 30, now);
+                tick(now, true);
+            },
+            calibDemo() {
+                const now = Date.now();
+                runtime.setHudReplay(runtime.hudReplayUntilMs > now ? 0 : 30, now);
+                tick(now, true);
+            },
+            calibPhoneQr() {
+                const now = Date.now();
+                const cur = visionClient.getPhoneCalibrationStatus(now);
+                if (cur.active || cur.pending) visionClient.stopPhoneCalibration();
+                else visionClient.startPhoneCalibration();
+                tick(now, true);
+            },
             editing(active) { runtime.studioEditing = active; },
         });
 

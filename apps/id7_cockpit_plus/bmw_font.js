@@ -18,6 +18,13 @@ const path = require('path');
 const zlib = require('zlib');
 
 const DEFAULT_MGU_FONT_DIR = '/mnt/dataro/dataro2/hmi/common/font';
+const MGU_FONT_CANDIDATES = [
+    DEFAULT_MGU_FONT_DIR,
+    '/mnt/dataro/hmi/common/font',
+    '/mnt/dataro2/hmi/common/font',
+    '/opt/hmi/data/font',
+    '/usr/share/fonts/bmw',
+];
 const SHARED_FONT_DIR = '/var/opt/cockpit-fullview/fonts';
 const LATIN_PACK_FILENAME = 'latin_auto.pack';
 const CJK_PACK_FILENAME = 'cjk_gothic.pack';
@@ -991,7 +998,7 @@ function loadCjkVectorTtf(log) {
 function loadSystemFallbackTtfs(log) {
     if (sysFallbackTried) return sysFallbackTtfs;
     sysFallbackTried = true;
-    const dirs = [stockDir, process.env.BMW_FONT_DIR, SHARED_FONT_DIR, DEFAULT_MGU_FONT_DIR, '/usr/share/fonts', '/usr/share/fonts/truetype'];
+    const dirs = [stockDir, process.env.BMW_FONT_DIR, SHARED_FONT_DIR].concat(MGU_FONT_CANDIDATES, ['/usr/share/fonts', '/usr/share/fonts/truetype']);
     const seen = Object.create(null);
     for (let i = 0; i < dirs.length && sysFallbackTtfs.length < 4; i++) {
         const dir = dirs[i];
@@ -1309,7 +1316,7 @@ function installStockBmwFonts(fontsMod, opts) {
         addDir(path.join(cacheDir, 'fonts'));
         addDir(cacheDir);
     }
-    addDir(DEFAULT_MGU_FONT_DIR);
+    for (let i = 0; i < MGU_FONT_CANDIDATES.length; i++) addDir(MGU_FONT_CANDIDATES[i]);
 
     stockDir = o.fontDir || '';
     let ttfRg = null;

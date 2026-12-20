@@ -480,7 +480,19 @@ class DiagRecorder {
                 };
                 sock.on('connect', () => {
                     if (done) return;
-                    sock.write(JSON.stringify({ cmd: 'export', durationSec:this._durationSec }) + '\n');
+                    const tel = snapshotInfo && snapshotInfo.telemetry ? snapshotInfo.telemetry : null;
+                    const rawOffset = tel && typeof tel.localClockOffsetMin === 'number'
+                        ? tel.localClockOffsetMin
+                        : (tel && typeof tel.carClockOffsetMin === 'number' ? tel.carClockOffsetMin : null);
+                    const clockOffsetMin = (typeof rawOffset === 'number' && isFinite(rawOffset))
+                        ? Math.round(rawOffset) : null;
+                    const version = (snapshotInfo && snapshotInfo.version) ? String(snapshotInfo.version) : '';
+                    sock.write(JSON.stringify({
+                        cmd: 'export',
+                        durationSec: this._durationSec,
+                        clockOffsetMin,
+                        version,
+                    }) + '\n');
                 });
                 sock.on('data', (chunk) => {
                     if (this._sock!==sock) return;
@@ -568,6 +580,9 @@ class DiagRecorder {
         this._exportState.archiveName = msg.saved ? String(msg.saved) : '';
         this._exportState.archiveSize = typeof msg.savedSize === 'number' ? msg.savedSize : 0;
         this._exportState.expiresAt = typeof msg.expiresAt === 'number' ? msg.expiresAt : 0;
+        this._exportState.localTime = msg.localTime ? String(msg.localTime) : '';
+        this._exportState.durationSec = typeof msg.durationSec === 'number' ? msg.durationSec : 0;
+        this._exportState.version = msg.version ? String(msg.version) : '';
         if (url && url !== prevUrl) {
             this._exportState.qrPng = renderQrPng(url, { size: 280 });
         } else if (!url) {

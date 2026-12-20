@@ -118,9 +118,11 @@ function scrubText(text) {
         .replace(/\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b/g, (ip) => {
             return ip === '172.16.222.1' ? ip : '[IP_REDACTED]';
         })
-        // Tokens in URLs/JSON (query ?t=, JSON "token", or URL path-segment 16+ hex)
+        // Tokens / secrets in URLs, JSON, or CLI flags
         .replace(/([?&]t=|"token"\s*:\s*")[0-9a-f]{12,}/gi, '$1[TOKEN]')
-        .replace(/(https?:\/\/[^/\s]+\/)[0-9a-f]{16,}(\/|\b)/gi, '$1[TOKEN]$2');
+        .replace(/(https?:\/\/[^/\s]+\/)[0-9a-f]{16,}(\/|\b)/gi, '$1[TOKEN]$2')
+        .replace(/((?:--?(?:token|password|passwd|secret|auth|api[-_]?key)|(?:token|password|passwd|secret))\s*[=:]\s*|Bearer\s+)([^\s'"&,;]+)/gi, '$1[REDACTED]')
+        .replace(/(--?(?:token|password|passwd|secret|auth|api[-_]?key)\s+)([^\s-][^\s'"&,;]*)/gi, '$1[REDACTED]');
 }
 
 function mkdirp(dirPath) {
@@ -134,16 +136,68 @@ function mkdirp(dirPath) {
     }
 }
 
+const ARCHIVE_RE = /^cockpit-logs-\d{8}-\d{6}(?:-v[0-9A-Za-z._-]+)?\.tar\.gz$/;
+const META_FILENAME = 'archives_meta.json';
+
+function readArchivesMeta(dir) {
+    try {
+        const raw = fs.readFileSync(path.join(dir, META_FILENAME), 'utf8');
+        const parsed = JSON.parse(raw);
+        return (parsed && typeof parsed === 'object') ? parsed : {};
+    } catch (e) {
+        return {};
+    }
+}
+
+function writeArchivesMeta(dir, meta) {
+    try {
+        const tmp = path.join(dir, '.' + META_FILENAME + '.' + process.pid + '.tmp');
+        fs.writeFileSync(tmp, JSON.stringify(meta, null, 2) + '\n', 'utf8');
+        fs.renameSync(tmp, path.join(dir, META_FILENAME));
+    } catch (e) { /* non-fatal metadata write */ }
+}
+
+function parseArchiveNameMeta(name) {
+    const m = /^cockpit-logs-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})(?:-v([0-9A-Za-z._-]+))?\.tar\.gz$/.exec(String(name || ''));
+    if (!m) return { localTime: '', version: '' };
+    return {
+        localTime: m[1] + '-' + m[2] + '-' + m[3] + ' ' + m[4] + ':' + m[5] + ':' + m[6],
+        version: m[7] ? ('v' + m[7]) : '',
+    };
+}
+
+function formatDurationZh(sec) {
+    const s = Math.max(0, Math.round(Number(sec) || 0));
+    if (!s) return '';
+    if (s < 60) return s + ' 秒';
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return rem ? (m + ' 分 ' + rem + ' 秒') : (m + ' 分钟');
+}
+
 function listArchives(dir) {
     try {
-        const names = fs.readdirSync(dir).filter((n) => /^cockpit-logs-\d{8}-\d{6}\.tar\.gz$/.test(n)).sort().reverse();
+        const names = fs.readdirSync(dir).filter((n) => ARCHIVE_RE.test(n)).sort().reverse();
+        const meta = readArchivesMeta(dir);
         const out = [];
         for (let i = 0; i < names.length; i++) {
             try {
                 const st = fs.lstatSync(path.join(dir, names[i]));
-                if (st.isFile()) out.push({ name: names[i], size: st.size, mtime: st.mtime.getTime() });
+                if (st.isFile()) {
+                    const m = meta[names[i]] || {};
+                    const parsed = parseArchiveNameMeta(names[i]);
+                    out.push({
+                        name: names[i],
+                        size: st.size,
+                        mtime: st.mtime.getTime(),
+                        localTime: m.localTime || parsed.localTime,
+                        durationSec: typeof m.durationSec === 'number' ? m.durationSec : 0,
+                        version: m.version || parsed.version,
+                    });
+                }
             } catch (e) { /* ignore */ }
         }
+        out.sort((a, b) => (b.mtime - a.mtime) || (a.name < b.name ? 1 : (a.name > b.name ? -1 : 0)));
         return out;
     } catch (e) {
         return [];
@@ -154,13 +208,20 @@ function pruneArchives(dir, keepName) {
     const list = listArchives(dir);
     let total = 0;
     for (let i = 0; i < list.length; i++) total += list[i].size;
+    let changed = false;
+    const removed = [];
     while (list.length && (list.length > MAX_ARCHIVES || total > TOTAL_MAX_BYTES)) {
         const tail = list[list.length - 1];
         if (tail.name === keepName && list.length === 1) break;
         list.pop();
         if (tail.name === keepName) continue;
         total -= tail.size;
-        try { fs.unlinkSync(path.join(dir, tail.name)); } catch (e) { /* ignore */ }
+        try { fs.unlinkSync(path.join(dir, tail.name)); removed.push(tail.name); changed = true; } catch (e) { /* ignore */ }
+    }
+    if (changed) {
+        const meta = readArchivesMeta(dir);
+        for (let i = 0; i < removed.length; i++) delete meta[removed[i]];
+        writeArchivesMeta(dir, meta);
     }
 }
 
@@ -249,12 +310,24 @@ function collectAndPack(opts) {
         }
     }
 
-    const d = new Date();
+    const nowMs = Date.now();
+    const hasOffset = typeof o.clockOffsetMin === 'number' && isFinite(o.clockOffsetMin) &&
+        o.clockOffsetMin >= -840 && o.clockOffsetMin <= 840;
+    const d = hasOffset ? new Date(nowMs + Math.round(o.clockOffsetMin) * 60000) : new Date(nowMs);
     const pad = (n) => (n < 10 ? '0' + n : String(n));
-    const stamp = d.getUTCFullYear() + pad(d.getUTCMonth() + 1) + pad(d.getUTCDate()) + '-' +
-        pad(d.getUTCHours()) + pad(d.getUTCMinutes()) + pad(d.getUTCSeconds());
-    const bundleName = 'cockpit-logs-' + stamp;
+    const yr = hasOffset ? d.getUTCFullYear() : d.getFullYear();
+    const mo = (hasOffset ? d.getUTCMonth() : d.getMonth()) + 1;
+    const da = hasOffset ? d.getUTCDate() : d.getDate();
+    const hr = hasOffset ? d.getUTCHours() : d.getHours();
+    const mi = hasOffset ? d.getUTCMinutes() : d.getMinutes();
+    const se = hasOffset ? d.getUTCSeconds() : d.getSeconds();
+    const stamp = yr + pad(mo) + pad(da) + '-' + pad(hr) + pad(mi) + pad(se);
+    const localTime = yr + '-' + pad(mo) + '-' + pad(da) + ' ' + pad(hr) + ':' + pad(mi) + ':' + pad(se);
+    const cleanVer = String(o.version || '').replace(/^v/i, '').replace(/[^0-9A-Za-z._-]/g, '').slice(0, 24);
+    const verLabel = cleanVer ? ('v' + cleanVer) : '';
+    const bundleName = 'cockpit-logs-' + stamp + (cleanVer ? ('-v' + cleanVer) : '');
     const archiveName = bundleName + '.tar.gz';
+    const durationSec = Math.max(0, Math.min(1800, Math.round(Number(o.durationSec) || 0)));
     const stageRoot = path.join(o.stageRoot || os.tmpdir(), '.cockpit-log-stage-' + process.pid + '-' + Date.now());
     const stageDir = path.join(stageRoot, bundleName);
 
@@ -321,6 +394,8 @@ function collectAndPack(opts) {
                     'df: ' + runCmdOut('df', ['-h', '/var/opt', '/tmp', '/dev/shm'], 2000),
                     'units_enabled: ' + runCmdOut('systemctl', ['is-enabled', 'cockpit-cid-vision.service', 'cockpit-lane-inject.service', 'cockpit-logs.socket'], 2000),
                     'units_active: ' + runCmdOut('systemctl', ['is-active', 'cockpit-cid-vision.service', 'cockpit-lane-inject.service', 'cockpit-logs.socket'], 2000),
+                    'carplay_procs: ' + runCmdOut('sh', ['-c', "(ps -e -o pid=,comm= 2>/dev/null || ps -eo pid,comm 2>/dev/null) | grep -iE 'carplay|iap|projected|guiding|oap' | head -n 30"], 2000),
+                    'font_dirs: ' + runCmdOut('sh', ['-c', 'ls -d /mnt/dataro* /mnt/dataro*/*/hmi* /mnt/dataro*/*/*/font* /opt/hmi/data/font* /usr/share/fonts* 2>/dev/null | head -n 40'], 2000),
                 ].join('\n\n');
                 fs.writeFileSync(path.join(stageDir, 'system.txt'), scrubText(sysInfo), 'utf8');
             } catch (e) { /* ignore */ }
@@ -355,8 +430,11 @@ function collectAndPack(opts) {
         fs.chmodSync(partPath, 0o644);
         fs.renameSync(partPath, outPath);
         const size = fs.statSync(outPath).size;
+        const meta = readArchivesMeta(targetLogsDir);
+        meta[archiveName] = { localTime, durationSec, version: verLabel, size };
+        writeArchivesMeta(targetLogsDir, meta);
         pruneArchives(targetLogsDir, archiveName);
-        return { error: null, saved: archiveName, savedSize: size, archiveDir: targetLogsDir };
+        return { error: null, saved: archiveName, savedSize: size, archiveDir: targetLogsDir, localTime, durationSec, version: verLabel };
     } catch (e) {
         return { error: 'failed', saved: null, savedSize: 0, archiveDir: targetLogsDir };
     } finally {
@@ -417,18 +495,26 @@ function createLogExportServer(opts) {
             } catch (e) { diagSummary = 'CID视觉状态未启动'; }
 
             const rows = list.map((a) => {
-                const kb = Math.max(1, Math.round(a.size / 1024));
-                return '<li><div><a href="/' + escHtml(token) + '/' + escHtml(a.name) + '" download>' + escHtml(a.name) + '</a></div>' +
-                    '<span class="sz">' + (o.recent && o.recent.name===a.name && o.recent.seconds ?
-                        o.recent.seconds+' s · ' : '') + kb + ' KB</span></li>';
+                const szStr = a.size >= 1024 * 1024 ? ((a.size / (1024 * 1024)).toFixed(2) + ' MB') : (Math.max(1, Math.round(a.size / 1024)) + ' KB');
+                const dur = a.durationSec || (o.recent && o.recent.name === a.name ? o.recent.seconds : 0);
+                const durStr = formatDurationZh(dur);
+                const metaParts = [];
+                if (a.localTime) metaParts.push(a.localTime);
+                if (durStr) metaParts.push('录制 ' + durStr);
+                if (a.version) metaParts.push(a.version);
+                metaParts.push(szStr);
+                return '<li><div class="info"><a href="/' + escHtml(token) + '/' + escHtml(a.name) + '" download>' + escHtml(a.localTime || a.name) + '</a>' +
+                    '<div class="sub">' + escHtml(a.name) + '</div></div>' +
+                    '<span class="sz">' + escHtml(metaParts.slice(1).join(' · ') || szStr) + '</span></li>';
             }).join('');
             const html = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' +
                 '<meta name="viewport" content="width=device-width,initial-scale=1">' +
                 '<title>Cockpit+ 诊断日志下载</title>' +
                 '<style>body{margin:0;padding:18px;font:15px/1.5 -apple-system,sans-serif;background:#0b111b;color:#e6eef8}' +
                 'h1{font-size:18px;color:#7cc4ff;margin:0 0 8px}.st{background:#111c2d;border:1px solid #243854;border-radius:8px;padding:10px;font-size:13px;margin-bottom:14px}' +
-                'ul{list-style:none;padding:0;margin:0}li{display:flex;justify-content:space-between;align-items:center;padding:12px 0;border-bottom:1px solid #1e2d42}' +
-                'a{color:#5cb3ff;text-decoration:none;font-weight:600}.sz{color:#92a6be;font-size:13px;margin-left:10px;white-space:nowrap}' +
+                'ul{list-style:none;padding:0;margin:0}li{display:flex;justify-content:space-between;align-items:center;padding:12px 0;border-bottom:1px solid #1e2d42;gap:10px}' +
+                '.info{min-width:0}.sub{color:#788fa8;font-size:12px;word-break:break-all}' +
+                'a{color:#5cb3ff;text-decoration:none;font-weight:600}.sz{color:#92a6be;font-size:13px;white-space:nowrap}' +
                 'button{margin-top:16px;padding:10px 16px;border-radius:8px;border:1px solid #8c3434;background:#541e1e;color:#fff;font-size:14px}</style>' +
                 '</head><body><h1>Cockpit+ 诊断日志导出</h1>' +
                 '<div class="st">' + escHtml(diagSummary) + '</div>' +
@@ -448,7 +534,7 @@ function createLogExportServer(opts) {
             return;
         }
 
-        if (req.method === 'GET' && sub.length === 1 && /^cockpit-logs-\d{8}-\d{6}\.tar\.gz$/.test(sub[0])) {
+        if (req.method === 'GET' && sub.length === 1 && ARCHIVE_RE.test(sub[0])) {
             const fp = path.join(logsDir, sub[0]);
             if (fs.existsSync(fp)) {
                 const st = fs.statSync(fp);
@@ -568,6 +654,9 @@ function runDaemon(opts) {
     let activeLogsDir = logsDir;
     let lastSaved = null;
     let lastSavedSize = 0;
+    let lastLocalTime = '';
+    let lastDurationSec = 0;
+    let lastVersion = '';
     let lastErr = null;
     let expiresAt = 0;
     let shuttingDown = false;
@@ -589,6 +678,9 @@ function runDaemon(opts) {
             error: lastErr,
             saved: lastSaved,
             savedSize: lastSavedSize,
+            localTime: lastLocalTime,
+            durationSec: lastDurationSec,
+            version: lastVersion,
             archives: listArchives(activeLogsDir),
             expiresAt,
         }) + '\n';
@@ -646,13 +738,21 @@ function runDaemon(opts) {
                     } else if (req.cmd === 'export') {
                         resetTimer();
                         broadcastState(true, 'export_start');
-                        const pk = collectAndPack({ logsDir, shmDir, diagDir, framesDir, tracePath });
+                        const pk = collectAndPack({
+                            logsDir, shmDir, diagDir, framesDir, tracePath,
+                            clockOffsetMin: req.clockOffsetMin,
+                            version: req.version,
+                            durationSec: req.durationSec,
+                        });
                         if (pk.archiveDir) activeLogsDir = pk.archiveDir;
                         lastErr = pk.error;
                         lastSaved = pk.saved;
+                        lastLocalTime = pk.localTime || '';
+                        lastDurationSec = pk.durationSec || 0;
+                        lastVersion = pk.version || '';
                         if (pk.saved) {
                             recent.name = pk.saved;
-                            recent.seconds = Math.max(0,Math.min(1800,Math.round(Number(req.durationSec)||0)));
+                            recent.seconds = lastDurationSec;
                         }
                         lastSavedSize = pk.savedSize;
                         if (!web && !pk.error) {
