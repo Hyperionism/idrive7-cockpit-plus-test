@@ -427,8 +427,13 @@ function changes(was, now, w, h) {
     return { x: left, y: top, w: right - left + 1, h: bot - top + 1 };
 }
 
-function packRect(buf, iw, r) {
-    const out = Buffer.allocUnsafe(r.w * r.h * 4);
+function packRect(buf, iw, r, owner) {
+    const size = r.w * r.h * 4;
+    // pixels() consumes the input synchronously. Bound scratch retention to 64 KiB.
+    if (r.w === iw) return buf.slice(r.y * iw * 4, r.y * iw * 4 + size);
+    if (size <= 65536 && (!owner._rectScratch || owner._rectScratch.length < size))
+        owner._rectScratch = Buffer.allocUnsafe(Math.min(65536, Math.ceil(size / 4096) * 4096));
+    const out = size <= 65536 ? owner._rectScratch.slice(0, size) : Buffer.allocUnsafe(size);
     for (let y = 0; y < r.h; y++) {
         const srcOff = ((r.y + y) * iw + r.x) * 4;
         buf.copy(out, y * r.w * 4, srcOff, srcOff + r.w * 4);
@@ -1413,6 +1418,7 @@ class OverlayRenderer {
             this.bytesSent += nowBuf.length;
             return;
         }
+        if (l.prevBuf.equals(nowBuf)) return;
         const rect = changes(l.prevBuf, nowBuf, l.rect.w, l.rect.h);
         if (!rect) return;
         const areaFrac = (rect.w * rect.h) / (l.rect.w * l.rect.h);
@@ -1420,7 +1426,7 @@ class OverlayRenderer {
             this.cr.pixels(l.ref, null, nowBuf);
             this.bytesSent += nowBuf.length;
         } else {
-            const packed = packRect(nowBuf, l.rect.w, rect);
+            const packed = packRect(nowBuf, l.rect.w, rect, this);
             this.cr.pixels(l.ref, [rect], packed);
             this.bytesSent += packed.length;
         }
@@ -1437,11 +1443,21 @@ class OverlayRenderer {
             this.bytesSent += nowBuf.length;
             return;
         }
-        const packed = packRect(nowBuf, l.rect.w, rect);
-        this.cr.pixels(l.ref, [rect], packed);
-        this.bytesSent += packed.length;
+        // Skip stationary dirty rectangles (e.g. a paused marquee).
         const stride = l.rect.w * 4;
         const rowBytes = rect.w * 4;
+        let changed = false;
+        for (let y = rect.y; y < rect.y + rect.h; ++y) {
+            const off = y * stride + rect.x * 4;
+            if (nowBuf.compare(l.prevBuf, off, off + rowBytes, off, off + rowBytes)) {
+                changed = true;
+                break;
+            }
+        }
+        if (!changed) return;
+        const packed = packRect(nowBuf, l.rect.w, rect, this);
+        this.cr.pixels(l.ref, [rect], packed);
+        this.bytesSent += packed.length;
         for (let y = rect.y; y < rect.y + rect.h; y++) {
             const off = y * stride + rect.x * 4;
             nowBuf.copy(l.prevBuf, off, off, off + rowBytes);
@@ -2011,6 +2027,7 @@ class OverlayRenderer {
             iceChargeActive, iceChargeKw, iceChargeLit,
             panelAllowed, phoneCallYield, hudCallYield, sportPaused,
             uploadKB: Math.round(this.bytesSent / 1024),
+            imageStats: this.cr && this.cr.imageStats,
             laneGrid,
             showHud, showHudMain, showOwnHudNav, showHudRoad, showHudHeadway, hudHeadwayMode,
             showHvSocGauge, showCabinTemp,

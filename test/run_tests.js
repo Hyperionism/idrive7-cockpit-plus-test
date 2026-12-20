@@ -115,6 +115,26 @@ function inBox(x, y, box) {
         cr.blocked = false; cr._pump();
         assert.strictEqual(sent.indexOf('pixels-5'), -1);
     });
+    await test('Image packet framing, queued dirty rectangles and immutable writes', () => {
+        const cr = new ClusterRender('image-test'), frames = [];
+        const ref = cr.image({target:'panel',w:8,h:8});
+        cr.sock = {write(buf) { frames.push(buf); return true; }};
+        cr.ready = cr.connected = true;
+        cr.pixels(ref,null,Buffer.alloc(256,7));
+        cr.blocked = true;
+        const rect = {x:1,y:1,w:2,h:2};
+        cr.pixels(ref,[rect],Buffer.alloc(16,5));
+        cr.pixels(ref,[{x:2,y:2,w:1,h:1}],Buffer.alloc(4,3));
+        cr.blocked = false; cr._pump();
+        assert(frames[0].slice(19).equals(Buffer.alloc(256,7)));
+        const pkt = frames[1];
+        assert.strictEqual(pkt.readUInt32LE(0),pkt.length-4);
+        assert.strictEqual(pkt.readUInt32LE(5),ref);
+        assert.strictEqual(pkt.readUInt16LE(17),2);
+        assert(pkt.slice(35).equals(Buffer.concat([Buffer.alloc(12,5),Buffer.alloc(8,3)])));
+        assert.strictEqual(cr.imageStats.bytes,frames[0].length+pkt.length);
+        assert.strictEqual(cr.imageStats.partial,1);
+    });
     /* 1. ES2017 / Node 8.16.2 Syntax & Font Charset Check */
     await test('Node 8.16.2 (ES2017) syntax & baked font ASCII+degree check', () => {
         const files = fs.readdirSync(APP_DIR).filter((f) => f.endsWith('.js'));
@@ -1619,7 +1639,13 @@ function inBox(x, y, box) {
 
         // Verify pure-JS PNG decoder + full-wing gauge-edge backdrop + multi-chunk HmiMediaState.coverArt + 3-row title + pagination
         const iconPng = fs.readFileSync(path.join(APP_DIR, 'icon.png'));
+        const images = require(path.join(APP_DIR, 'image_decode'));
+        const events = [];
+        images.setCoverProbe(e => events.push(e));
         const thumb = decodeCoverThumb(iconPng, 144);
+        images.setCoverProbe(null);
+        assert.strictEqual(events.length, 1);
+        assert(events[0].format === 'png' && events[0].convertedKB > 0 && events[0].rssAfter > 0);
         assert(thumb && thumb.w === 144 && thumb.h === 144 && thumb.d.length === 144 * 144 * 4, 'PNG cover must decode to 144x144 RGBA');
         const bg = buildStockBackdrop(thumb, 536, 516, { ox: 1252, oy: 88, vx: 186, vy: 224 });
         assert(bg && bg.length === 536 * 516 * 4, 'stock gauge-edge backdrop must render across 536x516 widget canvas');
@@ -6842,6 +6868,9 @@ function inBox(x, y, box) {
         try {
             for (const id of ['self','3']) fs.mkdirSync(path.join(tmp,id));
             put('3/comm','cockpit-cid-vis');
+            fs.mkdirSync(path.join(tmp,'4'));
+            put('4/comm','cluster-render-');
+            proc('4','cluster-render-', 20, 3);
             proc('self','OAP (main)', 30, 9);
             proc('3','cockpit-cid-vis', 11, 8);
             put('stat', 'cpu 100 0 0 100 0 0 0 0\ncpu0 1\ncpu1 1');
@@ -6852,8 +6881,9 @@ function inBox(x, y, box) {
             put('stat', 'cpu 150 0 0 140 10 0 0 0\ncpu0 1\ncpu1 1');
             proc('self','OAP (main)', 41, 9);
             proc('3','cockpit-cid-vis', 13, 8);
+            proc('4','cluster-render-', 24, 3);
             const second = sample(first.next,6000,tmp);
-            assert.deepStrictEqual(second.data.cpuPct,{oap:11, vision:2});
+            assert.deepStrictEqual(second.data.cpuPct,{oap:11, vision:2, render:4});
             assert.deepStrictEqual([second.data.busyPct,second.data.ioWaitPct,second.data.cores,second.data.availableMB],[50,10,2,100]);
             put('stat', 'cpu 250 0 0 140 10 0 0 0\ncpu0 1\ncpu1 1');
             proc('3','cockpit-cid-vis', 23, 10);

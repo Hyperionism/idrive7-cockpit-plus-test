@@ -149,11 +149,11 @@ function decodePng8(buf) {
     return { w, h, rgba: out };
 }
 
-function decodeJpeg(buf) {
+function decodeJpeg(buf, thumbEdge) {
     if (!JpegMod || !isJpeg(buf)) return null;
     try {
         const fn = JpegMod.decode || JpegMod;
-        const out = fn(buf, { useTArray: true, formatAsRGBA: true, tolerantDecoding: true });
+        const out = fn(buf, { thumbEdge: thumbEdge, useTArray: true, formatAsRGBA: true, tolerantDecoding: true });
         if (!out || !out.width || !out.height || !out.data) return null;
         const rgba = Buffer.isBuffer(out.data)
             ? out.data
@@ -165,11 +165,11 @@ function decodeJpeg(buf) {
     }
 }
 
-function decodeImage(buf) {
+function decodeImage(buf, thumbEdge) {
     if (!Buffer.isBuffer(buf) || buf.length < 16 || buf.length > MAX_BYTES) return null;
     const dim = imageSize(buf);
     if (!dim || dim.w > MAX_SIDE || dim.h > MAX_SIDE) return null;
-    return dim.kind === 'png' ? decodePng8(buf) : decodeJpeg(buf);
+    return dim.kind === 'png' ? decodePng8(buf) : decodeJpeg(buf, thumbEdge);
 }
 
 /**
@@ -226,10 +226,25 @@ function shrinkSquare(rgba, sw, sh, side) {
     return { w: side, h: side, d, accent: [ar, ag, ab] };
 }
 
+let coverProbe = null;
+function setCoverProbe(callback) { coverProbe = callback; }
+
 function decodeCoverThumb(buf, side) {
-    const img = decodeImage(buf);
-    if (!img) return null;
-    return shrinkSquare(img.rgba, img.w, img.h, side || 176);
+    const probe = coverProbe;
+    const start = probe ? Date.now() : 0;
+    const before = probe ? process.memoryUsage() : null;
+    const size = side || 176;
+    const img = decodeImage(buf, size * 2);
+    const thumb = img ? shrinkSquare(img.rgba, img.w, img.h, size) : null;
+    if (probe) {
+        const dim = Buffer.isBuffer(buf) && imageSize(buf);
+        const after = process.memoryUsage();
+        probe({ ms: Date.now() - start, format: dim && dim.kind, w: dim && dim.w, h: dim && dim.h,
+            convertedKB: img ? Math.round(img.rgba.length / 1024) : 0,
+            rssBefore: Math.round(before.rss / 1048576), rssAfter: Math.round(after.rss / 1048576),
+            externalDeltaKB: Math.round(((after.external || 0) - (before.external || 0)) / 1024) });
+    }
+    return thumb;
 }
 
 function smoothstep(e0, e1, x) {
@@ -573,6 +588,7 @@ module.exports = {
     decodeImage,
     shrinkSquare,
     decodeCoverThumb,
+    setCoverProbe,
     buildStockBackdrop,
     buildWingJunctionImage,
 };

@@ -31,6 +31,8 @@ function sample(prev, now, root) {
     if (load.length === 3 && load.every(Number.isFinite)) data.loadAvg = load;
     next.tasks.oap = task(read(dir + '/self/stat'));
     const names = { vision: 'cockpit-cid-vis', map: 'waze-on-cluster', render: 'cluster-render' };
+    // The launcher execs cluster-render-idrive7. Linux comm is 15 bytes.
+    const matches = (key, name) => name === names[key] || (key === 'render' && name === 'cluster-render-');
     // Reuse verified PIDs on normal ticks and rediscover only missing workers.
     let scan = !prev || now < prev.scan || now - prev.scan >= 30000;
     next.scan = scan ? now : prev.scan;
@@ -38,7 +40,7 @@ function sample(prev, now, root) {
         const old = prev && prev.tasks[key];
         if (!old) continue;
         const p = task(read(dir + '/' + old.id.split(':')[0] + '/stat'));
-        if (p && p.name === names[key]) next.tasks[key] = p;
+        if (p && matches(key, p.name)) next.tasks[key] = p;
         else scan = true;
     }
     if (scan && Object.keys(names).some(key => !next.tasks[key])) {
@@ -50,7 +52,7 @@ function sample(prev, now, root) {
             if (next.tasks.map && next.tasks.render && next.tasks.vision) break;
             const name = read(dir + '/' + id + '/comm').trim();
             for (const key of Object.keys(names)) {
-                if (name !== names[key]) continue;
+                if (!matches(key, name)) continue;
                 const p = task(read(dir + '/' + id + '/stat'));
                 if (p && p.name === name) next.tasks[key] = p;
             }
