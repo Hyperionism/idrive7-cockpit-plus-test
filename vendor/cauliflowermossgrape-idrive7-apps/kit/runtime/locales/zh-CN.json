@@ -579,5 +579,7 @@
   "Cluster lane bar": "仪表车道条",
   "Digital speed": "数字车速",
   "Cluster outer UI": "仪表外圈读数",
-  "HUD overall": "HUD 整体位置"
+  "HUD overall": "HUD 整体位置",
+  "Cockpit+ HUD guidance": "Cockpit+ 导航组件位置",
+  "Graphical menu": "返回图形化菜单"
 }

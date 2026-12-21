@@ -267,8 +267,8 @@ const HUD_ROAD_BASE = { x: 132, y: 100, w: HUD_ROAD_W, h: HUD_ROAD_H };
 const HUD_NAV_BASE = { x: 412, y: 140, w: HUD_NAV_W, h: HUD_NAV_H };
 // Option C HUD 3D Junction Box (above lane bar) & Transparent CID Lane Cutout (below junction box)
 const HUD_JUNCTION_BASE = { x: 446, y: 142, w: 208, h: 160 };
-const HUD_CID_LANE_BASE = { x: 426, y: 332, w: 248, h: 52 };
-const HUD_OPTICAL_BOTTOM = 384;
+const HUD_CID_LANE_BASE = { x: 426, y: 342, w: 248, h: 52 };
+const HUD_OPTICAL_BOTTOM = 394;
 // Optional Cluster transparent CID lane bar (bottom center OEM lane slot, above ETA pill)
 const CLUSTER_CID_LANE_BASE = { x: 828, y: 558, w: 264, h: 60 };
 
@@ -430,11 +430,12 @@ function changes(was, now, w, h) {
 
 function packRect(buf, iw, r, owner) {
     const size = r.w * r.h * 4;
-    // pixels() consumes the input synchronously. Bound scratch retention to 64 KiB.
+    // pixels() consumes the input synchronously. Bound scratch retention to 128 KiB
+    // so both the 400x56 (89.6 KB) media marquee strip and 376x54 (81.2 KB) footer strip reuse scratch.
     if (r.w === iw) return buf.slice(r.y * iw * 4, r.y * iw * 4 + size);
-    if (size <= 65536 && (!owner._rectScratch || owner._rectScratch.length < size))
-        owner._rectScratch = Buffer.allocUnsafe(Math.min(65536, Math.ceil(size / 4096) * 4096));
-    const out = size <= 65536 ? owner._rectScratch.slice(0, size) : Buffer.allocUnsafe(size);
+    if (size <= 131072 && (!owner._rectScratch || owner._rectScratch.length < size))
+        owner._rectScratch = Buffer.allocUnsafe(Math.min(131072, Math.ceil(size / 4096) * 4096));
+    const out = size <= 131072 ? owner._rectScratch.slice(0, size) : Buffer.allocUnsafe(size);
     for (let y = 0; y < r.h; y++) {
         const srcOff = ((r.y + y) * iw + r.x) * 4;
         buf.copy(out, y * r.w * 4, srcOff, srcOff + r.w * 4);
@@ -1136,6 +1137,10 @@ class OverlayRenderer {
         this._lastSlotCheck = Date.now();
         this._lastHudNavCtx = null;
         this._mediaTitleBg = null;
+        this._mediaFooterBg = null;
+        this._lastMediaStaticKey = '';
+        this._lastMediaFooterKey = '';
+        this._lastMediaOffKey = '';
         this.bytesSent = 0;
         this.lastHudNavKey = '';
         this.lastHudRoadKey = '';
@@ -1414,6 +1419,24 @@ class OverlayRenderer {
         return entry;
     }
 
+    _dropLayer(name) {
+        const l = this.layers[name];
+        if (!l) return;
+        if (this.cr && typeof this.cr.drop === 'function') {
+            this.cr.drop(l.ref);
+        }
+        delete this.layers[name];
+    }
+
+    _clearMediaCaches(keepBackdrop) {
+        this._mediaTitleBg = null;
+        this._mediaFooterBg = null;
+        this._lastMediaStaticKey = '';
+        this._lastMediaFooterKey = '';
+        this._lastMediaOffKey = '';
+        if (!keepBackdrop) this._backdropCache = null;
+    }
+
     _setVisible(name, vis) {
         const l = this.layers[name];
         if (!l) return;
@@ -1459,24 +1482,46 @@ class OverlayRenderer {
             this.bytesSent += nowBuf.length;
             return;
         }
-        // Skip stationary dirty rectangles (e.g. a paused marquee).
+        // Tight-crop to the exact changed pixel bounding box inside rect (avoids sending unchanged margins).
         const stride = l.rect.w * 4;
-        const rowBytes = rect.w * 4;
-        let changed = false;
-        for (let y = rect.y; y < rect.y + rect.h; ++y) {
-            const off = y * stride + rect.x * 4;
-            if (nowBuf.compare(l.prevBuf, off, off + rowBytes, off, off + rowBytes)) {
-                changed = true;
-                break;
+        const x0 = Math.max(0, rect.x);
+        const y0 = Math.max(0, rect.y);
+        const xEnd = Math.min(l.rect.w, rect.x + rect.w);
+        const yEnd = Math.min(l.rect.h, rect.y + rect.h);
+        if (xEnd <= x0 || yEnd <= y0) return;
+        let top = y0;
+        while (top < yEnd && nowBuf.compare(l.prevBuf, top * stride + x0 * 4, top * stride + xEnd * 4, top * stride + x0 * 4, top * stride + xEnd * 4) === 0) top++;
+        if (top === yEnd) return;
+        let bot = yEnd - 1;
+        while (bot > top && nowBuf.compare(l.prevBuf, bot * stride + x0 * 4, bot * stride + xEnd * 4, bot * stride + x0 * 4, bot * stride + xEnd * 4) === 0) bot--;
+        let left = xEnd;
+        let right = x0 - 1;
+        for (let y = top; y <= bot; y++) {
+            const rStart = y * stride;
+            for (let x = x0; x < left; x++) {
+                const o = rStart + x * 4;
+                if (nowBuf[o] !== l.prevBuf[o] || nowBuf[o + 1] !== l.prevBuf[o + 1] || nowBuf[o + 2] !== l.prevBuf[o + 2] || nowBuf[o + 3] !== l.prevBuf[o + 3]) {
+                    left = x;
+                    break;
+                }
+            }
+            for (let x = xEnd - 1; x > right && x >= left; x--) {
+                const o = rStart + x * 4;
+                if (nowBuf[o] !== l.prevBuf[o] || nowBuf[o + 1] !== l.prevBuf[o + 1] || nowBuf[o + 2] !== l.prevBuf[o + 2] || nowBuf[o + 3] !== l.prevBuf[o + 3]) {
+                    right = x;
+                    break;
+                }
             }
         }
-        if (!changed) return;
-        const packed = packRect(nowBuf, l.rect.w, rect, this);
-        this.cr.pixels(l.ref, [rect], packed);
+        if (right < left) return;
+        const tight = { x: left, y: top, w: right - left + 1, h: bot - top + 1 };
+        const packed = packRect(nowBuf, l.rect.w, tight, this);
+        this.cr.pixels(l.ref, [tight], packed);
         this.bytesSent += packed.length;
-        for (let y = rect.y; y < rect.y + rect.h; y++) {
-            const off = y * stride + rect.x * 4;
-            nowBuf.copy(l.prevBuf, off, off, off + rowBytes);
+        const tightRowBytes = tight.w * 4;
+        for (let y = tight.y; y < tight.y + tight.h; y++) {
+            const off = y * stride + tight.x * 4;
+            nowBuf.copy(l.prevBuf, off, off, off + tightRowBytes);
         }
     }
 
@@ -2433,14 +2478,17 @@ class OverlayRenderer {
                     h: RIGHT_WIDGET_BASE.h,
                 };
                 const lRw = this._ensureOrLocal('right_widget', Object.assign({ target: 'panel', visible: false, z: 11 }, rwRect));
+                let rwUploaded = false;
                 if (rightWidgetPage === 'junction3d' && bcJuncObj) {
                     this.mediaMarqueeActive = false;
+                    this._clearMediaCaches(false);
                     const rwKey = 'J|' + rwRect.x + ',' + rwRect.y + '|' + (bcJuncObj.hash || '') + '|' + (turnDistMeters || '');
                     if (rwKey !== this.lastRightWidgetKey || !lRw.prevBuf) {
                         this._paintRightJunction(lRw.cv, bcJuncObj, rwRect.x, rwRect.y, turnDistMeters);
                         this.lastRightWidgetKey = rwKey;
                     }
                 } else if (rightWidgetPage === 'charging') {
+                    this.mediaMarqueeActive = false;
                     const hvVKey = (typeof t.hvVolts === 'number' && isFinite(t.hvVolts)) ? Math.round(t.hvVolts) : -1;
                     const battTKey = (typeof t.battTempC === 'number' && isFinite(t.battTempC)) ? Math.round(t.battTempC) : -99;
                     const rwKey = 'C|' + getLanguage() + '|' + [
@@ -2452,35 +2500,36 @@ class OverlayRenderer {
                         battTKey,
                         units.tempUnit,
                     ].join('|');
+                    this._clearMediaCaches(false);
                     if (rwKey !== this.lastRightWidgetKey || !lRw.prevBuf) {
-                        this._mediaTitleBg = null;
                         this._paintRightCharging(lRw.cv, chg, t, units);
                         this.lastRightWidgetKey = rwKey;
                     }
                 } else if (rightWidgetPage === 'media') {
-                    const remKey = media && typeof media.remainSec === 'number' ? Math.ceil(media.remainSec) : -1;
-                    const totKey = media && typeof media.totalSec === 'number' ? Math.floor(media.totalSec) : -1;
                     const hasAlbumLine = Boolean(showMediaAlbum && media && media.active && media.title && media.album);
                     const tElapsed = media ? Math.max(0, now - (media.titleSinceMs || media.trackSinceMs || 0)) : 0;
                     const titleInfo = (media && media.active && media.title)
                         ? computeTitleMarquee(lRw.cv, media.title, hasAlbumLine ? 390 : 392, hasAlbumLine ? [33, 30, 28] : [38, 35, 32], hasAlbumLine ? 28 : 32, tElapsed)
                         : null;
                     this.mediaMarqueeActive = Boolean(titleInfo && titleInfo.scrolling && media.playing !== false);
-                    const offKey = titleInfo ? (titleInfo.scrolling ? Math.round(titleInfo.offsetPx / 2) : 0) : 0;
-                    const mediaStaticKey = 'M|' + getLanguage() + '|' + rwRect.x + ',' + rwRect.y + '|' + (showMediaBackdrop ? 1 : 0) + '|' + (isIceCar ? 1 : 0) + '|' + (hasAlbumLine ? media.album : '') + '|' + (media
-                        ? [media.active ? 1 : 0, media.playing ? 1 : 0, media.title, media.artist, media.coverRev,
-                            media.cover && media.cover.id ? media.cover.id : '',
-                            remKey, totKey].join('|')
-                        : 'none');
-                    const rwKey = mediaStaticKey + '|o=' + offKey;
-                    if (rwKey !== this.lastRightWidgetKey || !lRw.prevBuf) {
-                        this._paintRightMedia(lRw.cv, media, titleInfo, rwRect.x, rwRect.y, showMediaBackdrop, { isIce: isIceCar, showAlbum: hasAlbumLine, staticKey: mediaStaticKey });
-                        this.lastRightWidgetKey = rwKey;
+                    const mKeys = this._buildMediaKeys(media, rwRect, showMediaBackdrop, isIceCar, hasAlbumLine, titleInfo);
+                    if (mKeys.rwKey !== this.lastRightWidgetKey || !lRw.prevBuf) {
+                        if (lRw.visible && (!this.cr || lRw.prevBuf) && mKeys.mediaStaticKey === this._lastMediaStaticKey) {
+                            const res = this._applyMediaPartial(lRw, media, titleInfo, mKeys, true);
+                            if (res === 'partial' || res === 'skipped') rwUploaded = true;
+                        }
+                        if (!rwUploaded) {
+                            this._paintRightMedia(lRw.cv, media, titleInfo, rwRect.x, rwRect.y, showMediaBackdrop, { isIce: isIceCar, showAlbum: hasAlbumLine, staticKey: mKeys.mediaStaticKey });
+                            this.lastRightWidgetKey = mKeys.rwKey;
+                            this._lastMediaStaticKey = mKeys.mediaStaticKey;
+                            this._lastMediaFooterKey = mKeys.footerKey;
+                            this._lastMediaOffKey = mKeys.offKey;
+                        }
                     }
                     this._lastMediaCtx = { rwRect, showMediaBackdrop, showMediaAlbum, isIce: isIceCar, page: rightWidgetPage, panelAllowed: true };
                 } else if (rightWidgetPage === 'tpms') {
                     this.mediaMarqueeActive = false;
-                    this._mediaTitleBg = null;
+                    this._clearMediaCaches(false);
                     const tp = (rawAlert && rawAlert.previewTpms) || t.tpms || {};
                     const cKey = ['FL', 'FR', 'RL', 'RR'].map((c) => {
                         const it = tp[c];
@@ -2506,7 +2555,7 @@ class OverlayRenderer {
                     }
                 } else {
                     this.mediaMarqueeActive = false;
-                    this._mediaTitleBg = null;
+                    this._clearMediaCaches(false);
                     const isEvNow = Boolean(profile && profile.isEv);
                     const dispEff = this._smoothTripEfficiency(eff, profile, now);
                     const dispHero = isEvNow
@@ -2547,10 +2596,11 @@ class OverlayRenderer {
                     }
                 }
                 // Commit the new page before making a previously hidden layer visible.
-                this._upload('right_widget', !lRw.visible);
+                if (!rwUploaded) this._upload('right_widget', !lRw.visible);
                 this._setVisible('right_widget', true);
             } else {
                 this.mediaMarqueeActive = false;
+                this._clearMediaCaches(false);
                 this._setVisible('right_widget', false);
             }
 
@@ -2591,13 +2641,14 @@ class OverlayRenderer {
             }
         } else {
             this.mediaMarqueeActive = false;
+            this._clearMediaCaches(false);
             PANEL_ALL_LAYERS.forEach((n) => this._setVisible(n, false));
             this._setSpeedGpuVisible(false);
             if (this._lastSpeedCtx) this._lastSpeedCtx.show = false;
         }
         this.lastSummary.speedGpuText = Boolean(this._speedGpu && this._speedGpu.visible);
 
-        // 2a. HUD GEOMETRY PRE-COMPUTATION (0-pixel overlap, unified optical bottom y=384, zero lane jump)
+        // 2a. HUD GEOMETRY PRE-COMPUTATION (0-pixel overlap, unified optical bottom y=394, rigid junction size & zero lane jump)
         const hudTopY = clamp(HUD_BASE.y + hy, 100, 102);
         const lCfg = (visionLayout && visionLayout.hudLane) || HUD_CID_LANE_BASE;
         const hudLaneW = clamp(Math.round(lCfg.w) & ~3, 140, 320);
@@ -2607,18 +2658,24 @@ class OverlayRenderer {
         const navCompact = !hudNavStripMode;
         const navW = hudNavStripMode ? 268 : (isReducedHud ? 224 : HUD_NAV_W);
         const navH = hudNavStripMode
-            ? 76
+            ? 72
             : (isReducedHud
                 ? 90
                 : 136);
         const navX = clamp((hudNavStripMode ? 412 : (isReducedHud ? 436 : HUD_NAV_BASE.x)) + hx, 406, 680 - navW);
         const minNavY = hudNavStripMode ? 100 : (hudTopY + HUD_ROAD_H + 1);
-        // Reserve top-down minimum clearance before clamping hudLaneRect.y so custom hy/hudLane.y/h never overlap
+        // Protect full 144px junction height against negative hudNudgeY ("sandwich squeeze"), shrinking only if oversized lane bar cannot fit
+        const minJuncH = hudNavStripMode
+            ? Math.max(96, Math.min(144, (HUD_OPTICAL_BOTTOM - hudLaneH - 8 - (minNavY + navH + 4)) & ~3))
+            : 96;
+        const singleRowRigidLaneFloor = 100 + 72 + 4 + 144 + 8; // 328: keeps 0px jump between normal turn and junction even at hy=-40
         const minLaneY = hudNavStripMode
-            ? (minNavY + navH + 4 + 96 + 8)
+            ? (minNavY + navH + 4 + minJuncH + 8)
             : (hudJunctionActive
                 ? (minRightTopY + 96 + 8)
-                : (showOwnHudNav ? (minNavY + navH + 8) : 220));
+                : (showOwnHudNav
+                    ? (stackedNative ? (minNavY + navH + 8) : Math.max(minNavY + navH + 8, singleRowRigidLaneFloor))
+                    : 220));
         const maxLaneY = HUD_OPTICAL_BOTTOM - hudLaneH;
         const laneFloorY = Math.max(220, Math.min(minLaneY, maxLaneY));
         const baseLaneY = stackedNative
@@ -2631,24 +2688,28 @@ class OverlayRenderer {
             h: hudLaneH,
         };
 
+        const jCfg = (visionLayout && visionLayout.hudJunction) || HUD_JUNCTION_BASE;
+        const hudJuncW = clamp(Math.round(hudNavStripMode ? 204 : jCfg.w) & ~3, 120, 320);
+        const maxJuncHAvail = Math.max(minJuncH, hudLaneRect.y - 8 - (hudNavStripMode ? (minNavY + navH + 4) : minRightTopY));
+        const rawJuncH = hudNavStripMode
+            ? 144
+            : jCfg.h;
+        const hudJuncH = clamp(Math.round(rawJuncH) & ~3, minJuncH, Math.max(minJuncH, maxJuncHAvail & ~3));
+
+        // Rigid group shift in junction mode: nav + junction + lane translate together so junction never flattens
         const baseNavY = hudNavStripMode
-            ? 100
+            ? (hudLaneRect.y - 8 - hudJuncH - 4 - navH)
             : (isReducedHud
                 ? (stackedNative ? 186 : 232)
                 : HUD_NAV_BASE.y);
         const maxNavY = hudNavStripMode
-            ? Math.max(minNavY, hudLaneRect.y - 8 - 96 - 4 - navH)
+            ? Math.max(minNavY, hudLaneRect.y - 8 - hudJuncH - 4 - navH)
             : Math.max(minNavY, hudLaneRect.y - 8 - navH);
-        const navY = clamp(baseNavY + hy, minNavY, maxNavY);
+        const navY = hudNavStripMode
+            ? clamp(baseNavY, minNavY, maxNavY)
+            : clamp(baseNavY + hy, minNavY, maxNavY);
 
-        const jCfg = (visionLayout && visionLayout.hudJunction) || HUD_JUNCTION_BASE;
         const juncMinY = hudNavStripMode ? (navY + navH + 4) : minRightTopY;
-        const hudJuncW = clamp(Math.round(hudNavStripMode ? 204 : jCfg.w) & ~3, 120, 320);
-        const maxJuncH = Math.max(96, hudLaneRect.y - 8 - juncMinY);
-        const rawJuncH = hudNavStripMode
-            ? 144
-            : jCfg.h;
-        const hudJuncH = clamp(Math.round(rawJuncH) & ~3, 96, Math.max(96, maxJuncH & ~3));
         const maxJuncY = Math.max(juncMinY, hudLaneRect.y - 8 - hudJuncH);
         const baseJuncY = hudNavStripMode ? juncMinY : (Math.round(jCfg.y) + hy);
         const hudJuncRect = {
@@ -2810,7 +2871,7 @@ class OverlayRenderer {
             this._setVisible('hud_calib', true);
             this._upload('hud_calib');
         } else {
-            this._setVisible('hud_calib', false);
+            this._dropLayer('hud_calib');
         }
 
         // 3. MAP SLOT SIDE-BOTTOM OVERLAYS (0x100, contend: false — optional Map-Slot-Only mode)
@@ -2942,9 +3003,11 @@ class OverlayRenderer {
         if (preview === 'hud_all' && !hudYieldedToNav && !wocHudOn && !hudPauseInSport && !hudJunctionActive) {
             mark('hud', { x: roadX, y: roadY, w: HUD_ROAD_W, h: HUD_ROAD_H }, 'road', showHudRoad);
             mark('hud', { x: navX, y: navY, w: navW, h: navH }, 'nav', showOwnHudNav);
-            // Use the same spacing as a live turn with lanes. Never move a live lane for the preview.
+            // Match the exact live single-row lane geometry. Never move a live lane for the preview.
+            const previewMinLaneY = Math.max(minNavY + navH + 8, singleRowRigidLaneFloor);
+            const previewFloorY = Math.max(220, Math.min(previewMinLaneY, maxLaneY));
             const sampleLane = showAnyHudLane ? hudLaneRect : Object.assign({}, hudLaneRect, {
-                y: clamp(navY + navH + 10, 220, 440 - hudLaneH),
+                y: clamp(baseLaneY + hy, previewFloorY, maxLaneY),
             });
             mark('hud', sampleLane, 'lane', showAnyHudLane);
         }
@@ -3382,6 +3445,8 @@ class OverlayRenderer {
                 if (bgBuf && bgBuf.length === cv.d.length) {
                     bgBuf.copy(cv.d);
                 }
+            } else {
+                this._backdropCache = null;
             }
             blitCoverArt(cv, coverX, coverY, cover, 4);
         } else {
@@ -3399,6 +3464,8 @@ class OverlayRenderer {
         }
 
         if (!hasMedia) {
+            this._mediaTitleBg = null;
+            this._mediaFooterBg = null;
             drawMediaTxt(cv, tr('No Media Playing'), fgCx, 338, 30, COL.mediaSub, { font: 'bold', align: 'center' });
             drawMediaTxt(cv, tr('Press BC for Trip Info'), fgCx, 376, 21, COL.tagGray, { font: 'label', align: 'center' });
             return;
@@ -3447,20 +3514,112 @@ class OverlayRenderer {
         const barY = 424; // world y = 512..524 (raised 16px clear of lower OEM needle and tach/power scale numbers)
         const barH = 12;
 
+        if (o.staticKey) {
+            const fx0 = Math.max(0, barX0 - 10);
+            const fy0 = 388; // strictly below album line descenders at y=380
+            const fw = Math.min(cv.w - fx0, barW + 20);
+            const fh = Math.min(cv.h - fy0, 54);
+            const footerBuf = new Uint8Array(fw * fh * 4);
+            const stride = cv.w * 4;
+            const rowBytes = fw * 4;
+            for (let y = 0; y < fh; y++) {
+                const srcOff = (fy0 + y) * stride + fx0 * 4;
+                footerBuf.set(cv.d.subarray(srcOff, srcOff + rowBytes), y * rowBytes);
+            }
+            this._mediaFooterBg = {
+                staticKey: o.staticKey, x0: fx0, y0: fy0, w: fw, h: fh,
+                barX0, barX1, barW, barY, barH, showAlbum, isIce, buf: footerBuf,
+            };
+        } else {
+            this._mediaFooterBg = null;
+        }
+        this._drawMediaFooter(cv, media, { barX0, barX1, barW, barY, barH, showAlbum, isIce });
+    }
+
+    _drawMediaFooter(cv, media, fbg) {
+        const drawMediaTxt = drawTextBoldShadow;
         if (typeof media.totalSec === 'number' && media.totalSec > 0 && typeof media.elapsedSec === 'number') {
             const frac = clamp(media.frac || 0, 0, 1);
-            const fillW = Math.max(barH + 2, Math.round(barW * frac));
+            const fillW = Math.max(fbg.barH + 2, Math.round(fbg.barW * frac));
             const rem = typeof media.remainSec === 'number' ? Math.max(0, media.remainSec) : Math.max(0, media.totalSec - media.elapsedSec);
             const remLabel = media.playing === false ? (tr('PAUSED') + '  -' + formatDuration(rem)) : ('-' + formatDuration(rem));
-            drawMediaTxt(cv, remLabel, barX1, 412, showAlbum ? 20 : 21, media.playing === false ? COL.amber : '#e4eaf2', { font: 'label', align: 'right' });
+            drawMediaTxt(cv, remLabel, fbg.barX1, 412, fbg.showAlbum ? 20 : 21, media.playing === false ? COL.amber : '#e4eaf2', { font: 'label', align: 'right' });
 
-            const playBarRgba = isIce ? [255, 118, 28, 255] : [69, 214, 255, 255];
-            fillSlantBar(cv, barX0, barY, barW, barH, barW, COL.progTrack);
-            fillSlantBar(cv, barX0, barY, barW, barH, fillW, media.playing === false ? [255, 179, 71, 255] : playBarRgba);
+            const playBarRgba = fbg.isIce ? [255, 118, 28, 255] : [69, 214, 255, 255];
+            fillSlantBar(cv, fbg.barX0, fbg.barY, fbg.barW, fbg.barH, fbg.barW, COL.progTrack);
+            fillSlantBar(cv, fbg.barX0, fbg.barY, fbg.barW, fbg.barH, fillW, media.playing === false ? [255, 179, 71, 255] : playBarRgba);
         } else {
             const liveTag = media.playing === false ? tr('PAUSED') : (media.source || tr('LIVE AUDIO'));
-            drawMediaTxt(cv, liveTag, barX1, 416, 20, media.playing === false ? COL.amber : COL.mediaTime, { font: 'label', align: 'right' });
+            drawMediaTxt(cv, liveTag, fbg.barX1, 416, 20, media.playing === false ? COL.amber : COL.mediaTime, { font: 'label', align: 'right' });
         }
+    }
+
+    _buildMediaKeys(media, rwRect, showMediaBackdrop, isIce, hasAlbumLine, titleInfo) {
+        const hasTimed = Boolean(media && media.active && media.title && typeof media.totalSec === 'number' && media.totalSec > 0 && typeof media.elapsedSec === 'number');
+        const remVal = hasTimed
+            ? (typeof media.remainSec === 'number' ? Math.max(0, media.remainSec) : Math.max(0, media.totalSec - media.elapsedSec))
+            : -1;
+        const remKey = hasTimed ? Math.floor(remVal) : -1;
+        const totKey = media && typeof media.totalSec === 'number' ? Math.floor(media.totalSec) : -1;
+        const offKey = titleInfo ? (titleInfo.scrolling ? Math.round(titleInfo.offsetPx / 2) : 0) : 0;
+        const mediaStaticKey = 'M|' + getLanguage() + '|' + rwRect.x + ',' + rwRect.y + '|' +
+            (showMediaBackdrop ? 1 : 0) + '|' + (isIce ? 1 : 0) + '|' +
+            (hasAlbumLine ? media.album : '') + '|' +
+            (media
+                ? [media.active ? 1 : 0, media.playing ? 1 : 0, media.title, media.artist,
+                    media.source || '', media.coverRev,
+                    media.cover && media.cover.id ? media.cover.id : '',
+                    hasTimed ? 1 : 0, totKey].join('|')
+                : 'none');
+        const footerKey = hasTimed ? String(remKey) : 'live';
+        const rwKey = mediaStaticKey + '|f=' + footerKey + '|o=' + offKey;
+        return { mediaStaticKey, footerKey, offKey, rwKey, hasTimed };
+    }
+
+    _applyMediaPartial(lRw, media, titleInfo, keys, allowBlockSkip) {
+        const offChanged = keys.offKey !== this._lastMediaOffKey;
+        const footerChanged = keys.footerKey !== this._lastMediaFooterKey;
+        if (!offChanged && !footerChanged) return 'partial';
+        // Under socket backpressure, skip marquee ticks (keeping dirty state so latest frame sends on drain).
+        const blockMarquee = Boolean(allowBlockSkip && this.cr && this.cr.blocked && offChanged);
+        if (blockMarquee && !footerChanged) {
+            return 'skipped';
+        }
+        const bg = this._mediaTitleBg;
+        const fbg = this._mediaFooterBg;
+        const titleOk = !offChanged || blockMarquee || Boolean(bg && bg.staticKey === keys.mediaStaticKey && titleInfo && titleInfo.scrolling);
+        const footerOk = !footerChanged || Boolean(fbg && fbg.staticKey === keys.mediaStaticKey);
+        if (!titleOk || !footerOk) return 'full';
+
+        const stride = lRw.cv.w * 4;
+        if (offChanged && !blockMarquee) {
+            const rowBytes = bg.w * 4;
+            for (let y = 0; y < bg.h; y++) {
+                const dstOff = (bg.y0 + y) * stride + bg.x0 * 4;
+                lRw.cv.d.set(bg.buf.subarray(y * rowBytes, (y + 1) * rowBytes), dstOff);
+            }
+            this._drawMarqueeTitle(lRw.cv, titleInfo, bg.fgCx, bg.baseY, bg.maxW);
+            this._lastMediaOffKey = keys.offKey;
+            this._uploadRect('right_widget', { x: bg.x0, y: bg.y0, w: bg.w, h: bg.h });
+        }
+        if (footerChanged) {
+            const rowBytes = fbg.w * 4;
+            for (let y = 0; y < fbg.h; y++) {
+                const dstOff = (fbg.y0 + y) * stride + fbg.x0 * 4;
+                lRw.cv.d.set(fbg.buf.subarray(y * rowBytes, (y + 1) * rowBytes), dstOff);
+            }
+            this._drawMediaFooter(lRw.cv, media, fbg);
+            this._lastMediaFooterKey = keys.footerKey;
+            // Upload countdown text band (y=388..422) and progress bar band (y=422..442) independently,
+            // each tight-cropped by _uploadRect so short titles send only changed digits/slivers.
+            const textH = Math.min(fbg.h, 34);
+            this._uploadRect('right_widget', { x: fbg.x0, y: fbg.y0, w: fbg.w, h: textH });
+            if (fbg.h > textH) {
+                this._uploadRect('right_widget', { x: fbg.x0, y: fbg.y0 + textH, w: fbg.w, h: fbg.h - textH });
+            }
+        }
+        if (!blockMarquee) this.lastRightWidgetKey = keys.rwKey;
+        return 'partial';
     }
 
     renderMediaFast(mediaSnap, settingsObj, nowMs) {
@@ -3477,40 +3636,26 @@ class OverlayRenderer {
         const showMediaAlbum = s.mediaShowAlbum === true;
         const hasAlbumLine = Boolean(showMediaAlbum && media && media.active && media.title && media.album);
         const isIce = Boolean(ctx.isIce);
-        const remKey = media && typeof media.remainSec === 'number' ? Math.ceil(media.remainSec) : -1;
-        const totKey = media && typeof media.totalSec === 'number' ? Math.floor(media.totalSec) : -1;
         const tElapsed = media ? Math.max(0, now - (media.titleSinceMs || media.trackSinceMs || 0)) : 0;
         const titleInfo = (media && media.active && media.title)
             ? computeTitleMarquee(lRw.cv, media.title, hasAlbumLine ? 390 : 392, hasAlbumLine ? [33, 30, 28] : [38, 35, 32], hasAlbumLine ? 28 : 32, tElapsed)
             : null;
         this.mediaMarqueeActive = Boolean(titleInfo && titleInfo.scrolling && media.playing !== false);
-        const offKey = titleInfo ? (titleInfo.scrolling ? Math.round(titleInfo.offsetPx / 2) : 0) : 0;
-        const mediaStaticKey = 'M|' + getLanguage() + '|' + ctx.rwRect.x + ',' + ctx.rwRect.y + '|' + (showMediaBackdrop ? 1 : 0) + '|' + (isIce ? 1 : 0) + '|' + (hasAlbumLine ? media.album : '') + '|' + (media
-            ? [media.active ? 1 : 0, media.playing ? 1 : 0, media.title, media.artist, media.coverRev,
-                media.cover && media.cover.id ? media.cover.id : '',
-                remKey, totKey].join('|')
-            : 'none');
-        const rwKey = mediaStaticKey + '|o=' + offKey;
-        if (rwKey === this.lastRightWidgetKey && (!this.cr || lRw.prevBuf)) return false;
+        const mKeys = this._buildMediaKeys(media, ctx.rwRect, showMediaBackdrop, isIce, hasAlbumLine, titleInfo);
+        if (mKeys.rwKey === this.lastRightWidgetKey && (!this.cr || lRw.prevBuf)) return false;
 
-        // Fast marquee partial-band redraw: restore cached clean title backdrop strip (preserving blurred album art)
-        // and redraw + upload ONLY the 56px title band instead of repainting the entire 536x520 right-wing canvas at 15Hz!
-        const bg = this._mediaTitleBg;
-        if (bg && bg.staticKey === mediaStaticKey && titleInfo && titleInfo.scrolling && (!this.cr || lRw.prevBuf)) {
-            const stride = lRw.cv.w * 4;
-            const rowBytes = bg.w * 4;
-            for (let y = 0; y < bg.h; y++) {
-                const dstOff = (bg.y0 + y) * stride + bg.x0 * 4;
-                lRw.cv.d.set(bg.buf.subarray(y * rowBytes, (y + 1) * rowBytes), dstOff);
-            }
-            this._drawMarqueeTitle(lRw.cv, titleInfo, bg.fgCx, bg.baseY, bg.maxW);
-            this.lastRightWidgetKey = rwKey;
-            this._uploadRect('right_widget', { x: bg.x0, y: bg.y0, w: bg.w, h: bg.h });
-            return true;
+        // Fast partial-band redraw: title marquee and footer countdown/bar update independently
+        // without repainting the full 536x520 right-wing canvas or merging into a ~265 KB bounding box.
+        if ((!this.cr || lRw.prevBuf) && mKeys.mediaStaticKey === this._lastMediaStaticKey) {
+            const res = this._applyMediaPartial(lRw, media, titleInfo, mKeys, true);
+            if (res === 'skipped' || res === 'partial') return true;
         }
 
-        this._paintRightMedia(lRw.cv, media, titleInfo, ctx.rwRect.x, ctx.rwRect.y, showMediaBackdrop, { isIce, showAlbum: hasAlbumLine, staticKey: mediaStaticKey });
-        this.lastRightWidgetKey = rwKey;
+        this._paintRightMedia(lRw.cv, media, titleInfo, ctx.rwRect.x, ctx.rwRect.y, showMediaBackdrop, { isIce, showAlbum: hasAlbumLine, staticKey: mKeys.mediaStaticKey });
+        this.lastRightWidgetKey = mKeys.rwKey;
+        this._lastMediaStaticKey = mKeys.mediaStaticKey;
+        this._lastMediaFooterKey = mKeys.footerKey;
+        this._lastMediaOffKey = mKeys.offKey;
         this._upload('right_widget');
         return true;
     }

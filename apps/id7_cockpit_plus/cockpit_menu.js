@@ -65,11 +65,12 @@ const names = {
     recPrefix: ['Recorded', '录制', '錄製'],
     horzOff: ['Horizontal offset', '水平偏移', '水平偏移'],
     vertOff: ['Vertical offset', '垂直偏移', '垂直偏移'],
+    classicMenu: ['Classic menu', '传统列表菜单', '傳統列表選單'],
 };
 
 const pages = {
     home: 'cluster nav hud layout system diagnostics',
-    system: 'enabled driverProfileOwn displayTarget vehicle uiLanguage smartAlerts unitSystem tempUnit fuelEffUnit evEffUnit pressUnit coldOilC oilWarnC coolantWarnC gearboxWarnC',
+    system: 'enabled driverProfileOwn displayTarget vehicle uiLanguage smartAlerts unitSystem tempUnit fuelEffUnit evEffUnit pressUnit coldOilC oilWarnC coolantWarnC gearboxWarnC classicMenu',
     diagnostics: 'record exportLogs stopExport read details alerts',
     cluster: 'clusterSpeedOverlay speedFontStyle speedScale speedPlate speedDisplayOffset ' +
         'widgetMedia mediaBackdrop mediaShowAlbum widgetTrip tripArcTheme widgetTpms ' +
@@ -93,8 +94,12 @@ function word(key) {
 }
 
 function fitPage(cv) {
-    const scale = cv.chrome ? 482 / H : 520 / H;
-    const ox = (1600 - W * scale) / 2, oy = cv.chrome ? 38 : 0;
+    const extra = (cv && typeof cv.extra === 'number' && cv.extra > 0) ? cv.extra : 0;
+    const topY = cv.chrome ? 38 : 0;
+    const effH = (520 - topY) + extra;
+    const scale = Math.min(1600 / W, effH / H);
+    const ox = (1600 - W * scale) / 2;
+    const oy = topY + Math.max(0, (effH - H * scale) / 2);
     function points(list) { return list.map(p => [ox + p[0] * scale, oy + p[1] * scale]); }
     return {
         clear: c => cv.clear(c),
@@ -121,11 +126,15 @@ function fitPage(cv) {
 
 function createMenu(ctx, actions) {
     const { ui, settings } = ctx;
+    const hideBarBtn = typeof ctx.hideButton === 'function'
+        ? (id) => ctx.hideButton(id)
+        : (ctx.display && typeof ctx.display.hideButton === 'function' ? (id) => ctx.display.hideButton(id) : null);
+    if (hideBarBtn) ['ST_PREV', 'ST_NEXT', 'ST_OK', 'ST_BACK'].forEach(hideBarBtn);
     let shown = false, focus = true, asleep = false, stopped = false, editing = false;
     let page = 'home', index = 0, scene = 0, surface = null, dirty = true, pending = false;
     let language, generation = 0, nextSample = 0, telemetry, reading = false;
     let lastSnapshot = '', choice = null, axis = '', qr = null, bridge = null;
-    let bridgeDropTimer = null, knobTimer = null, knobDelta = 0;
+    let bridgeDropTimer = null, knobTimer = null, knobDelta = 0, fallbackDone = false;
 
     function wantsBridge() {
         const d = ctx.display;
@@ -271,7 +280,11 @@ function createMenu(ctx, actions) {
     }
 
     function active() { return shown && focus && !asleep; }
-    function target() { return actions.targets[settings.get('posTarget')] || actions.targets.turn_card; }
+    function targetKey() {
+        const k = String(settings.get('posTarget') || '');
+        return actions.targets[k] ? k : 'turn_card';
+    }
+    function target() { return actions.targets[targetKey()] || actions.targets.turn_card; }
 
     function keys() {
         if (choice) return ['back'].concat(choice.options.map((v, i) => 'option' + i));
@@ -314,7 +327,11 @@ function createMenu(ctx, actions) {
 
     function fail(err) {
         ctx.log.warn('Graphical menu: ' + err);
-        if (shown) { visible(false); ui.close('STUDIO'); }
+        if (shown && !fallbackDone) {
+            fallbackDone = true;
+            visible(false);
+            ui.open('MAIN');
+        }
     }
 
     function visible(on) {
@@ -381,6 +398,8 @@ function createMenu(ctx, actions) {
             page = key;
             // Land cleanly on first actionable row (Row 1, right below Row 0 "Back")
             index = page === 'home' ? 0 : 1;
+        } else if (key === 'classicMenu') {
+            if (actions.classicMenu) actions.classicMenu();
         } else if (page === 'hudCalib') {
             if (key === 'calibBox' && actions.calibBox) actions.calibBox();
             else if (key === 'calibDemo' && actions.calibDemo) {
@@ -495,7 +514,10 @@ function createMenu(ctx, actions) {
             if (key === 'calibPhoneQr') return { key, toggle: true, toggleOn: data.phoneActive, label: word('calibPhoneQr'), value: data.phoneActive ? word('calibRunning') : word('off'), selected: sel };
             const item = settings.item(key);
             const value = key === 'scene' ? word(scenes[scene]) : !item ? '' :
-                item.type === 'bool' ? word(settings.get(key) ? 'on' : 'off') : t(settings.display(key));
+                item.type === 'bool' ? word(settings.get(key) ? 'on' : 'off') :
+                (key === 'posTarget' && item.options
+                    ? t((item.options.find(v => v[0] === targetKey()) || item.options[0])[1])
+                    : t(settings.display(key)));
             return {
                 key,
                 toggle: item && item.type === 'bool',
@@ -505,15 +527,29 @@ function createMenu(ctx, actions) {
                 selected: sel,
             };
         });
-        draw(cv, settings.values, data, page, view, rows, index, list.length, scene, stopped, target(), focusedKey, getPixmapAsset, hit, go, move, jumpPage);
+        draw(cv, settings.values, data, page, view, rows, index, list.length, scene, stopped, target(), focusedKey, getPixmapAsset, hit, go, move, jumpPage, targetKey());
         if ((page === 'diagnostics' || page === 'hudCalib') && data.url) {
             if (!qr || qr.url !== data.url) qr = { url: data.url, m: require('./qr_gen').makeMatrix(data.url) };
-            if (qr.m) drawCode(output, qr.m);
+            if (qr.m) drawCode(output, qr.m, (output && typeof output.extra === 'number' && output.extra > 0) ? output.extra : 0);
         } else qr = null;
-        Promise.resolve(ui.image('STUDIO_GFX', output)).catch(err => { if (generation === token) fail(err); });
+        const isSoftwareFrame = !frame;
+        const prevImg = ui && ui._img && ui._img.STUDIO_GFX;
+        const prevPush = (prevImg && prevImg.lastPush) || 0;
+        const hadLastPx = Boolean(prevImg && prevImg.lastPx);
+        Promise.resolve(ui.image('STUDIO_GFX', output)).then(() => {
+            if (generation !== token || !shown) return;
+            const imgState = ui && ui._img && ui._img.STUDIO_GFX;
+            if (isSoftwareFrame && imgState) {
+                const pushedOk = Boolean(imgState.shown && imgState.lastPx !== null && (hadLastPx || imgState.lastPx || (imgState.lastPush || 0) > prevPush));
+                if (pushedOk) fallbackDone = false;
+                else if (!fallbackDone) fail('software first frame not shown');
+            } else {
+                fallbackDone = false;
+            }
+        }).catch(err => { if (generation === token) fail(err); });
     }
 
-    ui.onClick('BTN_STUDIO', () => ui.open('STUDIO'));
+    ui.onClick('BTN_STUDIO', () => ui.close('MAIN'));
     function usingCcu() { return bridge && bridge.sub && bridge.sub.available; }
     ui.onClick('ST_PREV', () => { if (!usingCcu()) move(-1); });
     ui.onClick('ST_NEXT', () => { if (!usingCcu()) move(1); });
@@ -527,9 +563,9 @@ function createMenu(ctx, actions) {
     return { visible, update };
 }
 
-function drawCode(out, m) {
+function drawCode(out, m, extra) {
     const p = Math.floor(276 / (m.size + 8)), w = p * (m.size + 8);
-    const x = 1350 - Math.floor(w / 2), y = 264 - Math.floor(w / 2);
+    const x = 1350 - Math.floor(w / 2), y = 264 + Math.round((extra || 0) / 2) - Math.floor(w / 2);
     out.roundRect(x - 10, y - 10, w + 20, w + 20, 12, '#ffffff');
     for (let r = 0; r < m.size; r++) {
         let c = 0;
@@ -551,7 +587,7 @@ function formatDur(sec) {
     return Math.ceil(s / 60) + ' ' + word('minUnit');
 }
 
-function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, focusedKey, getPixmapAsset, hit, go, move, jumpPage) {
+function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, focusedKey, getPixmapAsset, hit, go, move, jumpPage, posTargetKey) {
     cv.clear('#050a12');
     function text(str, x, y, size, color, align, max) {
         const opt = { literal: true, align: align || 'left', font: 'studio' };
@@ -715,8 +751,9 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
     }
 
     // Right pane: Live Cluster / HUD Preview
-    const hud = view === 'hud' || (view === 'layout' && s.posTarget === 'hud_all');
-    const selected = layout ? s.posTarget : '';
+    const resolvedPosTarget = posTargetKey || s.posTarget || 'turn_card';
+    const hud = view === 'hud' || (view === 'layout' && resolvedPosTarget === 'hud_all');
+    const selected = layout ? resolvedPosTarget : '';
     text(hud ? word('hudPreview') : word('clusterPreview'), 578, 41, 24, muted);
     if (hud) {
         const scLabel = word(scenes[scene]);
@@ -851,7 +888,7 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
 
         const scale = k => ({ compact: 0.85, large: 1.12, xlarge: 1.22 }[s[k]] || 1);
         function badge(key, x, y, w, h, content, plain) {
-            const lit = selected === key || (key === 'turn_card' && selected === 'turn_card_text');
+            const lit = selected === key;
             x = Math.max(bx + w / 2 + 4, Math.min(bx + bw - w / 2 - 4, x));
             y = Math.max(by + h / 2 + 4, Math.min(by + bh - h / 2 - 14, y));
             if (lit || !plain) cv.roundRect(x - w / 2, y - h / 2, w, h, 8, lit ? '#4a2130e8' : '#07111fd4');

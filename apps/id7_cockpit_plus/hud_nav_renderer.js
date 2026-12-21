@@ -705,7 +705,7 @@ function drawHudNav(cv, m, opts) {
                     dW = cv.textWidth(rawDist, dSz, DOPTS);
                 }
                 const dStr = fitAscii(cv, rawDist, dSz, Math.max(24, rMax - (uW ? 4 + uW : 0)), DOPTS);
-                const dBaseY = tallStrip ? 32 : 26;
+                const dBaseY = tallStrip ? 30 : 26;
                 const drawnW = textOutline(cv, dStr, rx, dBaseY, dSz, col, DOPTS);
                 distEndX = rx + drawnW;
                 if (unit) {
@@ -726,13 +726,13 @@ function drawHudNav(cv, m, opts) {
             let curX = rx;
             if (badgeStrip && !badgeOnRow1) {
                 const bw = measureExitBadge(cv, badgeStrip, badgeFs);
-                drawExitBadge(cv, badgeStrip, curX, tallStrip ? 42 : 34, badgeH, badgeFs);
+                drawExitBadge(cv, badgeStrip, curX, tallStrip ? 39 : 34, badgeH, badgeFs);
                 curX += bw + 6;
             }
             if (shieldsStrip.length) {
                 const sw = measureRoadShield(cv, shieldsStrip[0], 24);
                 if (curX + sw + 6 < cv.w - 30) {
-                    drawRoadShield(cv, shieldsStrip[0], curX, tallStrip ? 41 : 33, 24);
+                    drawRoadShield(cv, shieldsStrip[0], curX, tallStrip ? 38 : 33, 24);
                     curX += sw + 6;
                 }
             }
@@ -741,7 +741,7 @@ function drawHudNav(cv, m, opts) {
                 let rSz = tallStrip ? 23 : 19;
                 if (cv.textWidth(roadStrip, rSz, ROPTS) > availRoadW) rSz = tallStrip ? 19 : 17;
                 const rFit = fitDisplayText(cv, roadStrip, rSz, availRoadW, ROPTS);
-                textOutline(cv, rFit, curX, tallStrip ? 64 : 53, rSz, col, ROPTS);
+                textOutline(cv, rFit, curX, tallStrip ? 61 : 53, rSz, col, ROPTS);
             }
         } else if (rawDist) {
             let dSz = 28, uSz = 16;

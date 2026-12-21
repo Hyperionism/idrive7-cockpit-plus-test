@@ -202,17 +202,30 @@ function createBackgroundRuntime(bg) {
         appVersion: (bg && bg.spec && bg.spec.version) || '',
     });
     let onProfileApplied = null;
+    const VALID_POS_TARGETS = { turn_card: 1, eta_pill: 1, cluster_cid_lane: 1, speed_overlay: 1, gear_d: 1, hud_all: 1 };
+    const normalizePosTarget = (raw) => {
+        const k = String(raw || '');
+        return VALID_POS_TARGETS[k] ? k : 'turn_card';
+    };
+    const ensureValidPosTarget = () => {
+        const cur = settings.get('posTarget');
+        const norm = normalizePosTarget(cur);
+        if (cur !== norm) settings.set('posTarget', norm);
+        return norm;
+    };
     const driverProfiles = new DriverProfileStore({
         settings,
         dataDir,
         log,
         onApplied: (st) => {
+            ensureValidPosTarget();
             setLanguage(settings.get('uiLanguage') || 'auto');
             hub.syncDemand(settings.values, { diagVisible: state.diagVisible });
             state.tick(Date.now(), true);
             if (typeof onProfileApplied === 'function') onProfileApplied(st);
         },
     });
+    ensureValidPosTarget();
     if (bg && bg.signals) driverProfiles.attach(bg.signals, log);
     let prevEnabled = settings.get('enabled') !== false;
 
@@ -384,7 +397,7 @@ function isStationaryForDemo(tel) {
                 profile,
                 efficiency,
                 layoutTarget: (visiblePages.LAYOUT_POS || (visiblePages.STUDIO && state.studioEditing)) && !sleeping && appOn && !settings.get('demoMode') ?
-                    (settings.get('posTarget') || 'turn_card') : null,
+                    normalizePosTarget(settings.get('posTarget')) : null,
                 previewAlert,
                 alertPreviewRemSec,
                 hudCalibActive,
@@ -462,12 +475,30 @@ function isStationaryForDemo(tel) {
         }
     }
 
+    let lastTrimGcMs = 0;
+    let trimGcTimer = null;
+    function maybeTrimMemory(nowMs) {
+        if (typeof global.gc !== 'function') return;
+        const now = typeof nowMs === 'number' ? nowMs : Date.now();
+        if (trimGcTimer || (now - lastTrimGcMs) < 30000) return;
+        trimGcTimer = setTimeout(() => {
+            trimGcTimer = null;
+            try {
+                if (process.memoryUsage().rss >= 150 * 1048576) {
+                    lastTrimGcMs = Date.now();
+                    global.gc();
+                }
+            } catch (e) { /* ignore */ }
+        }, 150);
+        if (trimGcTimer && typeof trimGcTimer.unref === 'function') trimGcTimer.unref();
+    }
+
     let mediaMarqueeTimer = null;
     function syncMediaMarqueeTimer(active) {
         if (active && !mediaMarqueeTimer) {
             mediaMarqueeTimer = setInterval(() => {
                 try { flushMediaFast(); } catch (e) { log.warn('marquee tick: ' + (e.message || e)); }
-            }, 66);
+            }, 100);
             if (mediaMarqueeTimer && typeof mediaMarqueeTimer.unref === 'function') mediaMarqueeTimer.unref();
         } else if (!active && mediaMarqueeTimer) {
             clearInterval(mediaMarqueeTimer);
@@ -504,6 +535,7 @@ function isStationaryForDemo(tel) {
     };
 
     let mediaFastTimer = null;
+    let lastTrimCoverRev = null;
     const flushMediaFast = () => {
         mediaFastTimer = null;
         const now = Date.now();
@@ -511,6 +543,11 @@ function isStationaryForDemo(tel) {
             if (settings.get('enabled') === false) return;
             if (hub.mediaTracker && typeof renderer.renderMediaFast === 'function') {
                 const snap = hub.mediaTracker.snapshot(now, Boolean(settings.get('demoMode')));
+                if (snap && snap.coverRev !== undefined && snap.coverRev !== null && snap.coverRev !== lastTrimCoverRev) {
+                    const hadPrev = lastTrimCoverRev !== null;
+                    lastTrimCoverRev = snap.coverRev;
+                    if (hadPrev) maybeTrimMemory(now);
+                }
                 const handled = renderer.renderMediaFast(snap, settings.values, now);
                 syncMediaMarqueeTimer(Boolean(renderer.mediaMarqueeActive));
                 if (!handled && renderer._lastMediaCtx && renderer._lastMediaCtx.panelAllowed &&
@@ -581,6 +618,7 @@ function isStationaryForDemo(tel) {
     }, 250);
     state.tick(Date.now(), false);
 
+    state.maybeTrimMemory = maybeTrimMemory;
     return state;
 }
 
@@ -593,7 +631,7 @@ mgu.run({
         const runtime = ctx.background || createBackgroundRuntime(ctx);
         const { hub, renderer, visionClient, driverProfiles, diagRecorder, computeModel, tick } = runtime;
 
-        let mainVisible = true;
+        let mainVisible = Boolean(ui && typeof ui.isVisible === 'function' && ui.isVisible('MAIN'));
         let alertsVisible = false;
         let layoutPosVisible = false;
         let hudCalibVisible = false;
@@ -660,18 +698,16 @@ mgu.run({
         }
 
         const POS_TARGETS = {
-            turn_card:        { label: 'Turn card',        xKey: 'turnCardNudgeX',       yKey: 'turnCardNudgeY',      minX: -520, maxX: 520,  minY: -18,  maxY: 500 },
-            turn_card_text:   { label: 'Turn card text',   xKey: 'turnCardTextOffsetX',  yKey: null,                  minX: -80,  maxX: 80,   minY: 0,    maxY: 0   },
-            eta_pill:         { label: 'ETA capsule',      xKey: 'etaPillNudgeX',        yKey: 'etaPillNudgeY',       minX: -520, maxX: 520,  minY: -560, maxY: 60  },
-            cluster_cid_lane: { label: 'Cluster lane bar', xKey: 'clusterCidLaneNudgeX', yKey: 'clusterCidLaneNudgeY',minX: -520, maxX: 520,  minY: -500, maxY: 120 },
-            speed_overlay:    { label: 'Digital speed',    xKey: 'speedOverlayNudgeX',   yKey: 'speedOverlayNudgeY',  minX: -300, maxX: 960,  minY: -300, maxY: 220 },
-            gear_d:           { label: 'Gear display',     xKey: 'gearNudgeX',           yKey: 'gearNudgeY',          minX: -300, maxX: 1220, minY: -360, maxY: 230 },
-            cluster_all:      { label: 'Cluster outer UI', xKey: 'clusterNudgeX',        yKey: 'clusterNudgeY',       minX: -12,  maxX: 12,   minY: -12,  maxY: 12  },
-            hud_all:          { label: 'HUD overall',      xKey: 'hudNudgeX',            yKey: 'hudNudgeY',           minX: -40,  maxX: 40,   minY: -40,  maxY: 80  },
+            turn_card:        { label: 'Turn card',             xKey: 'turnCardNudgeX',       yKey: 'turnCardNudgeY',      minX: -520, maxX: 520,  minY: -18,  maxY: 500 },
+            eta_pill:         { label: 'ETA capsule',           xKey: 'etaPillNudgeX',        yKey: 'etaPillNudgeY',       minX: -520, maxX: 520,  minY: -560, maxY: 60  },
+            cluster_cid_lane: { label: 'Cluster lane bar',      xKey: 'clusterCidLaneNudgeX', yKey: 'clusterCidLaneNudgeY',minX: -520, maxX: 520,  minY: -500, maxY: 120 },
+            speed_overlay:    { label: 'Digital speed',         xKey: 'speedOverlayNudgeX',   yKey: 'speedOverlayNudgeY',  minX: -300, maxX: 960,  minY: -300, maxY: 220 },
+            gear_d:           { label: 'Gear display',          xKey: 'gearNudgeX',           yKey: 'gearNudgeY',          minX: -300, maxX: 1220, minY: -360, maxY: 230 },
+            hud_all:          { label: 'Cockpit+ HUD guidance', xKey: 'hudNudgeX',            yKey: 'hudNudgeY',           minX: -40,  maxX: 40,   minY: -40,  maxY: 80  },
         };
 
         function currentPosTarget() {
-            const k = String(settings.get('posTarget') || 'turn_card');
+            const k = String(settings.get('posTarget') || '');
             return POS_TARGETS[k] || POS_TARGETS.turn_card;
         }
 
@@ -1085,6 +1121,7 @@ mgu.run({
             recording: () => diagRecorder.getStatus(Date.now()),
             record: toggleRecording, read: readSensors, details: openDiagnostics,
             alerts: openAlerts,
+            classicMenu() { ui.open('MAIN'); },
             exportLogs, stopExport,
             hudCalib() {
                 const now = Date.now();
@@ -1379,7 +1416,10 @@ mgu.run({
 
         ui.onVisible((name, shown) => {
             runtime.setPageVisible(name, shown);
-            if (name === 'STUDIO') studio.visible(shown);
+            if (name === 'STUDIO') {
+                studio.visible(shown);
+                if (!shown && typeof runtime.maybeTrimMemory === 'function') runtime.maybeTrimMemory();
+            }
             if (name === 'COCKPIT_NAV') {
                 runtime.clusterMenuShown = shown;
                 if (shown) tick(Date.now(), true);

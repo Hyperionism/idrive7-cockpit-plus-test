@@ -425,13 +425,28 @@ function decideLaneAction(state, ctrl, visionState, foreignActive, opts) {
         state.recovering = false;
         state.screenSeq = screenSeq;
     }
-    if (changed || !ctrl || !ctrl.active || ctrl.laneOutputMode !== 'oem') {
+    const now = (opts && typeof opts.now === 'number') ? opts.now : Date.now();
+    const oemWanted = Boolean(ctrl && ctrl.active && ctrl.needLane !== false && ctrl.laneOutputMode === 'oem');
+    if (!ctrl || !ctrl.active || ctrl.laneOutputMode !== 'oem') {
         state.cutoutOnly = false;
+        state.fallbackUntilMs = 0;
         state.pendingKey = '';
         state.recovering = false;
+    } else if (changed) {
+        // Hold gateway_fallback for 15s across transient epoch bumps to prevent OEM <-> cutout flapping
+        if (!state.fallbackUntilMs || now >= state.fallbackUntilMs) {
+            state.cutoutOnly = false;
+            state.fallbackUntilMs = 0;
+        }
+        state.pendingKey = '';
+        state.recovering = false;
+    } else if (state.cutoutOnly && state.fallbackUntilMs && now >= state.fallbackUntilMs) {
+        state.cutoutOnly = false;
+        state.fallbackUntilMs = 0;
     }
-    const oemWanted = Boolean(ctrl && ctrl.active && ctrl.needLane !== false && ctrl.laneOutputMode === 'oem');
     if (foreignActive) {
+        state.cutoutOnly = false;
+        state.fallbackUntilMs = 0;
         state.recovering = false;
         state.pendingKey = '';
         state.pendingCount = 0;
@@ -448,7 +463,10 @@ function decideLaneAction(state, ctrl, visionState, foreignActive, opts) {
 
     const sameTurn = Boolean(visionState && (visionState.laneEpoch || 0) === epoch &&
         (visionState.screenSeq === undefined || visionState.screenSeq === screenSeq));
-    if (!changed && sameTurn && oemWanted && opts && opts.exhausted) state.cutoutOnly = true;
+    if (!changed && sameTurn && oemWanted && opts && opts.exhausted) {
+        if (!state.cutoutOnly) state.fallbackUntilMs = now + 15000;
+        state.cutoutOnly = true;
+    }
     const current = !state.cutoutOnly && oemWanted && sameTurn && isAmap && vLane && vLane.active;
     if (!current) state.recovering = false;
     else if (!hasLanes) state.recovering = true;
@@ -916,7 +934,7 @@ function runWorker(shmDir) {
             }
         }
         const dec = decideLaneAction(state, ctrl, vst, foreign, {
-            wireKey, forceReassert: delay === 0, exhausted: delay === 0 && recovery.exhausted(),
+            now: Date.now(), wireKey, forceReassert: delay === 0, exhausted: delay === 0 && recovery.exhausted(),
         });
         const waiting = !state.injected && state.pendingKey;
         const diagnostic = foreign ? 'native_owner' : state.cutoutOnly ?

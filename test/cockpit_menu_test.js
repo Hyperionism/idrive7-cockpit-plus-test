@@ -13,7 +13,7 @@ module.exports = async function testMenu(save) {
     const lang = require(path.join(kit,'i18n'));
     const original = lang.getLanguage();
     const values = {}, handlers = {}, changes = [];
-    let gpu = true, frame, tab, focus, frames = 0, editing = false, closed, error;
+    let gpu = true, frame, tab, focus, frames = 0, editing = false, closed, opened, error;
     spec.settings.forEach(s => { values[s.key] = s.default; });
     const settings = {
         values, get:k=>values[k], item:k=>spec.settings.find(s=>s.key===k),
@@ -35,22 +35,25 @@ module.exports = async function testMenu(save) {
         settings, log:{warn:e=>{error=e;}}, display:{active:()=>gpu},
         onTab:f=>{tab=f;},
         canvas:(w,h)=>Object.assign(new Recorder(w,h),{own:true,chrome:{}}),
-        ui:{onClick:(k,f)=>{handlers[k]=f;},onFocus:f=>{focus=f;},close:k=>{closed=k;},
+        ui:{onClick:(k,f)=>{handlers[k]=f;},onFocus:f=>{focus=f;},close:k=>{closed=k;},open:k=>{opened=k;},
             image:(k,v)=>{ assert.strictEqual(k,'STUDIO_GFX'); frame=v; frames++; }},
     };
-    assert.strictEqual(spec.screens[0].name,'MAIN');
-    assert.strictEqual(spec.screens[0].items[0][1],'BTN_STUDIO');
-    let recording=false, reads=0, exportState={}, calibBoxOn=false, calibDemoOn=false, calibQrOn=false;
+    assert.strictEqual(spec.screens[0].name,'STUDIO');
+    assert.strictEqual(spec.screens[0].bar,false);
+    assert.strictEqual(spec.screens[1].name,'MAIN');
+    assert.strictEqual(spec.screens[1].items[0][1],'BTN_STUDIO');
+    let recording=false, reads=0, exportState={}, calibBoxOn=false, calibDemoOn=false, calibQrOn=false, classicOpened=0;
     const menu = createMenu(ctx,{
         recording:()=>({active:recording,exportState,remainSec:1800,events:3,frames:1}),
         exportLogs(){recording=false;exportState={active:true,url:'http://127.0.0.1:18777/abc/',archiveName:'cockpit-logs-20261220-224119-v0.9.51.tar.gz',archiveSize:1480000,localTime:'2026-12-20 22:41:19',durationSec:750,version:'v0.9.51'};},
         stopExport(){exportState={};},
         record(){recording=!recording;},read(){reads++;},
+        classicMenu(){classicOpened++;},
         hudCalib:()=>({boxSec:calibBoxOn?24:0,demoSec:calibDemoOn?18:0,phone:calibQrOn?{active:true,url:'http://172.16.222.1:18777/?t=abc123',remainSec:580}:{active:false}}),
         calibBox(){calibBoxOn=!calibBoxOn;},
         calibDemo(){calibDemoOn=!calibDemoOn;},
         calibPhoneQr(){calibQrOn=!calibQrOn;},
-        targets:{turn_card:{xKey:'turnCardNudgeX',yKey:'turnCardNudgeY'},turn_card_text:{xKey:'turnCardTextOffsetX'}},
+        targets:{turn_card:{xKey:'turnCardNudgeX',yKey:'turnCardNudgeY'},hud_all:{xKey:'hudNudgeX',yKey:'hudNudgeY'}},
         editing:v=>{editing=v;}, nudge:(x,y)=>{values.turnCardNudgeX+=x*10;values.turnCardNudgeY+=y*10;},
     });
     function wait() { return new Promise(resolve=>setImmediate(resolve)).then(()=>assert(!error,error)); }
@@ -77,10 +80,25 @@ module.exports = async function testMenu(save) {
         const update = speedKmh=>menu.update({telemetry:{speedKmh}});
         update(0); menu.visible(true); await wait(); snapshot('home');
         update(0); await wait(); assert.strictEqual(frames,1);
-        assert.strictEqual(lang.t(spec.screens[0].items[0][2]),'图形化菜单（实验性）');
+        assert.strictEqual(lang.t(spec.screens[1].items[0][2]),'返回图形化菜单');
+        // Verify BTN_STUDIO closes MAIN cleanly (does not stack duplicate STUDIO)
+        handlers.BTN_STUDIO(); assert.strictEqual(closed,'MAIN'); closed=null;
+        // Verify full-bleed extra height is consumed when display sets extra > 0
+        const extraRec = Object.assign(new Recorder(1600,520),{own:true,chrome:{}});
+        extraRec.extra = 47;
+        const origCanvas = ctx.canvas;
+        ctx.canvas = () => extraRec;
+        menu.visible(false); menu.visible(true); await wait();
+        assert.strictEqual(extraRec.extraUsed, true, 'fitPage must consume cv.extra when bar:false');
+        ctx.canvas = origCanvas;
+        menu.visible(false); menu.visible(true); await wait();
         await tap('home-system'); snapshot('system');
         await tap('system-enabled'); assert.strictEqual(values.enabled,false);
-        await tap('system-enabled'); await tap('system-back');
+        await tap('system-enabled');
+        // Navigate to last page of system and verify classicMenu entry triggers classic menu
+        for (let p = 0; p < 5 && !frame.targets.some(x=>x.key==='system-classicMenu'); p++) await tap('system-page1');
+        await tap('system-classicMenu'); assert.strictEqual(classicOpened, 1, 'classicMenu must open classic menu');
+        await tap('system-back');
         await tap('home-diagnostics'); snapshot('diagnostics');
         await tap('diagnostics-record'); assert(recording);
         await tap('diagnostics-exportLogs'); assert(!recording && exportState.active);
@@ -120,11 +138,53 @@ module.exports = async function testMenu(save) {
         focus('STUDIO',false); assert(!editing); focus('STUDIO',true); await wait();
         await tap('layout-xAxis'); handlers.ST_NEXT(); handlers.ST_OK(); await wait();
         assert.strictEqual(values.turnCardNudgeX,0);
-        await tap('layout-posTarget'); await tap('layout-option1');
-        assert(!frame.targets.some(x=>x.key==='layout-yAxis'));
+        await tap('layout-posTarget'); await tap('layout-page1'); await tap('layout-option5');
+        assert.strictEqual(values.posTarget, 'hud_all', 'posTarget option 5 must select hud_all');
         menu.update({telemetry:{huPowerOff:true,speedKmh:0}}); assert(!editing);
         update(0); await wait(); assert(editing);
         menu.visible(false); assert(!editing);
+        // C039: obsolete posTarget ('cluster_all' / 'turn_card_text') falls back consistently to turn_card in preview & editing
+        values.posTarget = 'cluster_all';
+        menu.visible(true); await wait();
+        await tap('home-layout');
+        assert(!frame.targets.some(x => x.key === 'layout-scene-switch'), 'obsolete cluster_all must not switch preview to HUD');
+        values.posTarget = 'turn_card';
+        await tap('layout-row-back');
+        menu.visible(false);
+        // C039: software first-frame failure (Ui._image swallows error -> shown stays falsy) opens MAIN once without infinite loop
+        gpu = false;
+        let swOpened = 0;
+        const origOpen = ctx.ui.open;
+        const origImage = ctx.ui.image;
+        ctx.ui._img = { STUDIO_GFX: { shown: false } };
+        ctx.ui.open = (k) => { opened = k; if (k === 'MAIN') swOpened++; };
+        ctx.ui.image = (k, v) => { frame = v; frames++; return Promise.resolve(); };
+        const tick = () => new Promise(resolve => setImmediate(resolve));
+        menu.visible(true); await tick(); await tick();
+        assert.strictEqual(swOpened, 1, 'software first-frame failure must fall back to MAIN once');
+        assert(String(error || '').indexOf('software first frame not shown') >= 0, 'software fallback must log warning');
+        error = null;
+        // Returning to STUDIO and failing again must NOT loop back into ui.open(MAIN)
+        menu.visible(true); await tick(); await tick();
+        assert.strictEqual(swOpened, 1, 'repeated software failure must not infinite-loop into MAIN');
+        // Once a frame succeeds (shown=true, lastPx non-null), fallbackDone resets
+        ctx.ui._img.STUDIO_GFX = { shown: true, lastPx: Buffer.alloc(4), lastPush: Date.now() };
+        menu.visible(false); menu.visible(true); await tick(); await tick();
+        assert.strictEqual(swOpened, 1);
+        // C040: leave -> re-enter where mgu.js cleared lastPx=null while keeping shown=true -> push fails -> falls back to MAIN once
+        menu.visible(false);
+        ctx.ui._img.STUDIO_GFX.lastPx = null;
+        menu.visible(true); await tick(); await tick();
+        assert.strictEqual(swOpened, 2, 'software re-entry failure (shown=true, lastPx=null) must fall back to MAIN once');
+        // Immediate retry without succeeding must NOT loop
+        menu.visible(true); await tick(); await tick();
+        assert.strictEqual(swOpened, 2, 'repeated re-entry failure must not infinite-loop into MAIN');
+        error = null;
+        delete ctx.ui._img;
+        ctx.ui.open = origOpen;
+        ctx.ui.image = origImage;
+        menu.visible(false);
+        gpu = true;
         // Verify mgu-render/1 pixmap path + pixmapSide guard + nativeOps OP.QUAD + OP.IMAGE translation
         const { nativeOps } = require(path.join(kit,'renderd'));
         ctx.display.gpu={info:{controller:false,pixmap:true,pixmapSide:256}};
@@ -186,8 +246,13 @@ module.exports = async function testMenu(save) {
             };
             display._place();
             ui.image=(name,r)=>display.present(name,r,()=>Promise.resolve());
-            const live=createMenu({settings,ui,display,log:ctx.log,canvas:(w,h)=>display.canvas(w,h)},{targets:{turn_card:{}},editing(){}});
+            const live=createMenu({settings,ui,display,hideButton:id=>display.hideButton(id),log:ctx.log,canvas:(w,h)=>display.canvas(w,h)},{targets:{turn_card:{}},editing(){}});
             live.visible(true); await wait();
+            // C039: bar=false + hideButton must keep barH=0 and remove hidden ST_* bar buttons from self-managed knob ring
+            assert.strictEqual(display.barH(), 0, 'STUDIO barH() must be 0');
+            const ring = display._ring();
+            assert.strictEqual(ring.length, 6, 'home knob ring must contain only the 6 visible items, got: ' + ring.map(r=>r.k).join(','));
+            assert(!ring.some(r => r.k.indexOf('bar:ST_') === 0), 'hidden ST_* buttons must not appear in knob ring');
             const row=display.pageTargets.find(x=>x.key==='home-hud');
             assert(row);
             [1,3].forEach(phase=>display._touch(phase,row.x+50,row.y+20));

@@ -394,8 +394,8 @@ function collectAndPack(opts) {
                     'df: ' + runCmdOut('df', ['-h', '/var/opt', '/tmp', '/dev/shm'], 2000),
                     'units_enabled: ' + runCmdOut('systemctl', ['is-enabled', 'cockpit-cid-vision.service', 'cockpit-lane-inject.service', 'cockpit-logs.socket'], 2000),
                     'units_active: ' + runCmdOut('systemctl', ['is-active', 'cockpit-cid-vision.service', 'cockpit-lane-inject.service', 'cockpit-logs.socket'], 2000),
-                    'carplay_procs: ' + runCmdOut('sh', ['-c', "(ps -e -o pid=,comm= 2>/dev/null || ps -eo pid,comm 2>/dev/null) | grep -iE 'carplay|iap|projected|guiding|oap' | head -n 30"], 2000),
-                    'font_dirs: ' + runCmdOut('sh', ['-c', 'ls -d /mnt/dataro* /mnt/dataro*/*/hmi* /mnt/dataro*/*/*/font* /opt/hmi/data/font* /usr/share/fonts* 2>/dev/null | head -n 40'], 2000),
+                    'carplay_procs: ' + runCmdOut('sh', ['-c', 'n=0; for p in /proc/[0-9]*/comm; do [ -r "$p" ] || continue; read -r comm < "$p" 2>/dev/null || continue; case "$comm" in *[Cc]ar[Pp]lay*|*[Ii][Aa][Pp]*|*[Pp]roj*|*[Gg]uid*|*[Oo][Aa][Pp]*|*[Dd][Ii][Oo]*|*[Aa]pple*|*[Cc]onn*|*[Hh][Mm][Ii]*|*[Nn]av*|*[Ww]aze*|*[Cc]luster*|*[Nn]ode*) pid=${p#/proc/}; pid=${pid%/comm}; printf "%s %s\\n" "$pid" "$comm"; n=$((n+1)); [ "$n" -ge 40 ] && break;; esac; done'], 2000),
+                    'font_dirs: ' + runCmdOut('sh', ['-c', 'find /mnt/dataro /opt/hmi /usr/share/fonts -maxdepth 5 \\( -iname "*.ttf" -o -iname "*.ttc" \\) 2>/dev/null | head -n 40'], 2000),
                 ].join('\n\n');
                 fs.writeFileSync(path.join(stageDir, 'system.txt'), scrubText(sysInfo), 'utf8');
             } catch (e) { /* ignore */ }

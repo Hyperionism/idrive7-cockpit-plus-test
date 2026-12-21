@@ -2075,6 +2075,7 @@ class SignalHub {
                 const s12 = decodeStatusBattery2(v);
                 if (s12 !== null) {
                     this.live.soc12 = s12;
+                    this.live.soc12AtMs = Date.now();
                     markReal();
                 }
             },
@@ -3459,7 +3460,7 @@ class SignalHub {
                     this.dsc.probed = false;
                     await probeDscOnce();
                     const v12Val = await this.readers.dme.value('v12', dmeCfg.v12 || []);
-                    if (typeof v12Val === 'number') this.live.v12 = v12Val;
+                    if (typeof v12Val === 'number') { this.live.v12 = v12Val; this.live.v12AtMs = Date.now(); }
                     if (!link.silent(egsCfg.ecu || 24)) {
                         const gbVal = await this.readers.egs.value('gearboxOil', egsCfg.gearboxOil || []);
                         if (typeof gbVal === 'number') {
@@ -3618,7 +3619,7 @@ class SignalHub {
                     if (!link.silent(dmeCfg.ecu || 18)) {
                         await exclusive(async () => {
                             const v12Val = await this.readers.dme.value('v12', dmeCfg.v12 || []);
-                            if (typeof v12Val === 'number') this.live.v12 = v12Val;
+                            if (typeof v12Val === 'number') { this.live.v12 = v12Val; this.live.v12AtMs = Date.now(); }
                         }, false);
                     }
                 }
@@ -3892,7 +3893,9 @@ class SignalHub {
                     ? l.gearboxOilBdsC
                     : (l.gearboxOilEgsC !== undefined ? l.gearboxOilEgsC : (l.gearboxOilC !== undefined ? l.gearboxOilC : null))),
             v12: l.v12 !== undefined ? l.v12 : null,
+            v12AtMs: l.v12AtMs || 0,
             soc12: l.soc12 !== undefined ? l.soc12 : null,
+            soc12AtMs: l.soc12AtMs || 0,
             rawSoc12: l.rawSoc12 !== undefined ? l.rawSoc12 : null,
             leadVehicle: this.leadTracker.snapshot(speedKmh, now),
             iatC: l.iatC !== undefined ? l.iatC : null,

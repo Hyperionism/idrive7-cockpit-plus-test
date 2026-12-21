@@ -26,7 +26,7 @@ const DEFAULT_CFG_PATHS = [
 const DEFAULT_LAYOUT = {
     carplayJunction: { x: 32.0, y: 22.0, w: 36.0, h: 56.0 },
     hudJunction: { x: 446, y: 142, w: 208, h: 160 },
-    hudLane: { x: 426, y: 332, w: 248, h: 52 },
+    hudLane: { x: 426, y: 342, w: 248, h: 52 },
 };
 
 function writeAtomic(filePath, content) {

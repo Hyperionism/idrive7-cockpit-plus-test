@@ -1199,9 +1199,12 @@ async function testAmapOemLaneInjectorLogic() {
   assert.strictEqual(dRe.reassert, true);
   assert.strictEqual(dRe.uid, d1.uid);
   const fighting = Object.assign({}, st);
-  assert.strictEqual(decideLaneAction(fighting, ctrlOem, sample, false, { exhausted: true }).action, 'clear');
+  const tFight = Date.now();
+  assert.strictEqual(decideLaneAction(fighting, ctrlOem, sample, false, { now: tFight, exhausted: true }).action, 'clear');
   assert(fighting.cutoutOnly);
-  decideLaneAction(fighting, Object.assign({}, ctrlOem, { laneEpoch: 1 }), sample, false);
+  decideLaneAction(fighting, Object.assign({}, ctrlOem, { laneEpoch: 1 }), sample, false, { now: tFight + 3000 });
+  assert(fighting.cutoutOnly, 'cutoutOnly must hold during 15s anti-flap cooldown');
+  decideLaneAction(fighting, Object.assign({}, ctrlOem, { laneEpoch: 1 }), sample, false, { now: tFight + 16000 });
   assert(!fighting.cutoutOnly);
 
   // Exercise the worker itself with independent field callbacks, setter ACKs and timers.
@@ -1320,6 +1323,7 @@ async function testAmapOemLaneInjectorLogic() {
   await tick();
   assert.strictEqual(writes.length, 29);
   assert.strictEqual(reads.length, 0);
+  now += 16000;
   workerCtrl.laneEpoch = 2;
   await tick(); await tick();
   ack(); await flush(); await tick();

@@ -20,6 +20,9 @@ const zlib = require('zlib');
 const DEFAULT_MGU_FONT_DIR = '/mnt/dataro/dataro2/hmi/common/font';
 const MGU_FONT_CANDIDATES = [
     DEFAULT_MGU_FONT_DIR,
+    '/mnt/dataro/dataro1/hmi/common/font',
+    '/mnt/dataro/data/hmi/common/font',
+    '/mnt/dataro/hddata/hmi/common/font',
     '/mnt/dataro/hmi/common/font',
     '/mnt/dataro2/hmi/common/font',
     '/opt/hmi/data/font',

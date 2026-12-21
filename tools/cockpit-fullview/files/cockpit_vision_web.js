@@ -29,7 +29,7 @@ const DEFAULT_CONFIG = {
     junction3dDashboard: { x: 68.5, y: 11.5, w: 30.5, h: 48.0 },
     carplayJunction: { x: 32.0, y: 22.0, w: 36.0, h: 56.0 },
     hudJunction: { x: 446, y: 142, w: 208, h: 160 },
-    hudLane: { x: 426, y: 332, w: 248, h: 52 },
+    hudLane: { x: 426, y: 342, w: 248, h: 52 },
 };
 
 function cloneDefaults() {
