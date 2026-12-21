@@ -1207,8 +1207,9 @@ function ensureFontsHooked(fontsMod, log) {
                 const sfbs = fallbackFonts(cp, log);
                 for (let fi = 0; fi < sfbs.length; fi++) {
                     if (sfbs[fi].ttf.cmapLookup(cp) !== 0) {
-                        const cjkEmb = primaryFont._vec === 'bold' ? 0.005 : 0;
-                        const cjkTag = sfbs[fi].tag + (primaryFont._vec === 'bold' ? '_b' : '');
+                        const isBold = primaryFont._vec === 'bold';
+                        const cjkEmb = sfbs[fi].tag === 'hangul' ? (isBold ? 0.042 : 0.026) : (isBold ? 0.005 : 0);
+                        const cjkTag = sfbs[fi].tag + (isBold ? '_b' : '');
                         return getOrRasterizeGlyph(sfbs[fi].ttf, cjkTag, sz, cjkEmb, cp, 0, 1);
                     }
                 }
@@ -1253,8 +1254,9 @@ function ensureFontsHooked(fontsMod, log) {
             for (let fi = 0; fi < sfbs.length; fi++) {
                 if (sfbs[fi].ttf.cmapLookup(cp) !== 0) {
                     const sz = Math.max(12, Math.round(primaryFont.size || 28));
-                    const cjkEmb = primaryFont.family === 'bold' ? 0.005 : 0;
-                    const cjkTag = sfbs[fi].tag + (primaryFont.family === 'bold' ? '_b' : '');
+                    const isBold = primaryFont.family === 'bold';
+                    const cjkEmb = sfbs[fi].tag === 'hangul' ? (isBold ? 0.042 : 0.026) : (isBold ? 0.005 : 0);
+                    const cjkTag = sfbs[fi].tag + (isBold ? '_b' : '');
                     return getOrRasterizeGlyph(sfbs[fi].ttf, cjkTag, sz, cjkEmb, cp);
                 }
             }

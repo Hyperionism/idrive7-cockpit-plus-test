@@ -12,7 +12,7 @@
 ## 简体中文
 
 > [!NOTE]
-> 测试版 v0.9.52 适用于左右舵。请同时更新 cockpit-fullview 1.2.16 和 waze-on-cluster 2.9.14，cluster-render 沿用 2.9.12。 [车道稳定性、HUD 样式与图形化菜单](docs/releases/v0.9.52.md)
+> 测试版 v0.9.53 适用于左右舵。请同时更新 cockpit-fullview 1.2.16 和 waze-on-cluster 2.9.14，cluster-render 沿用 2.9.12。 [车道稳定性、HUD 样式与图形化菜单](docs/releases/v0.9.53.md)
 
 > **实车验证状态（`v0.9.41`）**：全屏透明度羽化地图投屏、中央小地图（原厂 `0x100` + 自绘右侧 BC 卡片）、原厂放大地图模式、GPU 极速重绘车速表（含运动风格与表显校准）、硬件级精准 BC 按键切换（`0x40` 位锁定，免疫闪远光/转向灯误切）、自动车型/防黑框适配、BDC 休眠保护以及简繁英三语菜单均已在 **BMW iDrive 7（MGU + KOMBI4 + CarPlay）** 实车验证通过；`v0.9.41` 针对 MGU 车机资源做了全链路深度优化（消除热路径同步读盘与 20Hz 全量刷新、异步预热中文字库与 LRU 缓存、媒体跑马灯局部重绘、C++ 视觉休眠零帧缓存与单调时钟保护、防断电原子写盘与热点标定动态防火墙适配）。在车机安装或调试前请做好配置备份，**切勿卸载 `mgu-store` 与 `mgu-deploy` 等基础组件**。
 
@@ -46,8 +46,8 @@
 | **`cluster-render`** | 工具 | `2.9.12` | RAMSES 19 + Dcsm2 仪表与 HUD 合成器，支持 `1632x720`、`host_layers`、原生 GPU 文本层与 KOMBI4 透明度羽化着色器遮罩（基于 `robertnisipeanu/idrive-apps`） |
 | **`waze-on-cluster`** | 工具 | `2.9.14` | FullView CarPlay / AA 解码器（`1632x720`、`--safe 560x500+536+110`、熄火保活、`0x100` 原生小地图适度放大裁切、零额外解码 HUD 150m 路口裁切）与 HUD 投影 |
 | **`robertn_waze_cluster`** | 应用 | `0.7.1` | *Maps on cluster* 车机控制界面（适配识别 `1632x720` 全屏补丁状态） |
-| **`cockpit-fullview`** | 工具 | `1.2.18` | 自动可逆修复 `cluster-render.local.conf` 槽位冲突，内置按需 C++ 中控视觉服务（`cockpit-cid-vision`）、高德原厂车道注入（`cockpit-lane-inject`）与手机扫码标定 Web UI |
-| **`id7_cockpit_plus`** | 应用 | `0.9.52` | **Cockpit+ 主程序**：透明度羽化全屏地图、中央小地图（保留自绘 BC）、GPU 极速车速、`0x40` 精准 BC 切换、弯弧能耗与车辆健康卡、HUD/BC 3D 路口实景与双模车道引导、HUD 全组件开关、驾驶员档案记忆、全量中文字库、简繁英三语与手机扫码标定 |
+| **`cockpit-fullview`** | 工具 | `1.2.19` | 自动可逆修复 `cluster-render.local.conf` 槽位冲突，内置按需 C++ 中控视觉服务（`cockpit-cid-vision`）、高德原厂车道注入（`cockpit-lane-inject`）与手机扫码标定 Web UI |
+| **`id7_cockpit_plus`** | 应用 | `0.9.53` | **Cockpit+ 主程序**：透明度羽化全屏地图、中央小地图（保留自绘 BC）、GPU 极速车速、`0x40` 精准 BC 切换、弯弧能耗与车辆健康卡、HUD/BC 3D 路口实景与双模车道引导、HUD 全组件开关、驾驶员档案记忆、全量中文字库、简繁英三语与手机扫码标定 |
 
 ### 通过 MGU Store 安装（Releases 源）
 
@@ -85,7 +85,7 @@ npm run bench
 ## English
 
 > [!NOTE]
-> Test build v0.9.52 for LHD and RHD requires cockpit-fullview 1.2.16 and waze-on-cluster 2.9.14. Keep cluster-render 2.9.12. [Lane stability, HUD styles and graphical menu](docs/releases/v0.9.52.md)
+> Test build v0.9.53 for LHD and RHD requires cockpit-fullview 1.2.16 and waze-on-cluster 2.9.14. Keep cluster-render 2.9.12. [Lane stability, HUD styles and graphical menu](docs/releases/v0.9.53.md)
 
 > **Real-Vehicle Verified (`v0.9.41`)**: Transparency-feathered FullView map projection, OEM-style Center Small Map (`0x100` map + Cockpit+ right BC widgets), zoomed Pure Stock mode, GPU-accelerated speedometer (Sport / OEM fonts + optional speed offset), hardware-verified `0x40` BC stalk detection (100% immune to flash-to-pass high-beam and turn signals), adaptive BEV/PHEV/ICE & anti-blackbox protection, BDC sleep guard, and `zh-CN` / `zh-TW` / `en` localization have been verified on **BMW iDrive 7 (MGU + KOMBI4 + CarPlay)**. `v0.9.41` delivers MGU performance & reliability hardening (cached slot config, lightweight 20Hz HUD lane fast-path, partial media marquee redraw, async CJK warmup + LRU cache, dormant C++ frame buffer release + `CLOCK_MONOTONIC` dead-man's switch, atomic debounced profile writes, and dynamic hotspot firewall calibration). Always back up your configuration and **never uninstall `mgu-store` or `mgu-deploy`**.
 
@@ -117,8 +117,8 @@ npm run bench
 | **`cluster-render`** | Tool | `2.9.12` | RAMSES 19 + Dcsm2 cluster/HUD compositor with `1632x720`, `host_layers`, native GPU text layers & transparency-feathered KOMBI4 bezel SDF shader |
 | **`waze-on-cluster`** | Tool | `2.9.14` | FullView CarPlay / AA H.264 decoder (`1632x720`, `--safe 560x500+536+110`, standby keep-alive, centered `0x100` zoom crop, zero-extra-decode HUD 150m junction crop) + HUD projection |
 | **`robertn_waze_cluster`** | App | `0.7.1` | *Maps on Cluster* iDrive UI (recognizes `1632x720` FullView patching) |
-| **`cockpit-fullview`** | Tool | `1.2.18` | Reversibly repairs `cluster-render.local.conf` overrides and bundles the on-demand C++ CID vision daemon (`cockpit-cid-vision`), Amap OEM lane injector (`cockpit-lane-inject`) & phone QR calibration web UI |
-| **`id7_cockpit_plus`** | App | `0.9.52` | **Cockpit+**: alpha-feathered FullView, OEM-style `0x100` Center Small Map + BC cards, GPU speedometer + offset, `0x40` BC cycling, Efficiency & Vehicle Health BC widgets, HUD/BC 3D junction & dual-mode lane guidance, per-widget HUD toggles, driver-profile memory, full CJK font, `zh-CN`/`zh-TW`/`en`, Position Studio & QR calibration |
+| **`cockpit-fullview`** | Tool | `1.2.19` | Reversibly repairs `cluster-render.local.conf` overrides and bundles the on-demand C++ CID vision daemon (`cockpit-cid-vision`), Amap OEM lane injector (`cockpit-lane-inject`) & phone QR calibration web UI |
+| **`id7_cockpit_plus`** | App | `0.9.53` | **Cockpit+**: alpha-feathered FullView, OEM-style `0x100` Center Small Map + BC cards, GPU speedometer + offset, `0x40` BC cycling, Efficiency & Vehicle Health BC widgets, HUD/BC 3D junction & dual-mode lane guidance, per-widget HUD toggles, driver-profile memory, full CJK font, `zh-CN`/`zh-TW`/`en`, Position Studio & QR calibration |
 
 ### Install via MGU Store (Releases Feed)
 

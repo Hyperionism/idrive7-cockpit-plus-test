@@ -7507,6 +7507,221 @@ function inBox(x, y, box) {
         assert(procLine.indexOf('cmdline') < 0 && procLine.indexOf('$(cat') < 0, 'carplay_procs must not read /cmdline or fork cat');
     });
 
+    await test('v0.9.53: combo UTURN+STRAIGHT/LEFT lane arrows, Hangul embolden, Amap GuidanceEventList laneRange & log Web UI', async () => {
+        // 1. Combo lane arrows: STRAIGHT_ON + UTURN_LEFT and LEFT + UTURN_LEFT draw distinct upper & lower branch pixels
+        const { drawLaneRow } = require(path.join(APP_DIR, 'hud_nav_renderer'));
+        const { Canvas } = require(path.join(KIT_RT, 'canvas'));
+        for (const dirs of [
+            { follows: ['UTURN_LEFT'], others: ['STRAIGHT_ON'], hi: true },
+            { follows: ['UTURN_RIGHT'], others: ['STRAIGHT_ON'], hi: true },
+            { follows: ['LEFT'], others: ['UTURN_LEFT'], hi: true },
+            { follows: ['RIGHT'], others: ['UTURN_RIGHT'], hi: true },
+        ]) {
+            const cv = new Canvas(80, 72);
+            drawLaneRow(cv, { lanes: [dirs], markers: ['SOLID', 'SOLID'] }, 40, 36, [255, 255, 255, 255], [140, 155, 175, 130], [56, 199, 255, 255], { h: 52, cellMaxW: 44 });
+            // Upper tip zone (y=10..24) must have lit pixels from straight/turn branch (not buried by U-turn)
+            let upperLit = 0, lowerLit = 0;
+            for (let y = 10; y <= 24; y++) {
+                for (let x = 18; x <= 62; x++) {
+                    if (cv.d[(y * cv.w + x) * 4 + 3] >= 120) upperLit++;
+                }
+            }
+            for (let y = 36; y <= 58; y++) {
+                for (let x = 18; x <= 62; x++) {
+                    if (cv.d[(y * cv.w + x) * 4 + 3] >= 120) lowerLit++;
+                }
+            }
+            assert(upperLit >= 15, JSON.stringify(dirs) + ' upper straight/turn arrow must be clearly visible (upperLit=' + upperLit + ')');
+            assert(lowerLit >= 20, JSON.stringify(dirs) + ' lower U-turn branch must be clearly visible (lowerLit=' + lowerLit + ')');
+        }
+        // C041: HUD fade-out must scale non-recommended combo branch smoothly (never clamp alpha up to 185 at alpha=0.10/0.03)
+        for (const fadeCase of [
+            { alpha: 0.10, h: 44, cellMaxW: 38, maxExpected: 100 },
+            { alpha: 0.03, h: 44, cellMaxW: 38, maxExpected: 36 },
+            { alpha: 0.10, h: 28, cellMaxW: 30, isBack: true, maxExpected: 100 },
+            { alpha: 0.03, h: 28, cellMaxW: 30, isBack: true, maxExpected: 36 },
+        ]) {
+            const fcv = new Canvas(80, 72);
+            drawLaneRow(fcv, { lanes: [{ follows: ['STRAIGHT_ON'], others: ['UTURN_LEFT'], hi: true }], markers: ['SOLID', 'SOLID'] },
+                40, 36, [255, 255, 255, 255], [140, 155, 175, 130], [56, 199, 255, 255],
+                { h: fadeCase.h, cellMaxW: fadeCase.cellMaxW, alpha: fadeCase.alpha, isBack: Boolean(fadeCase.isBack), underlineAlpha: 0 });
+            let maxA = 0;
+            for (let i = 3; i < fcv.d.length; i += 4) if (fcv.d[i] > maxA) maxA = fcv.d[i];
+            assert(maxA <= fadeCase.maxExpected, 'fade alpha=' + fadeCase.alpha + ' must stay smooth (maxA=' + maxA + ')');
+        }
+
+        // 2. Hangul fallback applies weight compensation (0.026 regular / 0.042 bold) without altering CJK/Latin
+        const bfSrc = fs.readFileSync(path.join(APP_DIR, 'bmw_font.js'), 'utf8');
+        assert(bfSrc.indexOf("tag === 'hangul' ? (isBold ? 0.042 : 0.026)") >= 0, 'bmw_font.js must boost Hangul fallback weight');
+
+        // 3. Amap GuidanceEventList laneRange fallback + C041 strict reliability/epoch/source/timestamp guards
+        const navMod = require(path.join(APP_DIR, 'nav_tracker'));
+        const rangeOf = navMod.laneRange;
+        // 3a. decodeEvent preserves rawMeters even when formattedDistance has only rawDistance (no display text)
+        const rawOnlyEv = navMod.decodeEvent({ intersection: { direction: 'LEFT', formattedDistance: { rawDistance: 420 } } });
+        assert(rawOnlyEv && rawOnlyEv.rawMeters === 420, 'decodeEvent must preserve formattedDistance.rawDistance');
+        const ntAmap = new navMod.NavTracker();
+        ntAmap.feedField('carplay', 'projectedGuidanceActive', true, 500);
+        ntAmap.feedEvents({ viewContent: [{ eventsInView: [{ intersection: { direction: 'LEFT', formattedDistance: { rawDistance: 720 } } }] }] }, 1000);
+        ntAmap.feedField('carplay', 'waypoints', [{ formattedDistance: { rawDistance: 6200 } }], 1000);
+        assert.strictEqual(ntAmap.snapshot(1200, 1200).laneRange, null, 'first GuidanceEventList sample initializes baseline only');
+        ntAmap.feedEvents({ viewContent: [{ eventsInView: [{ intersection: { direction: 'LEFT', formattedDistance: { rawDistance: 700 } } }] }] }, 2100);
+        ntAmap.feedField('carplay', 'waypoints', [{ formattedDistance: { rawDistance: 6180 } }], 2100);
+        assert.deepStrictEqual(ntAmap.snapshot(2300, 2300).laneRange, { epoch: 2, total: 6180, span: 700 }, 'rawDistance-only GuidanceEventList + waypoints must confirm laneRange');
+        assert.strictEqual(ntAmap.snapshot(6000, 6000).laneRange, null, 'stale GuidanceEventList sample (>3.5s) must return null');
+        // 3b. unreliable=true must be rejected
+        const ntUnrel = new navMod.NavTracker();
+        ntUnrel.feedField('carplay', 'projectedGuidanceActive', true, 500);
+        ntUnrel.feedEvents({ viewContent: [{ eventsInView: [{ intersection: { direction: 'LEFT', unreliable: true, formattedDistance: { rawDistance: 500 } } }] }] }, 1000);
+        ntUnrel.feedField('carplay', 'waypoints', [{ formattedDistance: { rawDistance: 5000 } }], 1000);
+        ntUnrel.snapshot(1100, 1100);
+        ntUnrel.feedEvents({ viewContent: [{ eventsInView: [{ intersection: { direction: 'LEFT', unreliable: true, formattedDistance: { rawDistance: 480 } } }] }] }, 2000);
+        ntUnrel.feedField('carplay', 'waypoints', [{ formattedDistance: { rawDistance: 4980 } }], 2000);
+        assert.strictEqual(ntUnrel.snapshot(2100, 2100).laneRange, null, 'unreliable=true events must not confirm laneRange');
+        // 3c. nextDestinationInfo alone (stopover) must never act as final total distance
+        const ntStop = new navMod.NavTracker();
+        ntStop.feedField('carplay', 'projectedGuidanceActive', true, 500);
+        ntStop.feedEvents({ viewContent: [{ eventsInView: [{ intersection: { direction: 'RIGHT', formattedDistance: { rawDistance: 400 } } }] }] }, 1000);
+        ntStop.feedField('guidance', 'nextDestinationInfo', { formattedDistance: { distance: '4000', unit: 'METER' } }, 1000);
+        ntStop.snapshot(1100, 1100);
+        ntStop.feedEvents({ viewContent: [{ eventsInView: [{ intersection: { direction: 'RIGHT', formattedDistance: { rawDistance: 380 } } }] }] }, 2000);
+        ntStop.feedField('guidance', 'nextDestinationInfo', { formattedDistance: { distance: '3980', unit: 'METER' } }, 2000);
+        assert.strictEqual(ntStop.snapshot(2100, 2100).laneRange, null, 'nextDestinationInfo alone must never supply total distance');
+        // 3d. Reversed turnAt and source switch (events -> nextInt) must not confirm
+        const revTracker = {
+            laneEpoch: 6, turnEpoch: 6, nextIntEpoch: 6,
+            nextInt: null, nextIntAt: -Infinity,
+            turn: { rawMeters: 720, unreliable: false }, turnAt: 2000,
+            rawFinal: { at: 2000, epoch: 6, total: 6200 }, finalDest: null,
+        };
+        assert.strictEqual(rangeOf(revTracker, 2100, true), null);
+        revTracker.turn = { rawMeters: 700, unreliable: false }; revTracker.turnAt = 1900; // backwards turnAt
+        revTracker.rawFinal = { at: 3000, epoch: 6, total: 6180 };
+        assert.strictEqual(rangeOf(revTracker, 3100, true), null, 'backwards turnAt must be rejected');
+        revTracker.nextInt = { rawMeters: 680, unreliable: false }; revTracker.nextIntAt = 3500; // switch source to nextInt
+        revTracker.rawFinal = { at: 3500, epoch: 6, total: 6160 };
+        assert.strictEqual(rangeOf(revTracker, 3600, true), null, 'switching source from events to nextInt must re-confirm');
+        // 3e. C041 round-2: passiveManeuver promotion & turnDistMeters work identically with rawDistance-only events + 300m boundary
+        const ntPromo = new navMod.NavTracker();
+        ntPromo.feedField('carplay', 'projectedGuidanceActive', true, 500);
+        ntPromo.feedEvents({ viewContent: [{ eventsInView: [
+            { passiveManeuver: { formattedDistance: { rawDistance: 40 } } },
+            { intersection: { direction: 'LEFT', formattedDistance: { rawDistance: 80 } } },
+        ] }] }, 1000);
+        ntPromo.feedField('carplay', 'waypoints', [{ formattedDistance: { rawDistance: 6200 } }], 1000);
+        ntPromo.snapshot(1100, 1100);
+        ntPromo.feedEvents({ viewContent: [{ eventsInView: [
+            { passiveManeuver: { formattedDistance: { rawDistance: 30 } } },
+            { intersection: { direction: 'LEFT', formattedDistance: { rawDistance: 70 } } },
+        ] }] }, 2000);
+        ntPromo.feedField('carplay', 'waypoints', [{ formattedDistance: { rawDistance: 6190 } }], 2000);
+        const promoSnap = ntPromo.snapshot(2100, 2100);
+        assert.strictEqual(promoSnap.show && promoSnap.show.dir, 'LEFT', 'rawDistance-only near LEFT must promote over passiveManeuver');
+        assert.strictEqual(promoSnap.turnDistMeters, 70, 'turnDistMeters must fall back to rawMeters when display text is absent');
+        assert.deepStrictEqual(promoSnap.laneRange, { epoch: 2, total: 6190, span: 70 }, 'promoted rawDistance-only LEFT must supply span=70');
+        // 300m boundary & unreliable filter in decodeEvents
+        const ev300 = navMod.decodeEvents({ viewContent: [{ eventsInView: [
+            { passiveManeuver: { formattedDistance: { rawDistance: 50 } } },
+            { intersection: { direction: 'LEFT', formattedDistance: { rawDistance: 300 } } },
+        ] }] });
+        assert.strictEqual(ev300.events[0].dir, 'LEFT', '300m rawDistance must promote');
+        const ev301 = navMod.decodeEvents({ viewContent: [{ eventsInView: [
+            { passiveManeuver: { formattedDistance: { rawDistance: 50 } } },
+            { intersection: { direction: 'LEFT', formattedDistance: { rawDistance: 301 } } },
+        ] }] });
+        assert.strictEqual(ev301.events[0].dir, 'STRAIGHT_ON', '301m rawDistance must keep passiveManeuver');
+        const evUnrel = navMod.decodeEvents({ viewContent: [{ eventsInView: [
+            { passiveManeuver: { formattedDistance: { rawDistance: 50 } } },
+            { intersection: { direction: 'LEFT', unreliable: true, formattedDistance: { rawDistance: 70 } } },
+        ] }] });
+        assert.strictEqual(evUnrel.events[0].dir, 'STRAIGHT_ON', 'unreliable rawDistance must not promote over passiveManeuver');
+        // 3f. C041 round-2: multi-waypoint finalDest reads last item only (never inherits intermediate stopover) & rawFinal tracks field source
+        const ntMultiWp = new navMod.NavTracker();
+        ntMultiWp.feedField('carplay', 'projectedGuidanceActive', true, 500);
+        ntMultiWp.feedEvents({ viewContent: [{ eventsInView: [{ intersection: { direction: 'LEFT', formattedDistance: { rawDistance: 720 } } }] }] }, 1000);
+        ntMultiWp.feedField('carplay', 'waypoints', [{ formattedDistance: { distance: '6200', unit: 'METER' } }, { travelTime: 600 }], 1000);
+        ntMultiWp.snapshot(1100, 1100);
+        ntMultiWp.feedEvents({ viewContent: [{ eventsInView: [{ intersection: { direction: 'LEFT', formattedDistance: { rawDistance: 700 } } }] }] }, 2000);
+        ntMultiWp.feedField('carplay', 'waypoints', [{ formattedDistance: { distance: '6180', unit: 'METER' } }, { formattedDistance: { rawDistance: 0 } }], 2000);
+        assert.strictEqual(ntMultiWp.snapshot(2100, 2100).laneRange, null, 'missing/zero final waypoint distance must NOT inherit intermediate waypoint distance');
+        // Switching rawFinal from waypoints to finalDestinationInfo must re-confirm
+        const ntSrcSw = new navMod.NavTracker();
+        ntSrcSw.feedField('carplay', 'projectedGuidanceActive', true, 500);
+        ntSrcSw.feedEvents({ viewContent: [{ eventsInView: [{ intersection: { direction: 'LEFT', formattedDistance: { rawDistance: 720 } } }] }] }, 1000);
+        ntSrcSw.feedField('carplay', 'waypoints', [{ formattedDistance: { rawDistance: 6200 } }], 1000);
+        ntSrcSw.snapshot(1100, 1100);
+        ntSrcSw.feedEvents({ viewContent: [{ eventsInView: [{ intersection: { direction: 'LEFT', formattedDistance: { rawDistance: 700 } } }] }] }, 2000);
+        ntSrcSw.feedField('guidance', 'finalDestinationInfo', { formattedDistance: { rawDistance: 6180 } }, 2000);
+        assert.strictEqual(ntSrcSw.snapshot(2100, 2100).laneRange, null, 'switching rawFinal from waypoints to finalDestinationInfo must re-confirm');
+        ntSrcSw.feedEvents({ viewContent: [{ eventsInView: [{ intersection: { direction: 'LEFT', formattedDistance: { rawDistance: 680 } } }] }] }, 3000);
+        ntSrcSw.feedField('guidance', 'finalDestinationInfo', { formattedDistance: { rawDistance: 6160 } }, 3000);
+        assert.deepStrictEqual(ntSrcSw.snapshot(3100, 3100).laneRange, { epoch: 2, total: 6160, span: 680 }, 'second consecutive finalDestinationInfo frame confirms');
+
+        // 4. main.js graphical diagnostics uses hub.uds.stats, unified syncDiagDemand, cached lastModel, tempUnit F & real formatSpeed .value
+        const unitsMod53 = require(path.join(APP_DIR, 'units'));
+        const fmtSpdRow = (kmh, u) => (typeof kmh === 'number' && isFinite(kmh))
+            ? (function () { const s = unitsMod53.formatSpeed(kmh, u); return s.value + ' ' + s.unit; })() : '--';
+        assert.strictEqual(fmtSpdRow(0, unitsMod53.METRIC_PRESET), '0 km/h');
+        assert.strictEqual(fmtSpdRow(100, unitsMod53.METRIC_PRESET), '100 km/h');
+        assert.strictEqual(fmtSpdRow(100, unitsMod53.US_PRESET), '62 mph');
+        assert.strictEqual(fmtSpdRow(null, unitsMod53.METRIC_PRESET), '--');
+        const mainSrc53 = fs.readFileSync(path.join(APP_DIR, 'main.js'), 'utf8');
+        assert(mainSrc53.indexOf('hub.diagStats') < 0, 'main.js must not call nonexistent hub.diagStats()');
+        assert(mainSrc53.indexOf('s.value + \' \' + s.unit') >= 0 && mainSrc53.indexOf('s.text + \' \' + s.unit') < 0,
+            'main.js sensors() must read formatSpeed().value, never .text');
+        assert(mainSrc53.indexOf('state.syncDiagDemand()') >= 0 && mainSrc53.indexOf('runtime.lastModel || computeModel') >= 0,
+            'main.js must unify diagVisible demand and reuse cached lastModel in sensors()');
+        assert(mainSrc53.indexOf("fT(it.tempC)") >= 0, 'main.js sensors() tire temp must follow unit system via fT()');
+
+        // 5. cockpit_logs.js Web UI + hardened probePmgSchemaIds (object version + numeric inst whitelist + cache) + formatUnitList
+        const logsMod = require(path.join(ROOT, 'tools', 'cockpit-fullview', 'files', 'cockpit_logs'));
+        const http = require('http');
+        const lDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-v0953-web-'));
+        try {
+            fs.writeFileSync(path.join(lDir, 'cockpit-logs-20261221-235830-v0.9.53.tar.gz'), Buffer.alloc(4096, 1));
+            const mockIfaces = path.join(lDir, 'ifaces.json');
+            fs.writeFileSync(mockIfaces, JSON.stringify({
+                instanceIDs: { 'de.bmw.infotainment.navigation.projectedmodeguiding.ProjectedModeGuiding': { Main_Instance: 128, secretKey: 'LEAK_TOKEN' } },
+                interfaces: {
+                    'de.bmw.infotainment.navigation.projectedmodeguiding.ProjectedModeGuiding': {
+                        name: 'ArbitraryName', serviceId: 64309, version: { major: 1, minor: 1 },
+                        fields: { currentLaneGuiding: { getter: { id: 7 }, setter: { id: 8 }, notifier: { id: 32772 } } },
+                    },
+                },
+            }));
+            const schemaOut = logsMod.probePmgSchemaIds(mockIfaces);
+            assert(schemaOut.indexOf('ProjectedModeGuiding svc=64309 ver=1.1 inst=[128] clg(g=7,s=8,n=32772)') >= 0, 'probePmgSchemaIds output: ' + schemaOut);
+            assert(schemaOut.indexOf('[object Object]') < 0 && schemaOut.indexOf('LEAK_TOKEN') < 0, 'probePmgSchemaIds must format version and filter non-numeric instances');
+            assert.strictEqual(logsMod.formatUnitProbeResult({ status: 1, stderr: 'probe error --cookie=FAKE_COOKIE', stdout: '' }), '[systemctl 1]');
+            assert.strictEqual(logsMod.formatUnitProbeResult({ error: { code: 'ENOENT' }, status: null, stderr: 'nope FAKE_TEXT', stdout: '' }), '[systemctl ENOENT]');
+            assert.strictEqual(logsMod.formatUnitProbeResult({ error: { code: 'ETIMEDOUT' }, status: null, stderr: 'timeout FAKE_TEXT', stdout: '' }), '[systemctl ETIMEDOUT]');
+            assert.strictEqual(logsMod.formatUnitProbeResult({ status: 1, stderr: 'probe error\nMore details FAKE_TEXT\n', stdout: '' }), '[systemctl 1]', 'multi-line LF stderr must not leak');
+            assert.strictEqual(logsMod.formatUnitProbeResult({ status: 1, stderr: 'probe error\r\nFAKE_TEXT\r\n', stdout: '' }), '[systemctl 1]', 'multi-line CRLF stderr must not leak');
+            const unitOut = logsMod.formatUnitProbeResult({
+                status: 0,
+                stdout: 'carplay.service loaded active running Apple CarPlay --cookie=FAKE_COOKIE\r\nnav.service loaded active running Nav service\nstray line FAKE_TEXT\n',
+                stderr: 'ignored stderr\nFAKE_TEXT',
+            });
+            assert.strictEqual(unitOut, 'carplay.service loaded active running\nnav.service loaded active running', 'formatUnitProbeResult must keep only valid 4-column .service rows');
+
+            const srv = logsMod.createLogExportServer({ logsDir: lDir, shmDir: lDir, host: '127.0.0.1', listenHost: '127.0.0.1', port: 0, manageFirewall: false });
+            const info = await new Promise((resolve, reject) => srv.start((e, i) => e ? reject(e) : resolve(i)));
+            try {
+                const body = await new Promise((resolve, reject) => {
+                    http.get(info.url, (res) => {
+                        let b = ''; res.on('data', c => b += c); res.on('end', () => resolve(b));
+                    }).on('error', reject);
+                });
+                assert(body.indexOf('class="dl"') >= 0 && body.indexOf('>下载</a>') >= 0, 'Web UI must render explicit Download button');
+                assert(body.indexOf('清理目标') >= 0 && body.indexOf('最近一次车机导出后约 15 分钟') >= 0, 'Web UI must display accurate cleanup target and 15-min export timer wording');
+            } finally {
+                srv.stop();
+            }
+        } finally {
+            fs.rmSync(lDir, { recursive: true, force: true });
+        }
+    });
+
     console.log('\nAll ' + passed + ' tests passed.');
     process.exit(0);
 })().catch((err) => {

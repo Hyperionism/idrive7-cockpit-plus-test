@@ -283,6 +283,137 @@ function sessionImages(dir) {
         n.endsWith('_' + id + '.png') && fs.lstatSync(path.join(dir, n)).isFile()).sort();
 }
 
+let _pmgSchemaCache = null;
+
+function formatSchemaVersion(ver) {
+    if (ver && typeof ver === 'object') {
+        const maj = Number(ver.major);
+        const min = Number(ver.minor);
+        if (isFinite(maj) && isFinite(min)) return Math.floor(maj) + '.' + Math.floor(min);
+        return '-';
+    }
+    if (typeof ver === 'number' && isFinite(ver)) return String(ver);
+    if (typeof ver === 'string' && /^\d+(?:\.\d+)?$/.test(ver.trim())) return ver.trim();
+    return '-';
+}
+
+function extractNumericInstances(rawInst) {
+    const out = [];
+    const seen = Object.create(null);
+    const pushNum = (v) => {
+        const n = typeof v === 'number' ? v : (typeof v === 'string' && /^\d+$/.test(v.trim()) ? Number(v.trim()) : NaN);
+        if (isFinite(n) && n === Math.floor(n) && n >= 0 && n <= 65535 && !seen[n]) {
+            seen[n] = true;
+            out.push(n);
+        }
+    };
+    if (Array.isArray(rawInst)) {
+        for (let i = 0; i < rawInst.length; i++) pushNum(rawInst[i]);
+    } else if (rawInst && typeof rawInst === 'object') {
+        const keys = Object.keys(rawInst);
+        for (let i = 0; i < keys.length; i++) pushNum(rawInst[keys[i]]);
+    } else {
+        pushNum(rawInst);
+    }
+    return out;
+}
+
+function formatUnitList(raw) {
+    const lines = String(raw || '').split(/\r?\n/);
+    const out = [];
+    for (let i = 0; i < lines.length && out.length < 30; i++) {
+        const line = lines[i].trim();
+        if (!line) continue;
+        const cols = line.split(/\s+/);
+        if (cols.length < 4 || !/\.service$/.test(cols[0])) continue;
+        let ok = true;
+        for (let j = 0; j < 4; j++) {
+            if (!/^[A-Za-z0-9@._:-]+$/.test(cols[j])) { ok = false; break; }
+        }
+        if (ok) out.push(cols.slice(0, 4).join(' '));
+    }
+    return out.join('\n');
+}
+
+function formatUnitProbeResult(r) {
+    if (!r) return '[systemctl err]';
+    if (r.error || r.status !== 0) {
+        const rawCode = r.error && r.error.code ? String(r.error.code) : String(r.status != null ? r.status : 'err');
+        const code = /^[A-Za-z0-9._-]+$/.test(rawCode) ? rawCode : 'err';
+        return '[systemctl ' + code + ']';
+    }
+    return formatUnitList(r.stdout);
+}
+
+function probePmgSchemaIds(ifacesPath) {
+    try {
+        const p = ifacesPath || '/etc/oap/someip/someip-interfaces.json';
+        if (!fs.existsSync(p)) return 'missing';
+        const st = fs.statSync(p);
+        if (_pmgSchemaCache && _pmgSchemaCache.path === p &&
+            _pmgSchemaCache.mtimeMs === st.mtimeMs && _pmgSchemaCache.size === st.size) {
+            return _pmgSchemaCache.value;
+        }
+        const all = JSON.parse(fs.readFileSync(p, 'utf8'));
+        const ifaces = (all && all.interfaces) || {};
+        const targets = [
+            ['de.bmw.infotainment.navigation.projectedmodeguiding.ProjectedModeGuiding', 'ProjectedModeGuiding'],
+            ['de.bmw.infotainment.navigation.guiding.Guidance', 'Guidance'],
+        ];
+        const numOrDash = (v) => (typeof v === 'number' && isFinite(v) && v === Math.floor(v) ? v : '-');
+        const parts = [];
+        for (let i = 0; i < targets.length; i++) {
+            const full = targets[i][0];
+            const label = targets[i][1];
+            const def = ifaces[full];
+            if (!def) continue;
+            const f = def.fields && def.fields.currentLaneGuiding;
+            const gId = numOrDash(f && f.getter ? f.getter.id : null);
+            const sId = numOrDash(f && f.setter ? f.setter.id : null);
+            const nId = numOrDash(f && f.notifier ? f.notifier.id : null);
+            const inst = extractNumericInstances(all.instanceIDs && all.instanceIDs[full]);
+            parts.push(label + ' svc=' + numOrDash(def.serviceId) + ' ver=' + formatSchemaVersion(def.version) +
+                ' inst=[' + inst.join(',') + '] clg(g=' + gId + ',s=' + sId + ',n=' + nId + ')');
+        }
+        const val = parts.length ? parts.join(' ; ') : 'not_found';
+        _pmgSchemaCache = { path: p, mtimeMs: st.mtimeMs, size: st.size, value: val };
+        return val;
+    } catch (e) {
+        return 'err:' + (e && e.code ? e.code : 'parse');
+    }
+}
+
+function probeCarplayLibs(procDir) {
+    try {
+        const root = procDir || '/proc';
+        const ents = fs.readdirSync(root);
+        let cpPid = '';
+        for (let i = 0; i < ents.length; i++) {
+            if (!/^\d+$/.test(ents[i])) continue;
+            try {
+                const comm = fs.readFileSync(path.join(root, ents[i], 'comm'), 'utf8').trim();
+                if (/^carplay$/i.test(comm)) { cpPid = ents[i]; break; }
+            } catch (e) { /* ignore */ }
+        }
+        if (!cpPid) return 'no_carplay_pid';
+        const maps = fs.readFileSync(path.join(root, cpPid, 'maps'), 'utf8').split('\n');
+        const seen = Object.create(null);
+        const libs = [];
+        for (let i = 0; i < maps.length && libs.length < 25; i++) {
+            const m = /\/([^\/\s]+\.so(?:\.[0-9]+)*)\s*$/.exec(maps[i]);
+            if (!m) continue;
+            const bn = m[1];
+            if (/(vsomeip|commonapi|someip|projected|nav|carplay|iap)/i.test(bn) && !seen[bn]) {
+                seen[bn] = true;
+                libs.push(bn);
+            }
+        }
+        return 'pid=' + cpPid + ' libs=' + (libs.length ? libs.join(',') : 'none');
+    } catch (e) {
+        return 'err:' + (e && e.code ? e.code : 'read');
+    }
+}
+
 function collectAndPack(opts) {
     const o = opts || {};
     const logsDir = o.logsDir || DEFAULT_LOGS_DIR;
@@ -395,6 +526,9 @@ function collectAndPack(opts) {
                     'units_enabled: ' + runCmdOut('systemctl', ['is-enabled', 'cockpit-cid-vision.service', 'cockpit-lane-inject.service', 'cockpit-logs.socket'], 2000),
                     'units_active: ' + runCmdOut('systemctl', ['is-active', 'cockpit-cid-vision.service', 'cockpit-lane-inject.service', 'cockpit-logs.socket'], 2000),
                     'carplay_procs: ' + runCmdOut('sh', ['-c', 'n=0; for p in /proc/[0-9]*/comm; do [ -r "$p" ] || continue; read -r comm < "$p" 2>/dev/null || continue; case "$comm" in *[Cc]ar[Pp]lay*|*[Ii][Aa][Pp]*|*[Pp]roj*|*[Gg]uid*|*[Oo][Aa][Pp]*|*[Dd][Ii][Oo]*|*[Aa]pple*|*[Cc]onn*|*[Hh][Mm][Ii]*|*[Nn]av*|*[Ww]aze*|*[Cc]luster*|*[Nn]ode*) pid=${p#/proc/}; pid=${pid%/comm}; printf "%s %s\\n" "$pid" "$comm"; n=$((n+1)); [ "$n" -ge 40 ] && break;; esac; done'], 2000),
+                    'carplay_unit: ' + formatUnitProbeResult(spawnSync('systemctl', ['list-units', '--type=service', '--no-legend', '*carplay*', '*nav*'], { timeout: 2000, encoding: 'utf8' })),
+                    'carplay_libs: ' + probeCarplayLibs('/proc'),
+                    'pmg_schema_ids: ' + probePmgSchemaIds('/etc/oap/someip/someip-interfaces.json'),
                     'font_dirs: ' + runCmdOut('sh', ['-c', 'find /mnt/dataro /opt/hmi /usr/share/fonts -maxdepth 5 \\( -iname "*.ttf" -o -iname "*.ttc" \\) 2>/dev/null | head -n 40'], 2000),
                 ].join('\n\n');
                 fs.writeFileSync(path.join(stageDir, 'system.txt'), scrubText(sysInfo), 'utf8');
@@ -494,30 +628,41 @@ function createLogExportServer(opts) {
                     (vst.lastError ? (' | 错误=' + vst.lastError) : '');
             } catch (e) { diagSummary = 'CID视觉状态未启动'; }
 
+            let totalBytes = 0;
+            for (let i = 0; i < list.length; i++) totalBytes += list[i].size || 0;
+            const totalStr = totalBytes >= 1024 * 1024 ? ((totalBytes / (1024 * 1024)).toFixed(2) + ' MB') : (Math.round(totalBytes / 1024) + ' KB');
+            const capMb = Math.round(TOTAL_MAX_BYTES / (1024 * 1024));
+            const quotaInfo = '自动清理：车机最多保留最近 ' + MAX_ARCHIVES + ' 份日志，总空间以 ' + capMb + ' MB 为清理目标（当前已用 ' +
+                list.length + ' / ' + MAX_ARCHIVES + ' 份，共 ' + totalStr + '，至少保留最新 1 份，超出自动清理旧归档）；共享页将在最近一次车机导出后约 15 分钟自动关闭（手机访问不续期）。';
+
             const rows = list.map((a) => {
                 const szStr = a.size >= 1024 * 1024 ? ((a.size / (1024 * 1024)).toFixed(2) + ' MB') : (Math.max(1, Math.round(a.size / 1024)) + ' KB');
                 const dur = a.durationSec || (o.recent && o.recent.name === a.name ? o.recent.seconds : 0);
                 const durStr = formatDurationZh(dur);
                 const metaParts = [];
-                if (a.localTime) metaParts.push(a.localTime);
                 if (durStr) metaParts.push('录制 ' + durStr);
                 if (a.version) metaParts.push(a.version);
                 metaParts.push(szStr);
-                return '<li><div class="info"><a href="/' + escHtml(token) + '/' + escHtml(a.name) + '" download>' + escHtml(a.localTime || a.name) + '</a>' +
-                    '<div class="sub">' + escHtml(a.name) + '</div></div>' +
-                    '<span class="sz">' + escHtml(metaParts.slice(1).join(' · ') || szStr) + '</span></li>';
+                const href = '/' + escHtml(token) + '/' + escHtml(a.name);
+                return '<li><div class="info"><a href="' + href + '" download>' + escHtml(a.localTime || a.name) + '</a>' +
+                    '<div class="sub">' + escHtml(a.name) + '</div>' +
+                    '<div class="meta">' + escHtml(metaParts.join(' · ')) + '</div></div>' +
+                    '<a class="dl" href="' + href + '" download>下载</a></li>';
             }).join('');
             const html = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' +
                 '<meta name="viewport" content="width=device-width,initial-scale=1">' +
                 '<title>Cockpit+ 诊断日志下载</title>' +
                 '<style>body{margin:0;padding:18px;font:15px/1.5 -apple-system,sans-serif;background:#0b111b;color:#e6eef8}' +
-                'h1{font-size:18px;color:#7cc4ff;margin:0 0 8px}.st{background:#111c2d;border:1px solid #243854;border-radius:8px;padding:10px;font-size:13px;margin-bottom:14px}' +
-                'ul{list-style:none;padding:0;margin:0}li{display:flex;justify-content:space-between;align-items:center;padding:12px 0;border-bottom:1px solid #1e2d42;gap:10px}' +
-                '.info{min-width:0}.sub{color:#788fa8;font-size:12px;word-break:break-all}' +
-                'a{color:#5cb3ff;text-decoration:none;font-weight:600}.sz{color:#92a6be;font-size:13px;white-space:nowrap}' +
+                'h1{font-size:18px;color:#7cc4ff;margin:0 0 8px}.st{background:#111c2d;border:1px solid #243854;border-radius:8px;padding:10px;font-size:13px;margin-bottom:10px}' +
+                '.note{background:#0e1a28;border:1px solid #1e354d;border-radius:8px;padding:10px 12px;font-size:12.5px;color:#9bb3cc;margin-bottom:14px;line-height:1.55}' +
+                'ul{list-style:none;padding:0;margin:0}li{display:flex;justify-content:space-between;align-items:center;padding:12px 0;border-bottom:1px solid #1e2d42;gap:12px}' +
+                '.info{min-width:0;flex:1}.sub{color:#788fa8;font-size:12px;word-break:break-all}.meta{color:#92a6be;font-size:12.5px;margin-top:2px}' +
+                'a{color:#5cb3ff;text-decoration:none;font-weight:600}' +
+                '.dl{display:inline-block;padding:7px 14px;border-radius:7px;background:#1b5fa8;border:1px solid #3c8be0;color:#fff;font-size:13.5px;font-weight:600;white-space:nowrap}' +
                 'button{margin-top:16px;padding:10px 16px;border-radius:8px;border:1px solid #8c3434;background:#541e1e;color:#fff;font-size:14px}</style>' +
                 '</head><body><h1>Cockpit+ 诊断日志导出</h1>' +
                 '<div class="st">' + escHtml(diagSummary) + '</div>' +
+                '<div class="note">' + escHtml(quotaInfo) + '</div>' +
                 '<p><a href="">刷新列表 / Refresh</a> · 录制后请在车机上更新下载包</p>' +
                 (rows ? '<ul>' + rows + '</ul>' : '<p>暂无可下载的日志归档</p>') +
                 '<form method="POST" action="/' + escHtml(token) + '/stop"><button type="submit">下载完成，关闭共享</button></form>' +
@@ -828,9 +973,15 @@ module.exports = {
     scrubText,
     detectHotspotInfo,
     buildNftInsertArgs,
+    probePmgSchemaIds,
+    probeCarplayLibs,
+    formatUnitList,
+    formatUnitProbeResult,
     collectAndPack,
     createLogExportServer,
     runDaemon,
     listArchives,
     pruneArchives,
+    MAX_ARCHIVES,
+    TOTAL_MAX_BYTES,
 };

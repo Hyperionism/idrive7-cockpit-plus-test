@@ -220,7 +220,7 @@ function createBackgroundRuntime(bg) {
         onApplied: (st) => {
             ensureValidPosTarget();
             setLanguage(settings.get('uiLanguage') || 'auto');
-            hub.syncDemand(settings.values, { diagVisible: state.diagVisible });
+            state.syncDiagDemand();
             state.tick(Date.now(), true);
             if (typeof onProfileApplied === 'function') onProfileApplied(st);
         },
@@ -245,6 +245,11 @@ function isStationaryForDemo(tel) {
         setOnProfileApplied(fn) { onProfileApplied = fn; },
         setPageVisible(name, shown) { visiblePages[String(name || '')] = Boolean(shown); },
         diagVisible: false,
+        studioDiagVisible: false,
+        lastModel: null,
+        syncDiagDemand() {
+            hub.syncDemand(settings.values, { diagVisible: Boolean(state.diagVisible || state.studioDiagVisible) });
+        },
         alertPreviewKey: null,
         alertPreviewSeq: 0,
         alertPreviewUntilMs: 0,
@@ -409,6 +414,7 @@ function isStationaryForDemo(tel) {
         tick(nowMs, forceUi) {
             const now = typeof nowMs === 'number' ? nowMs : Date.now();
             const model = state.computeModel(now);
+            state.lastModel = model;
             const huOff = Boolean(model.telemetry && model.telemetry.huPowerOff);
             if (state.updateStudio) state.updateStudio(model);
             if (huOff) {
@@ -593,7 +599,7 @@ function isStationaryForDemo(tel) {
 
     settings.onChange(() => {
         setLanguage(settings.get('uiLanguage') || 'auto');
-        hub.syncDemand(settings.values, { diagVisible: state.diagVisible });
+        state.syncDiagDemand();
         const nowEnabled = settings.get('enabled') !== false;
         if (!prevEnabled && nowEnabled) {
             if (hub.mediaTracker && typeof hub.mediaTracker.refresh === 'function') {
@@ -1122,6 +1128,75 @@ mgu.run({
             record: toggleRecording, read: readSensors, details: openDiagnostics,
             alerts: openAlerts,
             classicMenu() { ui.open('MAIN'); },
+            diagActive(on) {
+                runtime.studioDiagVisible = Boolean(on);
+                runtime.syncDiagDemand();
+            },
+            sensors() {
+                const m = runtime.lastModel || computeModel(Date.now());
+                const t = m.telemetry || {};
+                const u = m.units || {};
+                const p = m.profile || {};
+                const sum = renderer.lastSummary || {};
+                const ds = (hub.uds && hub.uds.stats) || {};
+                const mem = process.memoryUsage();
+                const mb = (b) => Math.round(b / 1048576) + 'MB';
+                const fT = (c) => (typeof c === 'number' && isFinite(c))
+                    ? (u.tempUnit === 'F' ? (Math.round(c * 9 / 5 + 32) + ' F') : (Math.round(c) + ' C')) : '--';
+                const tp = t.tpms || {};
+                const fTp = (c) => {
+                    const it = tp[c];
+                    if (!it || typeof it.pressureBar !== 'number') return '--';
+                    const pv = u.pressUnit === 'psi' ? (it.pressureBar * 14.5038).toFixed(0) + 'psi' : it.pressureBar.toFixed(2) + 'b';
+                    const tv = (typeof it.tempC === 'number' && isFinite(it.tempC)) ? (' ' + fT(it.tempC)) : '';
+                    return pv + tv;
+                };
+                const cv = m.cidVision || {};
+                const oem = cv.oemLane || {};
+                const rec = oem.recovery || {};
+                const dsc = t.dscBrake || {};
+                const hero = sum.hero ? (sum.hero.value + ' ' + sum.hero.unit) : '--';
+                const spdStr = (typeof t.speedKmh === 'number' && isFinite(t.speedKmh))
+                    ? (function () { const s = formatSpeed(t.speedKmh, u); return s.value + ' ' + s.unit; })()
+                    : '--';
+                const rpmStr = (typeof t.rpm === 'number' && isFinite(t.rpm)) ? (Math.round(t.rpm) + ' rpm') : '--';
+                return {
+                    power: [
+                        [tr('Vehicle'), String(p.vehicleType || '--').toUpperCase() + (t.demo ? ' DEMO' : ' LIVE') + ' / ' + String(p.mode || '--').toUpperCase()],
+                        [tr('Efficiency'), hero + ' | ' + (sum.subText || '--')],
+                        [tr('Speed / RPM'), spdStr + ' @ ' + rpmStr],
+                        [tr('HV Battery'), (typeof t.soc === 'number' ? t.soc.toFixed(1) + '%' : '--') + ' | ' + (typeof t.hvKw === 'number' ? t.hvKw.toFixed(1) + 'kW' : '--') + ' | ' + (typeof t.hvVolts === 'number' ? Math.round(t.hvVolts) + 'V' : '--')],
+                        [tr('Range'), 'EV ' + (typeof t.erangeKm === 'number' ? Math.round(t.erangeKm) + 'km' : '--') + ' | Fuel ' + (typeof t.frangeKm === 'number' ? Math.round(t.frangeKm) + 'km' : '--')],
+                    ],
+                    temps: [
+                        [tr('Oil Temp'), fT(t.oilTempC)],
+                        [tr('Coolant Temp'), fT(t.coolantTempC)],
+                        [tr('Gearbox Oil'), fT(t.gearboxOilC)],
+                        [tr('Intake Air (IAT)'), fT(t.iatC)],
+                        [tr('Cabin Temp'), fT(t.cabinTempC) + (t.cabinHvacMode ? (' [' + String(t.cabinHvacMode).toUpperCase() + ']') : '')],
+                        [tr('HV Batt Temp'), fT(t.battTempC)],
+                    ],
+                    chassis: [
+                        [tr('Gear / Stage'), (t.stage || '--') + ' / ' + (t.program || 'D') + ' / G' + (t.gear != null ? Math.round(t.gear) : '-')],
+                        [tr('Brake Pressure'), (typeof dsc.caliperBar === 'number' ? dsc.caliperBar.toFixed(1) + ' bar' : (typeof t.brakeBar === 'number' ? t.brakeBar.toFixed(1) + ' bar' : '--')) + (typeof t.frictionG === 'number' ? (' / ' + t.frictionG.toFixed(2) + 'g') : '')],
+                        ['FL / FR', fTp('FL') + '  |  ' + fTp('FR')],
+                        ['RL / RR', fTp('RL') + '  |  ' + fTp('RR')],
+                    ],
+                    aux: [
+                        ['12V Battery', (typeof t.v12 === 'number' ? t.v12.toFixed(2) + ' V' : '--') + '  |  ' + (typeof t.soc12 === 'number' ? Math.round(t.soc12) + '%' : '--')],
+                        ['UDS Traffic', 'sent=' + (ds.sent || 0) + ' ok=' + (ds.replies || 0) + ' miss=' + (ds.missed || 0)],
+                        ['OAP Memory', 'RSS ' + mb(mem.rss) + ' | Heap ' + mb(mem.heapUsed) + ' | Ext ' + mb(mem.external)],
+                        ['Alert', p.alert ? p.alert.label : 'Nominal'],
+                        ['Font', String(sum.fontSource || (typeof getFontSource === 'function' ? getFontSource() : '--'))],
+                    ],
+                    nav: [
+                        ['Map Host', String(settings.get('mapHostMode') || '--') + ' (' + String(renderer.hostingState || '--') + ')'],
+                        ['CID Vision', (cv.daemonAlive ? 'OK' : 'Standby') + ' | ' + (cv.frames || 0) + 'f | ' + (cv.app || '?') + ' | ' + (cv.side || '?')],
+                        ['OEM Lanes', (oem.active ? 'ACTIVE' : String(oem.mode || 'idle')) + ' | clr=' + (rec.clears || 0) + ' rst=' + (rec.restores || 0) + (oem.fallback ? ' [FB]' : '')],
+                        ['HUD Mode', String(settings.get('hudNavMode') || '--') + ' / ' + String(settings.get('hudLayoutProfile') || '--')],
+                    ],
+                };
+            },
             exportLogs, stopExport,
             hudCalib() {
                 const now = Date.now();
@@ -1356,7 +1431,7 @@ mgu.run({
         function openDiagnostics() {
             diagVisible = true;
             runtime.diagVisible = true;
-            hub.syncDemand(settings.values, { diagVisible: true });
+            runtime.syncDiagDemand();
             tick(Date.now(), true);
             syncDiagRecordStatus(Date.now());
             ui.open('DIAG');
@@ -1447,7 +1522,7 @@ mgu.run({
             } else if (name === 'DIAG') {
                 diagVisible = shown;
                 runtime.diagVisible = shown;
-                hub.syncDemand(settings.values, { diagVisible: shown });
+                runtime.syncDiagDemand();
                 if (shown) {
                     const now = Date.now();
                     tick(now, true);

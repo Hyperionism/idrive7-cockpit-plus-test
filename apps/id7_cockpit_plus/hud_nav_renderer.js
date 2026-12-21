@@ -72,7 +72,7 @@ function roundLanePath(path, r, headRun) {
     return out;
 }
 
-function laneGlyphSpec(dir, hasStraight, stemX, isMulti) {
+function laneGlyphSpec(dir, hasStraight, stemX, isMulti, hasUturn) {
     const d = String(dir || '');
     const mir = laneDirSide(d);
     const sx = typeof stemX === 'number' ? stemX : 0;
@@ -88,19 +88,20 @@ function laneGlyphSpec(dir, hasStraight, stemX, isMulti) {
             p.push([-12, 16]);
             return { path: p, mir: -mir, head: 0.80, round: 0, widthScale: 0.84 };
         }
+        // Lowered compact hairpin in combo lanes so straight/turn arrows above stay completely clear
         const localSx = sx * mir;
-        const p = [[localSx, 35], [localSx, -10]];
+        const p = [[localSx, 35], [localSx, 4]];
         for (let i = 1; i <= 8; i++) {
             const a = Math.PI - i * Math.PI / 8;
-            p.push([localSx + 10 + 10 * Math.cos(a), -10 - 10 * Math.sin(a)]);
+            p.push([localSx + 8.5 + 8.5 * Math.cos(a), 4 - 8.5 * Math.sin(a)]);
         }
-        p.push([localSx + 20, 15]);
-        return { path: p, mir, head: 0.72, round: 0, widthScale: 0.76 };
+        p.push([localSx + 17, 24]);
+        return { path: p, mir, head: 0.72, round: 0, widthScale: 0.74 };
     }
     const deg = laneTurnDeg(d);
     if (deg === 0) {
         return multi
-            ? { path: [[sx, 35], [sx, -37]], mir: 1, head: 0.90, round: 0, widthScale: 0.78 }
+            ? { path: [[sx, 35], [sx, -37]], mir: 1, head: hasUturn ? 0.96 : 0.90, round: 0, widthScale: hasUturn ? 0.82 : 0.78 }
             : { path: [[sx, 35], [sx, -37]], mir: 1, head: 1.0, round: 0 };
     }
     if (!multi) {
@@ -109,15 +110,15 @@ function laneGlyphSpec(dir, hasStraight, stemX, isMulti) {
         if (deg === 45) return { path: [[-4, 35], [-4, -1], [24, -31]], mir, head: 0.96, round: 9 };
         return { path: [[-10, 35], [-10, -16], [23, 17]], mir, head: 0.92, round: 9 };
     }
-    // Multi-direction combo lane (straight + turn OR left + right): share ONE stem so arrows never cross or fuse
+    // Multi-direction combo lane (straight + turn, left + right, or turn + U-turn): share ONE stem cleanly
     const localSx = sx * mir;
     if (deg === 90) {
-        const by = hasStraight ? 12 : -4;
-        return { path: [[localSx, 35], [localSx, by], [hasStraight ? 27 : 26, by]], mir, head: 0.74, round: 6, widthScale: 0.76 };
+        const by = hasStraight ? 12 : (hasUturn ? -18 : -4);
+        return { path: [[localSx, 35], [localSx, by], [hasStraight ? 27 : 26, by]], mir, head: hasUturn ? 0.76 : 0.74, round: 6, widthScale: 0.76 };
     }
     if (deg === 45) {
-        const by = hasStraight ? 10 : -2;
-        return { path: [[localSx, 35], [localSx, by], [26, hasStraight ? -16 : -28]], mir, head: 0.76, round: 6, widthScale: 0.76 };
+        const by = hasStraight ? 10 : (hasUturn ? -10 : -2);
+        return { path: [[localSx, 35], [localSx, by], [26, hasStraight ? -16 : (hasUturn ? -32 : -28)]], mir, head: 0.76, round: 6, widthScale: 0.76 };
     }
     return { path: [[localSx, 35], [localSx, 2], [24, 22]], mir, head: 0.74, round: 6, widthScale: 0.76 };
 }
@@ -150,7 +151,12 @@ function drawLaneArrowPath(cv, path, X, Y, s, W, col, headScale) {
  *   - Thicker strokes (`W = 12.8 * s`) so straight & turning lanes stay crisp on windshield glass
  *   - Full-height turning stems (`y = +35 -> -15`) on standalone turn lanes and elevated branches on combo lanes
  */
-function drawBoldLaneArrows(cv, lane, cx, cy, cellW, cellH, col, dim) {
+function liftComboDim(dim) {
+    const c = parseRgbaColor(dim);
+    return [Math.max(c[0], 178), Math.max(c[1], 192), Math.max(c[2], 210), Math.max(c[3], 185)];
+}
+
+function drawBoldLaneArrows(cv, lane, cx, cy, cellW, cellH, col, dim, dimCombo) {
     const s = Math.min(cellH / 78, cellW / 60);
     const W = Math.max(2.6, 12.8 * s);
     if (lane.info === 'ELLIPSIS') {
@@ -164,21 +170,28 @@ function drawBoldLaneArrows(cv, lane, cx, cy, cellW, cellH, col, dim) {
     const allDirs = others.concat(follows);
     const isMulti = allDirs.length > 1;
     const hasStraight = allDirs.some((d) => d === 'STRAIGHT_ON');
+    const hasUturn = allDirs.some((d) => /UTURN|U_TURN/.test(String(d || '')));
     const hasLeft = allDirs.some((d) => /LEFT/.test(String(d || '')));
     const hasRight = allDirs.some((d) => /RIGHT/.test(String(d || '')));
     // Shift shared stem slightly away from a one-sided combo turn so the turn arm is bold & unmistakable
-    const stemX = hasStraight ? (hasRight && !hasLeft ? -9 : (hasLeft && !hasRight ? 9 : 0)) : 0;
+    const stemX = (hasStraight || hasUturn) ? (hasRight && !hasLeft ? -9 : (hasLeft && !hasRight ? 9 : 0)) : 0;
+
+    // Lift non-recommended branch contrast slightly in active combo lanes using pre-scaled base color so fade-in/out stays smooth
+    let otherCol = dim;
+    if (isMulti && others.length && follows.length && lane.hi && !blocked) {
+        otherCol = dimCombo || liftComboDim(dim);
+    }
 
     const one = (d, c) => {
         if (!d || d === 'NONE' || LANE_TURN_DIRECTIONS.indexOf(d) < 0) return;
-        const g = laneGlyphSpec(d, hasStraight, stemX, isMulti);
+        const g = laneGlyphSpec(d, hasStraight, stemX, isMulti, hasUturn);
         const X = (p) => cx + p[0] * g.mir * s;
         const Y = (p) => cy + p[1] * (cellH / 78);
         const pts = g.round ? roundLanePath(g.path, g.round, 15 * (g.head || 1)) : g.path;
         drawLaneArrowPath(cv, pts, X, Y, s, W * (g.widthScale || 1), c, g.head || 1);
     };
 
-    others.forEach((d) => one(d, dim));
+    others.forEach((d) => one(d, otherCol));
     follows.forEach((d) => one(d, lane.hi && !blocked ? col : dim));
     if (blocked) {
         const r = 13 * s;
@@ -351,7 +364,9 @@ function drawLaneRow(cv, L, cx, cy, col, dim, accent, opts) {
     const lineW = o.isBack ? 1.5 : Math.max(1.6, 2 * (h / LANE_H));
 
     const cCol = scaleAlpha(col, alpha);
-    const cDim = scaleAlpha(dim, alpha * (o.isBack ? 0.82 : 1));
+    const dimMul = alpha * (o.isBack ? 0.82 : 1);
+    const cDim = scaleAlpha(dim, dimMul);
+    const cDimCombo = scaleAlpha(liftComboDim(dim), dimMul);
     const ulAlpha = typeof o.underlineAlpha === 'number' ? o.underlineAlpha : (o.isBack ? 0 : 1);
     const cAcc = scaleAlpha(accent || col, alpha * ulAlpha);
 
@@ -387,7 +402,7 @@ function drawLaneRow(cv, L, cx, cy, col, dim, accent, opts) {
         if (ln.info === 'HOV' && !hasArrows) {
             drawHovDiamond(cv, lcx, cy, hovS, ln.hi ? cCol : cDim);
         } else {
-            drawBoldLaneArrows(cv, ln, lcx, cy, w, h, cCol, cDim);
+            drawBoldLaneArrows(cv, ln, lcx, cy, w, h, cCol, cDim, cDimCombo);
         }
         if (ulAlpha > 0.05 && ln.hi && ln.info !== 'BLOCKED') {
             cv.fillRect(Math.round(x + i * w + 4), Math.round(y0 + h + 3), Math.max(4, Math.round(w - 8)), 3, cAcc);

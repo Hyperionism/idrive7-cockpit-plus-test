@@ -105,6 +105,13 @@ module.exports = async function testMenu(save) {
         snapshot('qr');
         await tap('diagnostics-stopExport'); assert(!exportState.active);
         await tap('diagnostics-read'); assert.strictEqual(reads,1);
+        // v0.9.53: details opens built-in graphical sensors subpage directly inside STUDIO (no redundant row-back)
+        await tap('diagnostics-details');
+        assert(frame.targets.some(x=>x.key==='sensors-sensorPower'), 'details must open built-in graphical sensors subpage');
+        assert(!frame.targets.some(x=>x.key==='sensors-row-back'), 'submenus must not render redundant row-back');
+        await tap('sensors-sensorAux');
+        await tap('sensors-back');
+        assert(frame.targets.some(x=>x.key==='diagnostics-record'), 'returning from sensors must return to diagnostics');
         menu.update({telemetry:{carLocked:true}}); handlers.ST_OK(); assert.strictEqual(reads,1);
         update(0); await wait();
         await tap('diagnostics-back');
@@ -125,7 +132,7 @@ module.exports = async function testMenu(save) {
         update(68); await wait();
         await tap('hudCalib-calibDemo'); assert.strictEqual(calibDemoOn, false, 'calibDemo must allow stop while moving');
         update(0); await wait();
-        await tap('hudCalib-row-back');
+        await tap('hudCalib-back');
         await tap('hud-page1'); await tap('hud-hudShowTurn'); assert.strictEqual(values.hudShowTurn,false);
         await tap('hud-back'); await tap('home-layout'); assert(editing); snapshot('layout');
         // C037: layout renders all 6 rows on a single page (no layout-page1 pagination button)
@@ -149,7 +156,7 @@ module.exports = async function testMenu(save) {
         await tap('home-layout');
         assert(!frame.targets.some(x => x.key === 'layout-scene-switch'), 'obsolete cluster_all must not switch preview to HUD');
         values.posTarget = 'turn_card';
-        await tap('layout-row-back');
+        await tap('layout-back');
         menu.visible(false);
         // C039: software first-frame failure (Ui._image swallows error -> shown stays falsy) opens MAIN once without infinite loop
         gpu = false;
@@ -238,26 +245,100 @@ module.exports = async function testMenu(save) {
         let display;
         try {
             process.env.MGU_RENDERER = 'software';
-            const ui = {onVisible(){},isVisible:k=>k==='STUDIO',onClick(){}};
+            let visMain = false, grabbed = null, gpuShown = true, studioFocused = true, liveDiagOn = false;
+            const visHandlers = [], focusHandlers = [];
+            const ui = {
+                onVisible(fn){ visHandlers.push(fn); },
+                onFocus(fn){ focusHandlers.push(fn); },
+                isVisible:k=>k==='STUDIO' || (k==='MAIN' && visMain),
+                hasFocus:k=>k!=='STUDIO' || studioFocused,
+                onClick(){},
+            };
             display = new Display(ui,{info(){},warn(){},error(e){throw Error(e);}},spec,settings,()=>theme());
+            let onCcuFn = null;
             display.gpu = {
-                ready:true,native:true,touch:true,screen:HMI.screen,visible:true,
-                grab(){},place(){},claim(){},frame(out){assert(out.words().length>0);},
+                ready:true,native:true,touch:true,info:{controller:true},screen:HMI.screen,visible:true,
+                grab(v){ grabbed = v; },show(v){ gpuShown = v; this.visible = v; },place(){},claim(){},frame(out){assert(out.words().length>0);},
             };
             display._place();
             ui.image=(name,r)=>display.present(name,r,()=>Promise.resolve());
-            const live=createMenu({settings,ui,display,hideButton:id=>display.hideButton(id),log:ctx.log,canvas:(w,h)=>display.canvas(w,h)},{targets:{turn_card:{}},editing(){}});
+            const live=createMenu({
+                settings,ui,display,
+                controller:{ onInput(fn){ display.onCcu = fn; onCcuFn = fn; } },
+                hideButton:id=>display.hideButton(id),log:ctx.log,canvas:(w,h)=>display.canvas(w,h),
+            },{targets:{turn_card:{}},editing(){},recording:()=>({active:false,remainSec:0,exportState:{}}),sensors:()=>({}),diagActive(on){ liveDiagOn = Boolean(on); }});
             live.visible(true); await wait();
             // C039: bar=false + hideButton must keep barH=0 and remove hidden ST_* bar buttons from self-managed knob ring
             assert.strictEqual(display.barH(), 0, 'STUDIO barH() must be 0');
+            assert(display.headMax >= 720, 'v0.9.53: header opaque mask must be >= 720px to hide localized RHMI title');
             const ring = display._ring();
             assert.strictEqual(ring.length, 6, 'home knob ring must contain only the 6 visible items, got: ' + ring.map(r=>r.k).join(','));
             assert(!ring.some(r => r.k.indexOf('bar:ST_') === 0), 'hidden ST_* buttons must not appear in knob ring');
-            const row=display.pageTargets.find(x=>x.key==='home-hud');
-            assert(row);
-            [1,3].forEach(phase=>display._touch(phase,row.x+50,row.y+20));
-            await wait();
-            assert(display.pageTargets.some(x=>x.key==='hud-row-back'));
+            // v0.9.53: controller:true CCU routes directly into cockpit_menu -> rapid burst + auto-paging + parent focus memory + 1-level WEST back
+            assert(typeof onCcuFn === 'function', 'cockpit_menu must register controller.onInput');
+            const ccu = (n, pb, def) => {
+                if (display.gpu && display._shown()) onCcuFn({ frontRotaryEncoderOperation: n, frontRotaryEncoderPushButton: pb || 0, frontRotaryEncoderDeflection: def || 0 });
+            };
+            const rawCcu = (n, pb, def) => onCcuFn({ frontRotaryEncoderOperation: n, frontRotaryEncoderPushButton: pb || 0, frontRotaryEncoderDeflection: def || 0 });
+            // C041: rapid 3-step burst 10->11->12->13 on home must NOT drop steps during 40ms coalesce window -> lands on layout (index 3)
+            ccu(10, 0, 0);
+            ccu(11, 0, 0);
+            ccu(12, 0, 0);
+            ccu(13, 0, 0);
+            await new Promise(r => setTimeout(r, 65)); await wait();
+            ccu(13, 1, 0); ccu(13, 0, 0); await wait();
+            assert(display.pageTargets.some(x => x.key === 'layout-back'), 'rapid 10->11->12->13 burst must enter layout, not nav');
+            // Return to home (remembers layout=3), rapid reverse burst -2 + immediate press (within 40ms) -> enters nav (index 1)
+            ccu(13, 0, 10); ccu(13, 0, 0); await wait();
+            ccu(12, 0, 0); ccu(11, 0, 0); ccu(11, 1, 0); ccu(11, 0, 0); await wait();
+            assert(display.pageTargets.some(x => x.key === 'nav-mapHostMode'), 'reverse burst + immediate press must flush and enter nav');
+            // Return to home (index 1), +3 -> system (index 4)
+            ccu(11, 0, 10); ccu(11, 0, 0); await wait();
+            ccu(14, 0, 0);
+            await new Promise(r => setTimeout(r, 55)); await wait();
+            ccu(14, 1, 0); ccu(14, 0, 0); await wait(); // enter system -> lands directly on item 0 (enabled), page 1
+            assert(display.pageTargets.some(x => x.key === 'system-enabled'), 'entering system must land on page 1 item 0');
+            assert(!display.pageTargets.some(x => x.key === 'system-row-back'), 'no redundant row-back in submenus');
+            // Turn knob 5 steps down (rapid burst) -> auto-pages to page 2!
+            ccu(15, 0, 0); ccu(16, 0, 0); ccu(17, 0, 0); ccu(18, 0, 0); ccu(19, 0, 0);
+            await new Promise(r => setTimeout(r, 65)); await wait();
+            assert(!display.pageTargets.some(x => x.key === 'system-enabled'), 'turning knob past page 1 must auto-page to page 2');
+            // Tilt WEST (def=10) -> returns to home and remembers index 4 (system); +1 moves to diagnostics (index 5)!
+            ccu(19, 0, 10); ccu(19, 0, 0); await wait();
+            assert(display.pageTargets.some(x => x.key === 'home-system'), 'WEST tilt inside submenu must return to home');
+            ccu(20, 0, 0);
+            await new Promise(r => setTimeout(r, 55)); await wait();
+            ccu(20, 1, 0); ccu(20, 0, 0); await wait(); // press -> enters diagnostics (proves focus stayed on system=4, +1=diagnostics=5)
+            assert(display.pageTargets.some(x => x.key === 'diagnostics-record'), 'returning to home must remember parent selection');
+            assert.strictEqual(liveDiagOn, true, 'entering diagnostics must enable diagActive');
+            // C041 close order 1: MAIN opens over STUDIO without unfocus -> hides GPU, releases grab, drops diagActive, ignores late WEST packets
+            visMain = true;
+            visHandlers.forEach(fn => fn('MAIN', true));
+            assert.strictEqual(display._shown(), false, 'STUDIO must hide when MAIN is visible on top');
+            assert.strictEqual(gpuShown, false, 'STUDIO GPU overlay must hide when MAIN opens');
+            assert.strictEqual(grabbed, false, 'controller grab must release when MAIN opens');
+            assert.strictEqual(liveDiagOn, false, 'diagActive must release while MAIN covers STUDIO');
+            rawCcu(20, 0, 10); rawCcu(20, 0, 0); await wait(); // late WEST while covered must be ignored
+            visMain = false;
+            visHandlers.forEach(fn => fn('MAIN', false)); await wait();
+            assert.strictEqual(display._shown(), true, 'STUDIO must restore when MAIN closes');
+            assert.strictEqual(grabbed, true, 'controller grab must re-acquire when MAIN closes');
+            assert.strictEqual(liveDiagOn, true, 'diagActive must restore when MAIN closes');
+            assert(display.pageTargets.some(x => x.key === 'diagnostics-record'), 'late WEST while covered must not leave diagnostics');
+            // C041 close order 2: popup unfocus -> MAIN opens -> MAIN closes while unfocused -> focus returns -> grab MUST re-acquire
+            studioFocused = false;
+            focusHandlers.forEach(fn => fn('STUDIO', false));
+            assert.strictEqual(display._shown(), false, 'unfocused STUDIO must not be shown');
+            assert.strictEqual(grabbed, false, 'unfocused STUDIO must release controller grab');
+            visMain = true;
+            visHandlers.forEach(fn => fn('MAIN', true));
+            visMain = false;
+            visHandlers.forEach(fn => fn('MAIN', false));
+            assert.strictEqual(grabbed, false, 'grab must stay false while still unfocused');
+            studioFocused = true;
+            focusHandlers.forEach(fn => fn('STUDIO', true));
+            assert.strictEqual(display._shown(), true, 'STUDIO must show when focus returns');
+            assert.strictEqual(grabbed, true, 'controller grab MUST re-acquire when focus returns after MAIN closed while unfocused');
             live.visible(false);
         } finally {
             if (display) { clearInterval(display.keepTimer); display.gpu=null; }

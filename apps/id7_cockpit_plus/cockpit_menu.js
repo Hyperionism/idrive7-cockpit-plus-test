@@ -66,12 +66,19 @@ const names = {
     horzOff: ['Horizontal offset', '水平偏移', '水平偏移'],
     vertOff: ['Vertical offset', '垂直偏移', '垂直偏移'],
     classicMenu: ['Classic menu', '传统列表菜单', '傳統列表選單'],
+    sensorsPage: ['All sensor details', '全部传感器详情', '全部感測器詳情'],
+    sensorPower: ['Powertrain & efficiency', '动力与能耗', '動力與能耗'],
+    sensorTemps: ['Temperatures', '温度监测', '溫度監測'],
+    sensorChassis: ['Chassis & TPMS', '底盘与胎压', '底盤與胎壓'],
+    sensorAux: ['12V, UDS & memory', '12V、UDS 与内存', '12V、UDS 與記憶體'],
+    sensorNav: ['Navigation & vision', '导航与视觉状态', '導航與視覺狀態'],
 };
 
 const pages = {
     home: 'cluster nav hud layout system diagnostics',
     system: 'enabled driverProfileOwn displayTarget vehicle uiLanguage smartAlerts unitSystem tempUnit fuelEffUnit evEffUnit pressUnit coldOilC oilWarnC coolantWarnC gearboxWarnC classicMenu',
     diagnostics: 'record exportLogs stopExport read details alerts',
+    sensors: 'sensorPower sensorTemps sensorChassis sensorAux sensorNav read',
     cluster: 'clusterSpeedOverlay speedFontStyle speedScale speedPlate speedDisplayOffset ' +
         'widgetMedia mediaBackdrop mediaShowAlbum widgetTrip tripArcTheme widgetTpms ' +
         'gearDisplay brakeIndicator cabinTempDisplay hvSocGauge iceChargeBar cornerLeftDisplay cornerRightDisplay ' +
@@ -130,11 +137,71 @@ function createMenu(ctx, actions) {
         ? (id) => ctx.hideButton(id)
         : (ctx.display && typeof ctx.display.hideButton === 'function' ? (id) => ctx.display.hideButton(id) : null);
     if (hideBarBtn) ['ST_PREV', 'ST_NEXT', 'ST_OK', 'ST_BACK'].forEach(hideBarBtn);
-    let shown = false, focus = true, asleep = false, stopped = false, editing = false;
+    let shown = false, focus = true, covered = false, asleep = false, stopped = false, editing = false, diagOn = false;
     let page = 'home', index = 0, scene = 0, surface = null, dirty = true, pending = false;
     let language, generation = 0, nextSample = 0, telemetry, reading = false;
     let lastSnapshot = '', choice = null, axis = '', qr = null, bridge = null;
     let bridgeDropTimer = null, knobTimer = null, knobDelta = 0, fallbackDone = false;
+    let renderdPrev, inputSource = '';
+
+    const FALLBACK_OTHER_SCREENS = ['SETTINGS', 'MAIN', 'GENERAL', 'UNITS', 'ALERTS', 'CLUSTER', 'COCKPIT_NAV', 'LAYOUT_POS', 'HUD', 'HUD_CALIB', 'DIAG'];
+    function isCovered() {
+        const d = ctx.display;
+        if (d && typeof d._otherScreenVisible === 'function') return Boolean(d._otherScreenVisible());
+        if (!ui || typeof ui.isVisible !== 'function') return false;
+        if (ui.isVisible('SETTINGS')) return true;
+        const list = (ctx.spec && Array.isArray(ctx.spec.screens) && ctx.spec.screens.length)
+            ? ctx.spec.screens.map(s => s && s.name).filter(n => n && n !== 'STUDIO')
+            : FALLBACK_OTHER_SCREENS;
+        for (let i = 0; i < list.length; i++) {
+            if (ui.isVisible(list[i])) return true;
+        }
+        return false;
+    }
+
+    function resetRenderdCcu() { renderdPrev = undefined; inputSource = ''; clearKnob(); }
+
+    function handleCcuPacket(v, prevRef, fromRenderd) {
+        if (!v) return prevRef;
+        const n = v.frontRotaryEncoderOperation;
+        if (!Number.isInteger(n) || n < 0 || n > 65535) return prevRef;
+        const pb = v.frontRotaryEncoderPushButton, def = v.frontRotaryEncoderDeflection;
+        const pressed = pb === 1 || pb === 2 || /^DREHGEBER_(KURZ|LANG)_GEDRUECKT$/.test(pb);
+        let dir = '';
+        ['NORD', 'OST', 'SUED', 'WEST'].forEach((name, j) => {
+            if (def === 1 + j * 3 || def === 2 + j * 3 || (String(def).indexOf(name + '_') === 0 &&
+                /_(KURZ|LANG)_GEDRUECKT$/.test(def))) dir = name;
+        });
+        const old = prevRef;
+        const nextPrev = { n, pressed, dir };
+        if (!old) return nextPrev;
+        const delta = ((n - old.n + 32768) & 65535) - 32768;
+        if (pb === 15 && def === 15) return nextPrev;
+        if (pressed && !old.pressed) {
+            flushKnob();
+            go(keys()[index]);
+        } else if (dir && dir !== old.dir) {
+            if (dir === 'OST') { flushKnob(); go(keys()[index]); }
+            else if (dir === 'WEST' && fromRenderd) { flushKnob(); go('back'); }
+            else if (dir === 'NORD' || dir === 'SUED') move(dir === 'NORD' ? -1 : 1);
+        } else if (delta && Math.abs(delta) <= 64) {
+            queueKnob(Math.sign(delta) * Math.min(5, Math.abs(delta)));
+        }
+        return nextPrev;
+    }
+
+    if (ctx.controller && typeof ctx.controller.onInput === 'function') {
+        ctx.controller.onInput((v) => {
+            const d = ctx.display;
+            if (!active() || (d && d.own && !d.own()) || (d && typeof d._shown === 'function' && !d._shown())) {
+                resetRenderdCcu();
+                return;
+            }
+            if (inputSource && inputSource !== 'renderd') clearKnob();
+            inputSource = 'renderd';
+            renderdPrev = handleCcuPacket(v, renderdPrev, true);
+        });
+    }
 
     function wantsBridge() {
         const d = ctx.display;
@@ -158,10 +225,13 @@ function createMenu(ctx, actions) {
 
     function syncController(immediateDrop) {
         if (!wantsBridge()) {
-            clearKnob();
-            if (bridge && bridge.reset) bridge.reset();
+            if (immediateDrop || !active()) clearKnob();
+            if (bridge) {
+                clearKnob();
+                if (bridge.reset) bridge.reset();
+            }
             if (!bridge) return;
-            if (immediateDrop || !shown || asleep || !focus) {
+            if (immediateDrop || !shown || asleep || !focus || covered) {
                 teardownBridge();
                 return;
             }
@@ -183,31 +253,9 @@ function createMenu(ctx, actions) {
         function receive(v) {
             if (owner !== bridge || !v) return;
             if (!wantsBridge()) { prev = undefined; clearKnob(); return; }
-            const n = v.frontRotaryEncoderOperation;
-            if (!Number.isInteger(n) || n < 0 || n > 65535) return;
-            const pb = v.frontRotaryEncoderPushButton, def = v.frontRotaryEncoderDeflection;
-            const pressed = pb === 1 || pb === 2 || /^DREHGEBER_(KURZ|LANG)_GEDRUECKT$/.test(pb);
-            let dir = '';
-            ['NORD', 'OST', 'SUED', 'WEST'].forEach((name, j) => {
-                if (def === 1 + j * 3 || def === 2 + j * 3 || (String(def).indexOf(name + '_') === 0 &&
-                    /_(KURZ|LANG)_GEDRUECKT$/.test(def))) dir = name;
-            });
-            const old = prev;
-            prev = { n, pressed, dir };
-            if (!old) return;
-            const delta = ((n - old.n + 32768) & 65535) - 32768;
-            if (pb === 15 && def === 15) return;
-            if (pressed && !old.pressed) {
-                flushKnob();
-                go(keys()[index]);
-            } else if (dir && dir !== old.dir) {
-                // Note: WEST left-tilt is handled by BMW RHMI when controller=false;
-                // use knob-selectable Row 0 "Back" instead of redundant WEST->back.
-                if (dir === 'OST') { flushKnob(); go(keys()[index]); }
-                else if (dir === 'NORD' || dir === 'SUED') move(dir === 'NORD' ? -1 : 1);
-            } else if (delta && Math.abs(delta) <= 64) {
-                queueKnob(Math.sign(delta) * Math.min(5, Math.abs(delta)));
-            }
+            if (inputSource && inputSource !== 'bridge') clearKnob();
+            inputSource = 'bridge';
+            prev = handleCcuPacket(v, prev, false);
         }
         ctx.signals.watch('de.bmw.infotainment.controlelements.FrontCCU', '1',
             { statusRotaryEncoderState: receive }, ctx.log).then(sub => {
@@ -264,6 +312,9 @@ function createMenu(ctx, actions) {
             const v = telemetry || {};
             data.temps = [v.oilTempC, v.coolantTempC, v.gearboxOilC].map(n => Number.isFinite(n) ? Math.round(n) : '--').join(' / ') + ' C';
             data.read = reading ? t('Reading UDS...') : '--';
+        } else if (view === 'sensors') {
+            data.groups = typeof actions.sensors === 'function' ? (actions.sensors() || {}) : {};
+            data.read = reading ? t('Reading UDS...') : '--';
         } else if (view === 'hudCalib') {
             const hc = typeof actions.hudCalib === 'function' ? (actions.hudCalib() || {}) : {};
             const phone = hc.phone || {};
@@ -279,7 +330,7 @@ function createMenu(ctx, actions) {
         return data;
     }
 
-    function active() { return shown && focus && !asleep; }
+    function active() { return shown && focus && !asleep && !covered; }
     function targetKey() {
         const k = String(settings.get('posTarget') || '');
         return actions.targets[k] ? k : 'turn_card';
@@ -287,8 +338,8 @@ function createMenu(ctx, actions) {
     function target() { return actions.targets[targetKey()] || actions.targets.turn_card; }
 
     function keys() {
-        if (choice) return ['back'].concat(choice.options.map((v, i) => 'option' + i));
-        const base = pages[page].split(' ').filter(k => {
+        if (choice) return choice.options.map((v, i) => 'option' + i);
+        return pages[page].split(' ').filter(k => {
             if (k === 'yAxis') return !!target().yKey;
             if (k === 'stopExport') {
                 const ex = actions.recording().exportState;
@@ -299,11 +350,11 @@ function createMenu(ctx, actions) {
                 return !/^(scene|hudShowLanes|hudShowRoad|hudShowTurn|hudJunctionMode|hudJunctionTriggerM)$/.test(k);
             return true;
         });
-        return page === 'home' ? base : ['back'].concat(base);
     }
 
     function sync(immediateDrop) {
         syncController(immediateDrop);
+        if (!active()) resetRenderdCcu();
         if (!active() || !stopped) {
             axis = '';
             if (page === 'layout' && choice) { index = choice.parent; choice = null; }
@@ -311,6 +362,11 @@ function createMenu(ctx, actions) {
         if (!active() || (page !== 'diagnostics' && page !== 'hudCalib')) qr = null;
         const next = active() && stopped && page === 'layout';
         if (editing !== next) { editing = next; actions.editing(next); }
+        const nextDiag = active() && (page === 'diagnostics' || page === 'sensors');
+        if (diagOn !== nextDiag) {
+            diagOn = nextDiag;
+            if (typeof actions.diagActive === 'function') actions.diagActive(nextDiag);
+        }
     }
 
     function refresh() {
@@ -330,7 +386,7 @@ function createMenu(ctx, actions) {
         if (shown && !fallbackDone) {
             fallbackDone = true;
             visible(false);
-            ui.open('MAIN');
+            if (ui && typeof ui.open === 'function') ui.open('MAIN');
         }
     }
 
@@ -338,9 +394,10 @@ function createMenu(ctx, actions) {
         shown = on;
         lastSnapshot = ''; nextSample = 0; telemetry = null;
         focus = true;
+        covered = on ? isCovered() : false;
         generation++;
         if (!on) {
-            if (knobTimer) { clearTimeout(knobTimer); knobTimer = null; knobDelta = 0; }
+            resetRenderdCcu();
             surface = null; choice = null; axis = ''; qr = null;
             page = 'home'; index = 0;
             studioAssets.releaseAssets();
@@ -354,7 +411,7 @@ function createMenu(ctx, actions) {
         syncController(false);
         const sleep = !!(v.carLocked || v.huPowerOff);
         const stationary = v.speedKmh === 0 && !v.demo;
-        if (active() && !sleep && (page === 'diagnostics' || page === 'hudCalib') && Date.now() >= nextSample) {
+        if (active() && !sleep && (page === 'diagnostics' || page === 'hudCalib' || page === 'sensors') && Date.now() >= nextSample) {
             nextSample = Date.now() + 1000;
             refresh();
         }
@@ -369,7 +426,7 @@ function createMenu(ctx, actions) {
         if (pages[key]) { choice = null; axis = ''; }
         if (choice) {
             if (key !== 'back') {
-                const optIdx = keys().indexOf(key) - 1;
+                const optIdx = keys().indexOf(key);
                 const pick = optIdx >= 0 ? choice.options[optIdx] : null;
                 if (pick && (page !== 'layout' || stopped)) {
                     if (choice.key === 'scene') scene = pick[0];
@@ -388,7 +445,11 @@ function createMenu(ctx, actions) {
             if (page === 'hudCalib') {
                 page = 'hud';
                 const hi = keys().indexOf('hudCalib');
-                index = hi >= 0 ? hi : 1;
+                index = hi >= 0 ? hi : 0;
+            } else if (page === 'sensors') {
+                page = 'diagnostics';
+                const di = keys().indexOf('details');
+                index = di >= 0 ? di : 0;
             } else {
                 const prevPage = page;
                 page = 'home';
@@ -396,8 +457,8 @@ function createMenu(ctx, actions) {
             }
         } else if (pages[key]) {
             page = key;
-            // Land cleanly on first actionable row (Row 1, right below Row 0 "Back")
-            index = page === 'home' ? 0 : 1;
+            // Land directly on the 1st actionable item (no redundant Back row)
+            index = 0;
         } else if (key === 'classicMenu') {
             if (actions.classicMenu) actions.classicMenu();
         } else if (page === 'hudCalib') {
@@ -407,12 +468,17 @@ function createMenu(ctx, actions) {
                 if (stopped || (hc.demoSec || 0) > 0) actions.calibDemo();
             }
             else if (key === 'calibPhoneQr' && actions.calibPhoneQr) actions.calibPhoneQr();
-        } else if (page === 'diagnostics') {
+        } else if (page === 'diagnostics' || page === 'sensors') {
             if (key === 'read') {
                 if (reading) return;
                 reading = true;
                 const done = () => { reading = false; refresh(); };
                 Promise.resolve(actions.read()).then(done, done);
+            } else if (key === 'details') {
+                page = 'sensors';
+                index = 0;
+            } else if (page === 'sensors') {
+                // Selecting a sensor group refreshes the right pane immediately
             } else if (actions[key]) actions[key]();
         } else if (page === 'layout' && !stopped) return;
         else if (key === 'reset') actions.reset();
@@ -427,7 +493,7 @@ function createMenu(ctx, actions) {
                 const value = key === 'scene' ? scene : settings.get(key);
                 choice = { key, parent: index, options, value };
                 const curIdx = options.findIndex(v => v[0] === value);
-                index = curIdx >= 0 ? curIdx + 1 : 1;
+                index = curIdx >= 0 ? curIdx : 0;
             } else if (it) settings.cycle(key);
         }
         generation++; sync(false); refresh();
@@ -456,12 +522,12 @@ function createMenu(ctx, actions) {
         syncController(false);
         const list = keys();
         index = Math.min(index, list.length - 1);
-        const size = (page === 'home' || (page === 'layout' && !choice)) ? 6 : COUNT;
+        const size = (page === 'home' || (page === 'layout' && !choice) || page === 'sensors') ? 6 : COUNT;
         const start = Math.floor(index / size) * size;
         const view = page === 'home' ? list[index] : page;
         const data = snapshot(view);
         if (choice) data.title = choice.key === 'scene' ? word('scene') : t(settings.item(choice.key).label);
-        if (page === 'diagnostics' || page === 'hudCalib') {
+        if (page === 'diagnostics' || page === 'hudCalib' || page === 'sensors') {
             const key = JSON.stringify([generation, index, language, data]);
             if (key === lastSnapshot) return;
             lastSnapshot = key;
@@ -488,9 +554,8 @@ function createMenu(ctx, actions) {
         const focusedKey = choice ? choice.key : list[index];
         const rows = list.slice(start, start + size).map((key, i) => {
             const sel = index === i + start;
-            if (key === 'back') return { key: 'back', isBack: true, label: word('back'), selected: sel };
             if (choice) {
-                const opt = choice.options[i + start - 1];
+                const opt = choice.options[i + start];
                 return { key, label: t(opt[1]), checked: opt[0] === choice.value, selected: sel };
             }
             if (key === 'xAxis' || key === 'yAxis') {
@@ -550,12 +615,26 @@ function createMenu(ctx, actions) {
     }
 
     ui.onClick('BTN_STUDIO', () => ui.close('MAIN'));
-    function usingCcu() { return bridge && bridge.sub && bridge.sub.available; }
+    function usingCcu() {
+        const d = ctx.display;
+        return Boolean((bridge && bridge.sub && bridge.sub.available) ||
+            (d && d.own && d.own() && d.gpu && d.gpu.info && d.gpu.info.controller));
+    }
     ui.onClick('ST_PREV', () => { if (!usingCcu()) move(-1); });
     ui.onClick('ST_NEXT', () => { if (!usingCcu()) move(1); });
     ui.onClick('ST_OK', () => { if (!usingCcu()) go(keys()[index]); });
     ui.onClick('ST_BACK', () => go('back'));
     if (ctx.onLayout) ctx.onLayout(() => { syncController(false); lastSnapshot = ''; refresh(); });
+    if (ui.onVisible) ui.onVisible((name) => {
+        if (name === 'STUDIO') return;
+        const nextCov = isCovered();
+        if (nextCov !== covered) {
+            covered = nextCov;
+            generation++;
+            sync(covered);
+            refresh();
+        }
+    });
     if (ui.onFocus) ui.onFocus((name, on) => {
         if (name === 'STUDIO') { focus = on; generation++; sync(!on); refresh(); }
     });
@@ -604,10 +683,10 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
         cv.polyline([[x - 7 * d, y - 9], [x + 3 * d, y], [x - 7 * d, y + 9]], 2.8, color);
     }
 
-    const home = page === 'home', layout = page === 'layout' && !data.title;
-    const pageSize = (home || layout) ? 6 : COUNT;
+    const home = page === 'home', layout = page === 'layout' && !data.title, sensorsView = page === 'sensors';
+    const pageSize = (home || layout || sensorsView) ? 6 : COUNT;
     if (!home) { chevron(30, 31, -1, red); hit('back', 0, 0, 348, 60, () => go('back')); }
-    text(data.title || word(page), home ? 22 : 56, 41, 30, ink, 'left', 310);
+    text(data.title || (sensorsView ? word('sensorsPage') : word(page)), home ? 22 : 56, 41, 30, ink, 'left', 310);
     if (!home && count > pageSize) {
         text((Math.floor(index / pageSize) + 1) + ' / ' + Math.ceil(count / pageSize), 447, 39, 22, muted, 'center');
         [-1, 1].forEach(d => {
@@ -621,19 +700,13 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
     cv.fillRect(0, 60, 540, 1, '#26384c');
 
     rows.forEach((r, i) => {
-        const height = (home || layout) ? 56 : 68, y = 63 + i * (height + 2);
+        const height = (home || layout || sensorsView) ? 56 : 68, y = 63 + i * (height + 2);
         if (r.selected) {
             cv.rampRect(0, y, 540, height, 0, ['#8e211e', '#521619', '#200e14']);
             cv.fillRect(0, y, 5, height, red);
             cv.fillRect(0, y + height - 1, 540, 1, red);
         } else cv.fillRect(16, y + height - 1, 508, 1, '#1c2a3a');
 
-        if (r.isBack) {
-            chevron(32, y + height / 2, -1, r.selected ? ink : aqua);
-            text(r.label, 54, y + (height <= 56 ? 37 : 43), 25, r.selected ? ink : aqua, 'left', 400);
-            hit('row-back', 0, y, 540, height, () => go('back'));
-            return;
-        }
         if (home) {
             const c = r.selected ? ink : aqua;
             const x = 44, m = y + 28;
@@ -665,6 +738,23 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
         if (!layout || stopped) hit(r.key, 0, y, 540, height, () => go(r.key));
     });
     cv.fillRect(541, 0, 1, H, '#243548');
+
+    // Right pane: Built-in All Sensor Details (live UDS + SOME/IP telemetry)
+    if (view === 'sensors') {
+        const catMap = { sensorPower: 'power', sensorTemps: 'temps', sensorChassis: 'chassis', sensorAux: 'aux', sensorNav: 'nav' };
+        const catKey = catMap[focusedKey] || 'power';
+        const catTitleKey = catMap[focusedKey] ? focusedKey : 'sensorPower';
+        text(word(catTitleKey), 578, 41, 24, muted);
+        if (data.read && data.read !== '--') text(data.read, 1236, 41, 19, aqua, 'right', 260);
+        const rowsList = (data.groups && Array.isArray(data.groups[catKey])) ? data.groups[catKey] : [];
+        rowsList.slice(0, 6).forEach((pair, i) => {
+            const fy = 100 + i * 50;
+            text(String(pair[0] || ''), 578, fy, 20, muted, 'left', 260);
+            text(String(pair[1] != null ? pair[1] : '--'), 1236, fy, 20, ink, 'right', 390);
+            cv.fillRect(578, fy + 13, 658, 1, '#1f3042');
+        });
+        return;
+    }
 
     // Right pane: HUD Calibration (built-in subpage with QR + concise guidance)
     if (view === 'hudCalib') {
