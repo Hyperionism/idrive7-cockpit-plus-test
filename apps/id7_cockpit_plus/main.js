@@ -20,7 +20,9 @@ const { OverlayRenderer } = require('./overlay_renderer');
 const { CidVisionClient } = require('./cid_vision_client');
 const { DriverProfileStore, migrateLaneSettings } = require('./driver_profile');
 const { DiagRecorder } = require('./diag_recorder');
+const { renderQrPng } = require('./qr_gen');
 const { formatTemp, formatSpeed } = require('./units');
+const DONATE_URL = 'https://hyperionism.github.io/cockpit-plus-donate/';
 
 function asciiOnly(str) {
     const out = tr(String(str == null ? '' : str));
@@ -1274,6 +1276,25 @@ mgu.run({
             ui.open('UNITS');
         });
 
+        let cachedDonateQrPng = null;
+        function syncSupportScreen() {
+            const ver = (ctx.spec && ctx.spec.version) ? ('v' + ctx.spec.version) : '';
+            setTwoRow('SUPPORT_INFO', tr('Support the project') + ' · ' + tr('Voluntary donation'),
+                tr('Donations do not affect access to software features.') + ' | ' + DONATE_URL);
+            setTwoRow('SUPPORT_NOTICE', 'ID7 Cockpit+ ' + ver + ' · Copyright (C) 2026 Hyperionism',
+                'GPL-3.0-only · NO WARRANTY · Redistribute with LICENSE & NOTICE (Sec. 7) | github.com/Hyperionism/idrive7-cockpit-plus');
+            if (!cachedDonateQrPng) {
+                try { cachedDonateQrPng = renderQrPng(DONATE_URL, { size: 260 }); } catch (e) { /* ignore */ }
+            }
+            if (cachedDonateQrPng && typeof ui.image === 'function') {
+                ui.image('SUPPORT_QR', cachedDonateQrPng);
+            }
+        }
+        ui.onClick('BTN_SUPPORT', () => {
+            syncSupportScreen();
+            ui.open('SUPPORT');
+        });
+
         ui.onClick('BTN_ALERTS_MENU', openAlerts);
         function openAlerts() {
             alertsVisible = true;
@@ -1502,6 +1523,8 @@ mgu.run({
             if (name === 'MAIN') {
                 mainVisible = shown;
                 if (shown) tick(Date.now(), true);
+            } else if (name === 'SUPPORT') {
+                if (shown) syncSupportScreen();
             } else if (name === 'ALERTS') {
                 alertsVisible = shown;
                 if (shown) syncAlertPreviewStatus(computeModel(Date.now()));

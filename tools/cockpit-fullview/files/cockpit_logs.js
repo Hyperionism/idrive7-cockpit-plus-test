@@ -318,6 +318,14 @@ function extractNumericInstances(rawInst) {
     return out;
 }
 
+function formatProbeError(cmd, r) {
+    const safeCmd = /^[A-Za-z0-9._-]+$/.test(String(cmd || '')) ? String(cmd) : 'cmd';
+    if (!r) return '[' + safeCmd + ' err]';
+    const rawCode = r.error && r.error.code ? String(r.error.code) : String(r.status != null ? r.status : 'err');
+    const safeCode = /^[A-Za-z0-9._-]+$/.test(rawCode) ? rawCode : 'err';
+    return '[' + safeCmd + ' ' + safeCode + ']';
+}
+
 function formatUnitList(raw) {
     const lines = String(raw || '').split(/\r?\n/);
     const out = [];
@@ -330,19 +338,75 @@ function formatUnitList(raw) {
         for (let j = 0; j < 4; j++) {
             if (!/^[A-Za-z0-9@._:-]+$/.test(cols[j])) { ok = false; break; }
         }
-        if (ok) out.push(cols.slice(0, 4).join(' '));
+        if (ok) {
+            const unitName = cols[0].replace(/@[^\s]+(\.service)$/, '@<inst>$1');
+            out.push([unitName, cols[1], cols[2], cols[3]].join(' '));
+        }
     }
     return out.join('\n');
 }
 
 function formatUnitProbeResult(r) {
-    if (!r) return '[systemctl err]';
-    if (r.error || r.status !== 0) {
-        const rawCode = r.error && r.error.code ? String(r.error.code) : String(r.status != null ? r.status : 'err');
-        const code = /^[A-Za-z0-9._-]+$/.test(rawCode) ? rawCode : 'err';
-        return '[systemctl ' + code + ']';
-    }
+    if (!r || r.error || r.status !== 0) return formatProbeError('systemctl', r);
     return formatUnitList(r.stdout);
+}
+
+const VALID_UNIT_STATES = /^(?:enabled|enabled-runtime|linked|linked-runtime|alias|masked|masked-runtime|static|indirect|disabled|generated|transient|active|reloading|inactive|failed|activating|deactivating|maintenance|not-found|unknown)$/;
+
+function formatUnitStatesResult(r) {
+    if (!r) return formatProbeError('systemctl', r);
+    const lines = String(r.stdout || '').split(/\r?\n/);
+    const out = [];
+    for (let i = 0; i < lines.length && out.length < 20; i++) {
+        const tok = lines[i].trim();
+        if (VALID_UNIT_STATES.test(tok)) out.push(tok);
+    }
+    if (out.length) return out.join('\n');
+    if (r.error || r.status !== 0) return formatProbeError('systemctl', r);
+    return '';
+}
+
+function formatUptimeResult(r) {
+    if (!r || r.error || r.status !== 0) return formatProbeError('uptime', r);
+    const first = String(r.stdout || '').split(/\r?\n/)[0].trim();
+    return scrubText(first.slice(0, 160));
+}
+
+function formatDfResult(r) {
+    if (!r || r.error || r.status !== 0) return formatProbeError('df', r);
+    const lines = String(r.stdout || '').split(/\r?\n/);
+    const out = [];
+    for (let i = 0; i < lines.length && out.length < 16; i++) {
+        const line = lines[i].trim();
+        if (!line) continue;
+        const cols = line.split(/\s+/);
+        if (cols[0] === 'Filesystem' || /^(?:\/dev\/|tmpfs|overlay|none)/.test(cols[0])) {
+            out.push(scrubText(cols.slice(0, 6).join(' ')));
+        }
+    }
+    return out.join('\n');
+}
+
+function formatProcLinesResult(r) {
+    if (!r || r.error || r.status !== 0) return formatProbeError('sh', r);
+    const lines = String(r.stdout || '').split(/\r?\n/);
+    const out = [];
+    for (let i = 0; i < lines.length && out.length < 40; i++) {
+        const line = lines[i].trim();
+        if (/^\d+\s+[A-Za-z0-9._:+-]{1,32}$/.test(line)) out.push(line);
+    }
+    return out.join('\n');
+}
+
+function formatFontPathsResult(r) {
+    if (!r || r.error || r.status !== 0) return formatProbeError('sh', r);
+    const lines = String(r.stdout || '').split(/\r?\n/);
+    const out = [];
+    for (let i = 0; i < lines.length && out.length < 40; i++) {
+        const line = lines[i].trim();
+        if (/^\/(?:mnt\/dataro|opt\/hmi|usr\/share\/fonts)\/[A-Za-z0-9._\/-]+\.(?:ttf|ttc)$/i.test(line)) out.push(line);
+    }
+    return out.join('\n');
 }
 
 function probePmgSchemaIds(ifacesPath) {
@@ -512,24 +576,28 @@ function collectAndPack(opts) {
 
         // System info + journalctl logs (Linux MGU only)
         if (process.platform === 'linux') {
+            const spawnProbe = (cmd, args, timeout) => childProcess.spawnSync(cmd, args, {
+                encoding: 'utf8',
+                timeout: timeout || 2000,
+                maxBuffer: 4 * 1024 * 1024,
+            });
             const runCmdOut = (cmd, args, timeout) => {
-                const r = childProcess.spawnSync(cmd, args, { encoding: 'utf8', timeout: timeout || 2000, maxBuffer: 4 * 1024 * 1024 });
-                const err = r.error || r.status !== 0;
-                return (err ? '[' + cmd + ' ' + (r.error ? r.error.code : r.status) + '] ' + String(r.stderr || '').slice(0, 160) + '\n' : '') +
-                    String(r.stdout || '').trim();
+                const r = spawnProbe(cmd, args, timeout);
+                if (r.error || r.status !== 0) return formatProbeError(cmd, r);
+                return String(r.stdout || '').trim();
             };
             try {
                 const sysInfo = [
                     'date: ' + new Date().toISOString(),
-                    'uptime: ' + runCmdOut('uptime', [], 2000),
-                    'df: ' + runCmdOut('df', ['-h', '/var/opt', '/tmp', '/dev/shm'], 2000),
-                    'units_enabled: ' + runCmdOut('systemctl', ['is-enabled', 'cockpit-cid-vision.service', 'cockpit-lane-inject.service', 'cockpit-logs.socket'], 2000),
-                    'units_active: ' + runCmdOut('systemctl', ['is-active', 'cockpit-cid-vision.service', 'cockpit-lane-inject.service', 'cockpit-logs.socket'], 2000),
-                    'carplay_procs: ' + runCmdOut('sh', ['-c', 'n=0; for p in /proc/[0-9]*/comm; do [ -r "$p" ] || continue; read -r comm < "$p" 2>/dev/null || continue; case "$comm" in *[Cc]ar[Pp]lay*|*[Ii][Aa][Pp]*|*[Pp]roj*|*[Gg]uid*|*[Oo][Aa][Pp]*|*[Dd][Ii][Oo]*|*[Aa]pple*|*[Cc]onn*|*[Hh][Mm][Ii]*|*[Nn]av*|*[Ww]aze*|*[Cc]luster*|*[Nn]ode*) pid=${p#/proc/}; pid=${pid%/comm}; printf "%s %s\\n" "$pid" "$comm"; n=$((n+1)); [ "$n" -ge 40 ] && break;; esac; done'], 2000),
-                    'carplay_unit: ' + formatUnitProbeResult(spawnSync('systemctl', ['list-units', '--type=service', '--no-legend', '*carplay*', '*nav*'], { timeout: 2000, encoding: 'utf8' })),
+                    'uptime: ' + formatUptimeResult(spawnProbe('uptime', [], 2000)),
+                    'df: ' + formatDfResult(spawnProbe('df', ['-h', '/var/opt', '/tmp', '/dev/shm'], 2000)),
+                    'units_enabled: ' + formatUnitStatesResult(spawnProbe('systemctl', ['is-enabled', 'cockpit-cid-vision.service', 'cockpit-lane-inject.service', 'cockpit-logs.socket'], 2000)),
+                    'units_active: ' + formatUnitStatesResult(spawnProbe('systemctl', ['is-active', 'cockpit-cid-vision.service', 'cockpit-lane-inject.service', 'cockpit-logs.socket'], 2000)),
+                    'carplay_procs: ' + formatProcLinesResult(spawnProbe('sh', ['-c', 'n=0; for p in /proc/[0-9]*/comm; do [ -r "$p" ] || continue; read -r comm < "$p" 2>/dev/null || continue; case "$comm" in *[Cc]ar[Pp]lay*|*[Ii][Aa][Pp]*|*[Pp]roj*|*[Gg]uid*|*[Oo][Aa][Pp]*|*[Dd][Ii][Oo]*|*[Aa]pple*|*[Cc]onn*|*[Hh][Mm][Ii]*|*[Nn]av*|*[Ww]aze*|*[Cc]luster*|*[Nn]ode*) pid=${p#/proc/}; pid=${pid%/comm}; printf "%s %s\\n" "$pid" "$comm"; n=$((n+1)); [ "$n" -ge 40 ] && break;; esac; done'], 2000)),
+                    'carplay_unit: ' + formatUnitProbeResult(spawnProbe('systemctl', ['list-units', '--type=service', '--no-legend', '*carplay*', '*nav*'], 2000)),
                     'carplay_libs: ' + probeCarplayLibs('/proc'),
                     'pmg_schema_ids: ' + probePmgSchemaIds('/etc/oap/someip/someip-interfaces.json'),
-                    'font_dirs: ' + runCmdOut('sh', ['-c', 'find /mnt/dataro /opt/hmi /usr/share/fonts -maxdepth 5 \\( -iname "*.ttf" -o -iname "*.ttc" \\) 2>/dev/null | head -n 40'], 2000),
+                    'font_dirs: ' + formatFontPathsResult(spawnProbe('sh', ['-c', 'find /mnt/dataro /opt/hmi /usr/share/fonts -maxdepth 5 \\( -iname "*.ttf" -o -iname "*.ttc" \\) 2>/dev/null | head -n 40'], 2000)),
                 ].join('\n\n');
                 fs.writeFileSync(path.join(stageDir, 'system.txt'), scrubText(sysInfo), 'utf8');
             } catch (e) { /* ignore */ }
@@ -975,8 +1043,14 @@ module.exports = {
     buildNftInsertArgs,
     probePmgSchemaIds,
     probeCarplayLibs,
+    formatProbeError,
     formatUnitList,
     formatUnitProbeResult,
+    formatUnitStatesResult,
+    formatUptimeResult,
+    formatDfResult,
+    formatProcLinesResult,
+    formatFontPathsResult,
     collectAndPack,
     createLogExportServer,
     runDaemon,

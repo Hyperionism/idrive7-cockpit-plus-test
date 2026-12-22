@@ -270,7 +270,7 @@ const HUD_JUNCTION_BASE = { x: 446, y: 142, w: 208, h: 160 };
 const HUD_CID_LANE_BASE = { x: 426, y: 342, w: 248, h: 52 };
 const HUD_OPTICAL_BOTTOM = 394;
 // Optional Cluster transparent CID lane bar (bottom center OEM lane slot, above ETA pill)
-const CLUSTER_CID_LANE_BASE = { x: 828, y: 558, w: 264, h: 60 };
+const CLUSTER_CID_LANE_BASE = { x: 804, y: 546, w: 312, h: 72 };
 
 // Slot 0x100 (1088x480 at world 416,120): borderless side-bottom readouts leaving center route x=368..680 100% clear
 const MAP_SPEED_RECT = { x: 16, y: 325, w: 204, h: 84 };
@@ -1164,6 +1164,8 @@ class OverlayRenderer {
         this._effDisplay = { numAtMs: 0, barFuelL100: null, barEvKmKwh: null, numFuelL100: null, numEvKmKwh: null, mode: '' };
         this._backdropCache = null;
         this.hostConfigKey = '';
+        this._hostLostSince = 0;
+        this._lastHostRetryAt = 0;
         this.userMapMode = 'fullview_dials';
         this.hostModeActive = 'native';
         this.crHostLayers = false;
@@ -1248,7 +1250,8 @@ class OverlayRenderer {
         } catch (e) { /* non-fatal on read-only / Windows test paths */ }
     }
 
-    _syncMapHost(mode, featherMode, standbyCenter, panelAllowed, customFeatherPx) {
+    _syncMapHost(mode, featherMode, standbyCenter, panelAllowed, customFeatherPx, nowMs, sleeping) {
+        const now = typeof nowMs === 'number' ? nowMs : Date.now();
         const cleanMode = (mode === 'native' || mode === 'off')
             ? 'native'
             : ((mode === 'center_panel' || mode === 'center') ? 'center_panel' : 'fullview_dials');
@@ -1274,7 +1277,20 @@ class OverlayRenderer {
         if (!this.cr) return;
 
         const key = effectiveMode + '|' + maskModeNum + '|' + featherPx + '|' + (this.crHostMask ? '1' : '0');
-        if (key === this.hostConfigKey) return;
+        let needReconcile = false;
+        if (wantsHost && !sleeping) {
+            if (this.ready && this.wazeShowing && !this.isMapHostedLive()) {
+                if (!this._hostLostSince) this._hostLostSince = now;
+                if (now - this._hostLostSince >= 2000 && now - this._lastHostRetryAt >= 3000) {
+                    needReconcile = true;
+                }
+            } else {
+                this._hostLostSince = 0;
+            }
+        } else {
+            this._hostLostSince = 0;
+        }
+        if (key === this.hostConfigKey && !needReconcile) return;
         this.hostConfigKey = key;
 
         if (wantsHost) {
@@ -1283,6 +1299,7 @@ class OverlayRenderer {
                     ? Object.assign(this._fullviewHostRect(), { mask_mode: maskModeNum, mask_feather: featherPx })
                     : this._fullviewHostRect();
                 this.cr.host('panel', hostOpts);
+                if (needReconcile) this._lastHostRetryAt = now;
             }
         } else if (typeof this.cr.unhost === 'function') {
             this.cr.unhost('map');
@@ -1541,6 +1558,8 @@ class OverlayRenderer {
                 this._dropSpeedGpu();
             }
             this.hostConfigKey = '';
+            this._hostLostSince = 0;
+            this._lastHostRetryAt = 0;
             this._lastSlotCheck = 0;
             const keys = Object.keys(this.layers);
             for (let i = 0; i < keys.length; i++) {
@@ -1553,7 +1572,6 @@ class OverlayRenderer {
             const prev = this.hostingState;
             this.hostingState = (ev && ev.state) ? String(ev.state) : '';
             this.hostingReason = (ev && ev.reason) ? String(ev.reason) : '';
-            this.hostConfigKey = '';
             if (this.hostingState !== prev && typeof this.onHostStateChange === 'function') {
                 try { this.onHostStateChange(); } catch (e) { /* ignore */ }
             }
@@ -1562,7 +1580,6 @@ class OverlayRenderer {
             if (target !== 'map') return;
             const prev = this.mapHostedInto;
             this.mapHostedInto = (ev && ev.into) ? String(ev.into) : '';
-            this.hostConfigKey = '';
             if (this.mapHostedInto !== prev && typeof this.onHostStateChange === 'function') {
                 try { this.onHostStateChange(); } catch (e) { /* ignore */ }
             }
@@ -1670,7 +1687,8 @@ class OverlayRenderer {
             showMapOverlay = !canPanel && s.fallbackMapBar !== false && wazeOn && !phoneCallYield;
         }
         const wantHostMode = (panelAllowed && !isOuterOnlyMode) ? rawMapMode : 'native';
-        this._syncMapHost(wantHostMode, s.mapBezelFeather || 'standard', false, panelAllowed && !isOuterOnlyMode, s.mapBezelFeatherCustomPx);
+        const sleeping = Boolean(t.carLocked || t.huPowerOff);
+        this._syncMapHost(wantHostMode, s.mapBezelFeather || 'standard', false, panelAllowed && !isOuterOnlyMode, s.mapBezelFeatherCustomPx, now, sleeping);
         this._syncNativeMapZoom(s.nativeMapZoom);
 
         const hudCalibActive = Boolean(model.hudCalibActive);
@@ -2617,6 +2635,14 @@ class OverlayRenderer {
                     w: clW,
                     h: clH,
                 };
+                // Never allow custom lane bar nudge to enter KOMBI4 GEAR_WIN or M/BEV bottom safe zone
+                if (autoSafeBottom) {
+                    if (clRect.y + clRect.h > 642 && clRect.x + clRect.w > 1258) {
+                        clRect.y = Math.max(30, 642 - clH);
+                    }
+                } else if (clRect.y + clRect.h > 646 && clRect.x + clRect.w > 1378) {
+                    clRect.y = Math.max(30, 646 - clH);
+                }
                 if (preview === 'cluster_cid_lane' && !oemAmapLaneActive && !lanesOn) mark('panel', clRect, 'lane', showClusterLane);
                 if (showClusterLane) {
                     const lCl = this._ensureOrLocal('cluster_cid_lane', Object.assign({ target: 'panel', visible: true, z: 16 }, clRect));

@@ -2,7 +2,7 @@
   "id": "id7_cockpit_plus",
   "title": "Cockpit+",
   "description": "Cockpit+ for BMW iDrive 7 (KOMBI4 + HUD): calibrated KOMBI4 bezel SDF FullView with 340/7 halo & custom fade width, symmetric Center Small Map (0x203), Pure Stock 0x100+0x200 mode, smooth BC card cycling, camera-clearance turn card & ETA pill, and bold HUD navigation",
-  "version": "0.9.53",
+  "version": "0.10.1",
   "autostart": true,
   "license": "GPL-3.0-only",
   "vendor": "idrive7-cockpit-plus",
@@ -12,15 +12,68 @@
     "redline_nav.js": "apps/redline/nav.js"
   },
   "bundleNotices": [
-    "Cockpit+ (id7_cockpit_plus) - GNU General Public License v3.0 (GPL-3.0, see LICENSE).",
-    "Built upon chyiz/idrive7-cluster-plus (GPL-3.0) with Cockpit+ 5AU lane guidance, iOS turn card, ETA pill, and adjustable layout.",
+    "ID7 Cockpit+ (id7_cockpit_plus)",
+    "Copyright (C) 2026 Hyperionism (国境线)",
+    "Official Repository: https://github.com/Hyperionism/idrive7-cockpit-plus",
+    "Project Support Page: https://hyperionism.github.io/cockpit-plus-donate/",
     "",
-    "Bundled runtime dependencies retain their upstream licenses:",
-    "- kit/*, redline_hud_nav.js, redline_nav.js: MIT License (cauliflowermossgrape/idrive7-apps)",
-    "- cluster_render_client.js: MPL-2.0, Copyright (C) 2026 Robert Nisipeanu",
-    "- jpeg_decoder.js (jpeg-js 0.4.4): Apache-2.0 / BSD-3-Clause",
-    "- kit/fonts/{bold,gear,label,light,num}.json: Ubuntu Font Licence 1.0 (LICENSE-UbuntuFont.txt)",
-    "- latin_auto.pack, kit/fonts/cjk.json & cjk_gothic.pack: Noto Sans & Noto Sans CJK (SC/JP/TC/KR), SIL Open Font License 1.1 (LICENSE-NotoSansCJK.txt)",
+    "================================================================================",
+    "LICENSE & ADDITIONAL TERMS (GNU GPL v3.0 Section 7)",
+    "================================================================================",
+    "",
+    "This program is free software licensed under the GNU General Public License",
+    "version 3 (GPL-3.0-only), as published by the Free Software Foundation.",
+    "This program is distributed WITHOUT ANY WARRANTY (see GPL-3.0 Sections 15–16).",
+    "See the LICENSE file for the complete license text.",
+    "",
+    "Pursuant to Section 7 of the GNU General Public License version 3, the",
+    "following Additional Terms apply to the original ID7 Cockpit+ code and",
+    "derivative works based on it (upstream/third-party components listed below",
+    "retain their respective licenses):",
+    "",
+    "1. Preservation of Legal Notices and Author Attributions (GPL-3.0 Section 7(b)):",
+    "   Every copy, redistribution, pre-installed package (.mgu / .tgz), or modified",
+    "   version MUST preserve:",
+    "   - All copyright notices and SPDX license headers in source files;",
+    "   - This NOTICE file and the LICENSE file;",
+    "   - The author attribution (\"Hyperionism (国境线)\") and official repository URL",
+    "     in package metadata (app.json / component.json) and in the interactive",
+    "     in-vehicle \"Support & About\" screen (Appropriate Legal Notices under",
+    "     GPL-3.0 Section 5(d)).",
+    "",
+    "2. Prohibition of Origin Misrepresentation (GPL-3.0 Section 7(c) & Section 5(a)):",
+    "   Any modified version distributed to others MUST carry prominent notices",
+    "   stating that it has been modified, identifying the modifier and date of",
+    "   modification, and MUST be clearly distinguished from the original official",
+    "   ID7 Cockpit+ release by Hyperionism. Stripping author attribution or passing",
+    "   off a modified or resold build as official ID7 Cockpit+ violates this",
+    "   license and terminates license rights as provided in GPL-3.0 Section 8",
+    "   (subject to the cure and reinstatement provisions of Section 8).",
+    "",
+    "3. No Trademark or Brand Grant (GPL-3.0 Section 7(e)):",
+    "   Nothing in this license grants any right to use the names \"ID7 Cockpit+\",",
+    "   \"Cockpit+\", \"Hyperionism\", or \"国境线\" for commercial promotion, white-label",
+    "   rebranding, or endorsement of third-party products or paid installation",
+    "   services.",
+    "",
+    "4. Paid Distribution & Corresponding Source (GPL-3.0 Sections 6 & 10):",
+    "   Anyone who charges a fee for installing, bundling, or conveying this",
+    "   software MUST convey or offer the complete Corresponding Source Code",
+    "   (including all modifications) in accordance with GPL-3.0 Section 6, without",
+    "   imposing further restrictions prohibited by GPL-3.0 Section 10.",
+    "",
+    "================================================================================",
+    "UPSTREAM & THIRD-PARTY ATTRIBUTIONS",
+    "================================================================================",
+    "",
+    "- chyiz/idrive7-cluster-plus: GNU GPL v3.0",
+    "- cauliflowermossgrape/idrive7-apps (kit/*, redline_nav.js, redline_hud_nav.js): MIT License",
+    "- robertnisipeanu/idrive-apps (cluster-render client/protocol/kit): MPL-2.0",
+    "- robertnisipeanu/idrive-apps (cluster-render service, waze-on-cluster, robertn_waze_cluster): GPL-3.0-or-later",
+    "- jpeg-js 0.4.4 (jpeg_decoder.js): Apache-2.0 / BSD-3-Clause",
+    "- Ubuntu Font (kit/fonts/*.json): Ubuntu Font Licence 1.0",
+    "- Noto Sans & Noto Sans CJK (latin_auto.pack, cjk_gothic.pack): SIL Open Font License 1.1",
+    "- Cockpit Hangul (subset of Nanum Gothic Regular, Copyright (c) 2010 NHN Corporation): SIL Open Font License 1.1",
     "",
     "Cockpit Hangul is a renamed, unhinted Hangul subset of Nanum Gothic Regular.",
     "Source: https://github.com/google/fonts/tree/main/ofl/nanumgothic",
@@ -130,7 +183,7 @@
   "requires": {
     "cluster-render": "2.9.12",
     "waze-on-cluster": "2.9.14",
-    "cockpit-fullview": "1.2.19"
+    "cockpit-fullview": "1.2.20"
   },
   "signals": {
     "de.bmw.infotainment.controlelements.FrontCCU": {
@@ -451,7 +504,34 @@
           "BTN_UNITS_MENU",
           "Units & thresholds..."
         ],
-        "smartAlerts"
+        "smartAlerts",
+        [
+          "button",
+          "BTN_SUPPORT",
+          "Support & About..."
+        ]
+      ]
+    },
+    {
+      "name": "SUPPORT",
+      "kind": "menu",
+      "title": "Support & About",
+      "repoLink": false,
+      "items": [
+        [
+          "tworow",
+          "SUPPORT_INFO",
+          "Support the project"
+        ],
+        [
+          "tworow",
+          "SUPPORT_NOTICE",
+          "License & Attribution"
+        ],
+        [
+          "graphic",
+          "SUPPORT_QR"
+        ]
       ]
     },
     {

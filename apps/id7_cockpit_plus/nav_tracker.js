@@ -252,6 +252,18 @@ function decodeDescription(b, isHighwayExit) {
     return { road, exitBadge, shields };
 }
 
+function sanitizeRawMeters(rawD, fmtM) {
+    if (!isFinite(rawD) || rawD <= 0 || rawD >= 1000000) return null;
+    const m = Math.round(rawD);
+    if (typeof fmtM === 'number' && isFinite(fmtM) && fmtM >= 50 && m < 5) return null;
+    return m;
+}
+
+function nextIntSig(ni) {
+    if (!ni) return '';
+    return [ni.road || '', ni.dist || '', ni.unit || '', ni.rawMeters != null ? ni.rawMeters : ''].join('|');
+}
+
 function decodeEvent(e) {
     const u = unionOf(e);
     if (!u) return null;
@@ -259,10 +271,11 @@ function decodeEvent(e) {
 
     const fd = b && b.formattedDistance;
     const rawD = isObj(fd) ? Number(fd.rawDistance) : NaN;
-    const rawMeters = (isFinite(rawD) && rawD > 0 && rawD < 1000000) ? Math.round(rawD) : null;
 
     if (u.kind === 'passiveManeuver') {
         const d = distOf(b);
+        const fmtM = d.dist ? metres(d) : null;
+        const rawMeters = sanitizeRawMeters(rawD, fmtM);
         if (!d.dist && rawMeters === null) return null;
         const dtd = Number(b.distanceToDestination);
         const desc = decodeDescription(b, false);
@@ -290,6 +303,7 @@ function decodeEvent(e) {
 
     const base = baseDecodeEvent(e);
     if (!base) return null;
+    const rawMeters = sanitizeRawMeters(rawD, metres(base));
     if (u.kind === 'intersection' && base.dir === 'NONE' && b && b.turnDirection !== undefined) {
         const altDir = enumOf('TurnDirection', b.turnDirection);
         if (altDir) base.dir = altDir;
@@ -349,7 +363,8 @@ function decodeNextIntersection(v) {
     const d = distOf({ formattedDistance: v.distance });
     const desc = decodeDescription({ description: v.intersection }, false);
     const rawD = isObj(v.distance) ? Number(v.distance.rawDistance) : NaN;
-    const rawMeters = (isFinite(rawD) && rawD > 0 && rawD < 1000000) ? Math.round(rawD) : null;
+    const fmtM = d.dist ? metres(d) : null;
+    const rawMeters = sanitizeRawMeters(rawD, fmtM);
     if (!d.dist && !desc.road && rawMeters === null) return null;
     return {
         kind: 'turn',
@@ -679,6 +694,11 @@ class NavTracker {
         this.finalDest = null;
         this.emptyEventPolls = 0;
         this.zeroRemainSince = 0;
+        this._zeroFinalSince = 0;
+        this._hadValidFinalDest = false;
+        this._destClearedAt = -Infinity;
+        this._emptyPollsAfterDestClear = 0;
+        this._arrivedSuppressedKey = '';
         this.lanes = null;
         this.lanesAt = -Infinity;
         this.lanePromo = null;
@@ -779,6 +799,11 @@ class NavTracker {
         this.rangeSample = null;
         this.emptyEventPolls = 0;
         this.zeroRemainSince = 0;
+        this._zeroFinalSince = 0;
+        this._hadValidFinalDest = false;
+        this._destClearedAt = -Infinity;
+        this._emptyPollsAfterDestClear = 0;
+        this._arrivedSuppressedKey = '';
         this.lanes = null;
         this.lanePromo = null;
         this.routeEverHadNativeLanes = false;
@@ -902,8 +927,11 @@ class NavTracker {
             if (typeof act === 'boolean') this.route[src === 'carplay' ? 'carplay' : 'aa'] = act;
         } else if (name === 'conclusiveDart') {
             this.dart = decodeDart(v);
-            this.dartAt = now;
-            if (this.dart) this._noteManeuver(this.dart, now);
+            this.dartAt = this.dart ? now : -Infinity;
+            if (this.dart) {
+                this._arrivedSuppressedKey = '';
+                this._noteManeuver(this.dart, now);
+            }
         } else if (name === 'currentLaneGuiding') {
             const g = this.guideSource();
             if ((src === 'phone' && g === 'BMW') || (src === 'guidance' && (g === 'CAR_PLAY' || g === 'ANDROID_AUTO') && this.lanes && !decodeLanes(v))) {
@@ -952,9 +980,25 @@ class NavTracker {
             }
         } else if (name === 'nextIntersection') {
             this.rawNextIntersection = v;
+            const prevSig = nextIntSig(this.nextInt);
             const ni = decodeNextIntersection(v);
             this.nextInt = ni;
             if (ni) {
+                const sig = nextIntSig(ni);
+                if (this._arrivedSuppressedKey && sig !== this._arrivedSuppressedKey) {
+                    this._arrivedSuppressedKey = '';
+                    this._zeroFinalSince = 0;
+                } else if (this._zeroFinalSince > 0 && (now - this._zeroFinalSince >= 8000)) {
+                    if (prevSig && sig === prevSig) {
+                        if (!this._arrivedSuppressedKey) this._arrivedSuppressedKey = sig;
+                    } else {
+                        this._arrivedSuppressedKey = '';
+                        this._zeroFinalSince = 0;
+                    }
+                }
+                if (this._destClearedAt > -Infinity && now > this._destClearedAt) {
+                    this._emptyPollsAfterDestClear = 0;
+                }
                 this.nextIntAt = now;
                 this.nextIntEpoch = this.laneEpoch;
                 if (typeof ni.rawMeters === 'number') {
@@ -965,7 +1009,13 @@ class NavTracker {
                     if (typeof nm === 'number' && isFinite(nm) && nm > 0) {
                         this.nextIntMeters = Math.round(nm);
                         this.nextIntMetersAt = now;
+                    } else {
+                        this.nextIntMeters = null;
+                        this.nextIntMetersAt = -Infinity;
                     }
+                } else {
+                    this.nextIntMeters = null;
+                    this.nextIntMetersAt = -Infinity;
                 }
             } else {
                 this.nextIntAt = -Infinity;
@@ -996,8 +1046,14 @@ class NavTracker {
                     this.destAt = now;
                     if (di.remainMeters === 0 && (di.remainSec === null || di.remainSec <= 0)) {
                         if (!this.zeroRemainSince) this.zeroRemainSince = now;
+                        if (isFinalSrc && !this._zeroFinalSince) this._zeroFinalSince = now;
                     } else {
                         this.zeroRemainSince = 0;
+                        this._zeroFinalSince = 0;
+                        this._destClearedAt = -Infinity;
+                        this._emptyPollsAfterDestClear = 0;
+                        this._arrivedSuppressedKey = '';
+                        if (isFinalSrc) this._hadValidFinalDest = true;
                     }
                 }
             } else if (isFinalSrc) {
@@ -1006,6 +1062,12 @@ class NavTracker {
                 this.destAt = -Infinity;
                 this.finalDest = null;
                 this.zeroRemainSince = 0;
+                this._zeroFinalSince = 0;
+                if (this._hadValidFinalDest) {
+                    this._destClearedAt = now;
+                    this._emptyPollsAfterDestClear = 0;
+                    this._hadValidFinalDest = false;
+                }
             }
         }
 
@@ -1042,6 +1104,7 @@ class NavTracker {
         this.lastErr = null;
         if (r.events[0]) {
             this.emptyEventPolls = 0;
+            this._arrivedSuppressedKey = '';
             this.turn = Object.assign({}, r.events[0], {
                 then: staleThen(r.uids) ? null : thenOf(r.events[0], r.events[1]),
             });
@@ -1050,12 +1113,17 @@ class NavTracker {
             this.turnEpoch = this.laneEpoch;
         } else {
             this.emptyEventPolls++;
+            if (this._destClearedAt > -Infinity) this._emptyPollsAfterDestClear++;
             this.turn = null;
             this.turnAt = now;
             this.turnEpoch = 0;
-            if (this.emptyEventPolls >= 3 && (now - this.dartAt > STALE_MS) && (now - this.renderedTurnAt > STALE_MS)) {
+            const niExpired = (now - this.nextIntAt > STALE_MS);
+            const arrivedAfterNi = (this._emptyPollsAfterDestClear >= 3 && this._destClearedAt >= this.nextIntAt);
+            if ((niExpired || arrivedAfterNi) && (now - this.dartAt > STALE_MS) && (now - this.renderedTurnAt > STALE_MS)) {
                 this.nextInt = null;
+                this.nextIntEpoch = 0;
                 this.nextIntMeters = null;
+                this.nextIntMetersAt = -Infinity;
                 this.nextIntAt = -Infinity;
             }
         }
@@ -1096,7 +1164,17 @@ class NavTracker {
         const routeAlive = bmwActive || this.route.carplay === true || this.route.aa === true;
         const dartOk = this.dart && (now - this.dartAt <= STALE_MS || bmwActive);
         const renOk = this.renderedTurn && (now - this.renderedTurnAt <= STALE_MS || bmwActive);
-        const niOk = this.nextInt && routeAlive && (now - this.nextIntAt <= 30000);
+        const confirmedArrived = Boolean(this._zeroFinalSince > 0 && (now - this._zeroFinalSince >= 8000));
+        let niSuppressed = false;
+        if (confirmedArrived && !(this.turn && now - this.turnAt <= STALE_MS) && !dartOk && !renOk) {
+            if (!this._arrivedSuppressedKey && this.nextInt) {
+                this._arrivedSuppressedKey = nextIntSig(this.nextInt);
+            }
+            if (this.nextInt && this._arrivedSuppressedKey && nextIntSig(this.nextInt) === this._arrivedSuppressedKey) {
+                niSuppressed = true;
+            }
+        }
+        const niOk = this.nextInt && routeAlive && !niSuppressed && (now - this.nextIntAt <= 30000);
         let src = '';
         let m = null;
         if (this.turn && now - this.turnAt <= STALE_MS) {
@@ -1161,7 +1239,8 @@ class NavTracker {
         const guide = routeActive ? this.guideSource() : 'NONE';
 
         const showMeters = show ? eventDistMeters(show) : null;
-        const nxFresh = routeActive && this.nextIntMeters !== null && (mNow - this.nextIntMetersAt <= 3000);
+        const arrivedNoShow = Boolean(this._zeroFinalSince > 0 && (mNow - this._zeroFinalSince >= 8000) && !show);
+        const nxFresh = routeActive && !arrivedNoShow && this.nextIntMeters !== null && (mNow - this.nextIntMetersAt <= 3000);
         let turnDistMeters = null;
         if (routeActive) {
             if (nxFresh && (showMeters === null || Math.abs(showMeters - this.nextIntMeters) <= 250 || showMeters < 1000)) {

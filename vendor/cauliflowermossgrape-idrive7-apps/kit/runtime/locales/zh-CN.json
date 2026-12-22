@@ -568,7 +568,7 @@
   "BMW OEM native": "原厂样式",
   "Amap lane style": "高德车道样式",
   "Show redrawn lanes (default)": "显示重绘车道 (默认)",
-  "Use OEM lanes": "接入原厂车道",
+  "Use OEM lanes": "接入原厂车道 (实验性)",
   "Gear digit position": "档位数字显示位置",
   "Off (default)": "关闭 (默认)",
   "Full-screen map edge fade width": "全屏地图边缘过渡宽度",
@@ -581,5 +581,11 @@
   "Cluster outer UI": "仪表外圈读数",
   "HUD overall": "HUD 整体位置",
   "Cockpit+ HUD guidance": "Cockpit+ 导航组件位置",
-  "Graphical menu": "返回图形化菜单"
+  "Graphical menu": "返回图形化菜单",
+  "Support & About...": "支持项目与关于...",
+  "Support & About": "支持项目与关于",
+  "Support the project": "支持项目",
+  "Voluntary donation": "自愿捐赠",
+  "Donations do not affect access to software features.": "捐赠不影响软件功能的使用。",
+  "License & Attribution": "开源协议与署名声明"
 }

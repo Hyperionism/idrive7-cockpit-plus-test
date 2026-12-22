@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Hyperionism (ID7 Cockpit+ Contributors)
 'use strict';
 /**
  * studio_assets.js - Compact pre-baked OEM KOMBI4, night windshield HUD, and 3D junction

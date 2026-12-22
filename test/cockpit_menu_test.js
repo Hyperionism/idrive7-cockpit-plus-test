@@ -298,7 +298,8 @@ module.exports = async function testMenu(save) {
             await new Promise(r => setTimeout(r, 55)); await wait();
             ccu(14, 1, 0); ccu(14, 0, 0); await wait(); // enter system -> lands directly on item 0 (enabled), page 1
             assert(display.pageTargets.some(x => x.key === 'system-enabled'), 'entering system must land on page 1 item 0');
-            assert(!display.pageTargets.some(x => x.key === 'system-row-back'), 'no redundant row-back in submenus');
+            assert.strictEqual(display.pageTargets.filter(x => x.key === 'system-rowBack').length, 0, 'controller=true must have zero trailing rowBack');
+            assert.strictEqual(display.pageTargets.filter(x => x.key === 'system-back').length, 1, 'controller=true has exactly 1 header system-back');
             // Turn knob 5 steps down (rapid burst) -> auto-pages to page 2!
             ccu(15, 0, 0); ccu(16, 0, 0); ccu(17, 0, 0); ccu(18, 0, 0); ccu(19, 0, 0);
             await new Promise(r => setTimeout(r, 65)); await wait();
@@ -339,6 +340,63 @@ module.exports = async function testMenu(save) {
             focusHandlers.forEach(fn => fn('STUDIO', true));
             assert.strictEqual(display._shown(), true, 'STUDIO must show when focus returns');
             assert.strictEqual(grabbed, true, 'controller grab MUST re-acquire when focus returns after MAIN closed while unfocused');
+            // v0.10.1 C042: controller=false appends distinct trailing 'rowBack' (system-rowBack, never colliding with header system-back)
+            display.gpu.info.controller = false;
+            live.visible(false);
+            live.visible(true); await wait();
+            // Navigate via touch/click into system -> lands on system-enabled (index 0)
+            const sysTgt = display.pageTargets.find(x => x.key === 'home-system');
+            assert(sysTgt, 'home-system target must exist');
+            sysTgt.run(); await wait();
+            assert(display.pageTargets.some(x => x.key === 'system-enabled'), 'controller=false entering system still lands on item 0');
+            // Wrap -1 (ST_PREV) -> last page has distinct header system-back (1) + trailing system-rowBack (1)
+            const onPrev = ui._clicks && ui._clicks.ST_PREV;
+            if (typeof onPrev === 'function') { onPrev(); await wait(); }
+            else { live.update({ telemetry: { speedKmh: 0 } }); await wait(); }
+            assert.strictEqual(display.pageTargets.filter(x => x.key === 'system-back').length, 1, 'header system-back must be unique');
+            // Enter last page directly via about check & test live controller flip false -> true
+            const aboutKeys = require(path.join(app, 'cockpit_menu')).pages.system.split(' ');
+            assert(aboutKeys.indexOf('about') >= 0, 'system page must include Support & About entry');
+            // Flip controller false -> true while in submenu: update() must detect change, clamp index & remove rowBack
+            display.gpu.info.controller = true;
+            live.update({ telemetry: { speedKmh: 0 } }); await wait();
+            assert.strictEqual(display.pageTargets.filter(x => x.key === 'system-rowBack').length, 0, 'controller flip false->true must remove trailing rowBack immediately');
+            // T031: Verify Studio Support & About page renders with ZERO truncation ('...') across EN / zh-CN / zh-TW
+            const origCanvas = display.canvas.bind(display);
+            let texts = [];
+            display.canvas = (w, h) => {
+                const r = origCanvas(w, h);
+                const origText = r.text.bind(r);
+                r.text = (s, ...rest) => { texts.push(String(s)); return origText(s, ...rest); };
+                return r;
+            };
+            try {
+                for (const lc of ['en', 'zh-CN', 'zh-TW']) {
+                    lang.setLanguage(lc);
+                    live.visible(false);
+                    live.visible(true); await wait();
+                    const sTgt = display.pageTargets.find(x => x.key === 'home-system');
+                    sTgt.run(); await wait();
+                    let aboutTgt = display.pageTargets.find(x => x.key === 'system-about');
+                    for (let p = 0; p < 6 && !aboutTgt; p++) {
+                        const nxt = display.pageTargets.find(x => x.key === 'system-page1');
+                        if (!nxt) break;
+                        nxt.run(); await wait();
+                        aboutTgt = display.pageTargets.find(x => x.key === 'system-about');
+                    }
+                    assert(aboutTgt, 'system-about target must be reachable for ' + lc);
+                    texts = [];
+                    aboutTgt.run(); await wait();
+                    assert(texts.length > 0, 'about page must draw text for ' + lc);
+                    const truncated = texts.filter(s => s.indexOf('...') >= 0);
+                    assert.strictEqual(truncated.length, 0, 'Studio about page must NOT truncate text in ' + lc + ', got: ' + JSON.stringify(truncated));
+                    assert(texts.some(s => s.indexOf('Hyperionism/idrive7-cockpit-plus') >= 0), 'about page must show full repo path in ' + lc);
+                    assert(texts.some(s => s.indexOf('hyperionism.github.io/cockpit-plus-donate') >= 0), 'about page must show full donate URL in ' + lc);
+                }
+            } finally {
+                display.canvas = origCanvas;
+                lang.setLanguage(original);
+            }
             live.visible(false);
         } finally {
             if (display) { clearInterval(display.keepTimer); display.gpu=null; }

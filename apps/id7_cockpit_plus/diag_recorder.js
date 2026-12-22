@@ -155,6 +155,8 @@ class DiagRecorder {
         this._lastMediaSource = '';
         this.framesWritten = 0;
         this.eventsWritten = 0;
+        this._hasTraceCache = false;
+        this._hasTraceCheckedAt = 0;
         this.session = require('crypto').randomBytes(8).toString('hex');
         this.expiresAt = now + this.maxRecordMs;
         this._lastFlushMs = now;
@@ -182,7 +184,19 @@ class DiagRecorder {
         this.flush(now);
         this.active = false;
         this.expiresAt = 0;
+        this._hasTraceCheckedAt = 0;
         return true;
+    }
+
+    _probeTraceFilesOnDisk() {
+        if (!this.tracePath) return false;
+        const paths = [this.tracePath, this.tracePath + '.1'];
+        for (let i = 0; i < paths.length; i++) {
+            try {
+                if (fs.existsSync(paths[i]) && fs.statSync(paths[i]).size > 0) return true;
+            } catch (e) { /* ignore */ }
+        }
+        return false;
     }
 
     getStatus(nowMs) {
@@ -191,8 +205,17 @@ class DiagRecorder {
             this.stop('ttl_30m', now);
         }
         const remainSec = this.active ? Math.max(0, Math.ceil((this.expiresAt - now) / 1000)) : 0;
+        let hasTrace = Boolean(this.eventsWritten > 0);
+        if (!hasTrace) {
+            if (!this._hasTraceCheckedAt || (now - this._hasTraceCheckedAt) >= 5000 || now < this._hasTraceCheckedAt) {
+                this._hasTraceCache = this._probeTraceFilesOnDisk();
+                this._hasTraceCheckedAt = now;
+            }
+            hasTrace = Boolean(this._hasTraceCache);
+        }
         return {
             active: this.active,
+            hasTrace,
             remainSec,
             events: this.eventsWritten,
             frames: this.framesWritten,
@@ -376,7 +399,6 @@ class DiagRecorder {
         const now = typeof nowMs === 'number' ? nowMs : Date.now();
         this._lastFlushMs = now;
         const lines = this._queue.splice(0, this._queue.length);
-        this.eventsWritten += lines.length;
         try {
             if (fs.existsSync(this.tracePath)) {
                 const st = fs.statSync(this.tracePath);
@@ -385,6 +407,9 @@ class DiagRecorder {
                 }
             }
             fs.appendFileSync(this.tracePath, lines.join('\n') + '\n', 'utf8');
+            this.eventsWritten += lines.length;
+            this._hasTraceCache = true;
+            this._hasTraceCheckedAt = now;
         } catch (e) { /* ignore write failure */ }
     }
 

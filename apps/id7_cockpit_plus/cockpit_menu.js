@@ -1,11 +1,14 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Hyperionism (ID7 Cockpit+ Contributors)
 'use strict';
 
-// Studio v2.1: OEM-grade graphical menu for BMW iDrive 7 (MGU).
+// Studio v2.2: OEM-grade graphical menu for BMW iDrive 7 (MGU).
 // Strict Node 8.16.2 (ES2017): no optional chaining, no ??, no parameterless catch.
 const { Canvas } = require('./kit/canvas');
 const { t, getLanguage } = require('./kit/i18n');
 const studioAssets = require('./studio_assets');
 const W = 1280, H = 416, COUNT = 5;
+const DONATE_URL = 'https://hyperionism.github.io/cockpit-plus-donate/';
 
 const names = {
     home: ['Cockpit+', 'Cockpit+', 'Cockpit+'],
@@ -16,16 +19,23 @@ const names = {
     layout: ['Position editor', '位置编辑', '位置編輯'],
     system: ['System settings', '系统设置', '系統設定'],
     diagnostics: ['Diagnostics & logs', '诊断与日志', '診斷與日誌'],
-    record: ['Record logs (30 min)', '录制日志', '錄製日誌'],
+    record: ['Record full diagnostic logs', '录制全量诊断日志', '錄製全量診斷日誌'],
     stop: ['Stop recording', '停止录制', '停止錄製'],
     exportLogs: ['Export via phone QR', '打包并导出', '打包並匯出'],
-    finish: ['Stop & export', '停止并导出', '停止並匯出'],
+    exportBasic: ['Export basic logs', '导出基础日志', '匯出基礎日誌'],
+    exportFull: ['Export full logs', '导出全量日志', '匯出全量日誌'],
+    finish: ['Stop & export full logs', '停止并导出全量日志', '停止並匯出全量日誌'],
     refreshLogs: ['Update archive', '重新打包', '重新打包'],
     stopExport: ['Stop sharing', '关闭共享', '關閉共享'],
     packing: ['Packing logs...', '正在打包…', '正在打包…'],
     scan: ['Scan to download', '扫码下载日志', '掃碼下載日誌'],
     scanCalib: ['Scan to calibrate', '手机扫码微调', '手機掃碼微調'],
     failed: ['Export failed', '导出失败', '匯出失敗'],
+    diagModeBasic: ['Basic logs only (record first for issues)', '当前仅含基础日志（排障请先录制）', '目前僅含基礎日誌（排障請先錄製）'],
+    diagModeFull: ['Full trace ready to export', '已录制全量轨迹，可直接导出', '已錄製全量軌跡，可直接匯出'],
+    diagModeRec: ['Recording full diagnostic logs', '全量诊断日志录制中', '全量診斷日誌錄製中'],
+    diagDiff1: ['Basic: snapshot, system logs & saved traces', '基础日志：含快照、系统日志及已有轨迹', '基礎日誌：含快照、系統日誌及已有軌跡'],
+    diagDiff2: ['Full: record -> reproduce -> stop & export', '全量日志：先录制复现问题再导出', '全量日誌：先錄製復現問題再匯出'],
     calibBox: ['Crosshair (30s)', '十字准星', '十字準星'],
     calibDemo: ['Demo replay (30s)', '效果演示', '效果演示'],
     calibPhoneQr: ['Phone QR tuning', '手机扫码微调', '手機掃碼微調'],
@@ -57,6 +67,17 @@ const names = {
     road: ['Park Avenue', '芙蓉西路', '芙蓉西路'],
     exit: ['Exit', '出口', '出口'],
     back: ['Back', '返回', '返回'],
+    backParent: ['< Back to previous menu', '< 返回上一级', '< 返回上一級'],
+    about: ['Support & About', '支持项目与关于', '支持專案與關於'],
+    aboutSupport: ['Support the project', '支持项目', '支持專案'],
+    aboutVoluntary: ['Voluntary donation', '自愿捐赠', '自願捐贈'],
+    aboutNoRestrict: ['Donations never restrict any features.', '捐赠不影响软件功能的使用。', '捐贈不影響軟體功能的使用。'],
+    aboutScanHint: ['Scan while parked to open support page', '请停车后使用手机扫码打开支持页', '請停車後使用手機掃碼開啟支持頁'],
+    aboutLicense: ['License & Attribution', '开源协议与署名声明', '開源協議與署名聲明'],
+    aboutAuthor: ['Copyright (C) 2026 Hyperionism', '版权所有 (C) 2026 Hyperionism', '版權所有 (C) 2026 Hyperionism'],
+    aboutGpl1: ['GPL-3.0-only · NO WARRANTY', 'GPL-3.0 协议 · 按现状提供无担保', 'GPL-3.0 協議 · 按現狀提供無擔保'],
+    aboutGpl2: ['Keep attribution & notices (Sec. 7)', '再分发与修改须保留署名与许可', '再分發與修改須保留署名與許可'],
+    aboutFullLic: ['Full LICENSE & NOTICE on GitHub:', '完整 LICENSE 与 NOTICE 见仓库：', '完整 LICENSE 與 NOTICE 見倉庫：'],
     on: ['On', '开启', '開啟'], off: ['Off', '关闭', '關閉'],
     version: ['Version', '版本', '版本'],
     valid: ['Valid for', '有效期', '有效期'],
@@ -76,7 +97,8 @@ const names = {
 
 const pages = {
     home: 'cluster nav hud layout system diagnostics',
-    system: 'enabled driverProfileOwn displayTarget vehicle uiLanguage smartAlerts unitSystem tempUnit fuelEffUnit evEffUnit pressUnit coldOilC oilWarnC coolantWarnC gearboxWarnC classicMenu',
+    system: 'enabled driverProfileOwn displayTarget vehicle uiLanguage smartAlerts unitSystem tempUnit fuelEffUnit evEffUnit pressUnit coldOilC oilWarnC coolantWarnC gearboxWarnC about classicMenu',
+    about: 'aboutSupport aboutLicense',
     diagnostics: 'record exportLogs stopExport read details alerts',
     sensors: 'sensorPower sensorTemps sensorChassis sensorAux sensorNav read',
     cluster: 'clusterSpeedOverlay speedFontStyle speedScale speedPlate speedDisplayOffset ' +
@@ -299,6 +321,7 @@ function createMenu(ctx, actions) {
             data.rss = mb(mem.rss); data.heap = mb(mem.heapUsed); data.external = mb(mem.external);
             const st = actions.recording();
             data.active = st.active;
+            data.hasTrace = Boolean(st.hasTrace || st.active);
             const ex = st.exportState || {};
             data.busy = !!ex.busy; data.failed = !!ex.error;
             data.url = !st.active && ex.active && !ex.busy && !ex.error ? ex.url : '';
@@ -326,6 +349,9 @@ function createMenu(ctx, actions) {
             data.url = phone.active && phone.url ? phone.url : '';
             data.shortUrl = data.url ? data.url.split('?')[0] : '';
             data.remainSec = phone.remainSec || 0;
+        } else if (view === 'about') {
+            data.version = (ctx.spec && ctx.spec.version) ? ('v' + ctx.spec.version) : '';
+            data.url = DONATE_URL;
         }
         return data;
     }
@@ -337,9 +363,15 @@ function createMenu(ctx, actions) {
     }
     function target() { return actions.targets[targetKey()] || actions.targets.turn_card; }
 
+    let lastNeedsBack = false;
+    function needsBackRow() {
+        const d = ctx.display;
+        return Boolean(page !== 'home' && !choice && d && d.gpu && d.gpu.info && d.gpu.info.controller === false);
+    }
+
     function keys() {
         if (choice) return choice.options.map((v, i) => 'option' + i);
-        return pages[page].split(' ').filter(k => {
+        const list = pages[page].split(' ').filter(k => {
             if (k === 'yAxis') return !!target().yKey;
             if (k === 'stopExport') {
                 const ex = actions.recording().exportState;
@@ -350,6 +382,8 @@ function createMenu(ctx, actions) {
                 return !/^(scene|hudShowLanes|hudShowRoad|hudShowTurn|hudJunctionMode|hudJunctionTriggerM)$/.test(k);
             return true;
         });
+        if (needsBackRow()) list.push('rowBack');
+        return list;
     }
 
     function sync(immediateDrop) {
@@ -359,7 +393,7 @@ function createMenu(ctx, actions) {
             axis = '';
             if (page === 'layout' && choice) { index = choice.parent; choice = null; }
         }
-        if (!active() || (page !== 'diagnostics' && page !== 'hudCalib')) qr = null;
+        if (!active() || (page !== 'diagnostics' && page !== 'hudCalib' && page !== 'about')) qr = null;
         const next = active() && stopped && page === 'layout';
         if (editing !== next) { editing = next; actions.editing(next); }
         const nextDiag = active() && (page === 'diagnostics' || page === 'sensors');
@@ -409,13 +443,22 @@ function createMenu(ctx, actions) {
         const v = model.telemetry || {};
         if (shown) telemetry = v;
         syncController(false);
+        const curNeedsBack = needsBackRow();
+        const backChanged = curNeedsBack !== lastNeedsBack;
+        if (backChanged) {
+            lastNeedsBack = curNeedsBack;
+            const maxIdx = Math.max(0, keys().length - 1);
+            if (index > maxIdx) index = maxIdx;
+            lastSnapshot = '';
+            generation++;
+        }
         const sleep = !!(v.carLocked || v.huPowerOff);
         const stationary = v.speedKmh === 0 && !v.demo;
         if (active() && !sleep && (page === 'diagnostics' || page === 'hudCalib' || page === 'sensors') && Date.now() >= nextSample) {
             nextSample = Date.now() + 1000;
             refresh();
         }
-        if (asleep === sleep && stopped === stationary && language === getLanguage()) return;
+        if (!backChanged && asleep === sleep && stopped === stationary && language === getLanguage()) return;
         if (asleep !== sleep) lastSnapshot = '';
         asleep = sleep; stopped = stationary; language = getLanguage();
         sync(sleep); refresh();
@@ -423,6 +466,7 @@ function createMenu(ctx, actions) {
 
     function go(key) {
         if (!active() || !key) return;
+        if (key === 'rowBack') key = 'back';
         if (pages[key]) { choice = null; axis = ''; }
         if (choice) {
             if (key !== 'back') {
@@ -450,6 +494,10 @@ function createMenu(ctx, actions) {
                 page = 'diagnostics';
                 const di = keys().indexOf('details');
                 index = di >= 0 ? di : 0;
+            } else if (page === 'about') {
+                page = 'system';
+                const ai = keys().indexOf('about');
+                index = ai >= 0 ? ai : 0;
             } else {
                 const prevPage = page;
                 page = 'home';
@@ -520,7 +568,9 @@ function createMenu(ctx, actions) {
 
     function paint() {
         syncController(false);
+        lastNeedsBack = needsBackRow();
         const list = keys();
+        if (index >= list.length) index = Math.max(0, list.length - 1);
         index = Math.min(index, list.length - 1);
         const size = (page === 'home' || (page === 'layout' && !choice) || page === 'sensors') ? 6 : COUNT;
         const start = Math.floor(index / size) * size;
@@ -562,7 +612,15 @@ function createMenu(ctx, actions) {
                 const n = settings.get(key === 'xAxis' ? target().xKey : target().yKey);
                 return { key, label: word(key), value: axis === key ? word('adjust') : n + ' px', selected: sel };
             }
-            if (key === 'exportLogs') return { key, label: word(data.busy ? 'packing' : data.active ? 'finish' : data.url ? 'refreshLogs' : key), selected: sel };
+            if (key === 'exportLogs') {
+                const lblKey = data.busy ? 'packing'
+                    : (data.active ? 'finish'
+                        : (data.url ? 'refreshLogs' : (data.hasTrace ? 'exportFull' : 'exportBasic')));
+                return { key, label: word(lblKey), selected: sel };
+            }
+            if (key === 'rowBack') return { key: 'rowBack', label: word('backParent'), selected: sel, isBackRow: true };
+            if (key === 'aboutSupport') return { key, label: word('aboutSupport'), value: word('aboutVoluntary'), selected: sel };
+            if (key === 'aboutLicense') return { key, label: word('aboutLicense'), value: 'GPL-3.0 + Sec. 7', selected: sel };
             if (key === 'hudCalib') return { key, label: word('hudCalib'), selected: sel };
             if (key === 'calibBox') return { key, toggle: true, toggleOn: data.boxSec > 0, label: word('calibBox'), value: data.boxSec > 0 ? (word('on') + ' (' + data.boxSec + word('secUnit') + ')') : word('off'), selected: sel };
             if (key === 'calibDemo') {
@@ -593,7 +651,7 @@ function createMenu(ctx, actions) {
             };
         });
         draw(cv, settings.values, data, page, view, rows, index, list.length, scene, stopped, target(), focusedKey, getPixmapAsset, hit, go, move, jumpPage, targetKey());
-        if ((page === 'diagnostics' || page === 'hudCalib') && data.url) {
+        if ((page === 'diagnostics' || page === 'hudCalib' || page === 'about') && data.url) {
             if (!qr || qr.url !== data.url) qr = { url: data.url, m: require('./qr_gen').makeMatrix(data.url) };
             if (qr.m) drawCode(output, qr.m, (output && typeof output.extra === 'number' && output.extra > 0) ? output.extra : 0);
         } else qr = null;
@@ -725,7 +783,8 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
             } else for (let h = -9; h <= 9; h += 9) cv.line(x - 14, m + h, x + 14, m + h, 3, c);
         }
         const compactRow = !home && height <= 56;
-        text(r.label, home ? 88 : 22, y + (home ? 37 : compactRow ? (r.value ? 24 : 37) : (r.value ? 28 : 43)), home ? 28 : (compactRow ? 22 : 24), ink, 'left', home ? 395 : r.toggle ? 418 : 472);
+        const labelCol = r.isBackRow ? (r.selected ? ink : aqua) : ink;
+        text(r.label, home ? 88 : 22, y + (home ? 37 : compactRow ? (r.value ? 24 : 37) : (r.value ? 28 : 43)), home ? 28 : (compactRow ? 22 : 24), labelCol, 'left', home ? 395 : r.toggle ? 418 : 472);
         if (r.value) text(r.value, 22, y + (compactRow ? 47 : 55), compactRow ? 19 : 21, r.selected ? '#ffded2' : aqua, 'left', 430);
         if (r.checked !== undefined) {
             cv.circle(506, y + height / 2, 11, muted);
@@ -794,6 +853,24 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
         return;
     }
 
+    // Right pane: Support & About (offline Donate QR + GPL-3.0 Sec.5(d) & Sec.7 Appropriate Legal Notice)
+    if (view === 'about') {
+        text('ID7 Cockpit+ ' + (data.version || ''), 578, 41, 24, ink, 'left', 390);
+        text(word('aboutAuthor'), 578, 76, 18, aqua, 'left', 385);
+        text(word('aboutGpl1'), 578, 102, 17, muted, 'left', 385);
+        text(word('aboutGpl2'), 578, 126, 17, muted, 'left', 385);
+        text(word('aboutFullLic'), 578, 152, 17, muted, 'left', 385);
+        text('Hyperionism/idrive7-cockpit-plus', 578, 176, 17, aqua, 'left', 385);
+        cv.fillRect(578, 194, 380, 1, '#1f3042');
+        text(word('aboutSupport') + ' · ' + word('aboutVoluntary'), 578, 222, 19, ink, 'left', 385);
+        text(word('aboutNoRestrict'), 578, 248, 17, green, 'left', 385);
+        text('hyperionism.github.io/cockpit-plus-donate', 578, 274, 17, aqua, 'left', 385);
+        cv.roundRect(578, 298, 380, 74, 10, '#0c1828');
+        text(word('aboutScanHint'), 594, 332, 17, amber, 'left', 352);
+        text('WeChat Pay · Alipay · PayPal', 594, 358, 16, muted, 'left', 352);
+        return;
+    }
+
     // Right pane: System or Diagnostics & Logs
     if (view === 'system' || view === 'diagnostics') {
         const diag = view === 'diagnostics';
@@ -832,10 +909,15 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
             cv.fillRect(578, fy + 14, 658, 1, '#1f3042');
         });
         if (diag) {
-            cv.roundRect(578, 282, 658, 108, 10, '#0c1828');
-            text(word('diagGuide1'), 598, 314, 19, muted, 'left', 620);
-            text(word('diagGuide2'), 598, 344, 19, muted, 'left', 620);
-            text(word('diagGuide3'), 598, 374, 19, muted, 'left', 620);
+            const badgeText = data.active ? word('diagModeRec') : (data.hasTrace ? word('diagModeFull') : word('diagModeBasic'));
+            const badgeCol = data.active ? green : (data.hasTrace ? aqua : amber);
+            const badgeBg = data.active ? '#0d261e' : (data.hasTrace ? '#0d2030' : '#261e0d');
+            cv.roundRect(578, 258, 658, 34, 8, badgeBg);
+            text(badgeText, 596, 282, 18, badgeCol, 'left', 624);
+            cv.roundRect(578, 300, 658, 96, 10, '#0c1828');
+            text(word('diagDiff1'), 598, 326, 18, muted, 'left', 620);
+            text(word('diagDiff2'), 598, 354, 18, ink, 'left', 620);
+            text(word('diagGuide3'), 598, 382, 18, muted, 'left', 620);
         }
         return;
     }

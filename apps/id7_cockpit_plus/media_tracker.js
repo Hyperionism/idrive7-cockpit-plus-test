@@ -559,6 +559,7 @@ class MediaTracker {
         this._coverRefetchTimer = null;
         this._coverRefetchTimer2 = null;
         this._coverRefetchTimer3 = null;
+        this._coverRefetchTimer4 = null;
         this._coverFileRetryTimer = null;
         this._hmiEmptyRefetchTimer = null;
         this._decodeSeq = 0;
@@ -621,6 +622,10 @@ class MediaTracker {
         if (this._coverRefetchTimer3) {
             clearTimeout(this._coverRefetchTimer3);
             this._coverRefetchTimer3 = null;
+        }
+        if (this._coverRefetchTimer4) {
+            clearTimeout(this._coverRefetchTimer4);
+            this._coverRefetchTimer4 = null;
         }
         if (this._coverFileRetryTimer) {
             clearTimeout(this._coverFileRetryTimer);
@@ -695,6 +700,7 @@ class MediaTracker {
                 (!this._coverPending && (wallNow - this._lastTrackChangeAt) <= 1200))
         );
         this._lastTrackChangeAt = wallNow;
+        this._trackGen = (this._trackGen || 0) + 1;
         this._coverPending = !coverJustArrived;
         if (this._coverPending && this.cover && this._lastEmptyCoverAt > 0 &&
             (wallNow - this._lastEmptyCoverAt) <= 1500 &&
@@ -703,8 +709,75 @@ class MediaTracker {
         }
     }
 
-    _applyCoverBytes(_hintKey, buf, syncDecode) {
+    _resolveHmiTrack() {
+        const h = this.hmiMeta;
+        const hArtistNorm = h ? (h.firstType === 'ARTIST' ? h.title : h.artist) : '';
+        const hNeedsMainTitle = Boolean(h && !h.explicitTitle && (h.firstType === 'ARTIST' || h.firstType === 'ALBUM' || !h.title));
+        let mainTitleCand = '';
+        let hmiMainMatchesH = false;
+        if (hNeedsMainTitle && this.hmiMain) {
+            const cands = [this.hmiMain.l1, this.hmiMain.l2, this.hmiMain.l3];
+            hmiMainMatchesH = Boolean(
+                cands.some((c) => c && (
+                    (hArtistNorm && c === hArtistNorm) ||
+                    (h.artist && c === h.artist) ||
+                    (h.album && c === h.album)
+                ))
+            );
+            if (hmiMainMatchesH) {
+                for (let i = 0; i < cands.length; i++) {
+                    const c = cands[i];
+                    if (!c || isNoSourcePlaceholder(c)) continue;
+                    if (c === hArtistNorm || c === h.artist || c === h.album) continue;
+                    mainTitleCand = c;
+                    break;
+                }
+            }
+        }
+        const hmiTitle = (h && h.explicitTitle) ? h.title
+            : (mainTitleCand || (h && this.hmiMainThird && hmiMainMatchesH && h.firstType === 'ARTIST' && this.hmiMainThird !== h.album ? this.hmiMainThird : ''));
+        return { h, hArtistNorm, hNeedsMainTitle, hmiMainMatchesH, mainTitleCand, hmiTitle };
+    }
+
+    _mpMatchesHmiTrack(mpMeta, isPlaying, hmiInfo) {
+        const info = hmiInfo || this._resolveHmiTrack();
+        const h = info.h;
+        if (!h) return true;
+        if (isPlaying) return true;
+        if (!mpMeta) return false;
+        if (info.hmiTitle) {
+            if (mpMeta.explicitTitle && mpMeta.title && mpMeta.title !== info.hmiTitle) return false;
+            if (mpMeta.title !== info.hmiTitle) return false;
+            const hArt = info.hArtistNorm || h.artist || '';
+            if (hArt && mpMeta.artist && mpMeta.artist !== hArt) return false;
+            return true;
+        }
+        return Boolean(
+            mpMeta.title === h.title ||
+            mpMeta.artist === h.title ||
+            mpMeta.artist === h.artist ||
+            (info.hArtistNorm && mpMeta.artist === info.hArtistNorm) ||
+            (h.artist && mpMeta.album === h.artist) ||
+            (h.album && mpMeta.album === h.album)
+        );
+    }
+
+    _canMpOwnCover(inst, parsedMeta) {
+        if (!inst) return true;
+        const slot = this._mpInstances && this._mpInstances[inst];
+        const isPlaying = Boolean(slot && slot.playing === true);
+        const hmiInfo = this._resolveHmiTrack();
+        if (!hmiInfo.h || isPlaying) return true;
+        const meta = parsedMeta || (slot && slot.meta);
+        if (!meta) return false;
+        return this._mpMatchesHmiTrack(meta, false, hmiInfo);
+    }
+
+    _applyCoverBytes(_hintKey, buf, syncDecode, ownerInst) {
         if (!buf || buf.length < 16 || buf.length > MAX_BYTES || !hasImageMagic(buf)) return false;
+        const owner = ownerInst || '';
+        const reqGen = this._trackGen || 0;
+        if (owner && !this._canMpOwnCover(owner, null)) return false;
         // Key by FNV-1a byte hash + length so Int64 coverArtId objects or reused IDs NEVER collide!
         const key = fnv1aHex(buf);
         this._coverClearAt = 0;
@@ -713,8 +786,9 @@ class MediaTracker {
         this._coverUpdatedAt = Date.now();
         const cached = this._cacheGet(key);
         if (cached) {
-            const changed = this.cover !== cached;
+            const changed = this.cover !== cached || this._coverOwnerInst !== owner;
             this.cover = cached;
+            this._coverOwnerInst = owner;
             if (changed) {
                 this.coverRev++;
                 this._notifyMediaChange('cover');
@@ -729,11 +803,13 @@ class MediaTracker {
         const runDecode = () => {
             this._decodeTimer = null;
             if (this._stopped || seq !== this._decodeSeq) return false;
+            if (owner && (reqGen !== (this._trackGen || 0) || !this._canMpOwnCover(owner, null))) return false;
             const thumb = decodeCoverThumb(buf, COVER_SIDE);
             if (!thumb) return false;
             thumb.id = key;
             this._cachePut(key, thumb);
             this.cover = thumb;
+            this._coverOwnerInst = owner;
             this.coverRev++;
             this._coverClearAt = 0;
             this._coverPending = false;
@@ -760,6 +836,10 @@ class MediaTracker {
         if (this._coverRefetchTimer3) {
             clearTimeout(this._coverRefetchTimer3);
             this._coverRefetchTimer3 = null;
+        }
+        if (this._coverRefetchTimer4) {
+            clearTimeout(this._coverRefetchTimer4);
+            this._coverRefetchTimer4 = null;
         }
         const changedAt = Date.now();
         this._coverRefetchTimer = setTimeout(() => {
@@ -794,14 +874,69 @@ class MediaTracker {
         if (this._coverRefetchTimer3 && typeof this._coverRefetchTimer3.unref === 'function') {
             this._coverRefetchTimer3.unref();
         }
+        // Fourth stage for slow Bluetooth AVRCP BIP / Android Auto cover transfers (5s)
+        this._coverRefetchTimer4 = setTimeout(() => {
+            this._coverRefetchTimer4 = null;
+            if (this._stopped) return;
+            if ((this._coverPending || !this.cover) && (!this.cover || this._coverUpdatedAt < changedAt)) {
+                this._queryCoverArtNow();
+            }
+        }, 5000);
+        if (this._coverRefetchTimer4 && typeof this._coverRefetchTimer4.unref === 'function') {
+            this._coverRefetchTimer4.unref();
+        }
     }
 
     _queryCoverArtNow() {
+        const reqGen = this._trackGen || 0;
         const px = this._hmiSub && this._hmiSub.proxy;
         if (px && typeof px.getValue === 'function') {
             px.getValue('coverArt', 2500).then((v) => {
-                if (!this._stopped && v) this.feedHmiCoverArt(v, false, true);
+                if (!this._stopped && reqGen === (this._trackGen || 0) && v) this.feedHmiCoverArt(v, false, true);
             }).catch(() => {});
+        }
+        if (!this.cover) {
+            const activeSlot = this._pickActiveMp();
+            const entry = activeSlot && this._canMpOwnCover(activeSlot.inst, activeSlot.meta) &&
+                this._mpSubs.find((e) => e && e.inst === activeSlot.inst);
+            const mpx = entry && entry.sub && entry.sub.proxy;
+            if (mpx && typeof mpx.getValue === 'function') {
+                const reqInst = entry.inst;
+                mpx.getValue('currentItemMetadata', 2500).then((v) => {
+                    if (this._stopped || reqGen !== (this._trackGen || 0) || this.cover || !v) return;
+                    const parsed = parseMediaPlayerMetadata(v);
+                    if (!parsed) return;
+                    const curActive = this._pickActiveMp();
+                    if (curActive && curActive.inst !== reqInst) return;
+                    if (!this._canMpOwnCover(reqInst, parsed)) return;
+                    const curSlot = this._mpInstances && this._mpInstances[reqInst];
+                    const curMeta = curSlot && curSlot.meta;
+                    const h = this.hmiMeta;
+                    const hArt = h ? (h.firstType === 'ARTIST' ? h.title : h.artist) : '';
+                    if (!curMeta && !h) return;
+                    let matchesCur = false;
+                    if (curMeta) {
+                        if (curMeta.title && parsed.title && parsed.title !== curMeta.title) return;
+                        if (curMeta.artist && parsed.artist && parsed.artist !== curMeta.artist) return;
+                        matchesCur = Boolean(
+                            (curMeta.title && parsed.title === curMeta.title) ||
+                            (!curMeta.title && curMeta.artist && parsed.artist === curMeta.artist)
+                        );
+                    } else if (h) {
+                        if (h.explicitTitle && parsed.title && parsed.title !== h.title) return;
+                        matchesCur = Boolean(
+                            (h.explicitTitle && parsed.title === h.title) ||
+                            (!h.explicitTitle && hArt && parsed.artist === hArt && (!h.album || !parsed.album || parsed.album === h.album))
+                        );
+                    }
+                    if (!matchesCur) return;
+                    if (parsed.coverBytes && hasImageMagic(parsed.coverBytes)) {
+                        this._applyCoverBytes('mp:' + reqInst, parsed.coverBytes, false, reqInst);
+                    } else if (parsed.coverFile) {
+                        this._loadCoverFile(parsed.coverFile, true, reqInst);
+                    }
+                }).catch(() => {});
+            }
         }
     }
 
@@ -839,9 +974,12 @@ class MediaTracker {
         }
     }
 
-    _loadCoverFile(rawPath, allowRetry) {
+    _loadCoverFile(rawPath, allowRetry, ownerInst) {
         const filePath = typeof rawPath === 'string' ? rawPath.replace(/^file:\/\/(?:localhost)?/i, '').trim() : '';
         if (!filePath || filePath.length > 360 || filePath.indexOf('..') >= 0) return;
+        const owner = ownerInst || '';
+        const reqGen = this._trackGen || 0;
+        if (owner && !this._canMpOwnCover(owner, null)) return;
         const fseq = ++this._coverFileSeq;
         if (this._coverFileRetryTimer) {
             clearTimeout(this._coverFileRetryTimer);
@@ -849,11 +987,13 @@ class MediaTracker {
         }
         const onFail = () => {
             if (!allowRetry || this._stopped || fseq !== this._coverFileSeq) return;
+            if (owner && (reqGen !== (this._trackGen || 0) || !this._canMpOwnCover(owner, null))) return;
             this._scheduleCoverRefetch();
             this._coverFileRetryTimer = setTimeout(() => {
                 this._coverFileRetryTimer = null;
                 if (!this._stopped && fseq === this._coverFileSeq) {
-                    this._loadCoverFile(filePath, false);
+                    if (owner && (reqGen !== (this._trackGen || 0) || !this._canMpOwnCover(owner, null))) return;
+                    this._loadCoverFile(filePath, false, owner);
                 }
             }, 700);
             if (this._coverFileRetryTimer && typeof this._coverFileRetryTimer.unref === 'function') {
@@ -879,7 +1019,8 @@ class MediaTracker {
                         onFail();
                         return;
                     }
-                    const ok = this._applyCoverBytes('file:' + candidate, buf, true);
+                    if (owner && (reqGen !== (this._trackGen || 0) || !this._canMpOwnCover(owner, null))) return;
+                    const ok = this._applyCoverBytes('file:' + candidate, buf, true, owner);
                     if (!ok) onFail();
                 });
             });
@@ -1051,6 +1192,12 @@ class MediaTracker {
         const nextMainSig = this.hmiMain ? (this.hmiMain.l1 + '|' + this.hmiMain.l2 + '|' + this.hmiMain.l3) : '';
         if (this.hmiMainThird !== prevThird || nextMainSig !== prevMainSig) {
             this._hmiMainAt = Date.now();
+            const hMetaOnly = Boolean(this.hmiMeta && !this.hmiMeta.explicitTitle &&
+                (this.hmiMeta.firstType === 'ARTIST' || this.hmiMeta.firstType === 'ALBUM' || !this.hmiMeta.title));
+            if (hMetaOnly && nextMainSig && nextMainSig !== prevMainSig) {
+                this._markTrackChanged();
+                this._scheduleCoverRefetch();
+            }
             this._notifyMediaChange('hmi_main');
         }
     }
@@ -1099,7 +1246,9 @@ class MediaTracker {
         }
         const trackIdChanged = parsed.trackId !== null && prevTrackId !== null && parsed.trackId !== prevTrackId;
         const albumChanged = Boolean(prevAlbum && parsed.album && parsed.album !== prevAlbum);
-        const isLyricOnlyUpdate = !trackIdChanged && !albumChanged && Boolean(prevArtist && parsed.artist === prevArtist);
+        const isMetaOnlyShape = parsed.firstType === 'ARTIST' || parsed.firstType === 'ALBUM';
+        const isLyricOnlyUpdate = !isMetaOnlyShape && !trackIdChanged && !albumChanged &&
+            Boolean(prevArtist && parsed.artist === prevArtist);
         if (!prevKey || (prevKey !== nextKey && !isLyricOnlyUpdate)) {
             if (prevKey) this.time = null;
             this._lastHmiProg = null;
@@ -1281,6 +1430,8 @@ class MediaTracker {
         if (playing === null) return;
 
         const slot = this._getMpSlot(instName);
+        const prevSlotPlaying = slot.playing === true;
+        const prevActiveInst = this._activeMpInst;
         slot.playing = playing;
         slot.stateAt = now;
         slot.updatedAt = Math.max(slot.updatedAt, now);
@@ -1293,6 +1444,7 @@ class MediaTracker {
         this.mpPlaying = Boolean(activeMp && activeMp.playing === true);
 
         if (playing === true) {
+            const switchedToSlot = !prevSlotPlaying || prevActiveInst !== slot.inst || this._coverOwnerInst !== slot.inst;
             this._activeMpInst = slot.inst;
             this.source = slot.source;
             this._hmiProgStallSince = 0;
@@ -1302,6 +1454,36 @@ class MediaTracker {
             }
             if (slot.time) {
                 this.time = slot.time;
+            }
+            if (switchedToSlot && slot.meta) {
+                const conflictsCurrentCover = Boolean(
+                    this._coverOwnerInst !== slot.inst &&
+                    (this._coverOwnerInst !== '' || !this._mpMatchesHmiTrack(slot.meta, false, this._resolveHmiTrack()))
+                );
+                if (slot.meta.coverBytes && hasImageMagic(slot.meta.coverBytes)) {
+                    if (conflictsCurrentCover && this.cover) {
+                        this.cover = null;
+                        this._coverOwnerInst = '';
+                        this.coverRev++;
+                    }
+                    this._applyCoverBytes('mp:' + slot.inst, slot.meta.coverBytes, false, slot.inst);
+                } else if (slot.meta.coverFile) {
+                    if (conflictsCurrentCover && this.cover) {
+                        this.cover = null;
+                        this._coverOwnerInst = '';
+                        this.coverRev++;
+                    }
+                    this._markTrackChanged();
+                    this._loadCoverFile(slot.meta.coverFile, true, slot.inst);
+                } else if (conflictsCurrentCover) {
+                    if (this.cover) {
+                        this.cover = null;
+                        this._coverOwnerInst = '';
+                        this.coverRev++;
+                    }
+                    this._markTrackChanged();
+                    this._scheduleCoverRefetch();
+                }
             }
             if (!this.playing) {
                 this.playing = true;
@@ -1380,6 +1562,9 @@ class MediaTracker {
         if (activeMp && activeMp.playing === true && activeMp.inst !== slot.inst) {
             return;
         }
+        if (!this._canMpOwnCover(slot.inst, parsed)) {
+            return;
+        }
 
         this._activeMpInst = slot.inst;
         this.mpMeta = parsed;
@@ -1398,9 +1583,9 @@ class MediaTracker {
             this.trackSinceMs = now;
         }
         if (parsed.coverBytes && hasImageMagic(parsed.coverBytes)) {
-            this._applyCoverBytes('mp:' + slot.inst, parsed.coverBytes, false);
+            this._applyCoverBytes('mp:' + slot.inst, parsed.coverBytes, false, slot.inst);
         } else if (parsed.coverFile && (coverFileChanged || !this.cover || this._coverPending)) {
-            this._loadCoverFile(parsed.coverFile, true);
+            this._loadCoverFile(parsed.coverFile, true, slot.inst);
         } else if (trackChanged && !isLyricOnlyUpdate) {
             this._scheduleCoverRefetch();
         }
@@ -1425,6 +1610,9 @@ class MediaTracker {
         if (activeMp && activeMp.playing === true && activeMp.inst !== slot.inst) {
             return;
         }
+        if (!this._canMpOwnCover(slot.inst, slot.meta)) {
+            return;
+        }
         this.time = slot.time;
         if (!this._activeMpInst) this._activeMpInst = slot.inst;
         if (prevTime && (t.elapsedSec - prevTime.elapsedSec) > 0.15 && (now - prevTime.atMs) < 15000) {
@@ -1440,7 +1628,7 @@ class MediaTracker {
         if (durationChanged || trackRestarted) {
             this._markTrackChanged();
             if (slot.meta && slot.meta.coverFile) {
-                this._loadCoverFile(slot.meta.coverFile, true);
+                this._loadCoverFile(slot.meta.coverFile, true, slot.inst);
             } else {
                 this._scheduleCoverRefetch();
             }
@@ -1606,38 +1794,51 @@ class MediaTracker {
 
         let title = '';
         let artist = '';
-        const h = this.hmiMeta;
+        const hmiInfo = this._resolveHmiTrack();
+        const h = hmiInfo.h;
+        const hArtistNorm = hmiInfo.hArtistNorm;
+        const hmiMainMatchesH = hmiInfo.hmiMainMatchesH;
+        const mainTitleCand = hmiInfo.mainTitleCand;
         const activeMp = this._pickActiveMp();
         const m = activeMp ? activeMp.meta : this.mpMeta;
         const mAt = activeMp ? (activeMp.metaAt || 0) : (this.mpUpdatedAt || 0);
         const mPlaying = Boolean(activeMp && activeMp.playing === true);
+        const mPaused = Boolean(activeMp && activeMp.playing === false);
         const hAt = this._hmiMetaAt || 0;
-        const mpMatchesHmi = Boolean(h && m && m.explicitTitle && (
-            m.title === h.title || m.artist === h.title || m.artist === h.artist || m.album === h.artist ||
-            mPlaying
-        ));
+        const mpMatchesHmi = Boolean(h && m && m.explicitTitle && this._mpMatchesHmiTrack(m, mPlaying, hmiInfo));
         const mpFresherThanHmi = Boolean(m && m.title && (
             !h ||
             (mPlaying && (!h.explicitTitle || mAt >= hAt)) ||
-            (mAt > hAt && (mpMatchesHmi || !h.explicitTitle))
+            (mAt > hAt && mpMatchesHmi) ||
+            (mAt > hAt && !h.explicitTitle && !mainTitleCand && !mPaused)
         ));
-
+        let usedMp = false;
         if (mpFresherThanHmi) {
+            usedMp = true;
             title = m.title;
-            artist = m.artist || (h ? (h.artist || (!h.explicitTitle ? h.title : '')) : '') || m.album || '';
+            artist = m.artist || (h ? (hArtistNorm || h.artist || (!h.explicitTitle ? h.title : '')) : '') || m.album || '';
         } else if (h && h.explicitTitle) {
             title = h.title;
             artist = h.artist || (mpMatchesHmi ? m.artist : '');
-        } else if (m && m.title && (!h || mpMatchesHmi)) {
+        } else if (m && m.explicitTitle && m.title && (!h || mpMatchesHmi || mPlaying) && (!h || m.title !== h.album)) {
+            usedMp = true;
             title = m.title;
-            artist = m.artist || (h ? h.title : '') || '';
-        } else if (h && this.hmiMainThird && h.firstType === 'ARTIST') {
+            artist = m.artist || hArtistNorm || (h ? h.artist : '') || '';
+        } else if (m && m.title && (!h || mpMatchesHmi)) {
+            usedMp = true;
+            title = m.title;
+            artist = m.artist || hArtistNorm || (h ? h.title : '') || '';
+        } else if (h && mainTitleCand) {
+            title = mainTitleCand;
+            artist = hArtistNorm || h.artist || '';
+        } else if (h && this.hmiMainThird && hmiMainMatchesH && h.firstType === 'ARTIST' && this.hmiMainThird !== h.album) {
             title = this.hmiMainThird;
             artist = h.title || h.artist || '';
         } else if (h) {
             title = h.title;
             artist = h.artist || '';
         } else if (m) {
+            usedMp = true;
             title = m.title;
             artist = m.artist || m.album || '';
         } else if (this.hmiMain && (this.hmiMain.l1 || this.hmiMain.l3)) {
@@ -1691,12 +1892,22 @@ class MediaTracker {
         }
         const album = (rawAlbum && rawAlbum !== title && rawAlbum !== artist) ? rawAlbum : '';
 
+        const mpOwnsTrack = Boolean(activeMp && (usedMp || mpMatchesHmi || mPlaying || !h));
+        const resolvedSource = mpOwnsTrack
+            ? activeMp.source
+            : ((this.source && (!activeMp || this.source !== activeMp.source)) ? this.source : 'HMI');
+        const foreignHmiCoverOnMp = Boolean(
+            mpOwnsTrack && mPlaying && activeMp && this._coverOwnerInst === '' &&
+            h && m && !this._mpMatchesHmiTrack(m, false, hmiInfo)
+        );
+        const resolvedCover = !active ? null : (((this._coverOwnerInst && !mpOwnsTrack) || foreignHmiCoverOnMp) ? null : this.cover);
+
         return {
             active,
             coverCacheBytes: this.coverCache.reduce((n, c) => n + (c.cover && c.cover.d ? c.cover.d.byteLength : 0), 0),
             everActive: Boolean(this._everActive || active),
             playing: effectivePlaying,
-            source: activeMp ? activeMp.source : (this.source || (m ? 'CarPlay' : '')),
+            source: resolvedSource,
             title,
             artist,
             album,
@@ -1704,7 +1915,7 @@ class MediaTracker {
             totalSec: prog ? prog.totalSec : null,
             remainSec: prog ? prog.remainSec : null,
             frac: prog ? prog.frac : null,
-            cover: active ? this.cover : null,
+            cover: resolvedCover,
             coverRev: this.coverRev,
             trackSinceMs: this.trackSinceMs || now,
             titleSinceMs: this.titleSinceMs || this.trackSinceMs || now,

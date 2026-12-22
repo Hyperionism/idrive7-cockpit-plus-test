@@ -6082,7 +6082,7 @@ function inBox(x, y, box) {
         // Bottom-center cluster CID lane default placement (above ETA pill, clear of top 5AU camera/turn card) + free size & X/Y
         const { OverlayRenderer, CLUSTER_CID_LANE_BASE, ETA_PILL_BASE } = require(path.join(APP_DIR, 'overlay_renderer'));
         const { buildDemoLaneRgba } = require(path.join(APP_DIR, 'cid_vision_client'));
-        assert.deepStrictEqual(CLUSTER_CID_LANE_BASE, { x: 828, y: 558, w: 264, h: 60 }, 'Cluster CID lane must default to bottom-center OEM lane slot');
+        assert.deepStrictEqual(CLUSTER_CID_LANE_BASE, { x: 804, y: 546, w: 312, h: 72 }, 'Cluster CID lane must default to bottom-center OEM lane slot');
         assert(CLUSTER_CID_LANE_BASE.y + CLUSTER_CID_LANE_BASE.h <= ETA_PILL_BASE.y - 8, 'Default cluster CID lane must clear ETA pill');
         const rLane = new OverlayRenderer({ allowPanel: true });
         const laneModel = {
@@ -6094,12 +6094,12 @@ function inBox(x, y, box) {
         };
         rLane.render(laneModel, { enabled: true, cidLaneMode: 'both' }, 1000);
         assert.strictEqual(rLane.layers.cluster_cid_lane.visible, true);
-        assert.deepStrictEqual(rLane.layers.cluster_cid_lane.rect, { x: 828, y: 558, w: 264, h: 60 });
+        assert.deepStrictEqual(rLane.layers.cluster_cid_lane.rect, { x: 804, y: 546, w: 312, h: 72 });
         rLane.render(laneModel, { enabled: true, cidLaneMode: 'both', clusterCidLaneScale: 'xlarge', clusterCidLaneNudgeX: -30, clusterCidLaneNudgeY: -40 }, 1300);
-        assert.strictEqual(rLane.layers.cluster_cid_lane.rect.w, Math.round(264 * 1.3));
-        assert.strictEqual(rLane.layers.cluster_cid_lane.rect.h, Math.round(60 * 1.3));
-        assert.strictEqual(rLane.layers.cluster_cid_lane.rect.x, 960 - Math.round((264 * 1.3) / 2) - 30);
-        assert.strictEqual(rLane.layers.cluster_cid_lane.rect.y, 558 - Math.round((Math.round(60 * 1.3) - 60) / 2) - 40);
+        assert.strictEqual(rLane.layers.cluster_cid_lane.rect.w, Math.round(312 * 1.3));
+        assert.strictEqual(rLane.layers.cluster_cid_lane.rect.h, Math.round(72 * 1.3));
+        assert.strictEqual(rLane.layers.cluster_cid_lane.rect.x, 960 - Math.round((312 * 1.3) / 2) - 30);
+        assert.strictEqual(rLane.layers.cluster_cid_lane.rect.y, 546 - Math.round((Math.round(72 * 1.3) - 72) / 2) - 40);
         rLane.close();
         const mainCode = fs.readFileSync(path.join(APP_DIR, 'main.js'), 'utf8');
         assert(mainCode.indexOf('cluster_cid_lane:') >= 0 && mainCode.indexOf('clusterCidLaneNudgeX') >= 0, 'Position Studio must include cluster_cid_lane');
@@ -6844,7 +6844,7 @@ function inBox(x, y, box) {
         const tel = { stage: 'P', speedKmh: 0, driveMode: 'comfort' };
         const model = { telemetry: tel, units: unitsMod.METRIC_PRESET, profile: { vehicleType: 'ice', mode: 'gas_warm' } };
         const settings = Object.assign({}, defaults, { clusterTurnCard: false, clusterEtaPill: false, cidLaneMode: 'off' });
-        const ys = { turn_card: 118, eta_pill: 648, cluster_cid_lane: 578 };
+        const ys = { turn_card: 118, eta_pill: 648, cluster_cid_lane: 566 };
         let now = 10000;
         for (const target of Object.keys(ys).concat(['gear_d','speed_overlay','hud_all'])) {
             model.layoutTarget = target;
@@ -7720,6 +7720,403 @@ function inBox(x, y, box) {
         } finally {
             fs.rmSync(lDir, { recursive: true, force: true });
         }
+    });
+
+    await test('v0.10.1: Amap cruise nextInt stability, dual-phone call self-heal, AA media title/album, enlarged lane bar, Donate & NOTICE', async () => {
+        // 1. Amap cruise mode: 3s nextIntersection + 1s empty GuidanceEventList phase-mismatch must NOT flicker (13/13 alive)
+        const navMod = require(path.join(APP_DIR, 'nav_tracker'));
+        const ntCruise = new navMod.NavTracker();
+        ntCruise.feedField('carplay', 'projectedGuidanceActive', true, 1000);
+        let cruiseVis = '';
+        for (let t = 1000; t <= 13000; t += 1000) {
+            if ((t - 1000) % 3000 === 0) {
+                ntCruise.feedField('guidance', 'nextIntersection', {
+                    intersection: { elements: [{ text: '路口' }] },
+                    distance: { distance: '700', unit: 'METER', rawDistance: 1 },
+                }, t);
+                // Empty conclusiveDart must NOT refresh dartAt
+                ntCruise.feedField('guidance', 'conclusiveDart', null, t);
+            }
+            ntCruise.feedEvents({ GuidanceEventListError: 'NO_ERROR', viewContent: [{ eventsInView: [] }] }, t + 100);
+            const snap = ntCruise.snapshot(t + 150, t + 150);
+            cruiseVis += (snap.show && snap.show.src === 'next_int') ? '1' : '0';
+            // 700m with rawDistance=1 sentinel in nextIntersection must stay 700m, NOT 1m or junctionTrigger=true!
+            assert.strictEqual(snap.turnDistMeters, 700, 'nextIntersection rawDistance=1 with 700m text must keep 700m');
+            assert.strictEqual(snap.junctionTrigger, false, '700m turn with rawDistance=1 must NOT trigger junction');
+        }
+        assert.strictEqual(cruiseVis, '1111111111111', '3s nextInt + 1s empty polls must stay continuously visible (no 110110 blink)');
+        // Once nextIntersection stops updating (>6s stale), empty poll clears it even if empty conclusiveDart was sent
+        ntCruise.feedField('guidance', 'conclusiveDart', null, 19500);
+        ntCruise.feedEvents({ GuidanceEventListError: 'NO_ERROR', viewContent: [{ eventsInView: [] }] }, 20000);
+        assert.strictEqual(ntCruise.snapshot(20100, 20100).show, null, 'stale nextIntersection (>6s) must clear on empty poll even after null dart');
+        // Confirmed final arrival (0m/0s for >=8s) suppresses frozen repeated nextIntersection, and new intersection unlocks
+        const ntArr = new navMod.NavTracker();
+        ntArr.feedField('carplay', 'projectedGuidanceActive', true, 1000);
+        ntArr.feedField('phone', 'waypoints', [{ travelTime: 0, formattedDistance: { rawDistance: 0 }, estimatedArrivalTime: { hour: 12, minute: 0 } }], 1000);
+        for (let t = 1000; t <= 13000; t += 3000) {
+            ntArr.feedField('guidance', 'nextIntersection', {
+                intersection: { elements: [{ text: 'Old St' }] },
+                distance: { distance: '700', unit: 'METER', rawDistance: 700 },
+            }, t);
+        }
+        assert.strictEqual(ntArr.snapshot(13100, 13100).show, null, 'confirmed 0m/0s arrival (>=8s) must suppress frozen repeated nextIntersection');
+        ntArr.feedField('guidance', 'nextIntersection', {
+            intersection: { elements: [{ text: 'New Ave' }] },
+            distance: { distance: '400', unit: 'METER', rawDistance: 400 },
+        }, 13500);
+        const snapUnlock = ntArr.snapshot(13600, 13600);
+        assert(snapUnlock.show && snapUnlock.show.road === 'New Ave', 'genuinely new nextIntersection must unlock arrival suppression');
+        // T031: All 3 empty-finalDestinationInfo orderings in cruise mode (none / 1ms before / 1ms after / 0m-no-ETA) stay 1111111111111
+        for (const mode of ['before', 'after', 'zero_no_eta']) {
+            const ntOrd = new navMod.NavTracker();
+            ntOrd.feedField('carplay', 'projectedGuidanceActive', true, 1000);
+            let vis = '';
+            for (let t = 1000; t <= 13000; t += 1000) {
+                if ((t - 1000) % 3000 === 0) {
+                    if (mode === 'before') ntOrd.feedField('guidance', 'finalDestinationInfo', {}, t - 1);
+                    ntOrd.feedField('guidance', 'nextIntersection', {
+                        intersection: { elements: [{ text: '路口' }] },
+                        distance: { distance: '700', unit: 'METER', rawDistance: 700 },
+                    }, t);
+                    if (mode === 'after') ntOrd.feedField('guidance', 'finalDestinationInfo', {}, t + 1);
+                    if (mode === 'zero_no_eta') ntOrd.feedField('guidance', 'finalDestinationInfo', { travelTime: 0, distanceToDestination: { rawDistance: 0 } }, t + 1);
+                }
+                ntOrd.feedEvents({ GuidanceEventListError: 'NO_ERROR', viewContent: [{ eventsInView: [] }] }, t + 100);
+                vis += (ntOrd.snapshot(t + 150, t + 150).show ? '1' : '0');
+            }
+            assert.strictEqual(vis, '1111111111111', 'cruise mode with empty finalDestinationInfo (' + mode + ') must stay visible');
+        }
+        // T031: nextDestinationInfo (intermediate waypoint) reaching 0m/0s must NOT suppress nextIntersection
+        const ntMid = new navMod.NavTracker();
+        ntMid.feedField('carplay', 'projectedGuidanceActive', true, 1000);
+        ntMid.feedField('guidance', 'nextDestinationInfo', { travelTime: 0, distanceToDestination: { rawDistance: 0 }, estimatedArrivalTime: { hour: 13, minute: 0 } }, 1000);
+        for (let t = 1000; t <= 13000; t += 3000) {
+            ntMid.feedField('guidance', 'nextIntersection', {
+                intersection: { elements: [{ text: 'Mid St' }] },
+                distance: { distance: '300', unit: 'METER', rawDistance: 300 },
+            }, t);
+        }
+        assert(ntMid.snapshot(13100, 13100).show && ntMid.snapshot(13100, 13100).show.road === 'Mid St', 'intermediate nextDestinationInfo zeroing must NOT suppress nextIntersection');
+        // T031: Confirmed arrival with NO prior old intersection must NOT lock '*' and swallow the first new intersection
+        const ntNoOld = new navMod.NavTracker();
+        ntNoOld.feedField('carplay', 'projectedGuidanceActive', true, 1000);
+        ntNoOld.feedField('phone', 'waypoints', [{ travelTime: 0, formattedDistance: { rawDistance: 0 }, estimatedArrivalTime: { hour: 13, minute: 0 } }], 1000);
+        assert.strictEqual(ntNoOld.snapshot(9300, 9300).show, null);
+        ntNoOld.feedField('guidance', 'nextIntersection', {
+            intersection: { elements: [{ text: 'First New St' }] },
+            distance: { distance: '500', unit: 'METER', rawDistance: 500 },
+        }, 10000);
+        assert(ntNoOld.snapshot(10100, 10100).show && ntNoOld.snapshot(10100, 10100).show.road === 'First New St', 'first new intersection after empty-arrival must display');
+        // rawDistance=1 sentinel with formatted >=50m on GuidanceEventList + nextIntersection simultaneously
+        const sentEv = navMod.decodeEvent({ intersection: { direction: 'LEFT', formattedDistance: { distance: '700', unit: 'METER', rawDistance: 1 } } });
+        assert.strictEqual(sentEv.rawMeters, null, 'rawDistance=1 with 700m text must be discarded as sentinel');
+
+        // 2. Enlarged default cluster CID lane bar (312x72 at y=546), GEAR_WIN clamp & FullView host throttle/sleep
+        const ovMod = require(path.join(APP_DIR, 'overlay_renderer'));
+        assert.deepStrictEqual(ovMod.CLUSTER_CID_LANE_BASE, { x: 804, y: 546, w: 312, h: 72 }, 'CLUSTER_CID_LANE_BASE must be enlarged to 312x72');
+        let hostCalls = 0;
+        class FakeCrHost extends EventEmitter {
+            constructor() { super(); this.targets = 'map:1088x480,panel:1920x720'; this.hostLayers = true; this.hostMask = true; }
+            connect() {}
+            host() { hostCalls++; }
+            unhost() {}
+            close() {}
+        }
+        const ovHost = new ovMod.OverlayRenderer({ ClusterRender: FakeCrHost, log: { info() {}, warn() {} }, isBench: true });
+        ovHost.connect();
+        ovHost.cr.emit('ready');
+        ovHost.wazeShowing = true;
+        ovHost.hostingState = '';
+        ovHost._syncMapHost('fullview_dials', 'standard', false, true, 52, 10000, false);
+        assert.strictEqual(hostCalls, 1, 'initial host call');
+        ovHost._syncMapHost('fullview_dials', 'standard', false, true, 52, 11000, false);
+        assert.strictEqual(hostCalls, 1, 'no retry before 2s lost window');
+        ovHost._syncMapHost('fullview_dials', 'standard', false, true, 52, 12500, false);
+        assert.strictEqual(hostCalls, 2, 'must auto-reconcile and re-host after >=2s not live');
+        // Repeated hosting(map, waiting) every 200ms must NOT bypass 3s retry throttle!
+        for (let t = 13000; t <= 14800; t += 200) {
+            ovHost.cr.emit('hosting', 'map', { state: 'waiting', reason: 'busy' });
+            ovHost._syncMapHost('fullview_dials', 'standard', false, true, 52, t, false);
+        }
+        assert.strictEqual(hostCalls, 2, 'repeated hosting(waiting) receipts must NOT bypass 3s retry throttle');
+        // Real config change (feather standard -> wide) still takes effect immediately!
+        ovHost._syncMapHost('fullview_dials', 'wide', false, true, 52, 14900, false);
+        assert.strictEqual(hostCalls, 3, 'real config change must take effect immediately');
+        // Sleeping must pause reconcile retries
+        ovHost._syncMapHost('fullview_dials', 'wide', false, true, 52, 20000, true);
+        assert.strictEqual(hostCalls, 3, 'sleeping must pause FullView host retries');
+        // Custom cluster_cid_lane nudge (+400, +60) must be clamped clear of GEAR_WIN (y+h <= 646) & M/BEV (y+h <= 642)
+        const { buildDemoLaneRgba } = require(path.join(APP_DIR, 'cid_vision_client'));
+        const laneModelClamp = {
+            units: unitsMod.METRIC_PRESET,
+            profile: { vehicleType: 'ice', engineOn: true, mode: 'gas_warm', isEv: false },
+            telemetry: { speedKmh: 50, rpm: 1800, stage: 'D', driveMode: 'comfort' },
+            efficiency: { evKmPerKwh: null, fuelLPer100km: 7.2 },
+            cidVision: { daemonAlive: true, app: 'amap', lane: Object.assign({ active: true }, buildDemoLaneRgba()) },
+        };
+        const rClamp = new ovMod.OverlayRenderer({ allowPanel: true });
+        rClamp.render(laneModelClamp, { enabled: true, cidLaneMode: 'both', clusterCidLaneNudgeX: 400, clusterCidLaneNudgeY: 60 }, 1000);
+        assert(rClamp.layers.cluster_cid_lane.rect.y + rClamp.layers.cluster_cid_lane.rect.h <= 646, 'standard cluster_cid_lane nudge must stay clear of GEAR_WIN');
+        laneModelClamp.telemetry.mdriveActive = true;
+        rClamp.render(laneModelClamp, { enabled: true, cidLaneMode: 'both', clusterCidLaneNudgeX: 400, clusterCidLaneNudgeY: 60 }, 1500);
+        assert(rClamp.layers.cluster_cid_lane.rect.y + rClamp.layers.cluster_cid_lane.rect.h <= 642, 'M/BEV cluster_cid_lane nudge must stay clear of safe bottom 642');
+        rClamp.close();
+
+        // 3. Dual-phone decodeCallState array + sleep-paused call poll + stale reqGen rejection + late stop() subscribe cleanup
+        const sigMod = require(path.join(APP_DIR, 'signals'));
+        assert.strictEqual(sigMod.decodeCallState(['NO_ACTIVE_CALL', 'ACTIVE']), 2, 'dual-phone array with 2nd phone active must decode to 2');
+        assert.strictEqual(sigMod.decodeCallState([4, 3, 1, 2]), 2, 'priority 2>1>3>4');
+        assert.strictEqual(sigMod.decodeCallState([4, 3, 1]), 1, 'priority 1>3>4');
+        assert.strictEqual(sigMod.decodeCallState(['NO_ACTIVE_CALL', 'IDLE']), 0, 'dual-phone array with all phones idle must decode to 0');
+        assert.strictEqual(sigMod.decodeCallState([]), 0, 'empty call array must decode to 0');
+        let callHandler = null;
+        let getCallCalls = 0;
+        let resolvePendingCall = null;
+        const fakeHubCtx = {
+            log: { info() {}, warn() {}, error() {} },
+            signals: {
+                watch(iface, inst, handlers) {
+                    if (iface.indexOf('ConnectivityAggregator') >= 0) {
+                        callHandler = handlers.aggregatedCallState;
+                        return {
+                            proxy: {
+                                getValue() {
+                                    getCallCalls++;
+                                    return new Promise((res) => { resolvePendingCall = res; });
+                                },
+                            },
+                            stop() {},
+                        };
+                    }
+                    return { stop() {} };
+                },
+            },
+        };
+        const shCall = new sigMod.SignalHub(fakeHubCtx, { get() { return undefined; }, values: {} }, { noDiag: true });
+        shCall.start();
+        callHandler(2);
+        assert.strictEqual(shCall.callState, 2);
+        // Sleeping must skip getValue call
+        shCall.live.carLocked = true;
+        shCall._probeCallStateOnce(() => {});
+        assert.strictEqual(getCallCalls, 0, 'sleeping SignalHub must NOT call aggregatedCallState getter');
+        // Awake: start a poll, then receive live hangup + new incoming call before poll resolves -> stale idle result must be rejected!
+        shCall.live.carLocked = false;
+        shCall._probeCallStateOnce((v, fp, rg) => {
+            if (rg === shCall._callGen) shCall.callState = sigMod.decodeCallState(v);
+        });
+        assert.strictEqual(getCallCalls, 1, 'awake probe must issue 1 getValue');
+        callHandler(0);
+        callHandler(1);
+        assert.strictEqual(shCall.callState, 1, 'live new call must set callState=1');
+        resolvePendingCall(0);
+        await new Promise((r) => setImmediate(r));
+        assert.strictEqual(shCall.callState, 1, 'late stale idle poll response must NOT overwrite newer incoming call');
+        shCall.stop();
+        // T031: Async kit-style subscription ({ shutdown() }) resolving AFTER stop() must call shutdown() & ignore late [0, 2] push
+        let lateSubHandler = null;
+        let resolveLateSub = null;
+        let shutdownCalls = 0;
+        const fakeLateCtx = {
+            log: { info() {}, warn() {}, error() {} },
+            signals: {
+                watch(iface, inst, handlers) {
+                    if (iface.indexOf('ConnectivityAggregator') >= 0) {
+                        lateSubHandler = handlers.aggregatedCallState;
+                        return new Promise((res) => { resolveLateSub = res; });
+                    }
+                    return { shutdown() {} };
+                },
+            },
+        };
+        const shLate = new sigMod.SignalHub(fakeLateCtx, { get() { return undefined; }, values: {} }, { noDiag: true });
+        shLate.start();
+        shLate.stop();
+        resolveLateSub({ shutdown() { shutdownCalls++; } });
+        await new Promise((r) => setImmediate(r));
+        assert.strictEqual(shutdownCalls, 1, 'late kit-style subscription resolving after stop() must invoke shutdown()');
+        lateSubHandler([0, 2]);
+        assert.strictEqual(shLate.callState, 0, 'late call push after stop() must NOT mutate callState');
+        assert.strictEqual(shLate._callPollTimer, null, 'late call push after stop() must NOT start poll timer');
+
+        // 4. Android Auto ARTIST/ALBUM + stale MP isolation + stale hmiMain guard + cover-only refetch + BT UNDEFINED lyrics progress
+        const mtMod = require(path.join(APP_DIR, 'media_tracker'));
+        const mtAa = new mtMod.MediaTracker();
+        // Preload stale non-playing CarPlayMedia track 99s earlier
+        mtAa.feedMediaPlayerMetadata([{ key: 3, value: 'OldTrack' }, { key: 5, value: 'OtherArtist' }], 1000, 'CarPlayMedia');
+        mtAa.feedHmiMetadata({ firstLineText: 'SZA', firstLineType: 1, secondLineText: 'SOS', secondLineType: 2, threeRowText: '' }, 100000);
+        mtAa.feedHmiMainMenuMetadata({ firstLineText: 'Kill Bill', secondLineText: 'SZA', thirdLineText: 'SOS' });
+        const aaSnap = mtAa.snapshot(100200, false);
+        assert.strictEqual(aaSnap.title, 'Kill Bill', 'AA song title must beat stale non-playing CarPlayMedia');
+        assert.strictEqual(aaSnap.artist, 'SZA', 'AA artist must stay SZA');
+        assert.strictEqual(aaSnap.album, 'SOS', 'AA album line must be preserved');
+        // Switch artist before hmiMain updates -> must NOT pair stale 'Kill Bill' with 'NewArtist / NewAlbum'
+        mtAa.feedHmiMetadata({ firstLineText: 'NewArtist', firstLineType: 1, secondLineText: 'NewAlbum', secondLineType: 2, threeRowText: '' }, 110000);
+        const aaSwitched = mtAa.snapshot(110100, false);
+        assert.notStrictEqual(aaSwitched.title, 'Kill Bill', 'stale hmiMain must NOT pair old song title with NewArtist');
+        // T031: PAUSED ExternalDeviceBtA (even 1ms newer or same-artist OldTrack) must NOT override AA SZA/SOS + matching hmiMain
+        const mtPausedBt = new mtMod.MediaTracker();
+        mtPausedBt.feedMediaPlayerState('PAUSED', 1000, 'ExternalDeviceBtA');
+        mtPausedBt.feedMediaPlayerMetadata([{ key: 3, value: 'OldTrack' }, { key: 5, value: 'OtherArtist' }], 100001, 'ExternalDeviceBtA');
+        mtPausedBt.feedHmiMetadata({ firstLineText: 'SZA', firstLineType: 1, secondLineText: 'SOS', secondLineType: 2, threeRowText: '' }, 100000);
+        mtPausedBt.feedHmiMainMenuMetadata({ firstLineText: 'Kill Bill', secondLineText: 'SZA', thirdLineText: 'SOS' });
+        assert.strictEqual(mtPausedBt.snapshot(100200, false).title, 'Kill Bill', 'newer PAUSED BT with OtherArtist must NOT override AA');
+        mtPausedBt.feedMediaPlayerMetadata([{ key: 3, value: 'OldTrack' }, { key: 5, value: 'SZA' }], 100001, 'ExternalDeviceBtA');
+        assert.strictEqual(mtPausedBt.snapshot(100300, false).title, 'Kill Bill', 'PAUSED BT with same artist but different title OldTrack must NOT override Kill Bill');
+        // T031: Cover async refetch with no HMI metadata must reject same-artist different-title Old.jpg and Unrelated.jpg
+        const mtCov = new mtMod.MediaTracker();
+        const loadedCovers = [];
+        mtCov._loadCoverFile = (p) => { loadedCovers.push(p); };
+        let resolveCovQuery = null;
+        mtCov._mpSubs = [{ inst: 'ExternalDeviceBtA', sub: { proxy: { getValue() { return new Promise((r) => { resolveCovQuery = r; }); } } } }];
+        mtCov.feedMediaPlayerMetadata([{ key: 3, value: 'Current' }, { key: 5, value: 'SZA' }], 1000, 'ExternalDeviceBtA');
+        mtCov._queryCoverArtNow();
+        resolveCovQuery([{ key: 3, value: 'OldTrack' }, { key: 5, value: 'SZA' }, { key: 16, value: '/tmp/Old.jpg' }]);
+        await new Promise((r) => setImmediate(r));
+        assert.strictEqual(loadedCovers.length, 0, 'same-artist different-title Old.jpg must be rejected');
+        mtCov._queryCoverArtNow();
+        resolveCovQuery([{ key: 3, value: 'Unrelated' }, { key: 5, value: 'B' }, { key: 16, value: '/tmp/Unrelated.jpg' }]);
+        await new Promise((r) => setImmediate(r));
+        assert.strictEqual(loadedCovers.length, 0, 'unrelated track Unrelated.jpg must be rejected');
+        // Matching current track cover IS accepted
+        mtCov._queryCoverArtNow();
+        resolveCovQuery([{ key: 3, value: 'Current' }, { key: 5, value: 'SZA' }, { key: 16, value: '/tmp/Current.jpg' }]);
+        await new Promise((r) => setImmediate(r));
+        assert.deepStrictEqual(loadedCovers, ['/tmp/Current.jpg'], 'matching current track cover must be accepted');
+        // T032: Combined AA mainMenu + PAUSED BT pixel-verified cover & source isolation (auto-refetch + active push)
+        const { Canvas: KitCanvas } = require(path.join(ROOT, 'vendor', 'cauliflowermossgrape-idrive7-apps', 'kit', 'runtime', 'canvas'));
+        const cvRed = new KitCanvas(48, 48); cvRed.clear('#ff0000'); const redPng = cvRed.png();
+        const cvBlue = new KitCanvas(48, 48); cvBlue.clear('#0000ff'); const bluePng = cvBlue.png();
+        // Path A: AA has no cover yet; PAUSED BT has OldTrack + red PNG; auto-refetch must NOT leak BT red cover or source='Bluetooth'
+        const mtCombRefetch = new mtMod.MediaTracker();
+        let btRefetchCalls = 0;
+        mtCombRefetch._mpSubs = [{ inst: 'ExternalDeviceBtA', sub: { proxy: { getValue() {
+            btRefetchCalls++;
+            return Promise.resolve([{ key: 3, value: 'OldTrack' }, { key: 5, value: 'OtherArtist' }, { key: 18, value: redPng }]);
+        } } } }];
+        mtCombRefetch.feedMediaPlayerState('PAUSED', 1000, 'ExternalDeviceBtA');
+        mtCombRefetch.feedMediaPlayerMetadata([{ key: 3, value: 'OldTrack' }, { key: 5, value: 'OtherArtist' }], 1000, 'ExternalDeviceBtA');
+        mtCombRefetch.feedHmiMetadata({ firstLineText: 'SZA', firstLineType: 1, secondLineText: 'SOS', secondLineType: 2, threeRowText: '' }, 100000);
+        mtCombRefetch.feedHmiMainMenuMetadata({ firstLineText: 'Kill Bill', secondLineText: 'SZA', thirdLineText: 'SOS' });
+        mtCombRefetch._queryCoverArtNow();
+        await new Promise((r) => setTimeout(r, 120));
+        const combA = mtCombRefetch.snapshot(100300, false);
+        assert.strictEqual(combA.title, 'Kill Bill');
+        assert.strictEqual(combA.artist, 'SZA');
+        assert.strictEqual(combA.album, 'SOS');
+        assert.notStrictEqual(combA.source, 'Bluetooth', 'AA track must NOT report paused Bluetooth as source');
+        assert.strictEqual(combA.cover, null, 'AA without cover must NOT receive paused BT red cover via auto-refetch');
+        assert.strictEqual(btRefetchCalls, 0, 'conflicting paused BT must not even be queried for AA cover');
+        // Path B: AA has blue cover; late active push from PAUSED BT with red PNG must NOT replace AA blue cover or source
+        const mtCombPush = new mtMod.MediaTracker();
+        mtCombPush.feedHmiMetadata({ firstLineText: 'SZA', firstLineType: 1, secondLineText: 'SOS', secondLineType: 2, threeRowText: '' }, 100000);
+        mtCombPush.feedHmiMainMenuMetadata({ firstLineText: 'Kill Bill', secondLineText: 'SZA', thirdLineText: 'SOS' });
+        mtCombPush.feedHmiCoverArt({ data: bluePng, coverArtId: 101 }, true, false);
+        const beforePush = mtCombPush.snapshot(100100, false);
+        assert(beforePush.cover && beforePush.cover.d[0] < 20 && beforePush.cover.d[2] > 235, 'AA blue cover must decode blue');
+        mtCombPush.feedMediaPlayerState('PAUSED', 100150, 'ExternalDeviceBtA');
+        mtCombPush.feedMediaPlayerMetadata([{ key: 3, value: 'OldTrack' }, { key: 5, value: 'OtherArtist' }, { key: 18, value: redPng }], 100160, 'ExternalDeviceBtA');
+        mtCombPush.feedMediaPlayerMetadata([{ key: 3, value: 'OldTrack' }, { key: 5, value: 'SZA' }, { key: 18, value: redPng }], 100170, 'ExternalDeviceBtA');
+        // Non-blocking T033 bonus: same title 'Kill Bill' with different artist 'OtherArtist' while PAUSED must NOT hijack AA SZA blue cover
+        mtCombPush.feedMediaPlayerMetadata([{ key: 3, value: 'Kill Bill' }, { key: 5, value: 'OtherArtist' }, { key: 18, value: redPng }], 100175, 'ExternalDeviceBtA');
+        await new Promise((r) => setTimeout(r, 120));
+        const afterPush = mtCombPush.snapshot(100400, false);
+        assert.strictEqual(afterPush.title, 'Kill Bill');
+        assert.strictEqual(afterPush.artist, 'SZA', 'same-title different-artist paused BT must NOT hijack AA artist');
+        assert.notStrictEqual(afterPush.source, 'Bluetooth', 'paused BT push must NOT overwrite AA source');
+        assert(afterPush.cover && afterPush.cover.d[0] < 20 && afterPush.cover.d[2] > 235, 'paused BT red push must NOT replace AA blue cover');
+        // T033: Now send OldTrack + redPng while PAUSED, then ONLY PLAYING (no metadata resend!) -> must recover BT red cover & Bluetooth source!
+        mtCombPush.feedMediaPlayerMetadata([{ key: 3, value: 'OldTrack' }, { key: 5, value: 'OtherArtist' }, { key: 18, value: redPng }], 100450, 'ExternalDeviceBtA');
+        mtCombPush.feedMediaPlayerState('PLAYING', 100500, 'ExternalDeviceBtA');
+        await new Promise((r) => setTimeout(r, 120));
+        const afterResume = mtCombPush.snapshot(100700, false);
+        assert.strictEqual(afterResume.title, 'OldTrack', 'PLAYING must switch title to BT OldTrack');
+        assert.strictEqual(afterResume.source, 'Bluetooth', 'PLAYING must switch source to Bluetooth');
+        assert(afterResume.cover && afterResume.cover.d[0] > 235 && afterResume.cover.d[2] < 20, 'PLAYING without metadata resend must restore BT red cover');
+        const revAfterResume = afterResume.coverRev;
+        mtCombPush.feedMediaPlayerState('PLAYING', 100800, 'ExternalDeviceBtA');
+        assert.strictEqual(mtCombPush.snapshot(100850, false).coverRev, revAfterResume, 'repeated PLAYING must NOT re-decode cover');
+        // Positive control: pure PAUSED BT (no HMI) still displays BT title, source & red cover
+        const mtPureBt = new mtMod.MediaTracker();
+        mtPureBt.feedMediaPlayerState('PAUSED', 1000, 'ExternalDeviceBtA');
+        mtPureBt.feedMediaPlayerMetadata([{ key: 3, value: 'BT Song' }, { key: 5, value: 'BT Artist' }, { key: 18, value: redPng }], 1000, 'ExternalDeviceBtA');
+        await new Promise((r) => setTimeout(r, 120));
+        const pureBtSnap = mtPureBt.snapshot(1200, false);
+        assert.strictEqual(pureBtSnap.title, 'BT Song');
+        assert.strictEqual(pureBtSnap.source, 'Bluetooth');
+        assert(pureBtSnap.cover && pureBtSnap.cover.d[0] > 235 && pureBtSnap.cover.d[2] < 20, 'pure paused BT must keep its red cover');
+        mtCombRefetch.stop();
+        mtCombPush.stop();
+        mtPureBt.stop();
+        mtPausedBt.stop();
+        mtCov.stop();
+        // 4 consecutive BT UNDEFINED/ARTIST lyrics with same singer must keep progress time & NOT clear it
+        const mtLyr = new mtMod.MediaTracker();
+        mtLyr.feedHmiMetadata({ firstLineText: 'Lyric 1', firstLineType: 0, secondLineText: 'SingerA', secondLineType: 1 }, 1000);
+        mtLyr.feedHmiProgress({ elapsed: 10, total: 200, hasProgress: true }, 1100);
+        mtLyr.feedHmiMetadata({ firstLineText: 'Lyric 2', firstLineType: 0, secondLineText: 'SingerA', secondLineType: 1 }, 2000);
+        mtLyr.feedHmiMetadata({ firstLineText: 'Lyric 3', firstLineType: 0, secondLineText: 'SingerA', secondLineType: 1 }, 3000);
+        mtLyr.feedHmiMetadata({ firstLineText: 'Lyric 4', firstLineType: 0, secondLineText: 'SingerA', secondLineType: 1 }, 4000);
+        assert(mtLyr.time && mtLyr.time.totalSec === 200, 'BT UNDEFINED/ARTIST same-singer lyrics must preserve progress time');
+        assert.strictEqual(mtLyr.snapshot(4100, false).title, 'Lyric 4');
+        mtAa.stop();
+        mtLyr.stop();
+
+        // 5. cockpit_logs.js: zero bare spawnSync, template instance redaction & zero stderr leak on probes
+        const logsMod = require(path.join(ROOT, 'tools', 'cockpit-fullview', 'files', 'cockpit_logs'));
+        const logsCode = fs.readFileSync(path.join(ROOT, 'tools', 'cockpit-fullview', 'files', 'cockpit_logs.js'), 'utf8');
+        const bareSpawn = logsCode.replace(/childProcess\.spawnSync\s*\(/g, '').match(/\bspawnSync\s*\(/g);
+        assert.strictEqual(bareSpawn, null, 'cockpit_logs.js must never call bare spawnSync()');
+        const unitRedacted = logsMod.formatUnitList('carplay@TestPhone.service loaded active running CarPlay Phone\ncarplay@Test.Phone.service loaded active running Dotted\ncarplay@a.b.c.service loaded active running MultiDot\ncarplay.service loaded active running Core');
+        assert(unitRedacted.indexOf('TestPhone') < 0 && unitRedacted.indexOf('Test.Phone') < 0 && unitRedacted.indexOf('a.b.c') < 0,
+            'template service instance names (including dots) must be redacted');
+        assert.strictEqual(unitRedacted.split('\n').filter(l => l.indexOf('carplay@<inst>.service loaded active running') === 0).length, 3,
+            'all 3 template instances must normalize to carplay@<inst>.service');
+        const stateFail = logsMod.formatUnitStatesResult({ status: 1, stdout: '', stderr: 'Failed to connect\nowner=TestUser' });
+        assert.strictEqual(stateFail, '[systemctl 1]', 'is-active failure must strip multi-line stderr completely');
+        assert.strictEqual(logsMod.formatProcLinesResult({ status: 1, stdout: '123 carplay', stderr: 'owner=TestUser' }), '[sh 1]');
+        assert.strictEqual(logsMod.formatFontPathsResult({ status: 1, stdout: '/opt/hmi/a.ttf', stderr: 'owner=TestUser' }), '[sh 1]');
+
+        // 6. diag_recorder: ENOSPC must NOT increment eventsWritten / hasTrace, and idle getStatus must cache disk probes
+        const { DiagRecorder } = require(path.join(APP_DIR, 'diag_recorder'));
+        const tmpDiag = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-diag-c042-'));
+        try {
+            const dr = new DiagRecorder({ diagDir: tmpDiag, tracePath: path.join(tmpDiag, 'trace.jsonl'), framesDir: path.join(tmpDiag, 'frames'), shmDir: path.join(tmpDiag, 'shm') });
+            const origAppend = fs.appendFileSync;
+            fs.appendFileSync = () => { const e = new Error('ENOSPC'); e.code = 'ENOSPC'; throw e; };
+            try {
+                dr.start(1000);
+                dr.recordEvent('snap', { a: 1 }, 1100);
+                dr.flush(1200);
+            } finally {
+                fs.appendFileSync = origAppend;
+            }
+            assert.strictEqual(dr.eventsWritten, 0, 'ENOSPC flush failure must NOT increment eventsWritten');
+            assert.strictEqual(dr.getStatus(1300).hasTrace, false, 'ENOSPC flush failure must NOT report hasTrace=true');
+            dr.active = false;
+            let existsCalls = 0;
+            const origExists = fs.existsSync;
+            fs.existsSync = (...a) => { existsCalls++; return origExists.apply(fs, a); };
+            try {
+                for (let i = 0; i < 40; i++) dr.getStatus(2000 + i * 50);
+            } finally {
+                fs.existsSync = origExists;
+            }
+            assert(existsCalls <= 4, '40 rapid idle getStatus() calls must cache disk checks, got ' + existsCalls);
+        } finally {
+            fs.rmSync(tmpDiag, { recursive: true, force: true });
+        }
+
+        // 7. GPL-3.0 Section 7 NOTICE, app.json SUPPORT screen & verbatim single-source bundleNotices, and README 1.2.20 sync
+        const noticeText = fs.readFileSync(path.join(ROOT, 'NOTICE'), 'utf8').replace(/\r\n/g, '\n').trim();
+        assert(noticeText.indexOf('Section 7(b)') >= 0 && noticeText.indexOf('Hyperionism') >= 0 && noticeText.indexOf('cockpit-plus-donate') >= 0,
+            'NOTICE must include GPL-3.0 Section 7 attribution & donate URL');
+        const appSpec = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'app.json'), 'utf8'));
+        assert(appSpec.screens.some(s => s.name === 'SUPPORT'), 'app.json must define SUPPORT screen');
+        const bnJoined = appSpec.bundleNotices.join('\n').trim();
+        assert.strictEqual(bnJoined, noticeText, 'app.json bundleNotices must match root NOTICE verbatim');
+        const readmeText = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
+        assert(readmeText.indexOf('cockpit-fullview 1.2.16') < 0, 'README.md must not reference stale cockpit-fullview 1.2.16');
     });
 
     console.log('\nAll ' + passed + ' tests passed.');
