@@ -5,6 +5,12 @@
 **BMW iDrive 7 (MGU / KOMBI4 液晶仪表 + HUD 抬头显示) 全屏导航与数字驾驶舱套件**  
 [简体中文](#简体中文) | [English](#english)
 
+**[♥ 支持 Cockpit+ / Support Cockpit+](https://hyperionism.github.io/cockpit-plus-donate/)** · 微信支付 (WeChat Pay) / 支付宝 (Alipay) / PayPal
+
+如果 Cockpit+ 对你有帮助，欢迎自愿支持项目的实车测试、持续开发和维护；所有开源功能不因是否捐赠而受限。也欢迎点亮 Star、反馈问题或参与测试。
+
+If Cockpit+ is useful to you, voluntary support helps fund real-vehicle testing, continued development and maintenance. All open-source features remain available regardless of donations. Stars, feedback and testing are equally welcome.
+
 ---
 
 <a id="简体中文"></a>
