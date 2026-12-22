@@ -64,15 +64,19 @@
 
 ### Navigation App Support
 
-| App | Lane Guidance | Junction View | Notes |
-| :--- | :--- | :--- | :--- |
-| **Amap (CarPlay)** | Redrawn (default)<br>OEM inject (experimental) | 2D/3D vision crop | OEM injection can still flicker due to ~1 Hz CarPlay clears; redrawn mode is recommended |
-| **Baidu Maps (CarPlay)** | Native | Standard + junction path | Additional real-car junction captures welcome |
-| **Apple Maps** | Native | Map-only mode | Dedicated map-only adaptation keeping only the route and Cockpit+ turn guidance for a cleaner layout |
-| **Google Maps** | Native | Low-power mode | Pauses CID vision analysis automatically while native lanes are active to reduce head-unit load |
-| **Android Auto / Waze** | Basic support | Pending more road tests | Real-vehicle logs and screenshots welcome |
+| App | Lane Guidance | Standard Junction | Real-View (2D/3D) | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **Amap (CarPlay)** | Redrawn (default)<br>OEM inject (experimental) | Supported | Supported | OEM injection can still flicker due to ~1 Hz CarPlay clears; redrawn mode is recommended |
+| **Baidu Maps (CarPlay)** | Native | Supported | Supported | Additional real-car junction captures welcome for tuning |
+| **Apple Maps** | Native | Supported | Not enabled | Dedicated map-only adaptation keeps only the route and Cockpit+ turn guidance for a cleaner layout |
+| **Google Maps** | Native | Supported | Auto-paused | Low-power mode: pauses CID vision analysis while native lanes are active to reduce head-unit load |
+| **Android Auto / Waze** | Basic support | Pending road test | Not enabled | Real-vehicle logs and screenshots welcome |
 
-> HUD guidance mode can be set to Cockpit+, OEM original, or mixed. Default junction trigger distance is `350 m` and can be customized.
+> - **Standard junction view (HUD only)**: Zero-extra-decode crop from the projection stream, shown on the HUD only across common CarPlay maps.
+> - **Real-view junction (HUD + cluster BC panel)**: 2D/3D diagram detected from the center screen and displayed on both the HUD and the right-side cluster BC panel.
+> - HUD guidance mode can be set to Cockpit+, OEM original, or mixed. Default junction trigger distance is `350 m` and can be customized.
+
+![Standard vs real-view junction in-car comparison](docs/images/junction-types-en.png)
 
 ---
 
