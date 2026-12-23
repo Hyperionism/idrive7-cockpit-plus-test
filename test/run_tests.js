@@ -5945,10 +5945,31 @@ function inBox(x, y, box) {
         assert.strictEqual(visionWeb.DEFAULT_CONFIG.hudLane.h,52);
         assert.deepStrictEqual(visionWeb.DEFAULT_CONFIG.hudLane, DEFAULT_LAYOUT.hudLane, 'hudLane defaults must match');
 
-        // 2. detectHotspotInfo returns { ip, iface }
-        const hs = detectHotspotInfo();
-        assert(hs && typeof hs.ip === 'string' && hs.ip.length > 0, 'detectHotspotInfo must return non-empty ip');
-        assert(typeof hs.iface === 'string' && hs.iface.length > 0, 'detectHotspotInfo must return non-empty iface');
+        // 2. detectHotspotInfo returns deterministic { ip, iface } on Linux wireless and empty without Wi-Fi (CI-safe)
+        const hs = detectHotspotInfo({
+            platform: 'linux',
+            interfaces: {
+                wlan_bridge: [{ family: 'IPv4', internal: false, address: '172.16.222.1' }],
+                wlan0: [{ family: 'IPv4', internal: false, address: '192.168.43.88' }],
+            },
+            operstates: { wlan_bridge: 'up', wlan0: 'up' },
+            routeText: 'Iface\tDestination\tGateway\tFlags\nwlan0\t00000000\t012BA8C0\t0003\n',
+            arpText: '',
+            tcpText: '',
+        });
+        assert.deepStrictEqual(hs, { ip: '192.168.43.88', iface: 'wlan0' }, 'detectHotspotInfo must select active Linux wireless iface');
+        const hsNone = detectHotspotInfo({
+            platform: 'linux',
+            interfaces: {
+                lo: [{ family: 'IPv4', internal: true, address: '127.0.0.1' }],
+                eth0: [{ family: 'IPv4', internal: false, address: '10.1.0.5' }],
+            },
+            operstates: { eth0: 'up' },
+            routeText: 'Iface\tDestination\tGateway\tFlags\neth0\t00000000\t0100010A\t0003\n',
+            arpText: '',
+            tcpText: '',
+        });
+        assert.deepStrictEqual(hsNone, { ip: '', iface: '' }, 'detectHotspotInfo must return empty on Linux without wireless iface');
 
         // 3. Async CJK warmup + LRU glyphCache
         assert.strictEqual(typeof bmwFont.warmupCjkAsync, 'function');
