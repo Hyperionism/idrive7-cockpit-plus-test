@@ -247,7 +247,7 @@ npm run bench
 
 ## 致谢与许可声明
 
-- **测试车友致谢**：特别感谢 **Joker** 以及所有参与实车路测、日志采集、截图提供与问题反馈的车友。大量仪表布局微调、视觉识别边界修正、双手机通话恢复和车型兼容性改进均源于各位的真实使用数据。
+- **测试车友致谢**：特别感谢 **David Leung** 以及所有参与实车路测、日志采集、截图提供与问题反馈的车友。大量仪表布局微调、视觉识别边界修正、双手机通话恢复和车型兼容性改进均源于各位的真实使用数据。
 - **作者与官方仓库**：Copyright (C) 2026 **Hyperionism（国境线）** — [`Hyperionism/idrive7-cockpit-plus`](https://github.com/Hyperionism/idrive7-cockpit-plus)
 - **开源协议**：
   - `id7_cockpit_plus`、`waze-on-cluster`、`robertn_waze_cluster`：**GPL-3.0-only / GPL-3.0-or-later**（详见 [`LICENSE`](LICENSE) 与 [`NOTICE`](NOTICE)）。
