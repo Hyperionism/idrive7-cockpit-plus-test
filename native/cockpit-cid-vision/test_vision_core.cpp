@@ -871,6 +871,111 @@ int main() {
         assert(!extractJunction3d(img.data(),fw,fh,PixelFormat::BGRA32,cfg,&j));
     }
 
+    // 22. Daytime light CarPlay Dashboard (dark Amap + light card, dual-light LHD/RHD,
+    //     horizontal gradient wallpaper, borderline mid-tone polarity, and negative guards).
+    for (bool rhd : {false, true}) {
+        const int tile = rhd ? 0 : 1200;
+        const int badge = rhd ? 760 : 178;
+        const int dockX0 = rhd ? 1785 : 0;
+        const int dockX1 = rhd ? fw : 135;
+
+        // 22a. Dark Amap map + Daytime light CarPlay Dashboard with horizontal gradient wallpaper
+        //      and black recommended straight + gray (luma ~168) non-recommended side arrows.
+        std::vector<uint8_t> img((size_t)fw * fh * 4, 255);
+        fillRectBgra(img, fw, fh, 0, 0, fw, fh, 26, 36, 48); // dark Amap map
+        fillRectBgra(img, fw, fh, dockX0, 0, dockX1, fh, 224, 218, 212); // light CarPlay dock
+        fillRectBgra(img, fw, fh, badge, 544, badge + 34, 578, 10, 120, 230); // Amap blue badge
+        fillRectBgra(img, fw, fh, badge + 8, 548, badge + 22, 570, 255, 255, 255);
+        for (int x = 0; x < 720; ++x) {
+            const int g = 194 + (x * 26) / 720; // 194..220 frosted gradient
+            fillRectBgra(img, fw, fh, tile + x, 0, tile + x + 1, 354, (uint8_t)g, (uint8_t)(g - 4), (uint8_t)(g - 6));
+            fillRectBgra(img, fw, fh, tile + x, 364, tile + x + 1, fh, 234, 230, 228);
+        }
+        fillRectBgra(img, fw, fh, tile, 354, tile + 720, 364, 155, 152, 158); // horizontal card gap
+        // Negative 1: empty light Dashboard card -> no lanes
+        {
+            VisionPipeline pipe;
+            LaneResult l; JunctionResult j; int side = 0;
+            pipe.processFrame(img.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &l, &j, &side);
+            pipe.processFrame(img.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &l, &j, &side);
+            assert(side == (rhd ? 2 : 1) && !l.active && !j.active);
+        }
+        // Negative 2: left-aligned dark text/lyrics inside light card -> rejected
+        {
+            auto txtImg = img;
+            for (int i = 0; i < 6; ++i)
+                fillRectBgra(txtImg, fw, fh, tile + 60 + i * 24, 290, tile + 74 + i * 24, 316, 15, 15, 15);
+            VisionPipeline pipe;
+            LaneResult l; JunctionResult j; int side = 0;
+            pipe.processFrame(txtImg.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &l, &j, &side);
+            pipe.processFrame(txtImg.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &l, &j, &side);
+            assert(!l.active);
+        }
+        // Positive: two compound lanes (black recommended STRAIGHT_ON + gray non-recommended LEFT / RIGHT)
+        {
+            auto laneImg = img;
+            // Lane 1: gray left branch + black straight stem & head
+            fillRectBgra(laneImg, fw, fh, tile + 306, 292, tile + 324, 300, 168, 168, 168);
+            fillRectBgra(laneImg, fw, fh, tile + 302, 296, tile + 314, 306, 168, 168, 168);
+            drawUpArrowBgra(laneImg, fw, fh, tile + 332, 280, 0, 0, 0);
+            // Lane 2: black straight stem & head + gray right branch
+            drawUpArrowBgra(laneImg, fw, fh, tile + 388, 280, 0, 0, 0);
+            fillRectBgra(laneImg, fw, fh, tile + 394, 292, tile + 412, 300, 168, 168, 168);
+            fillRectBgra(laneImg, fw, fh, tile + 404, 296, tile + 416, 306, 168, 168, 168);
+            VisionPipeline pipe;
+            LaneResult l; JunctionResult j; int side = 0;
+            pipe.processFrame(laneImg.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &l, &j, &side);
+            pipe.processFrame(laneImg.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &l, &j, &side);
+            assert(side == (rhd ? 2 : 1) && l.active && !j.active);
+            assert(l.roiName == (rhd ? "laneDashboard_rhd" : "laneDashboard"));
+            assert(l.lanes.size() == 2);
+            assert(l.lanes[0].hi && l.lanes[0].follows.size() == 1 && l.lanes[0].follows[0] == "STRAIGHT_ON");
+            assert(l.lanes[1].hi && l.lanes[1].follows.size() == 1 && l.lanes[1].follows[0] == "STRAIGHT_ON");
+            assert(l.lanes[0].others.size() == 1 && l.lanes[0].others[0] == "LEFT");
+            assert(l.lanes[1].others.size() == 1 && l.lanes[1].others[0] == "RIGHT");
+        }
+
+        // 22b. Dual-light Dashboard (daytime light Amap map + daytime light CarPlay Dashboard)
+        {
+            std::vector<uint8_t> dual((size_t)fw * fh * 4, 255);
+            fillRectBgra(dual, fw, fh, 0, 0, fw, fh, 232, 229, 222); // daytime light map
+            fillRectBgra(dual, fw, fh, dockX0, 0, dockX1, fh, 236, 232, 228);
+            fillRectBgra(dual, fw, fh, badge, 544, badge + 34, 578, 10, 120, 230);
+            fillRectBgra(dual, fw, fh, badge + 8, 548, badge + 22, 570, 255, 255, 255);
+            const int seamX = (int)(fw * (rhd ? 0.382f : 0.618f));
+            fillRectBgra(dual, fw, fh, seamX - 8, 0, seamX + 8, fh, 180, 176, 174); // subtle wallpaper gap
+            fillRectBgra(dual, fw, fh, tile, 0, tile + 720, 354, 212, 208, 206); // light guidance card
+            fillRectBgra(dual, fw, fh, tile, 354, tile + 720, 366, 162, 158, 160); // horizontal card gap
+            fillRectBgra(dual, fw, fh, tile, 366, tile + 720, fh, 226, 222, 220); // light media card
+            drawUpArrowBgra(dual, fw, fh, tile + 360, 280, 5, 5, 5);
+            VisionPipeline pipe;
+            LaneResult l; JunctionResult j; int side = 0;
+            pipe.processFrame(dual.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &l, &j, &side);
+            pipe.processFrame(dual.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &l, &j, &side);
+            assert(side == (rhd ? 2 : 1) && l.active && !j.active);
+            assert(l.lanes.size() == 1 && l.lanes[0].hi && l.lanes[0].follows.size() == 1 && l.lanes[0].follows[0] == "STRAIGHT_ON");
+        }
+
+        // 22c. Borderline translucent Dashboard polarity retry (bgLuma ~148 with white arrow, bgLuma ~142 with black arrow)
+        for (int mode : {0, 1}) {
+            std::vector<uint8_t> mid((size_t)fw * fh * 4, 255);
+            fillRectBgra(mid, fw, fh, 0, 0, fw, fh, 26, 36, 48);
+            fillRectBgra(mid, fw, fh, dockX0, 0, dockX1, fh, 224, 218, 212);
+            fillRectBgra(mid, fw, fh, badge, 544, badge + 34, 578, 10, 120, 230);
+            fillRectBgra(mid, fw, fh, badge + 8, 548, badge + 22, 570, 255, 255, 255);
+            const uint8_t bg = (mode == 0) ? 148 : 142;
+            const uint8_t fg = (mode == 0) ? 255 : 0;
+            fillRectBgra(mid, fw, fh, tile, 0, tile + 720, fh, bg, bg, bg);
+            drawUpArrowBgra(mid, fw, fh, tile + 360, 280, fg, fg, fg);
+            VisionPipeline pipe;
+            LaneResult l; JunctionResult j; int side = 0;
+            pipe.processFrame(mid.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &l, &j, &side);
+            pipe.processFrame(mid.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &l, &j, &side);
+            assert(side == (rhd ? 2 : 1) && l.active && l.lanes.size() == 1 &&
+                   l.lanes[0].follows.size() == 1 && l.lanes[0].follows[0] == "STRAIGHT_ON");
+        }
+    }
+
     std::printf("cockpit-cid-vision BGRA32 & Amap/Baidu LHD/RHD tests: ALL PASSED\n");
     return 0;
 }

@@ -255,7 +255,8 @@ struct LaneColumns {
 bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
                        const RoiPct &roi, ImageRgba *out, bool *isDarkCardOut, RoiPct *boxOut = nullptr,
                        const CardBox *refCard = nullptr, bool requireCardBgMatch = false, bool dashboard = false,
-                       LaneColumns *columns = nullptr, LaneResult *diag = nullptr) {
+                       LaneColumns *columns = nullptr, LaneResult *diag = nullptr,
+                       int dashPolarityOverride = 0, int *bgLumaOut = nullptr) {
     const RectPx r = roiToPx(roi, fw, fh);
     const int rw = r.w();
     const int rh = r.h();
@@ -293,10 +294,14 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     const uint8_t medG = (uint8_t)bg[bg.size() / 2];
     const uint8_t medB = (uint8_t)bb[bb.size() / 2];
     const int bgLuma = lumaOf(medR, medG, medB);
+    if (bgLumaOut) *bgLumaOut = bgLuma;
 
-    // Support Amap deep navy (<28), Baidu charcoal (<=58), and daylight light cards (>=176)
-    const bool isDarkCard = dashboard || bgLuma <= 62;
-    const bool isLightCard = !dashboard && bgLuma >= 176;
+    // Support Amap deep navy (<28), Baidu charcoal (<=58), daylight light cards (>=176),
+    // and both dark & daytime light CarPlay Dashboard split-screen cards.
+    const bool isLightCard = dashboard
+        ? ((dashPolarityOverride < 0) || (dashPolarityOverride == 0 && bgLuma >= 145))
+        : (bgLuma >= 176);
+    const bool isDarkCard = dashboard ? !isLightCard : (bgLuma <= 62);
     if (!isDarkCard && !isLightCard) return false;
     if (requireCardBgMatch && refCard && refCard->valid) {
         if (colorDistL1(medR, medG, medB, refCard->bgR, refCard->bgG, refCard->bgB) > 42) return false;
@@ -349,7 +354,7 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     std::vector<int> local;
     if (dashboard) {
         if (diag) diag->detail = "dashboard_texture";
-        std::vector<int> low(rw);
+        std::vector<int> refCol(rw);
         local.resize(rw);
         int noisy = 0;
         for (int x = 0; x < rw; ++x) {
@@ -357,16 +362,26 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
             for (int y = 0; y < validRows; y += 3) {
                 uint8_t a,b,c;
                 readRgb(frame,fw,fmt,r.x0+x,r.y0+y,a,b,c);
-                rowLumas.push_back(lumaOf(a,b,c));
+                const int lv = lumaOf(a,b,c);
+                if (isLightCard ? (lv <= bgLuma + 45) : (lv >= bgLuma - 45)) rowLumas.push_back(lv);
             }
+            if (rowLumas.empty()) { refCol[x] = bgLuma; continue; }
             std::sort(rowLumas.begin(),rowLumas.end());
-            low[x] = rowLumas[rowLumas.size()/6];
-            if (rowLumas[rowLumas.size()*2/3] - low[x] > 32) ++noisy;
+            if (isLightCard) {
+                refCol[x] = rowLumas[rowLumas.size()*5/6];
+                if (refCol[x] - rowLumas[rowLumas.size()/3] > 32) ++noisy;
+            } else {
+                refCol[x] = rowLumas[rowLumas.size()/6];
+                if (rowLumas[rowLumas.size()*2/3] - refCol[x] > 32) ++noisy;
+            }
         }
         if (noisy * 2 > rw) return false;
         const int radius = std::max(5,rh*18/100);
-        for (int x = 0; x < rw; ++x)
-            local[x] = *std::min_element(low.begin()+std::max(0,x-radius),low.begin()+std::min(rw,x+radius+1));
+        for (int x = 0; x < rw; ++x) {
+            auto it0 = refCol.begin()+std::max(0,x-radius);
+            auto it1 = refCol.begin()+std::min(rw,x+radius+1);
+            local[x] = isLightCard ? *std::max_element(it0,it1) : *std::min_element(it0,it1);
+        }
     }
     if (diag) diag->detail = "foreground";
     const int nPix = rw * validRows;
@@ -387,7 +402,10 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
             }
             // Dashboard glass takes its tint from the wallpaper. Ignore its
             // horizontal colour gradient but retain dim, non-recommended arrows.
-            if (dashboard) d = std::max(0, lumaOf(cR,cG,cB) - local[x]) * 3;
+            if (dashboard) {
+                const int l = lumaOf(cR, cG, cB);
+                d = std::max(0, isLightCard ? (local[x] - l) : (l - local[x])) * 3;
+            }
             distMap[(size_t)y * rw + x] = (uint8_t)std::max(0, std::min(255, d));
         }
     }
@@ -653,7 +671,11 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
             int alpha = (d < bgTol + ramp) ? ((d - bgTol) * 255 / ramp) : 255;
             if (isLightCard) {
                 const int lum = lumaOf(cR, cG, cB);
-                if (lum < 140 && chromaOf(cR, cG, cB) < 40) {
+                // Keep non-dashboard full-screen light cards on fixed 140; only dashboard split-screen uses local column bg.
+                const int invThresh = dashboard
+                    ? std::max(140, (!local.empty() ? local[(size_t)sx] : bgLuma) - 18)
+                    : 140;
+                if (lum < invThresh && chromaOf(cR, cG, cB) < 40) {
                     // Invert daylight dark/gray arrows to bright/dim white for transparent HUD legibility
                     cR = (uint8_t)(255 - cR);
                     cG = (uint8_t)(255 - cG);
@@ -1094,15 +1116,61 @@ CardBox detectGuidanceCard(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixel
         const int x = (int)(fw * (side == 1 ? 0.092f : 0.395f));
         if (!hasBlueMapBadge(frame,fw,fh,fmt,x,(int)(fh*0.754f),fw/50,fh/18)) continue;
         const int seam = (int)(fw * (side == 1 ? 0.618f : 0.382f));
-        int hits = 0, samples = 0;
+        int hits = 0, samples = 0, softHits = 0;
         for (int y = fh/10; y < (int)fh*9/10; y += 8) {
-            uint8_t a,b,c,d,e,f;
+            uint8_t a,b,c,d,e,f,mR,mG,mB;
             readRgb(frame,fw,fmt,seam-fw/100,y,a,b,c);
             readRgb(frame,fw,fmt,seam+fw/100,y,d,e,f);
-            if (colorDistL1(a,b,c,d,e,f) > 50) ++hits;
+            const int dWide = colorDistL1(a,b,c,d,e,f);
+            if (dWide > 50) ++hits;
+            readRgb(frame,fw,fmt,seam,y,mR,mG,mB);
+            uint8_t pR,pG,pB,qR,qG,qB;
+            const int offG = std::max(2, (int)(fw / 60));
+            readRgb(frame,fw,fmt,std::min((int)fw-1, seam+offG),y,pR,pG,pB);
+            readRgb(frame,fw,fmt,std::max(0, seam-offG),y,qR,qG,qB);
+            if (dWide >= 24 || colorDistL1(mR,mG,mB,pR,pG,pB) >= 18 || colorDistL1(mR,mG,mB,qR,qG,qB) >= 18) ++softHits;
             ++samples;
         }
-        if (hits * 4 < samples * 3) continue;
+        bool seamOk = (hits * 4 >= samples * 3);
+        if (!seamOk && softHits * 2 >= samples) {
+            // Dual-light Dashboard (daytime light map + daytime light card): confirm BOTH regions are bright
+            // AND the horizontal split gap between top guidance card and bottom media card is present.
+            auto regionMedLuma = [&](int rx0, int ry0, int rx1, int ry1) -> int {
+                std::vector<int> ls;
+                for (int y = ry0; y < ry1; y += 12)
+                    for (int x = rx0; x < rx1; x += 16) {
+                        uint8_t r,g,b; readRgb(frame,fw,fmt,x,y,r,g,b);
+                        ls.push_back(lumaOf(r,g,b));
+                    }
+                if (ls.empty()) return 0;
+                std::sort(ls.begin(), ls.end());
+                return ls[ls.size()/2];
+            };
+            const int mapLum = regionMedLuma(
+                (int)(fw * (side == 1 ? 0.22f : 0.56f)), (int)(fh * 0.25f),
+                (int)(fw * (side == 1 ? 0.52f : 0.86f)), (int)(fh * 0.65f));
+            const int cardX0 = (int)(fw * (side == 1 ? 0.64f : 0.04f));
+            const int cardX1 = (int)(fw * (side == 1 ? 0.96f : 0.36f));
+            const int cardLum = regionMedLuma(cardX0, (int)(fh * 0.12f), cardX1, (int)(fh * 0.44f));
+            if (mapLum >= 170 && cardLum >= 170) {
+                bool horizSeam = false;
+                const int hy0 = std::max(8, (int)(fh * 0.485f));
+                const int hy1 = std::min((int)fh - 8, (int)(fh * 0.525f));
+                for (int y = hy0; y <= hy1; y += 3) {
+                    int hHits = 0, hTot = 0;
+                    for (int x = cardX0 + 16; x < cardX1 - 16; x += 10) {
+                        uint8_t rA,gA,bA,rB,gB,bB;
+                        readRgb(frame,fw,fmt,x,y-6,rA,gA,bA);
+                        readRgb(frame,fw,fmt,x,y+6,rB,gB,bB);
+                        if (colorDistL1(rA,gA,bA,rB,gB,bB) >= 22) ++hHits;
+                        ++hTot;
+                    }
+                    if (hTot >= 12 && hHits * 5 >= hTot * 3) { horizSeam = true; break; }
+                }
+                seamOk = horizSeam;
+            }
+        }
+        if (!seamOk) continue;
         out.dashboard = out.valid = true;
         out.side = side;
         out.pct = RoiPct{side == 1 ? 62.5f : 0.5f,1.5f,37.0f,48.0f};
@@ -1656,10 +1724,11 @@ bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     auto adj = [&](const RoiPct &r) -> RoiPct { return rhd ? mirrorRoiX(r) : r; };
     bool isDark = true;
 
-    auto acceptLane = [&](const RoiPct &roi, const char *tag, bool matchCardBg = false) -> bool {
+    auto acceptLane = [&](const RoiPct &roi, const char *tag, bool matchCardBg = false,
+                          int dashPol = 0, int *bgLumaOut = nullptr) -> bool {
         if (roi.w < 6.0f || roi.h < 4.0f || roi.y >= 96.0f) return false;
         LaneColumns columns;
-        if (tryExtractLaneRoi(frame, fw, fh, fmt, roi, &out->img, &isDark, &out->box, card, matchCardBg, card && card->dashboard, &columns, card && card->dashboard ? out : nullptr)) {
+        if (tryExtractLaneRoi(frame, fw, fh, fmt, roi, &out->img, &isDark, &out->box, card, matchCardBg, card && card->dashboard, &columns, card && card->dashboard ? out : nullptr, dashPol, bgLumaOut)) {
             out->detail = "classify";
             out->lanes = classifyLaneSpans(out->img, true);
             if (out->lanes.empty()) return false;
@@ -1682,7 +1751,8 @@ bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
         const bool legacy = r.x == 71 && r.y == 26 && r.w == 22 && r.h == 11;
         RoiPct base = adj(legacy ? VisionConfig().laneDashboard : r);
         const char *tag = rhd ? "laneDashboard_rhd" : "laneDashboard";
-        if (acceptLane(base,tag)) return true;
+        int baseBgLuma = -1;
+        if (acceptLane(base, tag, false, 0, &baseBgLuma)) return true;
         // Stay inside the tile. Never widen the search into the lyrics row.
         const auto reason = out->detail;
         const int match = out->backgroundPct;
@@ -1699,6 +1769,11 @@ bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
                 out->roiName.clear();
                 out->lanes.clear();
             }
+        }
+        // Bounded opposite-polarity retry ONLY for borderline translucent mid-tone cards (125..165).
+        if (baseBgLuma >= 125 && baseBgLuma <= 165) {
+            const int altPol = (baseBgLuma >= 145) ? 1 : -1;
+            if (acceptLane(base, tag, false, altPol)) return true;
         }
         out->detail = reason;
         out->backgroundPct = match;

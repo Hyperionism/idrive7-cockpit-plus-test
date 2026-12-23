@@ -203,6 +203,17 @@ function createBackgroundRuntime(bg) {
         dataDir,
         appVersion: (bg && bg.spec && bg.spec.version) || '',
     });
+    let shutdownFlushed = false;
+    const flushOnShutdown = () => {
+        if (shutdownFlushed) return;
+        shutdownFlushed = true;
+        try {
+            diagRecorder.recordShutdownSnapshot(renderer.lastSummary, hub && hub.mediaTracker, Date.now());
+        } catch (e) { /* non-fatal */ }
+    };
+    if (bg && bg.app && typeof bg.app.on === 'function') {
+        bg.app.on('shutdown', flushOnShutdown);
+    }
     let onProfileApplied = null;
     const VALID_POS_TARGETS = { turn_card: 1, eta_pill: 1, cluster_cid_lane: 1, speed_overlay: 1, gear_d: 1, hud_all: 1 };
     const normalizePosTarget = (raw) => {
@@ -425,7 +436,7 @@ function isStationaryForDemo(tel) {
                     renderer.render(model, Object.assign({}, settings.values, { enabled: false }), now);
                 }
                 syncLaneAnimTimer(false);
-                syncMediaMarqueeTimer(false);
+                syncMediaMarqueeTimer(false, false);
                 return model;
             }
             state._huPowerOffSent = false;
@@ -433,7 +444,7 @@ function isStationaryForDemo(tel) {
             try { diagRecorder.tick(model, renderer.lastSummary, now); } catch (e) { /* non-fatal */ }
             const animating = Boolean(model.telemetry && model.telemetry.hudNav && model.telemetry.hudNav.laneAnimating);
             syncLaneAnimTimer(animating);
-            syncMediaMarqueeTimer(Boolean(renderer.mediaMarqueeActive));
+            syncMediaMarqueeTimer(Boolean(renderer.mediaMarqueeActive), Boolean(renderer.mediaMarqueeGpuActive));
             if (typeof state.onUiTick === 'function') {
                 state.onUiTick(model, now, Boolean(forceUi));
             }
@@ -451,7 +462,11 @@ function isStationaryForDemo(tel) {
                 mediaFastTimer = null;
             }
             syncLaneAnimTimer(false);
-            syncMediaMarqueeTimer(false);
+            syncMediaMarqueeTimer(false, false);
+            flushOnShutdown();
+            if (bg && bg.app && typeof bg.app.removeListener === 'function') {
+                bg.app.removeListener('shutdown', flushOnShutdown);
+            }
             diagRecorder.shutdown();
             visionClient.shutdown();
             hub.stop();
@@ -502,15 +517,21 @@ function isStationaryForDemo(tel) {
     }
 
     let mediaMarqueeTimer = null;
-    function syncMediaMarqueeTimer(active) {
-        if (active && !mediaMarqueeTimer) {
+    let mediaMarqueeIntervalMs = 0;
+    function syncMediaMarqueeTimer(active, gpuMode) {
+        const wantMs = gpuMode ? 66 : 100;
+        if (active) {
+            if (mediaMarqueeTimer && mediaMarqueeIntervalMs === wantMs) return;
+            if (mediaMarqueeTimer) clearInterval(mediaMarqueeTimer);
+            mediaMarqueeIntervalMs = wantMs;
             mediaMarqueeTimer = setInterval(() => {
                 try { flushMediaFast(); } catch (e) { log.warn('marquee tick: ' + (e.message || e)); }
-            }, 100);
+            }, wantMs);
             if (mediaMarqueeTimer && typeof mediaMarqueeTimer.unref === 'function') mediaMarqueeTimer.unref();
-        } else if (!active && mediaMarqueeTimer) {
+        } else if (mediaMarqueeTimer) {
             clearInterval(mediaMarqueeTimer);
             mediaMarqueeTimer = null;
+            mediaMarqueeIntervalMs = 0;
         }
     }
 
@@ -557,7 +578,7 @@ function isStationaryForDemo(tel) {
                     if (hadPrev) maybeTrimMemory(now);
                 }
                 const handled = renderer.renderMediaFast(snap, settings.values, now);
-                syncMediaMarqueeTimer(Boolean(renderer.mediaMarqueeActive));
+                syncMediaMarqueeTimer(Boolean(renderer.mediaMarqueeActive), Boolean(renderer.mediaMarqueeGpuActive));
                 if (!handled && renderer._lastMediaCtx && renderer._lastMediaCtx.panelAllowed &&
                     renderer._lastMediaCtx.page === 'media') {
                     return;

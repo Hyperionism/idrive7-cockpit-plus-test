@@ -6,7 +6,7 @@
 
 **Bring CarPlay / Android Auto maps, junction views, and key vehicle telemetry to the stock KOMBI4 cluster and HUD**
 
-[![Version](https://img.shields.io/badge/version-v0.10.1%20(test)-2b7fff?style=flat-square)](docs/releases/v0.10.1.md)
+[![Version](https://img.shields.io/badge/version-v0.10.2%20(test)-2b7fff?style=flat-square)](docs/releases/v0.10.2.md)
 [![Platform](https://img.shields.io/badge/BMW%20iDrive%207-MGU%20%7C%20KOMBI4%20%7C%20HUD-1e293b?style=flat-square)](#compatibility)
 [![Steering](https://img.shields.io/badge/Vehicles-LHD%20%26%20RHD-1e293b?style=flat-square)](#compatibility)
 [![License](https://img.shields.io/badge/license-GPL--3.0-475569?style=flat-square)](LICENSE)
@@ -94,7 +94,7 @@
 
 - **Supported head unit**: BMW iDrive 7 (MGU + KOMBI4 digital cluster), both LHD and RHD vehicles.
 - **Prerequisites**: **MGU Store** (with `mgu-deploy`) installed and working on the head unit.
-- **Document baseline**: Written for test candidate **`v0.10.1`**; primary feed points to the official repository below.
+- **Document baseline**: Written for test candidate **`v0.10.2`**; primary feed points to the official repository below.
 
 ---
 
@@ -110,7 +110,7 @@
    ```text
    Hyperionism/idrive7-cockpit-plus
    ```
-   > Test feed note: To try the **`v0.10.1`** test candidate and help with road-test feedback, use `Hyperionism/idrive7-cockpit-plus-test` instead (do not keep both feeds enabled at the same time).
+   > Test feed note: To try the **`v0.10.2`** test candidate and help with road-test feedback, use `Hyperionism/idrive7-cockpit-plus-test` instead (do not keep both feeds enabled at the same time).
 4. Refresh and install **`Cockpit+` (`id7_cockpit_plus`)** (auto-resolves `cluster-render`, `waze-on-cluster`, and `cockpit-fullview`), then install **`Maps on cluster` (`robertn_waze_cluster`)**.
 5. Hold the center volume knob for approximately **30 seconds** to perform a full iDrive restart.
 
@@ -124,18 +124,20 @@
 
 - **Never uninstall `mgu-store` or `mgu-deploy`**: Removing these base components removes the store interface and requires recovery over SSH or USB.
 - **Avoid competing overlay plugins**: Do not install other cluster/HUD map overlay or card enhancement plugins alongside Cockpit+. Multiple tools sharing the same display slot can cause ghost artifacts, flicker, or layout conflicts.
-- **Keep component versions matched**: Do not mix builds across releases. `v0.10.1` expects `cockpit-fullview 1.2.20`, `waze-on-cluster 2.9.14`, and `cluster-render 2.9.12`.
+- **Keep component versions matched**: Do not mix builds across releases. `v0.10.2` expects `cockpit-fullview 1.2.21`, `waze-on-cluster 2.9.14`, and `cluster-render 2.9.12`.
 - **Parked adjustment**: Adjust map modes, widget positions, HUD calibration, and log exports only while parked.
 
 ---
 
 ## Known Issues & Verification Status
 
-Status below reflects **`v0.10.1`** (with `cockpit-fullview 1.2.20`), clearly separating local simulation from real-vehicle confirmation. See [v0.10.1 release notes](docs/releases/v0.10.1.md) for details.
+Status below reflects **`v0.10.2`** (with `cockpit-fullview 1.2.21`), clearly separating local simulation from real-vehicle confirmation. See [v0.10.2 release notes](docs/releases/v0.10.2.md) for details.
 
 | Item | Status | Details & Workaround |
 | :--- | :--- | :--- |
 | **Amap OEM 3D lane injection** | `Experimental` | CarPlay sends periodic ~1 Hz empty lane clears. Rate-limited re-assertion and fallback are active, but flicker may still occur. Keep the default **Redrawn lanes** mode for daily driving. |
+| **Daytime light CarPlay split-screen Amap lanes** | `Pending road test` | Fixed light split-screen card polarity and dual-light boundary fallback with original-frame replay; awaiting real-car checks across dark-Amap + light-Dashboard, dual-light, night, and RHD transitions. |
+| **BC media GPU marquee & OAP memory stability** | `Pending road test` | Split scrolling titles into an independent GPU marquee layer, hardened PNG/JPEG/multi-source cover budgets, and added shutdown trace flush (keeping default 192 MB limit); awaiting real-car checks on font rendering, backpressure, and long-run RSS. |
 | **Amap cruise-mode HUD flicker** | `Pending road test` | Fixed empty poll clearing of active intersections and abnormal distance placeholders in local simulation; awaiting real-vehicle confirmation. |
 | **Dual-phone (CarPlay + Bluetooth) call recovery** | `Pending road test` | Added active call-state reconciliation and throttled host recovery after hangup. Verified in local simulation; awaiting real-car confirmation. |
 | **Android Auto / Bluetooth media switching** | `Non-blocking observation` | When Bluetooth has no local artwork and emits rapid repeated `PLAYING` events, cover refetch may be delayed ~1–1.5 s. If Bluetooth omits the album field, the previous album string may persist. |
@@ -196,12 +198,12 @@ This affected earlier test releases (`v0.9.37–v0.9.38`) due to dynamic linker 
 <details>
 <summary><b>Expand component versions, runtime notes, and local build commands</b></summary>
 
-### Components (`v0.10.1` test candidate)
+### Components (`v0.10.2` test candidate)
 
 | Component | Kind | Version | Purpose |
 | :--- | :--- | :--- | :--- |
-| **`id7_cockpit_plus`** | App | `0.10.1` | Main app: cluster & HUD rendering, graphical menu, media/nav/vitals trackers, `zh-CN`/`zh-TW`/`en`, QR UI |
-| **`cockpit-fullview`** | Tool | `1.2.20` | Slot configuration maintenance plus on-demand C++ CID vision daemon (`cockpit-cid-vision`), Amap OEM lane injector, calibration web UI, and log export service |
+| **`id7_cockpit_plus`** | App | `0.10.2` | Main app: cluster & HUD rendering, graphical menu, media/nav/vitals trackers, `zh-CN`/`zh-TW`/`en`, QR UI |
+| **`cockpit-fullview`** | Tool | `1.2.21` | Slot configuration maintenance plus on-demand C++ CID vision daemon (`cockpit-cid-vision`), Amap OEM lane injector, calibration web UI, and log export service |
 | **`waze-on-cluster`** | Tool | `2.9.14` | FullView CarPlay / Android Auto decoder (`1632×720`, centered `0x100` zoom crop, HUD junction crop) |
 | **`cluster-render`** | Tool | `2.9.12` | RAMSES 19 + Dcsm2 compositor with `host_layers`, native GPU text layers, and transparency-feathered bezel mask |
 | **`robertn_waze_cluster`** | App | `0.7.1` | *Maps on cluster* UI recognizing `1632×720` FullView patching |

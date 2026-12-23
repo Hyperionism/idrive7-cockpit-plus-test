@@ -148,7 +148,13 @@ class DiagRecorder {
         this.active = true;
         this.startedAt = now;
         this._junctionStart = 0; this._junctionEpoch = null;
-        setCoverProbe(data => this.recordEvent('cover_decode', data, Date.now()));
+        // Peak accepted decoded RGBA output size (convertedKB) during this recording; rejected decodes report 0.
+        this._coverPeakKB = 0;
+        setCoverProbe(data => {
+            const ckb = Number(data && data.convertedKB) || 0;
+            if (ckb > (this._coverPeakKB || 0)) this._coverPeakKB = ckb;
+            this.recordEvent('cover_decode', data, Date.now());
+        });
         this._perf = null;
         this._nextPerf = now;
         this._lastNavSig = '';
@@ -179,6 +185,7 @@ class DiagRecorder {
         if (!this.active) return false;
         setCoverProbe(null);
         this._preview = this._perf = null;
+        this._coverPeakKB = 0;
         this._durationSec = Math.max(0,Math.round((now-this.startedAt)/1000));
         this.recordEvent('rec_stop', { reason: reason || 'manual', events: this.eventsWritten, frames: this.framesWritten }, now);
         this.flush(now);
@@ -253,7 +260,11 @@ class DiagRecorder {
             if (perf) {
                 perf.data.resident = perfSampler.resident();
                 perf.data.uploadKB = sum && sum.uploadKB;
+                perf.data.layerKB = sum && sum.layerKB;
+                perf.data.marquee = sum && sum.marqueeStats;
                 perf.data.packets = sum && sum.imageStats;
+                perf.data.coverPeakKB = this._coverPeakKB || 0;
+                perf.data.mpRawCoverKB = Math.round(((t.media && t.media.mpRawCoverBytes) || 0) / 1024);
                 perf.data.renderSampled = Boolean(perf.next.tasks.render);
                 this.recordEvent('perf', perf.data, now);
             }
@@ -331,8 +342,14 @@ class DiagRecorder {
                 oem: cv.oemLane || null,
                 err: cv.lastError || '',
                 rw: sum ? sum.rightWidgetPage : 'off',
-                peakDetail: mem.rss >= 175 * 1048576 ? Object.assign(perfSampler.resident() || {},
-                    { heapTotalMB: Math.round(mem.heapTotal / 1048576), packets: hud.imageStats }) : undefined,
+                peakDetail: mem.rss >= 175 * 1048576 ? Object.assign(perfSampler.resident() || {}, {
+                    heapTotalMB: Math.round(mem.heapTotal / 1048576),
+                    packets: hud.imageStats,
+                    layerKB: hud.layerKB,
+                    marquee: hud.marqueeStats,
+                    coverPeakKB: this._coverPeakKB || 0,
+                    mpRawCoverKB: Math.round(((t.media && t.media.mpRawCoverBytes) || 0) / 1024),
+                }) : undefined,
                 rssMB: Math.round(mem.rss / 1048576), heapMB: Math.round(mem.heapUsed / 1048576),
                 externalMB: Math.round((mem.external || 0) / 1048576),
                 coverKB: Math.round((t.media && t.media.coverCacheBytes || 0) / 1024),
@@ -613,6 +630,34 @@ class DiagRecorder {
         } else if (!url) {
             this._exportState.qrPng = null;
         }
+    }
+
+    recordShutdownSnapshot(summary, mediaTracker, nowMs) {
+        if (!this.active) return false;
+        const now = typeof nowMs === 'number' ? nowMs : Date.now();
+        const mem = process.memoryUsage();
+        const sum = summary || {};
+        const coverCacheBytes = (mediaTracker && Array.isArray(mediaTracker.coverCache))
+            ? mediaTracker.coverCache.reduce((n, c) => n + (c && c.cover && c.cover.d ? c.cover.d.byteLength : 0), 0)
+            : 0;
+        const mpRawCoverBytes = (mediaTracker && typeof mediaTracker._mpRawCoverBytes === 'function')
+            ? mediaTracker._mpRawCoverBytes()
+            : 0;
+        this.recordEvent('shutdown', {
+            rssMB: Math.round(mem.rss / 1048576),
+            heapMB: Math.round(mem.heapUsed / 1048576),
+            heapTotalMB: Math.round(mem.heapTotal / 1048576),
+            externalMB: Math.round((mem.external || 0) / 1048576),
+            uploadKB: sum.uploadKB || 0,
+            layerKB: sum.layerKB || undefined,
+            marquee: sum.marqueeStats || undefined,
+            packets: sum.imageStats || undefined,
+            coverCacheKB: Math.round(coverCacheBytes / 1024),
+            coverPeakKB: this._coverPeakKB || 0,
+            mpRawCoverKB: Math.round(mpRawCoverBytes / 1024),
+        }, now);
+        this.flush(now);
+        return true;
     }
 
     shutdown() {

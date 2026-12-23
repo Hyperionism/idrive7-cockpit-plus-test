@@ -11,6 +11,7 @@ const { decodeCoverThumb, MAX_BYTES } = require('./image_decode');
 const { foldAscii } = require('./hud_nav_renderer');
 
 const COVER_SIDE = 176;
+const MAX_TOTAL_MP_RAW_COVER_BYTES = 1024 * 1024;
 const META_KEYS = { 3: 'TITLE', 5: 'ARTIST', 7: 'ALBUM', 9: 'ALBUM_ARTIST', 16: 'COVER_FILE', 17: 'COVER_FILE', 18: 'COVER_ART', 32: 'PERFORMER', 40: 'EPISODE', 47: 'SERIES' };
 const ITEM_TYPES = { 0: 'UNDEFINED', 1: 'ARTIST', 2: 'ALBUM', 3: 'TITLE', ARTIST: 'ARTIST', ALBUM: 'ALBUM', TITLE: 'TITLE', TRACK: 'TITLE', SONG: 'TITLE', UNDEFINED: 'UNDEFINED' };
 const PAGES = ['media', 'trip', 'tpms', 'off'];
@@ -556,6 +557,7 @@ class MediaTracker {
         this._everActive = false;
         this._chunkState = null; // { id, totalSize, buf, written }
         this._decodeTimer = null;
+        this._pendingDecode = null; // { inst, key, trackSig, buf }
         this._coverRefetchTimer = null;
         this._coverRefetchTimer2 = null;
         this._coverRefetchTimer3 = null;
@@ -605,9 +607,70 @@ class MediaTracker {
         return null;
     }
 
+    _activeSlotCoverKeys() {
+        const pinned = Object.create(null);
+        if (this.cover && this.cover.id) pinned[this.cover.id] = true;
+        if (this._mpInstances) {
+            const keys = Object.keys(this._mpInstances);
+            for (let i = 0; i < keys.length; i++) {
+                const slot = this._mpInstances[keys[i]];
+                if (slot && slot.meta && slot.meta.coverKey) {
+                    pinned[slot.meta.coverKey] = true;
+                }
+            }
+        }
+        return pinned;
+    }
+
     _cachePut(key, cover) {
+        for (let i = this.coverCache.length - 1; i >= 0; i--) {
+            if (this.coverCache[i].key === key) this.coverCache.splice(i, 1);
+        }
         this.coverCache.unshift({ key, cover });
-        if (this.coverCache.length > 4) this.coverCache.length = 4;
+        if (this.coverCache.length > 4) {
+            const pinned = this._activeSlotCoverKeys();
+            while (this.coverCache.length > 4) {
+                let evictIdx = -1;
+                for (let i = this.coverCache.length - 1; i >= 1; i--) {
+                    if (!pinned[this.coverCache[i].key]) {
+                        evictIdx = i;
+                        break;
+                    }
+                }
+                this.coverCache.splice(evictIdx >= 0 ? evictIdx : (this.coverCache.length - 1), 1);
+            }
+        }
+    }
+
+    _flushAndCancelPendingDecode(forNewInst) {
+        if (this._decodeTimer) {
+            clearTimeout(this._decodeTimer);
+            this._decodeTimer = null;
+        }
+        const pend = this._pendingDecode;
+        this._pendingDecode = null;
+        if (!pend || !pend.inst || pend.inst === forNewInst) return;
+        const slot = this._mpInstances && this._mpInstances[pend.inst];
+        if (!slot || !slot.meta) return;
+        const curSig = (slot.meta.title || '') + '|' + (slot.meta.artist || '');
+        if (slot.meta.coverKey === pend.key &&
+            (!pend.trackSig || pend.trackSig === curSig) &&
+            (!slot.meta.coverTrackSig || slot.meta.coverTrackSig === curSig) &&
+            !slot.meta.coverFile &&
+            !slot.meta.coverBytes &&
+            !this._cacheGet(pend.key)) {
+            this._stashCoverThumb(slot.meta, pend.buf);
+        }
+    }
+
+    _cancelPendingDecodeForInst(inst) {
+        if (!inst || !this._pendingDecode || this._pendingDecode.inst !== inst) return;
+        this._pendingDecode = null;
+        if (this._decodeTimer) {
+            clearTimeout(this._decodeTimer);
+            this._decodeTimer = null;
+        }
+        this._decodeSeq++;
     }
 
     _cancelCoverTimers() {
@@ -634,6 +697,88 @@ class MediaTracker {
         if (this._hmiEmptyRefetchTimer) {
             clearTimeout(this._hmiEmptyRefetchTimer);
             this._hmiEmptyRefetchTimer = null;
+        }
+    }
+
+    _mpRawCoverBytes() {
+        let total = 0;
+        const keys = Object.keys(this._mpInstances);
+        for (let i = 0; i < keys.length; i++) {
+            const slot = this._mpInstances[keys[i]];
+            if (slot && slot.meta && Buffer.isBuffer(slot.meta.coverBytes)) {
+                total += slot.meta.coverBytes.length;
+            }
+        }
+        return total;
+    }
+
+    _stashCoverThumb(meta, buf) {
+        if (!meta || !Buffer.isBuffer(buf) || buf.length < 16 || buf.length > MAX_BYTES || !hasImageMagic(buf)) return false;
+        const key = meta.coverKey || fnv1aHex(buf);
+        meta.coverKey = key;
+        if (this._cacheGet(key)) return true;
+        const thumb = decodeCoverThumb(buf, COVER_SIDE);
+        if (!thumb) return false;
+        thumb.id = key;
+        this._cachePut(key, thumb);
+        return true;
+    }
+
+    _clearRawCoverForKey(key) {
+        if (!key || !this._mpInstances) return;
+        const keys = Object.keys(this._mpInstances);
+        for (let i = 0; i < keys.length; i++) {
+            const slot = this._mpInstances[keys[i]];
+            if (slot && slot.meta && slot.meta.coverKey === key && slot.meta.coverBytes) {
+                slot.meta.coverBytes = null;
+            }
+        }
+    }
+
+    _pruneMpRawCovers(preferInst, activeDecodeInst) {
+        const keys = Object.keys(this._mpInstances);
+        // 1. Drop raw bytes already backed by coverCache, or single-slot covers exceeding the global 1 MiB budget.
+        for (let i = 0; i < keys.length; i++) {
+            const slot = this._mpInstances[keys[i]];
+            if (!slot || !slot.meta || !Buffer.isBuffer(slot.meta.coverBytes)) continue;
+            const key = slot.meta.coverKey || fnv1aHex(slot.meta.coverBytes);
+            slot.meta.coverKey = key;
+            if (this._cacheGet(key)) {
+                slot.meta.coverBytes = null;
+                continue;
+            }
+            if (slot.meta.coverBytes.length > MAX_TOTAL_MP_RAW_COVER_BYTES) {
+                if (!slot.meta.coverFile && slot.inst !== activeDecodeInst) {
+                    this._stashCoverThumb(slot.meta, slot.meta.coverBytes);
+                }
+                slot.meta.coverBytes = null;
+            }
+        }
+        let total = this._mpRawCoverBytes();
+        if (total <= MAX_TOTAL_MP_RAW_COVER_BYTES) return;
+        const candidates = [];
+        for (let i = 0; i < keys.length; i++) {
+            const slot = this._mpInstances[keys[i]];
+            if (!slot || !slot.meta || !Buffer.isBuffer(slot.meta.coverBytes)) continue;
+            candidates.push(slot);
+        }
+        // 2. Evict non-playing & non-preferred slots first; before releasing raw bytes without a coverFile,
+        // stash a bounded 176x176 thumbnail (~121 KiB) in coverCache so bidirectional PLAYING resume never loses art.
+        candidates.sort((a, b) => {
+            const ap = a.playing === true ? 2 : (a.inst === preferInst ? 1 : 0);
+            const bp = b.playing === true ? 2 : (b.inst === preferInst ? 1 : 0);
+            if (ap !== bp) return ap - bp;
+            return (a.metaAt || a.updatedAt || 0) - (b.metaAt || b.updatedAt || 0);
+        });
+        for (let i = 0; i < candidates.length && total > MAX_TOTAL_MP_RAW_COVER_BYTES; i++) {
+            const slot = candidates[i];
+            const raw = slot.meta.coverBytes;
+            if (!raw) continue;
+            if (!slot.meta.coverFile && slot.inst !== activeDecodeInst) {
+                this._stashCoverThumb(slot.meta, raw);
+            }
+            total -= raw.length;
+            slot.meta.coverBytes = null;
         }
     }
 
@@ -784,8 +929,10 @@ class MediaTracker {
         this._coverPending = false;
         this._cancelCoverTimers();
         this._coverUpdatedAt = Date.now();
+        this._flushAndCancelPendingDecode(owner);
         const cached = this._cacheGet(key);
         if (cached) {
+            this._decodeSeq++;
             const changed = this.cover !== cached || this._coverOwnerInst !== owner;
             this.cover = cached;
             this._coverOwnerInst = owner;
@@ -796,18 +943,20 @@ class MediaTracker {
             return true;
         }
         const seq = ++this._decodeSeq;
-        if (this._decodeTimer) {
-            clearTimeout(this._decodeTimer);
-            this._decodeTimer = null;
-        }
+        const slotMeta = owner && this._mpInstances && this._mpInstances[owner] ? this._mpInstances[owner].meta : null;
+        const trackSig = slotMeta ? (slotMeta.coverTrackSig || ((slotMeta.title || '') + '|' + (slotMeta.artist || ''))) : '';
         const runDecode = () => {
             this._decodeTimer = null;
+            if (this._pendingDecode && this._pendingDecode.key === key && this._pendingDecode.inst === owner) {
+                this._pendingDecode = null;
+            }
             if (this._stopped || seq !== this._decodeSeq) return false;
             if (owner && (reqGen !== (this._trackGen || 0) || !this._canMpOwnCover(owner, null))) return false;
             const thumb = decodeCoverThumb(buf, COVER_SIDE);
             if (!thumb) return false;
             thumb.id = key;
             this._cachePut(key, thumb);
+            this._clearRawCoverForKey(key);
             this.cover = thumb;
             this._coverOwnerInst = owner;
             this.coverRev++;
@@ -818,6 +967,7 @@ class MediaTracker {
             return true;
         };
         if (syncDecode) return runDecode();
+        this._pendingDecode = owner ? { inst: owner, key, trackSig, buf } : null;
         this._decodeTimer = setTimeout(runDecode, 60);
         if (this._decodeTimer && typeof this._decodeTimer.unref === 'function') this._decodeTimer.unref();
         return true;
@@ -1436,6 +1586,7 @@ class MediaTracker {
         slot.stateAt = now;
         slot.updatedAt = Math.max(slot.updatedAt, now);
         if (explicitStop && !this.hmiMeta) {
+            this._cancelPendingDecodeForInst(slot.inst);
             slot.meta = null;
             slot.time = null;
         }
@@ -1444,6 +1595,10 @@ class MediaTracker {
         this.mpPlaying = Boolean(activeMp && activeMp.playing === true);
 
         if (playing === true) {
+            if (this._pendingDecode && this._pendingDecode.inst && this._pendingDecode.inst !== slot.inst) {
+                this._flushAndCancelPendingDecode(slot.inst);
+                this._decodeSeq++;
+            }
             const switchedToSlot = !prevSlotPlaying || prevActiveInst !== slot.inst || this._coverOwnerInst !== slot.inst;
             this._activeMpInst = slot.inst;
             this.source = slot.source;
@@ -1460,7 +1615,25 @@ class MediaTracker {
                     this._coverOwnerInst !== slot.inst &&
                     (this._coverOwnerInst !== '' || !this._mpMatchesHmiTrack(slot.meta, false, this._resolveHmiTrack()))
                 );
-                if (slot.meta.coverBytes && hasImageMagic(slot.meta.coverBytes)) {
+                const slotSig = (slot.meta.title || '') + '|' + (slot.meta.artist || '');
+                const cachedThumb = (slot.meta.coverKey && (!slot.meta.coverTrackSig || slot.meta.coverTrackSig === slotSig))
+                    ? this._cacheGet(slot.meta.coverKey)
+                    : null;
+                if (cachedThumb) {
+                    this._flushAndCancelPendingDecode(slot.inst);
+                    this._decodeSeq++;
+                    const changed = this.cover !== cachedThumb || this._coverOwnerInst !== slot.inst;
+                    this.cover = cachedThumb;
+                    this._coverOwnerInst = slot.inst;
+                    this._coverClearAt = 0;
+                    this._coverPending = false;
+                    this._cancelCoverTimers();
+                    this._coverUpdatedAt = now;
+                    if (changed) {
+                        this.coverRev++;
+                        this._notifyMediaChange('cover');
+                    }
+                } else if (slot.meta.coverBytes && hasImageMagic(slot.meta.coverBytes)) {
                     if (conflictsCurrentCover && this.cover) {
                         this.cover = null;
                         this._coverOwnerInst = '';
@@ -1520,6 +1693,7 @@ class MediaTracker {
         const parsed = parseMediaPlayerMetadata(v);
         const slot = this._getMpSlot(instName);
         if (!parsed) {
+            this._cancelPendingDecodeForInst(slot.inst);
             slot.meta = null;
             slot.time = null;
             if (slot.inst === this._activeMpInst) {
@@ -1554,16 +1728,28 @@ class MediaTracker {
         const trackChanged = Boolean(!prev || artistChanged || albumChanged || coverFileChanged || (prevTrack !== nextTrack && !prevArtist));
         const isLyricOnlyUpdate = Boolean(prev && !artistChanged && !albumChanged && !coverFileChanged && prevArtist && parsed.artist === prevArtist && prev.title !== parsed.title);
 
+        const rawCover = (parsed.coverBytes && hasImageMagic(parsed.coverBytes)) ? parsed.coverBytes : null;
+        parsed.coverKey = rawCover ? fnv1aHex(rawCover) : '';
+        parsed.coverTrackSig = (parsed.title || '') + '|' + (parsed.artist || '');
+
         slot.meta = parsed;
         slot.metaAt = now;
         slot.updatedAt = Math.max(slot.updatedAt, now);
 
         const activeMp = this._pickActiveMp();
-        if (activeMp && activeMp.playing === true && activeMp.inst !== slot.inst) {
+        const preferInst = (activeMp && activeMp.playing === true) ? activeMp.inst : slot.inst;
+        const canOwnNow = Boolean(
+            !(activeMp && activeMp.playing === true && activeMp.inst !== slot.inst) &&
+            this._canMpOwnCover(slot.inst, parsed)
+        );
+        this._pruneMpRawCovers(preferInst, canOwnNow && rawCover ? slot.inst : '');
+
+        if (!canOwnNow) {
             return;
         }
-        if (!this._canMpOwnCover(slot.inst, parsed)) {
-            return;
+        if (this._pendingDecode && this._pendingDecode.inst && this._pendingDecode.inst !== slot.inst) {
+            this._flushAndCancelPendingDecode(slot.inst);
+            this._decodeSeq++;
         }
 
         this._activeMpInst = slot.inst;
@@ -1582,8 +1768,8 @@ class MediaTracker {
         } else if (!this.trackSinceMs) {
             this.trackSinceMs = now;
         }
-        if (parsed.coverBytes && hasImageMagic(parsed.coverBytes)) {
-            this._applyCoverBytes('mp:' + slot.inst, parsed.coverBytes, false, slot.inst);
+        if (rawCover) {
+            this._applyCoverBytes('mp:' + slot.inst, rawCover, false, slot.inst);
         } else if (parsed.coverFile && (coverFileChanged || !this.cover || this._coverPending)) {
             this._loadCoverFile(parsed.coverFile, true, slot.inst);
         } else if (trackChanged && !isLyricOnlyUpdate) {
@@ -1905,6 +2091,7 @@ class MediaTracker {
         return {
             active,
             coverCacheBytes: this.coverCache.reduce((n, c) => n + (c.cover && c.cover.d ? c.cover.d.byteLength : 0), 0),
+            mpRawCoverBytes: this._mpRawCoverBytes(),
             everActive: Boolean(this._everActive || active),
             playing: effectivePlaying,
             source: resolvedSource,
@@ -2029,6 +2216,7 @@ class MediaTracker {
 
     stop() {
         this._stopped = true;
+        this._pendingDecode = null;
         if (this._decodeTimer) {
             clearTimeout(this._decodeTimer);
             this._decodeTimer = null;

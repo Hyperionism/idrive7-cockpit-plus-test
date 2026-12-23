@@ -7388,9 +7388,10 @@ function inBox(x, y, box) {
         assert(!r.layers.hud_calib, 'ending hudCalibActive must drop hud_calib layer');
         assert(droppedRefs.length >= 1, 'cr.drop must be called when dropping hud_calib');
 
-        // 6. Marquee interval is 100ms (10Hz) in main.js and jpeg_decoder.js has no ES2018 object spread
+        // 6. Marquee interval is 66ms (15Hz GPU) / 100ms (10Hz CPU fallback) in main.js and jpeg_decoder.js has no ES2018 object spread
         const mainSrc = fs.readFileSync(path.join(APP_DIR, 'main.js'), 'utf8');
-        assert(/mediaMarqueeTimer\s*=\s*setInterval\([\s\S]*?,\s*100\)/.test(mainSrc), 'mediaMarqueeTimer must run at 100ms (10Hz)');
+        assert(/const\s+wantMs\s*=\s*gpuMode\s*\?\s*66\s*:\s*100/.test(mainSrc) && /mediaMarqueeTimer\s*=\s*setInterval\([\s\S]*?,\s*wantMs\)/.test(mainSrc),
+            'mediaMarqueeTimer must run at 66ms (GPU) / 100ms (CPU fallback)');
         const jpegSrc = fs.readFileSync(path.join(APP_DIR, 'jpeg_decoder.js'), 'utf8');
         assert(jpegSrc.indexOf('{...defaultOpts') < 0, 'jpeg_decoder.js must use Object.assign instead of object spread');
     });
@@ -8117,6 +8118,551 @@ function inBox(x, y, box) {
         assert.strictEqual(bnJoined, noticeText, 'app.json bundleNotices must match root NOTICE verbatim');
         const readmeText = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
         assert(readmeText.indexOf('cockpit-fullview 1.2.16') < 0, 'README.md must not reference stale cockpit-fullview 1.2.16');
+    });
+
+    await test('v0.10.2: GPU media marquee, backpressure ordering, cover bounds, mpRawCover pruning & shutdown telemetry', async () => {
+        const EventEmitter = require('events');
+        const zlib = require('zlib');
+        const { OverlayRenderer } = require(path.join(APP_DIR, 'overlay_renderer'));
+        const imgMod = require(path.join(APP_DIR, 'image_decode'));
+        const mtMod = require(path.join(APP_DIR, 'media_tracker'));
+        const { DiagRecorder } = require(path.join(APP_DIR, 'diag_recorder'));
+        const { Canvas: KitCanvas } = require(path.join(ROOT, 'vendor', 'cauliflowermossgrape-idrive7-apps', 'kit', 'runtime', 'canvas'));
+
+        // 1. Mock ClusterRender supporting asset / effect / bind / uniform / pixels / set / drop / blocked
+        class MockCr extends EventEmitter {
+            constructor() {
+                super();
+                this.nextRef = 1;
+                this.layers = new Map();
+                this.ops = [];
+                this.blocked = false;
+                this.ready = true;
+                this.targets = 'panel:1920x720,hud:800x480';
+                this.hostLayers = true;
+                this.hostMask = true;
+                this.renderState = true;
+                this.texts = false;
+                this.imageStats = { full: 0, partial: 0, bytes: 0, stalls: 0, maxPacket: 0 };
+            }
+            connect() { this.emit('ready'); }
+            close() {}
+            image(opts) {
+                const ref = this.nextRef++;
+                this.layers.set(ref, { kind: 'image', opts: Object.assign({}, opts), whole: false, dirty: [], pendingShow: false });
+                this.ops.push({ op: 'image', ref, opts });
+                return ref;
+            }
+            asset(opts) {
+                const ref = this.nextRef++;
+                this.layers.set(ref, { kind: 'asset', opts: Object.assign({}, opts), whole: false, dirty: [] });
+                this.ops.push({ op: 'asset', ref, opts });
+                return ref;
+            }
+            effect(opts) {
+                const ref = this.nextRef++;
+                this.layers.set(ref, { kind: 'effect', opts: Object.assign({}, opts) });
+                this.ops.push({ op: 'effect', ref, opts });
+                return ref;
+            }
+            bind(ref, name, assetRef) { this.ops.push({ op: 'bind', ref, name, assetRef }); }
+            uniform(ref, name, vals) { this.ops.push({ op: 'uniform', ref, name, vals: vals.slice() }); }
+            set(ref, opts) {
+                const l = this.layers.get(ref);
+                if (l && opts.visible !== undefined) l.opts.visible = Boolean(opts.visible);
+                this.ops.push({ op: 'set', ref, opts: Object.assign({}, opts) });
+            }
+            pixels(ref, rects, buf) {
+                const l = this.layers.get(ref);
+                if (l && this.blocked) {
+                    if (rects && rects.length) l.dirty.push(rects[0]);
+                    else l.whole = true;
+                }
+                this.ops.push({ op: 'pixels', ref, rects: rects ? rects.slice() : null, bytes: buf ? buf.length : 0 });
+            }
+            drop(ref) {
+                this.layers.delete(ref);
+                this.ops.push({ op: 'drop', ref });
+            }
+            drainAll() {
+                this.blocked = false;
+                this.layers.forEach((l) => { l.whole = false; l.dirty = []; l.pendingShow = false; });
+            }
+        }
+
+        const r = new OverlayRenderer({ allowPanel: true, ClusterRender: MockCr });
+        r.connect();
+        const cr = r.cr;
+        const baseSettings = {
+            enabled: true,
+            displayTarget: 'cluster',
+            mapDisplayMode: 'fullview_dials',
+            widgetMedia: true,
+            widgetTrip: true,
+            mediaBackdrop: true,
+            mediaShowAlbum: false,
+            clusterNudgeX: 0,
+            clusterNudgeY: 0,
+        };
+        const longTitle = 'A Very Long Scrolling Song Title That Easily Exceeds The 392px Right Wing Media Box Width';
+        const makeModel = (over) => ({
+            telemetry: Object.assign({
+                speedKmh: 40,
+                stage: 'D',
+                media: Object.assign({
+                    active: true,
+                    playing: true,
+                    source: 'CarPlay',
+                    title: longTitle,
+                    artist: 'Test Artist',
+                    album: 'Test Album',
+                    elapsedSec: 10,
+                    totalSec: 200,
+                    remainSec: 190,
+                    frac: 0.05,
+                    cover: null,
+                    coverRev: 1,
+                    trackSinceMs: 1000,
+                    titleSinceMs: 1000,
+                    page: 'media',
+                    bcStep: 0,
+                }, over && over.media ? over.media : {}),
+            }, over && over.telemetry ? over.telemetry : {}),
+            units: { speedUnit: 'km/h', tempUnit: 'C', distUnit: 'km', pressUnit: 'bar', fuelEffUnit: 'L/100', evEffUnit: 'km/kWh', system: 'metric' },
+            profile: { vehicleType: 'ICE', isEv: false, isPhev: false, isBev: false, mode: 'ice', engineOn: true },
+            efficiency: {},
+        });
+
+        // Initial render creates asset + effect, uploads active sub-rect (< 2048*56*4) once, reveals effect
+        r.render(makeModel(), baseSettings, 1000);
+        assert.strictEqual(r.mediaMarqueeGpuActive, true, 'GPU marquee must activate for scrolling title');
+        assert.strictEqual(r.marqueeStats.texUploads, 1, 'initial render must upload marquee texture exactly once');
+        const g = r._marqueeGpu;
+        assert(g && g.assetRef && g.effectRef && g.visible, 'marquee GPU refs must exist and be visible');
+        const firstUpload = cr.ops.find((o) => o.op === 'pixels' && o.ref === g.assetRef);
+        assert(firstUpload && firstUpload.rects && firstUpload.rects[0].w < 2048, 'must upload active width sub-rect, not full 2048px');
+        assert(r.lastSummary.layerKB && r.lastSummary.layerKB.media_marquee >= 0, 'lastSummary.layerKB must track layers');
+
+        // 15Hz fast ticks during scroll -> only u_scroll/u_fade uniforms, zero extra texture uploads and zero right_widget uploads
+        const rwPixelsBefore = cr.ops.filter((o) => o.op === 'pixels' && o.ref === r.layers.right_widget.ref).length;
+        const shiftsBefore = r.marqueeStats.uniformShifts;
+        for (let i = 1; i <= 5; i++) {
+            const m = makeModel();
+            r.renderMediaFast(m.telemetry.media, baseSettings, 1000 + 800 + i * 200);
+        }
+        assert.strictEqual(r.marqueeStats.texUploads, 1, 'scrolling ticks must NOT re-upload marquee texture');
+        assert(r.marqueeStats.uniformShifts > shiftsBefore, 'scrolling ticks must emit u_scroll uniform updates');
+        const rwPixelsAfter = cr.ops.filter((o) => o.op === 'pixels' && o.ref === r.layers.right_widget.ref).length;
+        assert.strictEqual(rwPixelsAfter, rwPixelsBefore, 'pure scroll ticks must NOT upload right_widget pixels');
+
+        // titleTexKey independence: changing remKey / coverRev / clusterNudgeX must NOT re-upload marquee texture
+        r.render(makeModel({ media: { elapsedSec: 11, remainSec: 189, coverRev: 2 } }), Object.assign({}, baseSettings, { clusterNudgeX: 6 }), 3500);
+        assert.strictEqual(r.marqueeStats.texUploads, 1, 'countdown/coverRev/nudge changes must NOT re-upload marquee texture');
+
+        // Backpressure ordering: new title while cr.blocked === true must hide effect FIRST, queue pixels, keep hidden until drain
+        cr.blocked = true;
+        cr.ops = [];
+        const secondTitle = 'Another Very Long Scrolling Song Title To Test Backpressure Ordering On Socket Stall';
+        r.render(makeModel({ media: { title: secondTitle, titleSinceMs: 4000 } }), baseSettings, 4000);
+        const hideIdx = cr.ops.findIndex((o) => o.op === 'set' && o.ref === g.effectRef && o.opts.visible === false);
+        const pixIdx = cr.ops.findIndex((o) => o.op === 'pixels' && o.ref === g.assetRef);
+        const revealWhileBlocked = cr.ops.find((o) => o.op === 'set' && o.ref === g.effectRef && o.opts.visible === true);
+        assert(hideIdx >= 0 && pixIdx > hideIdx, 'effect must be hidden BEFORE uploading new title pixels');
+        assert.strictEqual(revealWhileBlocked, undefined, 'effect must NOT reveal while asset pixels are still queued under backpressure');
+        assert.strictEqual(g.visible, false, 'effect must remain hidden while blocked');
+        cr.drainAll();
+        r.renderMediaFast(makeModel({ media: { title: secondTitle, titleSinceMs: 4000 } }).telemetry.media, baseSettings, 4100);
+        assert.strictEqual(g.visible, true, 'effect must reveal once queued asset pixels drain');
+
+        // Page switch & disconnected hide effect immediately
+        r.render(makeModel({ media: { page: 'trip', bcStep: 1 } }), baseSettings, 4500);
+        assert.strictEqual(g.visible, false, 'switching away from media page must hide GPU marquee');
+        r.render(makeModel({ media: { title: secondTitle, titleSinceMs: 4000, page: 'media', bcStep: 0 } }), baseSettings, 4600);
+        assert.strictEqual(g.visible, true, 'returning to media page must show GPU marquee again');
+        cr.ops = [];
+        cr.emit('disconnected');
+        assert.strictEqual(g.visible, false, 'disconnected must hide GPU marquee before reconnect replay');
+        assert(cr.ops.some((o) => o.op === 'set' && o.ref === g.effectRef && o.opts.visible === false), 'disconnected must send visible:false');
+        cr.emit('ready');
+
+        // Unrelated refused must NOT trigger fallback; marquee layer error must drop effect BEFORE asset & stay on CPU
+        r.render(makeModel({ media: { title: secondTitle, titleSinceMs: 4000 } }), baseSettings, 5000);
+        const g2 = r._marqueeGpu;
+        assert(g2 && g2.visible, 'GPU marquee must recover on ready');
+        cr.emit('refused', 'set', 99999, 'unrelated');
+        assert.strictEqual(r._marqueeGpuFailed, false, 'unrelated refused must NOT disable GPU marquee');
+        cr.ops = [];
+        cr.emit('layer', g2.effectRef, 'error', 'shader compile failed');
+        assert.strictEqual(r._marqueeGpuFailed, true, 'marquee layer error must trigger CPU fallback');
+        assert.strictEqual(r._marqueeGpu, null, 'marquee GPU handle must be dropped on failover');
+        const dropEffIdx = cr.ops.findIndex((o) => o.op === 'drop' && o.ref === g2.effectRef);
+        const dropAstIdx = cr.ops.findIndex((o) => o.op === 'drop' && o.ref === g2.assetRef);
+        assert(dropEffIdx >= 0 && dropAstIdx > dropEffIdx, 'failover must drop effectRef BEFORE assetRef');
+        const fbCount = r.marqueeStats.cpuFallbacks;
+        r.render(makeModel({ media: { title: secondTitle, titleSinceMs: 4000 } }), baseSettings, 5200);
+        assert.strictEqual(r.mediaMarqueeGpuActive, false, 'after failover, renderer must stay on CPU path without retrying GPU');
+        assert.strictEqual(r.marqueeStats.cpuFallbacks, fbCount, 'failover must not retry/increment fallback count per frame');
+
+        // 2. Bounded PNG inflate & zlib bomb rejection + JPEG decode budget
+        const validZ = zlib.deflateSync(Buffer.from('hello cockpit'));
+        const inflated = imgMod.inflateBoundedSync(validZ, 1024);
+        assert(Buffer.isBuffer(inflated) && inflated.toString('utf8') === 'hello cockpit', 'inflateBoundedSync must decode valid stream');
+        const bombZ = zlib.deflateSync(Buffer.alloc(4 * 1024 * 1024, 0));
+        assert.strictEqual(imgMod.inflateBoundedSync(bombZ, 65536), null, 'inflateBoundedSync must reject zlib bomb exceeding limit');
+        // Craft a minimal 1x1 PNG whose IDAT contains the 4 MiB bomb
+        const crc32 = (b) => {
+            let c = 0xffffffff;
+            for (let i = 0; i < b.length; i++) {
+                c ^= b[i];
+                for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+            }
+            return (c ^ 0xffffffff) >>> 0;
+        };
+        const pngChunk = (type, data) => {
+            const lenB = Buffer.alloc(4); lenB.writeUInt32BE(data.length, 0);
+            const typB = Buffer.from(type, 'ascii');
+            const crcB = Buffer.alloc(4); crcB.writeUInt32BE(crc32(Buffer.concat([typB, data])), 0);
+            return Buffer.concat([lenB, typB, data, crcB]);
+        };
+        const ihdr = Buffer.alloc(13);
+        ihdr.writeUInt32BE(1, 0); ihdr.writeUInt32BE(1, 4); ihdr[8] = 8; ihdr[9] = 6;
+        const bombPng = Buffer.concat([
+            Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+            pngChunk('IHDR', ihdr),
+            pngChunk('IDAT', bombZ),
+            pngChunk('IEND', Buffer.alloc(0)),
+        ]);
+        assert.strictEqual(imgMod.decodeImage(bombPng, 176), null, 'decodeImage must reject PNG zlib bomb cleanly');
+        assert.strictEqual(imgMod.JPEG_MAX_MEMORY_MB, 32, 'JPEG_MAX_MEMORY_MB must be 32');
+
+        // 3. MediaTracker bounded raw coverBytes retention across _mpInstances (preserving coverFile & T033 resume)
+        const mtBound = new mtMod.MediaTracker();
+        const cvSmall = new KitCanvas(16, 16); cvSmall.clear('#ff0000');
+        const fakeLarge1 = Buffer.concat([cvSmall.png(), Buffer.alloc(600 * 1024, 0)]);
+        const fakeLarge2 = Buffer.concat([cvSmall.png(), Buffer.alloc(600 * 1024, 0)]);
+        const fakeLarge3 = Buffer.concat([cvSmall.png(), Buffer.alloc(500 * 1024, 0)]);
+        mtBound.feedMediaPlayerState('PAUSED', 1000, 'ExternalDeviceBtA');
+        mtBound.feedMediaPlayerMetadata([{ key: 3, value: 'S1' }, { key: 5, value: 'A1' }, { key: 16, value: '/tmp/s1.jpg' }, { key: 18, value: fakeLarge1 }], 1000, 'ExternalDeviceBtA');
+        mtBound.feedMediaPlayerState('PAUSED', 2000, 'USB1');
+        mtBound.feedMediaPlayerMetadata([{ key: 3, value: 'S2' }, { key: 5, value: 'A2' }, { key: 16, value: '/tmp/s2.jpg' }, { key: 18, value: fakeLarge2 }], 2000, 'USB1');
+        mtBound.feedMediaPlayerState('PLAYING', 3000, 'CarPlayMedia');
+        mtBound.feedMediaPlayerMetadata([{ key: 3, value: 'S3' }, { key: 5, value: 'A3' }, { key: 18, value: fakeLarge3 }], 3000, 'CarPlayMedia');
+        assert(mtBound._mpRawCoverBytes() <= 1024 * 1024, 'total retained mpRawCoverBytes must be bounded to <= 1 MiB, got ' + mtBound._mpRawCoverBytes());
+        assert.strictEqual(mtBound._mpInstances.ExternalDeviceBtA.meta.coverBytes, null, 'oldest paused slot coverBytes must be evicted first');
+        assert.strictEqual(mtBound._mpInstances.ExternalDeviceBtA.meta.coverFile, '/tmp/s1.jpg', 'coverFile path must remain intact after raw coverBytes eviction');
+        assert(Buffer.isBuffer(mtBound._mpInstances.CarPlayMedia.meta.coverBytes), 'active playing slot must retain its coverBytes');
+        mtBound.stop();
+
+        // 4. DiagRecorder shutdown snapshot (active flushes synchronously, inactive is no-op, no titles/paths)
+        const tmpShut = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-diag-c043-'));
+        try {
+            const tracePath = path.join(tmpShut, 'trace.jsonl');
+            const drIdle = new DiagRecorder({ diagDir: tmpShut, tracePath, framesDir: path.join(tmpShut, 'frames'), shmDir: path.join(tmpShut, 'shm') });
+            assert.strictEqual(drIdle.recordShutdownSnapshot(r.lastSummary, null, 1000), false, 'inactive DiagRecorder must NOT record on shutdown');
+            assert.strictEqual(fs.existsSync(tracePath), false, 'inactive shutdown must NOT create trace.jsonl');
+
+            drIdle.start(2000);
+            assert.strictEqual(drIdle.recordShutdownSnapshot(r.lastSummary, null, 2500), true, 'active DiagRecorder must record and flush shutdown snapshot');
+            const lines = fs.readFileSync(tracePath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+            const shutEv = lines.find((e) => e.k === 'shutdown');
+            assert(shutEv && shutEv.d && typeof shutEv.d.rssMB === 'number' && shutEv.d.layerKB && shutEv.d.marquee,
+                'shutdown event must contain rssMB, layerKB, and marquee stats');
+            const rawTrace = fs.readFileSync(tracePath, 'utf8');
+            assert(rawTrace.indexOf(longTitle) < 0 && rawTrace.indexOf('/tmp/s1.jpg') < 0, 'shutdown trace must NEVER contain song titles or cover file paths');
+            drIdle.stop('test_done', 2600);
+        } finally {
+            fs.rmSync(tmpShut, { recursive: true, force: true });
+        }
+
+        // 5. T036 Node 8.16.2 simulated bounded inflate (no _writeState, writeSync returns [availIn, availOut], zero inflateSync fallback)
+        let n8InflateSyncCalls = 0;
+        let n8BytesProduced = 0;
+        const makeNode8ZlibMock = () => ({
+            constants: zlib.constants,
+            inflateSync() { n8InflateSyncCalls++; return Buffer.alloc(4 * 1024 * 1024); },
+            Inflate: function Node8Inflate(opts) {
+                const real = new zlib.Inflate(opts);
+                const realH = real._handle;
+                const realWs = real._writeState;
+                this._handle = {
+                    set onerror(fn) { realH.onerror = fn; },
+                    writeSync(flush, chunk, inOff, inLen, outBuf, outOff, outLen) {
+                        realH.writeSync(flush, chunk, inOff, inLen, outBuf, outOff, outLen);
+                        const availOut = realWs[0];
+                        const availIn = realWs[1];
+                        n8BytesProduced += (outLen - availOut);
+                        return [availIn, availOut]; // Node 8.16.2 returns [availInAfter, availOutAfter] without _writeState
+                    },
+                };
+                this.close = () => real.close();
+            },
+        });
+        const n8Mock = makeNode8ZlibMock();
+        const exactBuf = Buffer.alloc(65536, 0x42);
+        const exactZ = zlib.deflateSync(exactBuf);
+        const n8Exact = imgMod.inflateBoundedSync(exactZ, 65536, 65536, n8Mock);
+        assert(Buffer.isBuffer(n8Exact) && n8Exact.length === 65536 && n8Exact[0] === 0x42, 'Node 8 mock must decode exact-at-limit stream');
+        n8BytesProduced = 0;
+        const n8Bomb = imgMod.inflateBoundedSync(bombZ, 65536, 0, n8Mock);
+        assert.strictEqual(n8Bomb, null, 'Node 8 mock must reject 4 MiB bomb');
+        assert(n8BytesProduced <= 65536 + 64, 'Node 8 mock must stop producing bytes at limit+64, got ' + n8BytesProduced);
+        assert.strictEqual(n8InflateSyncCalls, 0, 'Node 8 mock must NEVER fall back to unbounded zlib.inflateSync');
+        const truncZ = exactZ.slice(0, Math.max(4, exactZ.length - 8));
+        assert.strictEqual(imgMod.inflateBoundedSync(truncZ, 65536, 0, n8Mock), null, 'Node 8 mock must reject truncated zlib stream');
+        let unsupSyncCalls = 0;
+        const unsupMock = { inflateSync() { unsupSyncCalls++; return Buffer.alloc(16); } };
+        assert.strictEqual(imgMod.inflateBoundedSync(validZ, 1024, 0, unsupMock), null, 'unsupported runtime must refuse unbounded inflateSync');
+        assert.strictEqual(unsupSyncCalls, 0, 'unsupported runtime must never invoke unbounded inflateSync');
+
+        // 6. T036 MediaTracker: single >1 MiB cover bounded + bidirectional CarPlay <-> BT switch without coverFile/resend
+        const makeNoisyPng = (side, rBase, bBase) => {
+            const cv = new KitCanvas(side, side);
+            const d = cv.d;
+            let s = (rBase * 2654435761 + bBase * 40503) >>> 0;
+            for (let i = 0; i < d.length; i += 4) {
+                s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+                d[i] = rBase ? Math.min(255, rBase + (s & 63)) : (s & 63);
+                d[i + 1] = (s >>> 8) & 127;
+                d[i + 2] = bBase ? Math.min(255, bBase + ((s >>> 16) & 63)) : ((s >>> 16) & 63);
+                d[i + 3] = 255;
+            }
+            return cv.png();
+        };
+        const bigSinglePng = makeNoisyPng(640, 190, 0);
+        assert(bigSinglePng.length > 1024 * 1024, 'test fixture 640x640 noisy PNG must exceed 1 MiB, got ' + bigSinglePng.length);
+        const mtBig = new mtMod.MediaTracker();
+        mtBig.feedMediaPlayerState('PLAYING', 1000, 'CarPlayMedia');
+        mtBig.feedMediaPlayerMetadata([{ key: 3, value: 'BigCover' }, { key: 5, value: 'ArtistBig' }, { key: 18, value: bigSinglePng }], 1000, 'CarPlayMedia');
+        assert(mtBig._mpRawCoverBytes() <= 1024 * 1024, 'single >1 MiB cover must not stay in _mpInstances raw bytes, got ' + mtBig._mpRawCoverBytes());
+        await new Promise((res) => setTimeout(res, 120));
+        const bigSnap = mtBig.snapshot(1200, false);
+        assert(bigSnap.cover && bigSnap.cover.d[0] > 170 && bigSnap.cover.d[2] < 80, 'single >1 MiB cover must still decode and render');
+        mtBig.stop();
+
+        const cpRedPng = makeNoisyPng(480, 190, 0);
+        const btBluePng = makeNoisyPng(480, 0, 190);
+        assert(cpRedPng.length > 550 * 1024 && btBluePng.length > 550 * 1024, 'both 480x480 noisy PNGs must sum > 1 MiB');
+        const mtBi = new mtMod.MediaTracker();
+        mtBi.feedMediaPlayerState('PLAYING', 1000, 'CarPlayMedia');
+        mtBi.feedMediaPlayerMetadata([{ key: 3, value: 'SongA' }, { key: 5, value: 'ArtistA' }, { key: 18, value: cpRedPng }], 1000, 'CarPlayMedia');
+        mtBi.feedMediaPlayerState('PAUSED', 1050, 'ExternalDeviceBtA');
+        mtBi.feedMediaPlayerMetadata([{ key: 3, value: 'SongB' }, { key: 5, value: 'ArtistB' }, { key: 18, value: btBluePng }], 1050, 'ExternalDeviceBtA');
+        assert(mtBi._mpRawCoverBytes() <= 1024 * 1024, 'dual-source raw cover bytes must stay <= 1 MiB, got ' + mtBi._mpRawCoverBytes());
+        await new Promise((res) => setTimeout(res, 120));
+        const bi1 = mtBi.snapshot(1200, false);
+        assert(bi1.source === 'CarPlay' && bi1.cover && bi1.cover.d[0] > 170 && bi1.cover.d[2] < 80, 'CarPlay must retain red cover while BT is paused');
+        // Switch CarPlay -> BT (PLAYING only, no metadata resend, no coverFile)
+        mtBi.feedMediaPlayerState('PAUSED', 2000, 'CarPlayMedia');
+        mtBi.feedMediaPlayerState('PLAYING', 2010, 'ExternalDeviceBtA');
+        await new Promise((res) => setTimeout(res, 120));
+        const bi2 = mtBi.snapshot(2200, false);
+        assert(bi2.source === 'Bluetooth' && bi2.title === 'SongB' && bi2.cover && bi2.cover.d[2] > 170 && bi2.cover.d[0] < 80,
+            'switching to BT with PLAYING only must restore blue BT cover');
+        // Switch BT -> CarPlay (PLAYING only, no metadata resend, no coverFile)
+        mtBi.feedMediaPlayerState('PAUSED', 3000, 'ExternalDeviceBtA');
+        mtBi.feedMediaPlayerState('PLAYING', 3010, 'CarPlayMedia');
+        await new Promise((res) => setTimeout(res, 120));
+        const bi3 = mtBi.snapshot(3200, false);
+        assert(bi3.source === 'CarPlay' && bi3.title === 'SongA' && bi3.cover && bi3.cover.d[0] > 170 && bi3.cover.d[2] < 80,
+            'switching back to CarPlay with PLAYING only must restore red CarPlay cover');
+        mtBi.stop();
+
+        // 6b. T037 Case 1: Other device plays 5 consecutive different covers -> paused device STILL restores original cover (both directions)
+        for (const [devA, devB, srcA] of [['CarPlayMedia', 'ExternalDeviceBtA', 'CarPlay'], ['ExternalDeviceBtA', 'CarPlayMedia', 'Bluetooth']]) {
+            const mtPin = new mtMod.MediaTracker();
+            const aPng = makeNoisyPng(96, 200, 0);
+            mtPin.feedMediaPlayerState('PLAYING', 1000, devA);
+            mtPin.feedMediaPlayerMetadata([{ key: 3, value: 'PinnedA' }, { key: 5, value: 'ArtistA' }, { key: 18, value: aPng }], 1000, devA);
+            await new Promise((res) => setTimeout(res, 110));
+            const snapA0 = mtPin.snapshot(1150, false);
+            assert(snapA0.cover && snapA0.cover.d[0] > 170 && snapA0.cover.d[2] < 80, 'device A must decode its initial red cover');
+            const idA = snapA0.cover.id;
+            mtPin.feedMediaPlayerState('PAUSED', 1200, devA);
+            mtPin.feedMediaPlayerState('PLAYING', 1210, devB);
+            for (let k = 1; k <= 5; k++) {
+                const bPng = makeNoisyPng(96, 0, 170 + k * 8);
+                mtPin.feedMediaPlayerMetadata([{ key: 3, value: 'Other' + k }, { key: 5, value: 'ArtistB' + k }, { key: 18, value: bPng }], 1300 + k * 120, devB);
+                await new Promise((res) => setTimeout(res, 95));
+            }
+            assert(mtPin.coverCache.length <= 4, 'coverCache must stay strictly bounded <= 4, got ' + mtPin.coverCache.length);
+            assert(mtPin._mpRawCoverBytes() <= 1024 * 1024, 'raw cover bytes must stay <= 1 MiB');
+            mtPin.feedMediaPlayerState('PAUSED', 3000, devB);
+            mtPin.feedMediaPlayerState('PLAYING', 3010, devA);
+            await new Promise((res) => setTimeout(res, 100));
+            const snapA1 = mtPin.snapshot(3150, false);
+            assert.strictEqual(snapA1.source, srcA, 'resuming device A must restore its source');
+            assert(snapA1.cover && snapA1.cover.id === idA && snapA1.cover.d[0] > 170 && snapA1.cover.d[2] < 80,
+                'device A cover must survive 5 consecutive covers on device B without resend');
+            assert.strictEqual(mtPin._coverOwnerInst, devA, 'device A cover owner must match');
+            const revBeforeDup = snapA1.coverRev;
+            mtPin.feedMediaPlayerState('PLAYING', 3200, devA);
+            assert.strictEqual(mtPin.snapshot(3250, false).coverRev, revBeforeDup, 'repeated PLAYING must be idempotent');
+            mtPin.stop();
+        }
+
+        // 6c. T037 Case 2: >1 MiB cover displaced within <60ms (0ms and 10ms) by another device -> B shows B's cover, switching back to A restores A's cover
+        for (const delayMs of [0, 10]) {
+            const mtFast = new mtMod.MediaTracker();
+            const bSmallBlue = makeNoisyPng(96, 0, 200);
+            mtFast.feedMediaPlayerState('PLAYING', 1000, 'CarPlayMedia');
+            mtFast.feedMediaPlayerMetadata([{ key: 3, value: 'FastBigA' }, { key: 5, value: 'ArtistBigA' }, { key: 18, value: bigSinglePng }], 1000, 'CarPlayMedia');
+            assert(mtFast._mpRawCoverBytes() <= 1024 * 1024, 'raw cover bytes must stay <= 1 MiB immediately on >1 MiB cover');
+            if (delayMs > 0) await new Promise((res) => setTimeout(res, delayMs));
+            mtFast.feedMediaPlayerState('PAUSED', 1010, 'CarPlayMedia');
+            mtFast.feedMediaPlayerState('PLAYING', 1015, 'ExternalDeviceBtA');
+            mtFast.feedMediaPlayerMetadata([{ key: 3, value: 'FastSmallB' }, { key: 5, value: 'ArtistB' }, { key: 18, value: bSmallBlue }], 1020, 'ExternalDeviceBtA');
+            await new Promise((res) => setTimeout(res, 110));
+            const snapB = mtFast.snapshot(1150, false);
+            assert(snapB.source === 'Bluetooth' && snapB.cover && snapB.cover.d[2] > 170 && snapB.cover.d[0] < 80,
+                'device B must show its blue cover without being overwritten by displaced A decode (delay=' + delayMs + 'ms)');
+            mtFast.feedMediaPlayerState('PAUSED', 1200, 'ExternalDeviceBtA');
+            mtFast.feedMediaPlayerState('PLAYING', 1210, 'CarPlayMedia');
+            await new Promise((res) => setTimeout(res, 110));
+            const snapARec = mtFast.snapshot(1350, false);
+            assert(snapARec.source === 'CarPlay' && snapARec.title === 'FastBigA' && snapARec.cover && snapARec.cover.d[0] > 170 && snapARec.cover.d[2] < 80,
+                'switching back to CarPlay with PLAYING only must restore >1 MiB cover displaced at ' + delayMs + 'ms');
+            assert.strictEqual(mtFast._coverOwnerInst, 'CarPlayMedia', 'restored CarPlay cover owner must match');
+            assert(mtFast.coverCache.length <= 4 && mtFast._mpRawCoverBytes() <= 1024 * 1024, 'budgets must remain bounded after fast switch');
+            mtFast.stop();
+        }
+
+        // 6d. T038: Bidirectional delayed-cover switch (B sends PLAYING + text-only first, then cover 100ms later) + same-source PLAYING safety
+        for (const [devA, devB, srcA, srcB, delayMs] of [
+            ['CarPlayMedia', 'ExternalDeviceBtA', 'CarPlay', 'Bluetooth', 10],
+            ['ExternalDeviceBtA', 'CarPlayMedia', 'Bluetooth', 'CarPlay', 0],
+        ]) {
+            const mtDelay = new mtMod.MediaTracker();
+            const bDelayedBlue = makeNoisyPng(96, 0, 200);
+            mtDelay.feedMediaPlayerState('PLAYING', 1000, devA);
+            mtDelay.feedMediaPlayerMetadata([{ key: 3, value: 'DelayBigA' }, { key: 5, value: 'ArtistDelayA' }, { key: 18, value: bigSinglePng }], 1000, devA);
+            // Same-source repeated PLAYING must NOT cancel devA's valid pending decode
+            mtDelay.feedMediaPlayerState('PLAYING', 1002, devA);
+            assert(mtDelay._decodeTimer !== null && mtDelay._pendingDecode && mtDelay._pendingDecode.inst === devA,
+                'same-source repeated PLAYING must keep pending decode active');
+            if (delayMs > 0) await new Promise((res) => setTimeout(res, delayMs));
+            mtDelay.feedMediaPlayerState('PAUSED', 1010, devA);
+            mtDelay.feedMediaPlayerState('PLAYING', 1015, devB);
+            mtDelay.feedMediaPlayerMetadata([{ key: 3, value: 'TextFirstB' }, { key: 5, value: 'ArtistB' }], 1020, devB);
+            await new Promise((res) => setTimeout(res, 100));
+            mtDelay.feedMediaPlayerMetadata([{ key: 3, value: 'TextFirstB' }, { key: 5, value: 'ArtistB' }, { key: 18, value: bDelayedBlue }], 1120, devB);
+            await new Promise((res) => setTimeout(res, 100));
+            const snapB = mtDelay.snapshot(1250, false);
+            assert(snapB.source === srcB && snapB.title === 'TextFirstB' && snapB.cover && snapB.cover.d[2] > 170 && snapB.cover.d[0] < 80,
+                'delayed-cover B must display blue cover');
+            mtDelay.feedMediaPlayerState('PAUSED', 1300, devB);
+            mtDelay.feedMediaPlayerState('PLAYING', 1310, devA);
+            await new Promise((res) => setTimeout(res, 110));
+            const snapARec = mtDelay.snapshot(1450, false);
+            assert(snapARec.source === srcA && snapARec.title === 'DelayBigA' && snapARec.cover && snapARec.cover.d[0] > 170 && snapARec.cover.d[2] < 80,
+                'resuming ' + devA + ' with PLAYING only after delayed-cover B must restore red cover');
+            assert.strictEqual(mtDelay._coverOwnerInst, devA, 'restored owner must match ' + devA);
+            assert(mtDelay.coverCache.length <= 4 && mtDelay._mpRawCoverBytes() <= 1024 * 1024, 'budgets must stay bounded');
+            mtDelay.stop();
+        }
+
+        // 6e. T038: Explicit STOPPED or empty metadata cancels pending decode so stale cover never leaks onto B's text-only track
+        for (const mode of ['stopped', 'empty']) {
+            const mtStop = new mtMod.MediaTracker();
+            mtStop.feedMediaPlayerState('PLAYING', 1000, 'CarPlayMedia');
+            mtStop.feedMediaPlayerMetadata([{ key: 3, value: 'SoonStoppedA' }, { key: 5, value: 'ArtistA' }, { key: 18, value: bigSinglePng }], 1000, 'CarPlayMedia');
+            if (mode === 'stopped') {
+                mtStop.feedMediaPlayerState('STOPPED', 1005, 'CarPlayMedia');
+            } else {
+                mtStop.feedMediaPlayerMetadata([], 1005, 'CarPlayMedia');
+                mtStop.feedMediaPlayerState('PAUSED', 1006, 'CarPlayMedia');
+            }
+            mtStop.feedMediaPlayerState('PLAYING', 1010, 'ExternalDeviceBtA');
+            await new Promise((res) => setTimeout(res, 100));
+            mtStop.feedMediaPlayerMetadata([{ key: 3, value: 'NoCoverB' }, { key: 5, value: 'ArtistB' }], 1110, 'ExternalDeviceBtA');
+            const snapStopB = mtStop.snapshot(1150, false);
+            assert.strictEqual(snapStopB.title, 'NoCoverB');
+            assert.strictEqual(snapStopB.cover, null, 'explicit ' + mode + ' on A must cancel pending decode and never leak A cover onto B');
+            mtStop.stop();
+        }
+
+        // 7. T036 Real ClusterRender client reconnect: same-title _replay sends 0 redundant marquee sub-rects; offline title change uploads new title
+        const { ClusterRender: RealCr } = require(path.join(ROOT, 'vendor', 'cauliflowermossgrape-idrive7-apps', 'apps', 'redline', 'cluster_render_client'));
+        const realAssetFPackets = [];
+        let activeSock = null;
+        const makeMockSock = () => {
+            const s = new EventEmitter();
+            s.write = (buf) => {
+                if (Buffer.isBuffer(buf) && buf.length >= 9 && buf[4] === 0x46) {
+                    const ref = buf.readUInt32LE(5);
+                    realAssetFPackets.push({ ref, bytes: buf.length });
+                }
+                return true;
+            };
+            s.destroy = () => {};
+            return s;
+        };
+        const emitHello = (s) => {
+            const body = Buffer.from(JSON.stringify({ ev: 'hello', proto: 1, targets: 'panel:1920x720,hud:800x480', host_layers: 1, host_mask: 1, render_state: 1 }), 'utf8');
+            const msg = Buffer.alloc(5 + body.length);
+            msg.writeUInt32LE(body.length + 1, 0);
+            msg[4] = 0x4a;
+            body.copy(msg, 5);
+            s.emit('data', msg);
+        };
+        class SimRealCr extends RealCr {
+            _open() {
+                if (this.closed || this.sock) return;
+                activeSock = makeMockSock();
+                this.sock = activeSock;
+                this.blocked = false;
+                this.connected = false;
+                this.inbuf = Buffer.alloc(0);
+                activeSock.on('data', (d) => { if (this.sock === activeSock) this._data(d); });
+                activeSock.on('drain', () => { if (this.sock === activeSock) { this.blocked = false; this._pump(); } });
+                activeSock.on('close', () => {
+                    if (this.sock !== activeSock) return;
+                    const wasReady = this.ready;
+                    this.sock = null;
+                    this.ready = false;
+                    this.connected = false;
+                    this.pendingFrames.clear();
+                    if (wasReady) this.emit('disconnected');
+                });
+                this.connected = true;
+                this._send({ op: 'hello', app: this.app, proto: 1 });
+                this._replay(false);
+                emitHello(activeSock);
+            }
+        }
+        const rReal = new OverlayRenderer({ allowPanel: true, ClusterRender: SimRealCr });
+        rReal.connect();
+        rReal.render(makeModel(), baseSettings, 1000);
+        const mg = rReal._marqueeGpu;
+        assert(mg && mg.visible, 'real ClusterRender must activate and reveal GPU marquee');
+        const initCount = realAssetFPackets.filter((p) => p.ref === mg.assetRef).length;
+        assert.strictEqual(initCount, 1, 'initial render must emit exactly 1 marquee F packet');
+        // Disconnect & reconnect with SAME title -> _replay sends 1 whole frame; render() must send 0 extra sub-rect packets!
+        realAssetFPackets.length = 0;
+        activeSock.emit('close');
+        assert.strictEqual(mg.visible, false, 'disconnect must hide GPU marquee');
+        rReal.cr._open();
+        const afterReplayCount = realAssetFPackets.filter((p) => p.ref === mg.assetRef).length;
+        assert.strictEqual(afterReplayCount, 1, '_replay must emit 1 whole asset F packet');
+        rReal.render(makeModel(), baseSettings, 2000);
+        const afterSameRenderCount = realAssetFPackets.filter((p) => p.ref === mg.assetRef).length;
+        assert.strictEqual(afterSameRenderCount, 1, 'same-title render after _replay must emit 0 redundant marquee sub-rect uploads');
+        assert.strictEqual(mg.visible, true, 'same-title GPU marquee must reveal after _replay drains');
+        // Disconnect & reconnect with NEW title changed offline -> must upload 1 new sub-rect after _replay
+        realAssetFPackets.length = 0;
+        activeSock.emit('close');
+        rReal.cr._open();
+        rReal.render(makeModel({ media: { title: secondTitle, titleSinceMs: 3000 } }), baseSettings, 3000);
+        const afterChangedCount = realAssetFPackets.filter((p) => p.ref === mg.assetRef).length;
+        assert.strictEqual(afterChangedCount, 2, 'offline title change must upload new sub-rect after _replay');
+        assert.strictEqual(mg.visible, true, 'offline-changed GPU marquee must reveal once drained');
+        rReal.close();
+
+        // 8. app.json must keep default 192 MB budget (no memoryKB override) and synced 0.10.2 / 1.2.21 versions
+        const appSpec2 = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'app.json'), 'utf8'));
+        assert.strictEqual(appSpec2.memoryKB, undefined, 'app.json must NOT set memoryKB override');
+        assert.strictEqual(appSpec2.version, '0.10.2', 'app.json version must be 0.10.2');
+        assert.strictEqual(appSpec2.requires['cockpit-fullview'], '1.2.21', 'app.json must require cockpit-fullview 1.2.21');
+        r.close();
     });
 
     console.log('\nAll ' + passed + ' tests passed.');

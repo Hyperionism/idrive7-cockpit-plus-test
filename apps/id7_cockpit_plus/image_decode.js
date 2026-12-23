@@ -12,6 +12,136 @@ try { JpegMod = require('./jpeg_decoder'); } catch (e) { JpegMod = null; }
 
 const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_SIDE = 1600;
+const MAX_PNG_RAW_BYTES = 12 * 1024 * 1024;
+const JPEG_MAX_MEMORY_MB = 32;
+const PROBE_ZLIB_A = Buffer.from([0x78, 0x9c, 0x73, 0x04, 0x00, 0x00, 0x42, 0x00, 0x42]); // deflate('A')
+let _cachedInflateMode = null;
+
+function detectInflateMode(zmod) {
+    const zm = zmod || zlib;
+    if (zm === zlib && _cachedInflateMode !== null) return _cachedInflateMode;
+    const Z_FINISH = (zm.constants && zm.constants.Z_FINISH !== undefined) ? zm.constants.Z_FINISH : (zm.Z_FINISH || 4);
+    let mode = 'unsupported';
+    let inf = null;
+    try {
+        if (typeof zm.Inflate === 'function') {
+            inf = new zm.Inflate({ chunkSize: 256 });
+            const h = inf._handle || inf._binding;
+            if (h && typeof h.writeSync === 'function') {
+                let failed = false;
+                h.onerror = () => { failed = true; };
+                const outBuf = Buffer.allocUnsafe(16);
+                const res = h.writeSync(Z_FINISH, PROBE_ZLIB_A, 0, PROBE_ZLIB_A.length, outBuf, 0, outBuf.length);
+                if (!failed && outBuf[0] === 0x41) {
+                    const ws = inf._writeState;
+                    if (ws && ws.length >= 2 && ws[0] === 15 && ws[1] === 0) {
+                        mode = 'writeState_out_in';
+                    } else if (res && res.length >= 2 && res[0] === 0 && res[1] === 15) {
+                        mode = 'ret_in_out';
+                    } else if (res && res.length >= 2 && res[0] === 15 && res[1] === 0) {
+                        mode = 'ret_out_in';
+                    }
+                }
+            }
+        }
+    } catch (e) {
+        mode = 'unsupported';
+    } finally {
+        if (inf && typeof inf.close === 'function') {
+            try { inf.close(); } catch (e) { /* ignore */ }
+        }
+    }
+    if (mode === 'unsupported' && zm === zlib) {
+        const major = parseInt(String(process.versions && process.versions.node || '0').split('.')[0], 10) || 0;
+        if (major >= 15 && typeof zm.inflateSync === 'function') {
+            mode = 'inflateSync_bounded';
+        }
+    }
+    if (zm === zlib) _cachedInflateMode = mode;
+    return mode;
+}
+
+function inflateBoundedSync(buf, maxBytes, expectedBytes, zmod) {
+    if (!Buffer.isBuffer(buf) || !buf.length) return null;
+    const limit = (typeof maxBytes === 'number' && maxBytes > 0) ? Math.floor(maxBytes) : MAX_PNG_RAW_BYTES;
+    const zm = zmod || zlib;
+    const mode = detectInflateMode(zm);
+    if (mode === 'unsupported') return null;
+    if (mode === 'inflateSync_bounded') {
+        try {
+            const raw = zm.inflateSync(buf, { maxOutputLength: limit });
+            return (raw && raw.length <= limit) ? raw : null;
+        } catch (e) {
+            return null;
+        }
+    }
+    const Z_FINISH = (zm.constants && zm.constants.Z_FINISH !== undefined) ? zm.constants.Z_FINISH : (zm.Z_FINISH || 4);
+    let inf = null;
+    try {
+        inf = new zm.Inflate({ chunkSize: 16384 });
+        const h = inf._handle || inf._binding;
+        if (!h || typeof h.writeSync !== 'function') return null;
+        const ws = mode === 'writeState_out_in' ? inf._writeState : null;
+        let failed = false;
+        h.onerror = () => { failed = true; };
+
+        // Allocate +1 byte headroom (up to limit + 1) so an exact-at-limit stream finishes cleanly with availOut === 1,
+        // while any stream producing >= limit + 1 bytes trips total > limit and aborts immediately.
+        const maxCap = limit + 1;
+        const initCap = (typeof expectedBytes === 'number' && expectedBytes > 0 && expectedBytes <= limit)
+            ? (Math.floor(expectedBytes) + 1)
+            : Math.min(maxCap, Math.max(16384, buf.length * 4));
+        let out = Buffer.allocUnsafe(initCap);
+        let total = 0;
+        let inOff = 0;
+
+        while (!failed) {
+            if (total === out.length) {
+                if (out.length >= maxCap) return null;
+                const nextCap = Math.min(maxCap, Math.max(out.length + 16384, out.length * 2));
+                const grown = Buffer.allocUnsafe(nextCap);
+                out.copy(grown, 0, 0, total);
+                out = grown;
+            }
+            const dstLen = out.length - total;
+            const res = h.writeSync(Z_FINISH, buf, inOff, buf.length - inOff, out, total, dstLen);
+            if (failed) return null;
+
+            let availOut = 0;
+            let availIn = 0;
+            if (mode === 'writeState_out_in') {
+                availOut = ws[0];
+                availIn = ws[1];
+            } else if (mode === 'ret_in_out') {
+                if (!res || res.length < 2) return null;
+                availIn = res[0];
+                availOut = res[1];
+            } else {
+                if (!res || res.length < 2) return null;
+                availOut = res[0];
+                availIn = res[1];
+            }
+
+            const have = dstLen - availOut;
+            if (have < 0 || availIn > (buf.length - inOff)) return null;
+            total += have;
+            if (total > limit) return null;
+            const nextInOff = buf.length - availIn;
+            if (availIn === 0 && availOut > 0) {
+                return total === out.length ? out : out.slice(0, total);
+            }
+            if (have === 0 && nextInOff === inOff) return null;
+            inOff = nextInOff;
+        }
+        return null;
+    } catch (e) {
+        return null;
+    } finally {
+        if (inf && typeof inf.close === 'function') {
+            try { inf.close(); } catch (e) { /* ignore */ }
+        }
+    }
+}
 
 function isJpeg(buf) {
     return Boolean(Buffer.isBuffer(buf) && buf.length >= 4 && buf[0] === 0xFF && buf[1] === 0xD8);
@@ -66,6 +196,7 @@ function decodePng8(buf) {
     let w = 0, h = 0, depth = 0, colorType = 0, interlace = 0;
     let palette = null;
     const idat = [];
+    let idatTotalLen = 0;
     let off = 8;
     while (off + 8 <= buf.length) {
         const len = buf.readUInt32BE(off);
@@ -82,6 +213,8 @@ function decodePng8(buf) {
         } else if (type === 'PLTE') {
             palette = buf.slice(dataStart, dataEnd);
         } else if (type === 'IDAT') {
+            idatTotalLen += len;
+            if (idatTotalLen > MAX_BYTES) return null;
             idat.push(buf.slice(dataStart, dataEnd));
         } else if (type === 'IEND') {
             break;
@@ -92,10 +225,12 @@ function decodePng8(buf) {
     const ch = colorType === 6 ? 4 : (colorType === 2 ? 3 : (colorType === 4 ? 2 : (colorType === 0 || colorType === 3 ? 1 : 0)));
     if (!ch || (colorType === 3 && !palette)) return null;
 
-    let raw;
-    try { raw = zlib.inflateSync(Buffer.concat(idat)); } catch (e) { return null; }
     const rowBytes = w * ch;
-    if (raw.length < h * (1 + rowBytes)) return null;
+    const expectedRaw = h * (1 + rowBytes);
+    if (expectedRaw <= 0 || expectedRaw > MAX_PNG_RAW_BYTES) return null;
+
+    const raw = inflateBoundedSync(Buffer.concat(idat, idatTotalLen), expectedRaw, expectedRaw);
+    if (!raw || raw.length < expectedRaw) return null;
 
     const recon = Buffer.allocUnsafe(h * rowBytes);
     for (let y = 0; y < h; y++) {
@@ -153,7 +288,13 @@ function decodeJpeg(buf, thumbEdge) {
     if (!JpegMod || !isJpeg(buf)) return null;
     try {
         const fn = JpegMod.decode || JpegMod;
-        const out = fn(buf, { thumbEdge: thumbEdge, useTArray: true, formatAsRGBA: true, tolerantDecoding: true });
+        const out = fn(buf, {
+            thumbEdge: thumbEdge,
+            useTArray: true,
+            formatAsRGBA: true,
+            tolerantDecoding: true,
+            maxMemoryUsageInMB: JPEG_MAX_MEMORY_MB,
+        });
         if (!out || !out.width || !out.height || !out.data) return null;
         const rgba = Buffer.isBuffer(out.data)
             ? out.data
@@ -584,6 +725,9 @@ function buildWingJunctionImage(rgba, sw, sh, dstW, dstH, ox, oy) {
 module.exports = {
     MAX_BYTES,
     MAX_SIDE,
+    MAX_PNG_RAW_BYTES,
+    JPEG_MAX_MEMORY_MB,
+    inflateBoundedSync,
     imageSize,
     decodeImage,
     shrinkSquare,
