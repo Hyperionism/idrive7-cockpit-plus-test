@@ -241,7 +241,7 @@ npm run bench
 
 ## Acknowledgements & License
 
-- **Community testers**: Special thanks to **Joker** and all other owners who contributed real-vehicle road tests, diagnostic logs, screenshots, and bug reports. Many layout refinements, vision edge fixes, dual-phone call recovery improvements, and compatibility updates came directly from their real-world feedback.
+- **Community testers**: Special thanks to **David Leung** and all other owners who contributed real-vehicle road tests, diagnostic logs, screenshots, and bug reports. Many layout refinements, vision edge fixes, dual-phone call recovery improvements, and compatibility updates came directly from their real-world feedback.
 - **Author & official repository**: Copyright (C) 2026 **Hyperionism (国境线)** — [`Hyperionism/idrive7-cockpit-plus`](https://github.com/Hyperionism/idrive7-cockpit-plus)
 - **Licenses**:
   - `id7_cockpit_plus`, `waze-on-cluster`, `robertn_waze_cluster`: **GPL-3.0-only / GPL-3.0-or-later** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
