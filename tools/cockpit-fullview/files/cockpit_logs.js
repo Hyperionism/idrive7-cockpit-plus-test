@@ -24,42 +24,124 @@ const MAX_ARCHIVES = 5;
 const TOTAL_MAX_BYTES = 16 * 1024 * 1024;
 const MIN_FREE_BYTES = 16 * 1024 * 1024;
 
-function detectHotspotInfo() {
-    const ifaces = os.networkInterfaces();
-    // If wlan0 is connected to an iPhone Personal Hotspot (172.20.10.x), iOS cannot run
-    // wireless CarPlay simultaneously; prefer wlan0 over static wlan_bridge 172.16.222.1.
-    if (Array.isArray(ifaces.wlan0)) {
-        for (let j = 0; j < ifaces.wlan0.length; j++) {
-            const addr = ifaces.wlan0[j];
-            if ((addr.family === 'IPv4' || addr.family === 4) && !addr.internal && /^172\.20\.10\./.test(addr.address)) {
-                return { ip: addr.address, iface: 'wlan0' };
-            }
+const WIRELESS_IFACE_RE = /^(?:wlan_bridge|ap0|wlan0|uap0|wlan\d+|p2p-[A-Za-z0-9_-]+)$/;
+const FW_IFACE_RE = /^(?:wlan_bridge|ap0|wlan0|uap0|p2p-[A-Za-z0-9_-]+)$/;
+const PRIVATE_IPV4_RE = /^(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}$/;
+
+function _readNetText(filePath) {
+    try { return fs.readFileSync(filePath, 'utf8'); } catch (e) { return ''; }
+}
+
+function _parseRouteIfaces(routeText) {
+    const def = Object.create(null);
+    const lines = String(routeText || '').split(/\r?\n/);
+    for (let i = 1; i < lines.length; i++) {
+        const cols = lines[i].trim().split(/\s+/);
+        if (cols.length >= 4 && cols[1] === '00000000' && (parseInt(cols[3], 16) & 0x2) !== 0) {
+            def[cols[0]] = true;
         }
     }
-    const preferred = ['wlan_bridge', 'ap0', 'wlan0', 'uap0'];
-    for (let i = 0; i < preferred.length; i++) {
-        const list = ifaces[preferred[i]];
+    return def;
+}
+
+function _parseArpActiveIfaces(arpText) {
+    const active = Object.create(null);
+    const lines = String(arpText || '').split(/\r?\n/);
+    for (let i = 1; i < lines.length; i++) {
+        const cols = lines[i].trim().split(/\s+/);
+        if (cols.length >= 6 && (parseInt(cols[2], 16) & 0x2) !== 0 && cols[3] !== '00:00:00:00:00:00') {
+            active[cols[5]] = true;
+        }
+    }
+    return active;
+}
+
+function _ipToProcHexLE(ip) {
+    const p = String(ip || '').split('.');
+    if (p.length !== 4) return '';
+    let out = '';
+    for (let i = 3; i >= 0; i--) {
+        const n = Number(p[i]);
+        if (!isFinite(n) || n < 0 || n > 255) return '';
+        out += (n < 16 ? '0' : '') + n.toString(16).toUpperCase();
+    }
+    return out;
+}
+
+function _parseEstablishedLocalIps(tcpText) {
+    const ips = Object.create(null);
+    const lines = String(tcpText || '').split(/\r?\n/);
+    for (let i = 1; i < lines.length; i++) {
+        const cols = lines[i].trim().split(/\s+/);
+        if (cols.length >= 4 && cols[3] === '01') {
+            const hexIp = String(cols[1]).split(':')[0];
+            if (hexIp && hexIp !== '0100007F' && hexIp !== '00000000') ips[hexIp.toUpperCase()] = true;
+        }
+    }
+    return ips;
+}
+
+function detectHotspotInfo(opts) {
+    const o = opts || {};
+    const platform = o.platform || process.platform;
+    const ifaces = o.interfaces || os.networkInterfaces();
+    const isLinux = platform === 'linux';
+    const hasCustomNet = o.routeText !== undefined || o.arpText !== undefined || o.tcpText !== undefined || o.operstates !== undefined;
+    const routeText = o.routeText !== undefined ? o.routeText : (isLinux ? _readNetText('/proc/net/route') : '');
+    const arpText = o.arpText !== undefined ? o.arpText : (isLinux ? _readNetText('/proc/net/arp') : '');
+    const tcpText = o.tcpText !== undefined ? o.tcpText : (isLinux ? _readNetText('/proc/net/tcp') : '');
+    const defRoutes = _parseRouteIfaces(routeText);
+    const arpActive = _parseArpActiveIfaces(arpText);
+    const estIps = _parseEstablishedLocalIps(tcpText);
+    const getOper = (name) => {
+        if (o.operstates && typeof o.operstates[name] === 'string') return o.operstates[name].trim().toLowerCase();
+        if (!isLinux) return 'up';
+        const st = _readNetText('/sys/class/net/' + name + '/operstate').trim().toLowerCase();
+        return st || 'unknown';
+    };
+
+    const keys = Object.keys(ifaces || {});
+    const cands = [];
+    for (let i = 0; i < keys.length; i++) {
+        const name = keys[i];
+        const isWifi = WIRELESS_IFACE_RE.test(name);
+        if (isLinux && !isWifi) continue;
+        if (!isLinux && /^(?:lo|loopback|veth|docker|br-)/i.test(name)) continue;
+        const list = ifaces[name];
         if (!Array.isArray(list)) continue;
+        const oper = getOper(name);
         for (let j = 0; j < list.length; j++) {
-            if ((list[j].family === 'IPv4' || list[j].family === 4) && !list[j].internal) {
-                return { ip: list[j].address, iface: preferred[i] };
-            }
+            const addr = list[j];
+            if (!addr || (addr.family !== 'IPv4' && addr.family !== 4) || addr.internal) continue;
+            const ip = String(addr.address || '');
+            if (!PRIVATE_IPV4_RE.test(ip)) continue;
+            const isBridge = /^(?:wlan_bridge|ap0|uap0|p2p-)/.test(name);
+            const isIphone = /^172\.20\.10\./.test(ip);
+            const isUp = oper === 'up';
+            const isDown = oper === 'down';
+            const hasDefRoute = Boolean(defRoutes[name]);
+            const hasArp = Boolean(arpActive[name]);
+            const hex = _ipToProcHexLE(ip);
+            const hasEstTcp = Boolean(hex && estIps[hex]);
+            let score = 0;
+            if (isWifi) score += 20;
+            if (isUp) score += 40;
+            else if (isDown) score -= 80;
+            if (isIphone && !isDown && !isBridge) score += 120;
+            if (hasDefRoute && !isDown && !isBridge) score += 100;
+            if (!isBridge && hasArp && !isDown) score += 50;
+            if (isBridge && !isDown && (hasArp || hasEstTcp)) score += 110;
+            if (hasEstTcp && !isDown && !isBridge) score += 40;
+            if (!hasCustomNet && !isLinux && isWifi) score += 30;
+            // Deterministic tie-breaker when no live activity signal is available: prefer AP bridge over unrouted client iface
+            if (isBridge) score += 10;
+            else if (name === 'wlan0') score += 5;
+            cands.push({ ip, iface: name, score });
         }
     }
-    const keys = Object.keys(ifaces);
-    const patterns = [/^172\.16\./, /^172\.20\.10\./, /^192\.168\./];
-    for (let p = 0; p < patterns.length; p++) {
-        for (let i = 0; i < keys.length; i++) {
-            const list = ifaces[keys[i]];
-            if (!Array.isArray(list)) continue;
-            for (let j = 0; j < list.length; j++) {
-                if ((list[j].family === 'IPv4' || list[j].family === 4) && !list[j].internal && patterns[p].test(list[j].address)) {
-                    return { ip: list[j].address, iface: keys[i] };
-                }
-            }
-        }
-    }
-    return { ip: '172.16.222.1', iface: 'wlan_bridge' };
+    if (!cands.length) return { ip: '', iface: '' };
+    cands.sort((a, b) => (b.score - a.score) || (a.iface < b.iface ? -1 : a.iface > b.iface ? 1 : 0));
+    return { ip: cands[0].ip, iface: cands[0].iface };
 }
 
 function buildNftInsertArgs(port, iface, family) {
@@ -72,40 +154,93 @@ function buildNftInsertArgs(port, iface, family) {
     return args;
 }
 
-function manageFirewall(port, open, iface) {
-    if (process.platform !== 'linux') return;
+function manageFirewall(port, open, iface, runOverride) {
+    const isCustomRunner = typeof runOverride === 'function';
+    if (!isCustomRunner && process.platform !== 'linux') return false;
+    const validIface = (typeof iface === 'string' && FW_IFACE_RE.test(iface)) ? iface : '';
+    if (open && !validIface) return false;
+    const run = isCustomRunner ? runOverride : (cmd, args, opts) => childProcess.spawnSync(cmd, args, opts);
+    const deleteFamilyRules = (fam) => {
+        try {
+            const list = run('nft', ['-a', 'list', 'chain', fam, 'filter', 'input'], { encoding: 'utf8', timeout: 2000 });
+            if (!list || list.status !== 0) return false;
+            const lines = String(list.stdout || '').split('\n');
+            let allDeleted = true;
+            for (let i = 0; i < lines.length; i++) {
+                if (lines[i].indexOf('comment "' + NFT_COMMENT + '"') >= 0) {
+                    const m = /# handle (\d+)\s*$/.exec(lines[i]);
+                    if (m) {
+                        const del = run('nft', ['delete', 'rule', fam, 'filter', 'input', 'handle', m[1]], { timeout: 1500 });
+                        if (!del || del.status !== 0) allDeleted = false;
+                    }
+                }
+            }
+            return allDeleted;
+        } catch (e) {
+            return false;
+        }
+    };
     let nftHandled = false;
+    let ok = true;
+    const insertedFamilies = [];
     const families = ['ip', 'inet'];
     for (let f = 0; f < families.length; f++) {
         const fam = families[f];
         try {
-            const list = childProcess.spawnSync('nft', ['-a', 'list', 'chain', fam, 'filter', 'input'], {
+            const list = run('nft', ['-a', 'list', 'chain', fam, 'filter', 'input'], {
                 encoding: 'utf8',
                 timeout: 2000,
             });
-            if (list.status === 0) {
+            if (list && list.status === 0) {
                 nftHandled = true;
                 const lines = String(list.stdout || '').split('\n');
                 for (let i = 0; i < lines.length; i++) {
                     if (lines[i].indexOf('comment "' + NFT_COMMENT + '"') >= 0) {
                         const m = /# handle (\d+)\s*$/.exec(lines[i]);
                         if (m) {
-                            childProcess.spawnSync('nft', ['delete', 'rule', fam, 'filter', 'input', 'handle', m[1]], { timeout: 1500 });
+                            const del = run('nft', ['delete', 'rule', fam, 'filter', 'input', 'handle', m[1]], { timeout: 1500 });
+                            if (!del || del.status !== 0) ok = false;
                         }
                     }
                 }
                 if (open) {
-                    // Open port across active wireless interfaces; 24-hex CSPRNG token guards access
-                    childProcess.spawnSync('nft', buildNftInsertArgs(port, '', fam), { timeout: 1500 });
+                    const ins = run('nft', buildNftInsertArgs(port, validIface, fam), { timeout: 1500 });
+                    if (ins && ins.status === 0) {
+                        insertedFamilies.push(fam);
+                    } else {
+                        ok = false;
+                    }
                 }
             }
-        } catch (e) { /* try next family or fall back */ }
+        } catch (e) {
+            if (open && nftHandled) ok = false;
+        }
     }
-    if (nftHandled) return;
+    if (nftHandled) {
+        if (open && !ok) {
+            for (let i = 0; i < insertedFamilies.length; i++) {
+                deleteFamilyRules(insertedFamilies[i]);
+            }
+        }
+        return ok;
+    }
     try {
-        const flag = open ? '-I' : '-D';
-        childProcess.spawnSync('iptables', [flag, 'INPUT', '-p', 'tcp', '--dport', String(port), '-j', 'ACCEPT'], { timeout: 1500 });
-    } catch (e) { /* best-effort */ }
+        if (validIface) {
+            const args = ['INPUT', '-i', validIface, '-p', 'tcp', '--dport', String(port), '-j', 'ACCEPT'];
+            const r = run('iptables', [open ? '-I' : '-D'].concat(args), { timeout: 1500 });
+            return !open || Boolean(r && r.status === 0);
+        }
+        if (!open) {
+            const known = ['wlan_bridge', 'ap0', 'wlan0', 'uap0'];
+            for (let i = 0; i < known.length; i++) {
+                run('iptables', ['-D', 'INPUT', '-i', known[i], '-p', 'tcp', '--dport', String(port), '-j', 'ACCEPT'], { timeout: 1500 });
+            }
+            return true;
+        }
+        return false;
+    } catch (e) {
+        return false;
+    }
 }
 
 function scrubText(text) {
@@ -398,6 +533,236 @@ function formatProcLinesResult(r) {
     return out.join('\n');
 }
 
+function _readTextQuiet(filePath) {
+    try { return fs.readFileSync(filePath, 'latin1'); } catch (e) { return ''; }
+}
+
+function _readSmallLatin1(filePath, buf) {
+    let fd = -1;
+    try {
+        fd = fs.openSync(filePath, 'r');
+        const n = fs.readSync(fd, buf, 0, buf.length, 0);
+        return buf.toString('latin1', 0, n);
+    } catch (e) {
+        return '';
+    } finally {
+        if (fd >= 0) {
+            try { fs.closeSync(fd); } catch (e2) { /* ignore */ }
+        }
+    }
+}
+
+const MAX_STATE_JSON_BYTES = 256 * 1024;
+
+function _safeProcLabel(s, maxLen) {
+    const cap = maxLen || 32;
+    const cleaned = String(s || '').replace(/[^A-Za-z0-9._:@<>-]/g, '_');
+    return cleaned.slice(0, cap);
+}
+
+function _generalizeUnitName(unit) {
+    const raw = String(unit || '');
+    const at = raw.indexOf('@');
+    if (at >= 0) {
+        return _safeProcLabel(raw.slice(0, at) + '@<inst>', 48);
+    }
+    return _safeProcLabel(raw, 48);
+}
+
+function _readTextBounded(filePath, maxBytes) {
+    let fd = -1;
+    try {
+        fd = fs.openSync(filePath, 'r');
+        const st = fs.fstatSync(fd);
+        if (!st.isFile() || st.size <= 0 || st.size > maxBytes) return '';
+        const buf = Buffer.alloc(st.size);
+        const n = fs.readSync(fd, buf, 0, st.size, 0);
+        return buf.toString('utf8', 0, n);
+    } catch (e) {
+        return '';
+    } finally {
+        if (fd >= 0) { try { fs.closeSync(fd); } catch (e2) { /* ignore */ } }
+    }
+}
+
+function _padLeft(s, width) {
+    const str = String(s);
+    return str.length >= width ? str : (new Array(width - str.length + 1).join(' ') + str);
+}
+
+// Privacy-safe process snapshot (adapted from upstream PR #439 processes.js):
+// NEVER reads /proc/<pid>/cmdline or environment variables; uses comm + uid/appId + systemd unit only.
+function sampleProcesses(procDir) {
+    const root = procDir || '/proc';
+    const statText = _readTextQuiet(path.join(root, 'stat'));
+    const cpuMatch = /^cpu\s+([^\n]+)/.exec(statText);
+    let totalTicks = 0;
+    let cores = 0;
+    if (cpuMatch) {
+        const counts = cpuMatch[1].trim().split(/\s+/).slice(0, 8).map(Number);
+        if (counts.length >= 4 && counts.every((v) => isFinite(v))) {
+            totalTicks = counts.reduce((a, b) => a + b, 0);
+        }
+        const coreMatches = statText.match(/^cpu\d+\s/gm);
+        cores = coreMatches ? coreMatches.length : 0;
+    }
+    let names = [];
+    try { names = fs.readdirSync(root); } catch (e) { return { error: (e && (e.code || e.message)) || 'readdir', totalTicks, cores, procs: {} }; }
+    const buf = Buffer.alloc(1024);
+    const procs = Object.create(null);
+    let count = 0;
+    const maxPids = 4096;
+    for (let i = 0; i < names.length && count < maxPids; i++) {
+        const pid = names[i];
+        if (!/^\d+$/.test(pid)) continue;
+        const s = _readSmallLatin1(path.join(root, pid, 'stat'), buf);
+        if (!s) continue;
+        const open = s.indexOf('(');
+        const close = s.lastIndexOf(')');
+        if (open < 0 || close < open) continue;
+        const f = s.slice(close + 2).trim().split(/\s+/);
+        if (f.length < 22) continue;
+        const ticks = Number(f[11]) + Number(f[12]);
+        if (!isFinite(ticks)) continue;
+        const startTime = f[19];
+        const rssPages = Number(f[21]) || 0;
+        count++;
+        procs[pid + '/' + startTime] = {
+            pid,
+            name: _safeProcLabel(s.slice(open + 1, close), 32),
+            state: _safeProcLabel(f[0], 1) || '?',
+            ticks,
+            threads: _safeProcLabel(f[17], 6),
+            rssBytes: rssPages * 4096,
+        };
+    }
+    return { error: null, totalTicks, cores, procs };
+}
+
+function readAppNamesByUid(statePath) {
+    const out = Object.create(null);
+    try {
+        const raw = _readTextBounded(statePath || '/var/opt/mgu-deploy/state.json', MAX_STATE_JSON_BYTES);
+        if (!raw) return out;
+        const parsed = JSON.parse(raw);
+        const apps = parsed && parsed.apps;
+        if (!apps || typeof apps !== 'object') return out;
+        const ids = Object.keys(apps);
+        for (let i = 0; i < ids.length; i++) {
+            const id = ids[i];
+            const entry = apps[id];
+            if (entry && typeof entry.uid === 'number' && entry.uid > 0) {
+                out[String(entry.uid)] = _safeProcLabel(id, 48);
+            }
+        }
+    } catch (e) { /* optional state.json */ }
+    return out;
+}
+
+function readProcessOwner(procDir, pid, appsByUid) {
+    const statusText = _readTextQuiet(path.join(procDir, pid, 'status'));
+    const uidMatch = /^Uid:\s+(\d+)/m.exec(statusText);
+    const uid = uidMatch ? uidMatch[1] : '';
+    const swapMatch = /^VmSwap:\s+(\d+)/m.exec(statusText);
+    const swapMB = swapMatch ? (Number(swapMatch[1]) / 1024).toFixed(1) : '-';
+    const cgroupText = _readTextQuiet(path.join(procDir, pid, 'cgroup'));
+    const unitMatch = /^(?:\d+:name=systemd|0:):.*\/([^\/\n]+)\.(?:service|scope)(?:\/|$)/m.exec(cgroupText);
+    const owner = (uid && appsByUid && appsByUid[uid]) ? appsByUid[uid] : (unitMatch ? _generalizeUnitName(unitMatch[1]) : '');
+    return { uid, owner, swapMB };
+}
+
+function formatProcessesText(before, cur, secs, procDir, statePath) {
+    const root = procDir || '/proc';
+    if (!cur || cur.error) return '(unavailable: ' + _safeProcLabel(cur && cur.error ? cur.error : 'no sample', 32) + ')\n';
+    const dtTotal = (before && !before.error && cur.totalTicks > before.totalTicks) ? (cur.totalTicks - before.totalTicks) : 0;
+    const cores = cur.cores || (before && before.cores) || 1;
+    const safeSecs = (typeof secs === 'number' && isFinite(secs) && secs > 0) ? secs : 1;
+    const keys = Object.keys(cur.procs);
+    const rows = [];
+    for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const p = cur.procs[k];
+        const was = before && before.procs ? before.procs[k] : null;
+        const hasDelta = Boolean(was && p.ticks >= was.ticks);
+        const dTicks = hasDelta ? (p.ticks - was.ticks) : 0;
+        const cpu1 = hasDelta ? (dtTotal > 0 ? (dTicks * cores * 100 / dtTotal) : (dTicks / 100 / safeSecs * 100)) : null;
+        const cpuAll = hasDelta ? (dtTotal > 0 ? (dTicks * 100 / dtTotal) : (cpu1 / Math.max(1, cores))) : null;
+        rows.push({ pid: p.pid, name: p.name, state: p.state, threads: p.threads, rssBytes: p.rssBytes, cpu1, cpuAll });
+    }
+    rows.sort((a, b) => {
+        const ca = a.cpu1 === null ? -1 : a.cpu1;
+        const cb = b.cpu1 === null ? -1 : b.cpu1;
+        return (cb - ca) || (b.rssBytes - a.rssBytes);
+    });
+    const appsByUid = readAppNamesByUid(statePath);
+    const lines = [];
+    const loadLine = _readTextQuiet(path.join(root, 'loadavg')).trim();
+    if (loadLine) lines.push('load ' + loadLine);
+    const memLines = _readTextQuiet(path.join(root, 'meminfo')).split('\n');
+    for (let i = 0; i < memLines.length; i++) {
+        if (/^(Mem(Total|Free|Available)|Swap(Total|Free)):/.test(memLines[i])) lines.push(memLines[i].trim());
+    }
+    lines.push('');
+    lines.push('CPU snapshot over ' + safeSecs.toFixed(1) + ' s interval (sync scans; ' + cores + ' cores; CPU1%=1-core top, ALL%=machine; page=4096B, fallback=100Hz, no cmdline)');
+    lines.push([
+        _padLeft('CPU1%', 6),
+        _padLeft('ALL%', 6),
+        _padLeft('RSS_M', 7),
+        _padLeft('SWAP_M', 7),
+        _padLeft('THR', 4),
+        'S',
+        _padLeft('UID', 6),
+        _padLeft('PID', 6),
+        'OWNER: COMM',
+    ].join(' '));
+    const limit = Math.min(rows.length, 200);
+    for (let i = 0; i < limit; i++) {
+        const r = rows[i];
+        const info = readProcessOwner(root, r.pid, appsByUid);
+        lines.push([
+            _padLeft(r.cpu1 === null ? 'unk' : r.cpu1.toFixed(1), 6),
+            _padLeft(r.cpuAll === null ? 'unk' : r.cpuAll.toFixed(1), 6),
+            _padLeft((r.rssBytes / (1024 * 1024)).toFixed(1), 7),
+            _padLeft(info.swapMB, 7),
+            _padLeft(r.threads, 4),
+            r.state,
+            _padLeft(info.uid, 6),
+            _padLeft(r.pid, 6),
+            (info.owner || '-') + ': ' + r.name,
+        ].join(' '));
+    }
+    return scrubText(lines.join('\n') + '\n');
+}
+
+function collectProcessesTextAsync(opts, cb) {
+    const o = opts || {};
+    const procDir = o.procDir || '/proc';
+    const statePath = o.statePath || '/var/opt/mgu-deploy/state.json';
+    const sampleMs = (typeof o.sampleMs === 'number' && o.sampleMs >= 0) ? Math.min(5000, o.sampleMs) : 1000;
+    const t0 = process.hrtime();
+    let cancelled = false;
+    let timer = null;
+    const cancel = () => {
+        cancelled = true;
+        if (timer) { clearTimeout(timer); timer = null; }
+    };
+    const before = sampleProcesses(procDir);
+    if (before.error) {
+        cb(formatProcessesText(null, before, 1, procDir, statePath));
+        return cancel;
+    }
+    timer = setTimeout(() => {
+        timer = null;
+        if (cancelled) return;
+        const dt = process.hrtime(t0);
+        const secs = dt[0] + dt[1] / 1e9;
+        const cur = sampleProcesses(procDir);
+        if (cancelled) return;
+        cb(formatProcessesText(before, cur, secs, procDir, statePath));
+    }, sampleMs);
+    return cancel;
+}
+
 function formatFontPathsResult(r) {
     if (!r || r.error || r.status !== 0) return formatProbeError('sh', r);
     const lines = String(r.stdout || '').split(/\r?\n/);
@@ -553,7 +918,11 @@ function collectAndPack(opts) {
         safeCopyScrubbed('/var/opt/cockpit-fullview/vision_config.json', path.join(stageDir, 'vision_config.json'));
         safeCopyScrubbed('/run/cluster-render/status.txt', path.join(stageDir, 'cluster_render_status.txt'));
         safeCopyScrubbed('/run/cluster-render/counters.txt', path.join(stageDir, 'cluster_render_counters.txt'));
+        safeCopyScrubbed('/run/cluster-render/stages.txt', path.join(stageDir, 'cluster_render_stages.txt'));
         safeCopyScrubbed('/run/waze-on-cluster/status.json', path.join(stageDir, 'waze_on_cluster_status.json'));
+        if (typeof o.processesText === 'string' && o.processesText.length > 0) {
+            try { fs.writeFileSync(path.join(stageDir, 'processes.txt'), scrubText(o.processesText), 'utf8'); } catch (e) { /* ignore */ }
+        }
 
         // App settings & profile (scrubbed)
         const appDataCandidates = ['/var/opt/id7_cockpit_plus', '/data/id7_cockpit_plus', '/var/opt/oap/apps/id7_cockpit_plus'];
@@ -662,6 +1031,15 @@ function createLogExportServer(opts) {
     const onStop = typeof o.onStop === 'function' ? o.onStop : null;
     const sockets = new Set();
     let stopped = false;
+    let openedIface = '';
+
+    function closeFw() {
+        if (manageFw && openedIface) {
+            const old = openedIface;
+            openedIface = '';
+            manageFirewall(port, false, old);
+        }
+    }
 
     function isAuthed(parsed) {
         const parts = String(parsed.pathname || '/').split('/').filter(Boolean);
@@ -772,44 +1150,63 @@ function createLogExportServer(opts) {
     });
 
     function start(cb) {
-        if (manageFw) manageFirewall(port, true, iface);
-        const listenHost = o.listenHost || '0.0.0.0';
-        let started = false;
-        let retriedAny = false;
         let cbDone = false;
         const done = (err, info) => {
             if (cbDone) return;
             cbDone = true;
             if (typeof cb === 'function') cb(err, info);
         };
+        if (stopped) { done(new Error('stopped'), null); return; }
+        if (!host) {
+            stopped = true;
+            done(Object.assign(new Error('NO_HOTSPOT'), { code: 'NO_HOTSPOT' }), null);
+            return;
+        }
+        if (manageFw) {
+            if (!manageFirewall(port, true, iface)) {
+                stopped = true;
+                done(Object.assign(new Error('firewall'), { code: 'FIREWALL' }), null);
+                return;
+            }
+            openedIface = iface;
+        }
+        const listenHost = o.listenHost || host;
+        let started = false;
+        let retriedAny = false;
         server.on('error', (err) => {
             if (!started && !retriedAny && err && err.code === 'EADDRNOTAVAIL' && listenHost !== '0.0.0.0') {
                 retriedAny = true;
                 try { server.listen(port, '0.0.0.0'); } catch (e) {
-                    if (manageFw) manageFirewall(port, false, iface);
+                    closeFw();
                     stopped = true;
                     done(e, null);
                 }
                 return;
             }
             if (!started) {
-                if (manageFw) manageFirewall(port, false, iface);
+                closeFw();
                 stopped = true;
                 done(err, null);
             }
         });
         server.listen(port, listenHost, () => {
+            if (stopped) {
+                closeFw();
+                try { server.close(); } catch (e) { /* ignore */ }
+                done(new Error('stopped'), null);
+                return;
+            }
             started = true;
             const addr = server.address();
             const actualPort = addr && addr.port ? addr.port : port;
-            done(null, { url: 'http://' + host + ':' + actualPort + '/' + token + '/', port: actualPort });
+            done(null, { url: 'http://' + host + ':' + actualPort + '/' + token + '/', port: actualPort, host, iface });
         });
     }
 
     function stop() {
         if (stopped) return;
         stopped = true;
-        if (manageFw) manageFirewall(port, false, iface);
+        closeFw();
         for (const s of sockets) {
             try { s.destroy(); } catch (e) { /* ignore */ }
         }
@@ -842,7 +1239,7 @@ function runDaemon(opts) {
         const reply = data => { if (!sock.destroyed) sock.write(JSON.stringify(data) + '\n'); };
         if (calibration) { reply({ error: 'BUSY' }); return; }
         const hs = o.calibrationHost || detectHotspotInfo();
-        if (manageFw && !/^(wlan_bridge|ap0|wlan0|uap0)$/.test(hs.iface)) {
+        if (!hs || !hs.ip || (manageFw && !FW_IFACE_RE.test(hs.iface))) {
             reply({ error: 'NO_HOTSPOT' }); return;
         }
         resetTimer();
@@ -873,7 +1270,135 @@ function runDaemon(opts) {
     let lastErr = null;
     let expiresAt = 0;
     let shuttingDown = false;
+    let exportBusy = false;
+    let exportSeq = 0;
+    let activeExportSeq = 0;
+    let procSampleCancel = null;
+    let pendingExportReq = null;
+    const sampleProcessesFn = typeof o.sampleProcessesAsync === 'function'
+        ? o.sampleProcessesAsync
+        : (cb) => (process.platform === 'linux' ? collectProcessesTextAsync({ sampleMs: 1000 }, cb) : (cb(''), null));
+    const packFn = typeof o.packFn === 'function' ? o.packFn : collectAndPack;
+    const createExportServerFn = typeof o.createExportServerFn === 'function' ? o.createExportServerFn : createLogExportServer;
     const clients = new Set();
+
+    function cancelPendingExport(clearQueued) {
+        exportSeq++;
+        activeExportSeq = exportSeq;
+        if (procSampleCancel) {
+            const c = procSampleCancel;
+            procSampleCancel = null;
+            try { c(); } catch (e) { /* ignore */ }
+        }
+        if (clearQueued) pendingExportReq = null;
+        exportBusy = false;
+    }
+
+    function startExport(req) {
+        const seq = ++exportSeq;
+        activeExportSeq = seq;
+        exportBusy = true;
+        resetTimer();
+        broadcastState(true, 'export_start');
+
+        const isCurrent = () => !shuttingDown && seq === activeExportSeq;
+        const finishCycle = (reason) => {
+            if (!isCurrent()) return;
+            exportBusy = false;
+            const nextReq = pendingExportReq;
+            pendingExportReq = null;
+            broadcastState(Boolean(nextReq), reason || 'export_done');
+            if (nextReq && !shuttingDown) {
+                startExport(nextReq);
+            }
+        };
+
+        const finishExport = (processesText) => {
+            procSampleCancel = null;
+            if (!isCurrent()) return;
+            try {
+                const pk = packFn({
+                    logsDir, shmDir, diagDir, framesDir, tracePath,
+                    clockOffsetMin: req.clockOffsetMin,
+                    version: req.version,
+                    durationSec: req.durationSec,
+                    processesText,
+                });
+                if (!isCurrent()) return;
+                if (pk.archiveDir) activeLogsDir = pk.archiveDir;
+                lastErr = pk.error;
+                lastSaved = pk.saved;
+                lastLocalTime = pk.localTime || '';
+                lastDurationSec = pk.durationSec || 0;
+                lastVersion = pk.version || '';
+                if (pk.saved) {
+                    recent.name = pk.saved;
+                    recent.seconds = lastDurationSec;
+                }
+                lastSavedSize = pk.savedSize;
+                if (!web && !pk.error) {
+                    const hs = o.exportHost || detectHotspotInfo();
+                    const srvHost = httpHost || hs.ip;
+                    const srvIface = o.exportIface || hs.iface;
+                    const srv = createExportServerFn({
+                        logsDir: activeLogsDir, recent,
+                        shmDir,
+                        host: srvHost,
+                        listenHost: httpHost || srvHost,
+                        iface: srvIface,
+                        port: httpPort,
+                        manageFirewall: manageFw,
+                        onStop: () => {
+                            if (web === srv) {
+                                web = null;
+                                activeUrl = null;
+                                cancelPendingExport(true);
+                                broadcastState(false, 'stopped');
+                                if (!shuttingDown && !noProcessExit && !calibration) {
+                                    shutdown();
+                                }
+                            }
+                        },
+                    });
+                    web = srv;
+                    srv.start((err, info) => {
+                        if (!isCurrent() || web !== srv) {
+                            try { srv.stop(); } catch (e) { /* ignore */ }
+                            return;
+                        }
+                        if (err) {
+                            lastErr = (err && err.code) ? String(err.code) : 'listen_error';
+                            web = null;
+                            activeUrl = null;
+                            try { srv.stop(); } catch (e) { /* ignore */ }
+                        } else if (info) {
+                            activeUrl = info.url;
+                        }
+                        finishCycle('export_done');
+                    });
+                } else {
+                    finishCycle('export_done');
+                }
+            } catch (err) {
+                lastErr = (err && err.code) ? String(err.code) : 'export_error';
+                if (web) {
+                    const w = web;
+                    web = null;
+                    activeUrl = null;
+                    try { w.stop(); } catch (e) { /* ignore */ }
+                }
+                finishCycle('export_done');
+            }
+        };
+
+        try {
+            const cancel = sampleProcessesFn(finishExport);
+            if (isCurrent() && typeof cancel === 'function') procSampleCancel = cancel;
+            else if (!isCurrent() && typeof cancel === 'function') cancel();
+        } catch (err) {
+            finishExport('');
+        }
+    }
 
     function resetTimer() {
         if (idleTimer) clearTimeout(idleTimer);
@@ -909,6 +1434,7 @@ function runDaemon(opts) {
     function shutdown() {
         if (shuttingDown) return;
         shuttingDown = true;
+        cancelPendingExport(true);
         if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
         activeUrl = null;
         if (calibration) calibration.stop();
@@ -942,67 +1468,25 @@ function runDaemon(opts) {
                         clients.delete(sock);
                         startCalibration(sock);
                     } else if (req.cmd === 'state') {
-                        try { sock.write(buildStateMsg(false, 'state')); } catch (e) { /* ignore */ }
+                        try { sock.write(buildStateMsg(exportBusy, 'state')); } catch (e) { /* ignore */ }
                     } else if (req.cmd === 'stop') {
-                        if (web) { web.stop(); web = null; }
+                        cancelPendingExport(true);
+                        if (web) { const w = web; web = null; w.stop(); }
                         activeUrl = null;
                         broadcastState(false, 'stopped');
                         if (!calibration) shutdown();
                     } else if (req.cmd === 'export') {
-                        resetTimer();
-                        broadcastState(true, 'export_start');
-                        const pk = collectAndPack({
-                            logsDir, shmDir, diagDir, framesDir, tracePath,
-                            clockOffsetMin: req.clockOffsetMin,
-                            version: req.version,
-                            durationSec: req.durationSec,
-                        });
-                        if (pk.archiveDir) activeLogsDir = pk.archiveDir;
-                        lastErr = pk.error;
-                        lastSaved = pk.saved;
-                        lastLocalTime = pk.localTime || '';
-                        lastDurationSec = pk.durationSec || 0;
-                        lastVersion = pk.version || '';
-                        if (pk.saved) {
-                            recent.name = pk.saved;
-                            recent.seconds = lastDurationSec;
+                        if (exportBusy) {
+                            pendingExportReq = req;
+                            broadcastState(true, 'export_busy');
+                            continue;
                         }
-                        lastSavedSize = pk.savedSize;
-                        if (!web && !pk.error) {
-                            web = createLogExportServer({
-                                logsDir: activeLogsDir, recent,
-                                shmDir,
-                                host: httpHost,
-                                listenHost: httpHost,
-                                port: httpPort,
-                                manageFirewall: manageFw,
-                                onStop: () => {
-                                    web = null;
-                                    activeUrl = null;
-                                    broadcastState(false, 'stopped');
-                                    if (!shuttingDown && !noProcessExit && !calibration) {
-                                        shutdown();
-                                    }
-                                },
-                            });
-                            web.start((err, info) => {
-                                if (err) {
-                                    lastErr = (err && err.code) ? String(err.code) : 'listen_error';
-                                    web = null;
-                                    activeUrl = null;
-                                } else if (info) {
-                                    activeUrl = info.url;
-                                }
-                                broadcastState(false, 'export_done');
-                            });
-                        } else {
-                            broadcastState(false, 'export_done');
-                        }
+                        startExport(req);
                     }
                 } catch (e) { /* ignore malformed command */ }
             }
         });
-        try { sock.write(buildStateMsg(false, 'connect')); } catch (e) { /* ignore */ }
+        try { sock.write(buildStateMsg(exportBusy, 'connect')); } catch (e) { /* ignore */ }
     });
 
     resetTimer();
@@ -1027,8 +1511,12 @@ function runDaemon(opts) {
 
 if (require.main === module) {
     if (process.argv[2] === '--cleanup-fw') {
-        manageFirewall(DEFAULT_PORT, false, detectHotspotInfo().iface);
-        require('./cockpit_vision_web').manageFirewall(18777, false, detectHotspotInfo().iface);
+        manageFirewall(DEFAULT_PORT, false, '');
+        const calibWeb = require('./cockpit_vision_web');
+        const knownIfaces = ['wlan_bridge', 'ap0', 'wlan0', 'uap0'];
+        for (let i = 0; i < knownIfaces.length; i++) {
+            calibWeb.manageFirewall(18777, false, knownIfaces[i]);
+        }
         process.exit(0);
     } else {
         runDaemon();
@@ -1041,6 +1529,7 @@ module.exports = {
     scrubText,
     detectHotspotInfo,
     buildNftInsertArgs,
+    manageFirewall,
     probePmgSchemaIds,
     probeCarplayLibs,
     formatProbeError,
@@ -1050,6 +1539,10 @@ module.exports = {
     formatUptimeResult,
     formatDfResult,
     formatProcLinesResult,
+    sampleProcesses,
+    readAppNamesByUid,
+    formatProcessesText,
+    collectProcessesTextAsync,
     formatFontPathsResult,
     collectAndPack,
     createLogExportServer,

@@ -12,6 +12,7 @@ const path = require('path');
 const zlib = require('zlib');
 const perfSampler = require('./perf_sampler');
 const { setCoverProbe } = require('./image_decode');
+const { setCoverDiagProbe } = require('./media_tracker');
 const { renderQrPng } = require('./qr_gen');
 
 const DEFAULT_TRACE_PATH = '/tmp/cockpit-plus-trace.jsonl';
@@ -155,6 +156,22 @@ class DiagRecorder {
             if (ckb > (this._coverPeakKB || 0)) this._coverPeakKB = ckb;
             this.recordEvent('cover_decode', data, Date.now());
         });
+        this._lastCoverDiagSig = '';
+        this._lastCoverDiagAt = 0;
+        setCoverDiagProbe(data => {
+            if (!this.active || !data) return;
+            const nowDiag = Date.now();
+            const sig = [
+                data.ev, data.source, data.ownerInst, data.rawShape, data.sink,
+                data.hasBuf ? 1 : 0, data.bufLen, data.magic, data.totalSize,
+                data.offset, data.scheme, data.stage, data.result,
+                data.cacheHit ? 1 : 0, data.rejectReason, data.coverRev, data.coverNull ? 1 : 0,
+            ].join('|');
+            if (sig === this._lastCoverDiagSig && (nowDiag - this._lastCoverDiagAt) < 10000) return;
+            this._lastCoverDiagSig = sig;
+            this._lastCoverDiagAt = nowDiag;
+            this.recordEvent('cover_diag', data, nowDiag);
+        });
         this._perf = null;
         this._nextPerf = now;
         this._lastNavSig = '';
@@ -184,6 +201,9 @@ class DiagRecorder {
         const now = typeof nowMs === 'number' ? nowMs : Date.now();
         if (!this.active) return false;
         setCoverProbe(null);
+        setCoverDiagProbe(null);
+        this._lastCoverDiagSig = '';
+        this._lastCoverDiagAt = 0;
         this._preview = this._perf = null;
         this._coverPeakKB = 0;
         this._durationSec = Math.max(0,Math.round((now-this.startedAt)/1000));

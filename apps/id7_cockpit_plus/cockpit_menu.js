@@ -41,10 +41,10 @@ const names = {
     calibPhoneQr: ['Phone QR tuning', '手机扫码微调', '手機掃碼微調'],
     calibRunning: ['Active', '运行中', '運行中'],
     calibGuide1: ['1. Turn on crosshair to check windshield frame', '1. 开启十字准星观察风挡基准', '1. 開啟十字準星觀察風擋基準'],
-    calibGuide2: ['2. Connect car Wi-Fi & scan QR to fine-tune', '2. 连接车机热点后扫码微调位置', '2. 連接車機熱點後掃碼微調位置'],
+    calibGuide2: ['2. Same Wi-Fi / hotspot as car & scan QR', '2. 手机与车机同 Wi-Fi/热点扫码微调', '2. 手機與車機同 Wi-Fi/熱點掃碼微調'],
     diagGuide1: ['1. Start recording before reproducing issue', '1. 复现问题前先开启录制', '1. 復現問題前先開啟錄製'],
     diagGuide2: ['2. Tap Export after reproducing', '2. 复现后点击打包并导出', '2. 復現後點擊打包並匯出'],
-    diagGuide3: ['3. Connect car Wi-Fi & scan QR to download', '3. 手机连车机热点扫码下载', '3. 手機連車機熱點掃碼下載'],
+    diagGuide3: ['3. Same Wi-Fi / hotspot as car & scan QR', '3. 手机与车机同 Wi-Fi/热点扫码下载', '3. 手機與車機同 Wi-Fi/熱點掃碼下載'],
     xAxis: ['Horizontal', '水平位置', '水平位置'],
     yAxis: ['Vertical', '垂直位置', '垂直位置'],
     adjust: ['Turn to adjust, press to finish', '旋转微调，按下完成', '旋轉微調，按下完成'],
@@ -74,9 +74,21 @@ const names = {
     aboutNoRestrict: ['Donations never restrict any features.', '捐赠不影响软件功能的使用。', '捐贈不影響軟體功能的使用。'],
     aboutScanHint: ['Scan while parked to open support page', '请停车后使用手机扫码打开支持页', '請停車後使用手機掃碼開啟支持頁'],
     aboutLicense: ['License & Attribution', '开源协议与署名声明', '開源協議與署名聲明'],
-    aboutAuthor: ['Copyright (C) 2026 Hyperionism', '版权所有 (C) 2026 Hyperionism', '版權所有 (C) 2026 Hyperionism'],
+    aboutLicSub: ['GPL-3.0 · Read', 'GPL-3.0 · 必读', 'GPL-3.0 · 必讀'],
+    aboutAuthor: ['Copyright (C) 2026 Hyperionism', '版权所有 (C) 2026 Hyperionism / 国境线', '版權所有 (C) 2026 Hyperionism / 國境線'],
     aboutGpl1: ['GPL-3.0-only · NO WARRANTY', 'GPL-3.0 协议 · 按现状提供无担保', 'GPL-3.0 協議 · 按現狀提供無擔保'],
-    aboutGpl2: ['Keep attribution & notices (Sec. 7)', '再分发与修改须保留署名与许可', '再分發與修改須保留署名與許可'],
+    aboutGpl2: [
+        'Redistribution, commercial installs & edits must keep attribution, LICENSE/NOTICE & source.',
+        '再分发、商业安装或修改版本须保留署名、LICENSE / NOTICE 及对应源码。',
+        '再分發、商業安裝或修改版本須保留署名、LICENSE / NOTICE 及對應原始碼。',
+    ],
+    aboutFullTerms: [
+        'Any redistribution, commercial installation, or modified version must keep author attribution (Hyperionism), LICENSE / NOTICE files, and the legal notice in "Support & About", clearly mark changes, and provide or offer complete corresponding source code under GPL-3.0 Section 6.',
+        '任何再分发、商业安装或修改版本，均须保留作者署名（Hyperionism / 国境线）、LICENSE / NOTICE 文件及车机内「支持项目与关于」页面的法定声明，明确标注修改内容，并按 GPL-3.0 Section 6 提供或承诺提供完整对应源码。',
+        '任何再分發、商業安裝或修改版本，均須保留作者署名（Hyperionism / 國境線）、LICENSE / NOTICE 檔案及車機內「支持專案與關於」頁面的法定聲明，明確標註修改內容，並按 GPL-3.0 Section 6 提供或承諾提供完整對應原始碼。',
+    ],
+    aboutLicHint: ['Select License & Attribution for full terms', '选择「开源协议与署名声明」查看全文', '選擇「開源協議與署名聲明」查看全文'],
+    aboutLicNext: ['Press OK for next page', '按下查看下一页', '按下查看下一頁'],
     aboutFullLic: ['Full LICENSE & NOTICE on GitHub:', '完整 LICENSE 与 NOTICE 见仓库：', '完整 LICENSE 與 NOTICE 見倉庫：'],
     on: ['On', '开启', '開啟'], off: ['Off', '关闭', '關閉'],
     version: ['Version', '版本', '版本'],
@@ -161,7 +173,7 @@ function createMenu(ctx, actions) {
     if (hideBarBtn) ['ST_PREV', 'ST_NEXT', 'ST_OK', 'ST_BACK'].forEach(hideBarBtn);
     let shown = false, focus = true, covered = false, asleep = false, stopped = false, editing = false, diagOn = false;
     let page = 'home', index = 0, scene = 0, surface = null, dirty = true, pending = false;
-    let language, generation = 0, nextSample = 0, telemetry, reading = false;
+    let language, generation = 0, nextSample = 0, telemetry, reading = false, licPage = 0, licPageCount = 1;
     let lastSnapshot = '', choice = null, axis = '', qr = null, bridge = null;
     let bridgeDropTimer = null, knobTimer = null, knobDelta = 0, fallbackDone = false;
     let renderdPrev, inputSource = '';
@@ -352,6 +364,8 @@ function createMenu(ctx, actions) {
         } else if (view === 'about') {
             data.version = (ctx.spec && ctx.spec.version) ? ('v' + ctx.spec.version) : '';
             data.url = DONATE_URL;
+            data.licPage = licPage;
+            data.onLicPages = (n) => { licPageCount = Math.max(1, n); };
         }
         return data;
     }
@@ -507,6 +521,9 @@ function createMenu(ctx, actions) {
             page = key;
             // Land directly on the 1st actionable item (no redundant Back row)
             index = 0;
+            if (key === 'about') licPage = 0;
+        } else if (page === 'about' && key === 'aboutLicense') {
+            if (licPageCount > 1) licPage = (licPage + 1) % licPageCount;
         } else if (key === 'classicMenu') {
             if (actions.classicMenu) actions.classicMenu();
         } else if (page === 'hudCalib') {
@@ -620,7 +637,7 @@ function createMenu(ctx, actions) {
             }
             if (key === 'rowBack') return { key: 'rowBack', label: word('backParent'), selected: sel, isBackRow: true };
             if (key === 'aboutSupport') return { key, label: word('aboutSupport'), value: word('aboutVoluntary'), selected: sel };
-            if (key === 'aboutLicense') return { key, label: word('aboutLicense'), value: 'GPL-3.0 + Sec. 7', selected: sel };
+            if (key === 'aboutLicense') return { key, label: word('aboutLicense'), value: word('aboutLicSub'), selected: sel };
             if (key === 'hudCalib') return { key, label: word('hudCalib'), selected: sel };
             if (key === 'calibBox') return { key, toggle: true, toggleOn: data.boxSec > 0, label: word('calibBox'), value: data.boxSec > 0 ? (word('on') + ' (' + data.boxSec + word('secUnit') + ')') : word('off'), selected: sel };
             if (key === 'calibDemo') {
@@ -736,6 +753,60 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
             }
         }
         cv.text(str, x, y, size, color || ink, opt);
+    }
+    function wrapLines(str, maxW, size) {
+        const opt = { literal: true, font: 'studio' };
+        const raw = String(str || '');
+        if (!raw) return [];
+        const hasSpaces = raw.indexOf(' ') >= 0 && !/[\u4e00-\u9fff]/.test(raw);
+        const noLead = '，。、；：！？）》】」』·.,;:!?)';
+        const lines = [];
+        let cur = '';
+        if (hasSpaces) {
+            const words = raw.split(/\s+/);
+            for (let i = 0; i < words.length; i++) {
+                const w = words[i];
+                const cand = cur ? (cur + ' ' + w) : w;
+                if (cv.textWidth(cand, size, opt) <= maxW) {
+                    cur = cand;
+                } else {
+                    if (cur) lines.push(cur);
+                    if (cv.textWidth(w, size, opt) <= maxW) {
+                        cur = w;
+                    } else {
+                        let chunk = '';
+                        for (let c = 0; c < w.length; c++) {
+                            const nc = chunk + w[c];
+                            if (chunk && cv.textWidth(nc, size, opt) > maxW) {
+                                lines.push(chunk);
+                                chunk = w[c];
+                            } else chunk = nc;
+                        }
+                        cur = chunk;
+                    }
+                }
+            }
+            if (cur) lines.push(cur);
+            return lines;
+        }
+        for (let i = 0; i < raw.length; i++) {
+            const ch = raw[i];
+            const cand = cur + ch;
+            if (cur && cv.textWidth(cand, size, opt) > maxW) {
+                if (noLead.indexOf(ch) >= 0 && cur.length > 1) {
+                    const lastCh = cur[cur.length - 1];
+                    lines.push(cur.slice(0, -1));
+                    cur = lastCh + ch;
+                } else {
+                    lines.push(cur);
+                    cur = ch;
+                }
+            } else {
+                cur = cand;
+            }
+        }
+        if (cur) lines.push(cur);
+        return lines;
     }
     function chevron(x, y, d, color) {
         cv.polyline([[x - 7 * d, y - 9], [x + 3 * d, y], [x - 7 * d, y + 9]], 2.8, color);
@@ -855,19 +926,52 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
 
     // Right pane: Support & About (offline Donate QR + GPL-3.0 Sec.5(d) & Sec.7 Appropriate Legal Notice)
     if (view === 'about') {
-        text('ID7 Cockpit+ ' + (data.version || ''), 578, 41, 24, ink, 'left', 390);
-        text(word('aboutAuthor'), 578, 76, 18, aqua, 'left', 385);
-        text(word('aboutGpl1'), 578, 102, 17, muted, 'left', 385);
-        text(word('aboutGpl2'), 578, 126, 17, muted, 'left', 385);
-        text(word('aboutFullLic'), 578, 152, 17, muted, 'left', 385);
-        text('Hyperionism/idrive7-cockpit-plus', 578, 176, 17, aqua, 'left', 385);
-        cv.fillRect(578, 194, 380, 1, '#1f3042');
-        text(word('aboutSupport') + ' · ' + word('aboutVoluntary'), 578, 222, 19, ink, 'left', 385);
-        text(word('aboutNoRestrict'), 578, 248, 17, green, 'left', 385);
-        text('hyperionism.github.io/cockpit-plus-donate', 578, 274, 17, aqua, 'left', 385);
-        cv.roundRect(578, 298, 380, 74, 10, '#0c1828');
-        text(word('aboutScanHint'), 594, 332, 17, amber, 'left', 352);
-        text('WeChat Pay · Alipay · PayPal', 594, 358, 16, muted, 'left', 352);
+        const rawOpt = { literal: true, align: 'left', font: 'studio' };
+        const rawText = (str, x, y, size, color, opt) => cv.text(str, x, y, size, color, opt || rawOpt);
+        if (focusedKey === 'aboutLicense') {
+            const allLines = wrapLines(word('aboutFullTerms'), 364, 17);
+            const perPage = 8;
+            const totalPages = Math.max(1, Math.ceil(allLines.length / perPage));
+            const curPage = Math.max(0, Math.min(totalPages - 1, data.licPage || 0));
+            if (typeof data.onLicPages === 'function') data.onLicPages(totalPages);
+            const slice = allLines.slice(curPage * perPage, (curPage + 1) * perPage);
+            rawText(word('aboutLicense'), 570, 36, 22, ink);
+            if (totalPages > 1) {
+                rawText((curPage + 1) + '/' + totalPages, 960, 36, 17, aqua, { literal: true, align: 'right', font: 'studio' });
+            }
+            cv.roundRect(570, 50, 392, 212, 10, '#0c1828');
+            cv.strokeRoundRect(570, 50, 392, 212, 10, 1.5, '#2b6b8f');
+            for (let li = 0; li < slice.length; li++) {
+                rawText(slice[li], 584, 78 + li * 21, 17, ink);
+            }
+            if (totalPages > 1) {
+                rawText(word('aboutLicNext'), 584, 250, 15, amber);
+            }
+            cv.roundRect(570, 276, 392, 122, 10, '#0d1e2d');
+            cv.strokeRoundRect(570, 276, 392, 122, 10, 1.2, '#25536e');
+            rawText(word('aboutSupport') + ' · ' + word('aboutVoluntary'), 584, 302, 18, ink);
+            rawText(word('aboutNoRestrict'), 584, 326, 17, green);
+            rawText(word('aboutScanHint'), 584, 350, 17, amber);
+            rawText('hyperionism.github.io/cockpit-plus-donate', 584, 372, 17, aqua);
+            rawText('WeChat Pay · Alipay · PayPal', 584, 392, 15, muted);
+            return;
+        }
+        rawText('ID7 Cockpit+ ' + (data.version || ''), 570, 36, 23, ink);
+        rawText(word('aboutAuthor'), 570, 68, 17, aqua);
+        const sumLines = wrapLines(word('aboutGpl1') + ' · ' + word('aboutGpl2'), 388, 17);
+        for (let si = 0; si < Math.min(3, sumLines.length); si++) {
+            rawText(sumLines[si], 570, 96 + si * 21, 17, muted);
+        }
+        const repoY = Math.min(182, 96 + Math.min(3, sumLines.length) * 21 + 6);
+        rawText('Hyperionism/idrive7-cockpit-plus', 570, repoY, 17, aqua);
+        cv.roundRect(570, 206, 392, 192, 10, '#0d1e2d');
+        cv.strokeRoundRect(570, 206, 392, 192, 10, 1.5, '#2b6b8f');
+        rawText(word('aboutSupport') + ' · ' + word('aboutVoluntary'), 584, 236, 19, ink);
+        rawText(word('aboutNoRestrict'), 584, 266, 17, green);
+        rawText('hyperionism.github.io/cockpit-plus-donate', 584, 296, 17, aqua);
+        rawText(word('aboutScanHint'), 584, 330, 17, amber);
+        rawText('WeChat Pay · Alipay · PayPal', 584, 356, 16, muted);
+        rawText(word('aboutLicHint'), 584, 384, 15, muted);
         return;
     }
 

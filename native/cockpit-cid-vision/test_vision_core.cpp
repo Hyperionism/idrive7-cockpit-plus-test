@@ -976,6 +976,138 @@ int main() {
         }
     }
 
+    // 23. C044: Neutral pure-black Waze/Baidu cards MUST stay "unknown" (blocking BOTH amap & baidu),
+    //     very dark blue-biased Amap night cards MUST remain "amap" (LHD & RHD), and wide multi-lane
+    //     bars stay accepted while skewed colored POI/half-empty cutouts are rejected.
+    for (bool rhd : {false, true}) {
+        const int dockX0 = rhd ? 1776 : 0;
+        const int dockX1 = rhd ? fw : 144;
+        const int cx0 = rhd ? 1112 : 158;
+        const int cx1 = rhd ? 1762 : 810;
+
+        auto makeCardFrame = [&](uint8_t cr, uint8_t cg, uint8_t cb, uint8_t mapR, uint8_t mapG, uint8_t mapB, bool withJunction) {
+            std::vector<uint8_t> img((size_t)fw * fh * 4, 255);
+            fillRectBgra(img, fw, fh, 0, 0, fw, fh, mapR, mapG, mapB);
+            fillRectBgra(img, fw, fh, dockX0, 0, dockX1, fh, 42, 46, 52);
+            fillRectBgra(img, fw, fh, cx0, 14, cx1, 310, cr, cg, cb);
+            fillRectBgra(img, fw, fh, cx0 + 42, 42, cx0 + 102, 130, 250, 250, 250);
+            fillRectBgra(img, fw, fh, cx0 + 142, 56, cx0 + 362, 100, 245, 245, 245);
+            fillRectBgra(img, fw, fh, cx0 + 42, 145, cx0 + 482, 178, 230, 235, 240);
+            if (withJunction) {
+                fillRectBgra(img, fw, fh, cx0, 184, cx1, 605, 108, 196, 115);
+                fillRectBgra(img, fw, fh, cx0 + 258, 184, cx0 + 398, 605, 32, 34, 38);
+                fillRectBgra(img, fw, fh, cx0 + 313, 195, cx0 + 343, 600, 252, 208, 20);
+            } else {
+                drawUpArrowBgra(img, fw, fh, cx0 + 240, 240, 255, 255, 255);
+                drawRightArrowBgra(img, fw, fh, cx0 + 310, 240, 255, 255, 255);
+            }
+            return img;
+        };
+
+        // 23a. Negative: Waze night pure-black neutral card (11,11,12) -> unknown, blocks BOTH lane & junction
+        {
+            auto waze = makeCardFrame(11, 11, 12, 18, 34, 46, true);
+            CardBox card = detectGuidanceCard(waze.data(), fw, fh, PixelFormat::BGRA32);
+            assert(card.valid && detectNavApp(waze.data(), fw, fh, PixelFormat::BGRA32, &card) == "unknown");
+            VisionPipeline pipe;
+            LaneResult l; JunctionResult j;
+            pipe.processFrame(waze.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &l, &j);
+            pipe.processFrame(waze.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &l, &j);
+            assert(!l.active && !j.active);
+        }
+
+        // 23b. Negative: Baidu pure-black neutral card (0,0,0 and 20,20,21) -> unknown (never opens baidu junction)
+        {
+            auto baidu0 = makeCardFrame(0, 0, 0, 18, 34, 46, true);
+            auto baidu20 = makeCardFrame(20, 20, 21, 18, 34, 46, true);
+            CardBox c0 = detectGuidanceCard(baidu0.data(), fw, fh, PixelFormat::BGRA32);
+            CardBox c20 = detectGuidanceCard(baidu20.data(), fw, fh, PixelFormat::BGRA32);
+            assert(c0.valid && detectNavApp(baidu0.data(), fw, fh, PixelFormat::BGRA32, &c0) == "unknown");
+            assert(c20.valid && detectNavApp(baidu20.data(), fw, fh, PixelFormat::BGRA32, &c20) == "unknown");
+        }
+
+        // 23c. Negative: music cover / BMW home screen (no CarPlay dock) -> unknown
+        {
+            std::vector<uint8_t> music((size_t)fw * fh * 4, 255);
+            fillRectBgra(music, fw, fh, 0, 0, fw, fh, 24, 24, 28);
+            fillRectBgra(music, fw, fh, cx0, 14, cx1, 560, 180, 60, 80);
+            assert(detectNavApp(music.data(), fw, fh, PixelFormat::BGRA32) == "unknown");
+        }
+
+        // 23d. Positive: very dark blue-biased Amap card (4,6,8) -> still "amap" and extracts 2 lanes
+        {
+            auto amapVeryDark = makeCardFrame(4, 6, 8, 18, 34, 46, false);
+            assert(detectNavApp(amapVeryDark.data(), fw, fh, PixelFormat::BGRA32) == "amap");
+            LaneResult l;
+            assert(extractLaneCutout(amapVeryDark.data(), fw, fh, PixelFormat::BGRA32, cfg, &l));
+            assert(l.active && l.lanes.size() == 2);
+        }
+
+        // 23e. Positive: wide balanced 6-lane neutral bar (> 5.2 aspect) stays accepted
+        {
+            ImageRgba wide;
+            wide.w = 264; wide.h = 40;
+            wide.rgba.assign((size_t)wide.w * wide.h * 4, 0);
+            std::vector<ParsedLane> lanes(6);
+            for (int i = 0; i < 6; ++i) {
+                lanes[i].hi = true;
+                lanes[i].follows.push_back("STRAIGHT_ON");
+                const int lx = 16 + i * 42;
+                for (int y = 6; y < 34; ++y) {
+                    for (int x = lx; x < lx + 6; ++x) {
+                        const size_t o = ((size_t)y * wide.w + x) * 4;
+                        wide.rgba[o] = 240; wide.rgba[o + 1] = 242; wide.rgba[o + 2] = 245; wide.rgba[o + 3] = 255;
+                    }
+                }
+            }
+            assert(isValidLaneCutout(wide, lanes, true));
+        }
+
+        // 23g. Positive: wide balanced 6-lane bar with small colored bus-lane marker (< 25% chroma>=40) stays accepted
+        {
+            ImageRgba wideBadge;
+            wideBadge.w = 264; wideBadge.h = 40;
+            wideBadge.rgba.assign((size_t)wideBadge.w * wideBadge.h * 4, 0);
+            std::vector<ParsedLane> lanes(6);
+            for (int i = 0; i < 6; ++i) {
+                lanes[i].hi = true;
+                lanes[i].follows.push_back("STRAIGHT_ON");
+                const int lx = 16 + i * 42;
+                for (int y = 6; y < 34; ++y) {
+                    for (int x = lx; x < lx + 6; ++x) {
+                        const size_t o = ((size_t)y * wideBadge.w + x) * 4;
+                        if (i == 0 && y < 22) { // ~10.7% colored marker on lane 0 (< 25% ceiling)
+                            wideBadge.rgba[o] = 50; wideBadge.rgba[o + 1] = 165; wideBadge.rgba[o + 2] = 220; wideBadge.rgba[o + 3] = 255;
+                        } else {
+                            wideBadge.rgba[o] = 240; wideBadge.rgba[o + 1] = 242; wideBadge.rgba[o + 2] = 245; wideBadge.rgba[o + 3] = 255;
+                        }
+                    }
+                }
+            }
+            assert(isValidLaneCutout(wideBadge, lanes, true));
+        }
+
+        // 23f. Negative: POI-tinted left-clustered 264x40 cutout (modeled on lane_1798032141563) rejected
+        {
+            ImageRgba poi;
+            poi.w = 264; poi.h = 40;
+            poi.rgba.assign((size_t)poi.w * poi.h * 4, 0);
+            std::vector<ParsedLane> lanes(1);
+            lanes[0].hi = true;
+            lanes[0].follows.push_back("STRAIGHT_ON");
+            for (int y = 4; y < 36; ++y) {
+                for (int x = 0; x < 108; ++x) {
+                    const size_t o = ((size_t)y * poi.w + x) * 4;
+                    if (x < 36) { poi.rgba[o] = 40; poi.rgba[o + 1] = 175; poi.rgba[o + 2] = 85; } // green POI
+                    else { poi.rgba[o] = 65; poi.rgba[o + 1] = 140; poi.rgba[o + 2] = 215; } // blue road polygon
+                    poi.rgba[o + 3] = 255;
+                }
+            }
+            assert(!isValidLaneCutout(poi, lanes, true));
+            assert(!isValidLaneCutout(poi, lanes, false));
+        }
+    }
+
     std::printf("cockpit-cid-vision BGRA32 & Amap/Baidu LHD/RHD tests: ALL PASSED\n");
     return 0;
 }

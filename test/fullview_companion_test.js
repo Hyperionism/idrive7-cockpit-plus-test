@@ -448,7 +448,43 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
   fs.writeFileSync(path.join(wocDir, 'waze-on-cluster.conf'), 'tex_size = 1088x480\nturn_card = top\nhosted_vpp_scale = 0\nalways_packed = 0\nidle_ms = 60000\nstall_ms = 6000\n', 'utf8');
   fs.writeFileSync(
     path.join(wocDir, 'patch', 'patchd.js'),
-    "function planArgs(panel, mode) {\n    var args = ['--panel', panel];\n    return args;\n}\nvar keep = rec && rec.enabled === true && Array.isArray(rec.args) && rec.args.length ? rec.args : null;\n",
+    [
+      'function planArgs(panel, mode) {',
+      "    var args = ['--panel', panel];",
+      '    return args;',
+      '}',
+      'var keep = rec && rec.enabled === true && Array.isArray(rec.args) && rec.args.length ? rec.args : null;',
+      "function dltWanted() { return !quitting && (captureWindow || followState === 'open'); }",
+      'function followSync() {',
+      '    if (quitting) return;',
+      '    var now = monoMs(), session = projection.poll(now);',
+      '    if (session) {',
+      "        /* a session begins when none ran, or another app's or process's does */",
+      '        if (!followApp || followApp.name !== session.name || followApp.pid !== session.pid) followApp = { name: session.name, pid: session.pid, since: now };',
+      '        sessionSeen = now;',
+      '    }',
+      '    if (followApp && now - sessionSeen < SESSION_END_MS) {',
+      "        captureCommand({ cmd: 'follow', app: followApp.name, session: followApp.name + '-' + followApp.pid + '-' + followApp.since }, function () {});",
+      "    } else if (followState !== 'off') {",
+      '        followApp = null;',
+      "        captureCommand('unfollow', function (st) { if (st.state === 'unavailable') log('DLT follow: not ended yet (' + st.error + ')'); });",
+      '    } else followApp = null;',
+      '}'
+    ].join('\n') + '\n',
+    'utf8'
+  );
+  fs.mkdirSync(path.join(wocDir, 'patch', 'test'), { recursive: true });
+  fs.writeFileSync(
+    path.join(wocDir, 'patch', 'test', 'patchd_dlt_test.js'),
+    [
+      "    ok('capture: asked for its follow while a session runs', fake.follows >= 2, fake.follows);",
+      '    var defaultCapture = fakeCapture(DEFAULT_CAPTURE_SOCK);',
+      '    var until = Date.now() + 10000;',
+      '    while (starts.length < 6 && Date.now() < until) {',
+      '    await capturePolls();',
+      '    await sessionGates();',
+      '    await followRaces();'
+    ].join('\n') + '\n',
     'utf8'
   );
   fs.writeFileSync(
@@ -625,6 +661,14 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
   assert.ok(/^\s*always_packed\s*=\s*0\s*$/m.test(fs.readFileSync(path.join(wocDir, 'waze-on-cluster.conf'), 'utf8')));
   assert.ok(fs.readFileSync(path.join(wocDir, 'patch', 'patchd.js'), 'utf8').includes('cockpitFullviewResArgs'));
   assert.ok(fs.readFileSync(path.join(wocDir, 'patch', 'patchd.js'), 'utf8').includes('cockpitMigrateKeepArgs'));
+  assert.ok(patchdOut.includes('COCKPIT_NO_DLT_FOLLOW'));
+  assert.ok(patchdOut.includes('function dltWanted() { return !quitting && captureWindow; }'));
+  assert.ok(!patchdOut.includes("cmd: 'follow'"));
+  assert.ok(patchdOut.includes("captureCommand('unfollow'"));
+  const dltTestOut = fs.readFileSync(path.join(wocDir, 'patch', 'test', 'patchd_dlt_test.js'), 'utf8');
+  assert.ok(dltTestOut.includes('fake.follows === 0') && dltTestOut.includes("defaultCapture.state = 'open'") && dltTestOut.includes('cockpitWindowGates'));
+  assert.ok(dltTestOut.includes('backoffDeadline') && !dltTestOut.includes('var until = Date.now() + 10000;'), 'patchd_dlt_test.js must rename shadowing var until');
+  assert.ok(dltTestOut.includes("f2.follow === 'off' && f2.follows === 0"), 'late follow status check must verify follow returns off');
 
   // Verify loadExtraCatalogEntries merges upstream-built tool & app artifacts cleanly
   const upDir = path.join(tmp, 'upstream-out');
@@ -1404,6 +1448,319 @@ async function testAmapOemLaneInjectorLogic() {
   assert.ok(cidMain.includes('center.rgb') && cidMain.includes('1920, 720') && cidMain.includes('1440, 540'));
 }
 
+async function testProcessesSnapshotPrivacyAndPacking() {
+  const { sampleProcesses, formatProcessesText, collectAndPack } = require(path.join(ROOT, 'tools', 'cockpit-fullview', 'files', 'cockpit_logs.js'));
+  const tmp = mkTempDir();
+  const procDir = path.join(tmp, 'proc');
+  const statePath = path.join(tmp, 'state.json');
+  fs.mkdirSync(path.join(procDir, '101'), { recursive: true });
+  fs.mkdirSync(path.join(procDir, '202'), { recursive: true });
+  fs.writeFileSync(statePath, JSON.stringify({ apps: { robertn_store: { uid: 15001 } } }), 'utf8');
+  fs.writeFileSync(path.join(procDir, 'loadavg'), '12.34 14.56 15.78 4/400 999\n', 'utf8');
+  fs.writeFileSync(path.join(procDir, 'meminfo'), 'MemTotal: 4000000 kB\nMemAvailable: 1200000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n', 'utf8');
+  // 20-field tail after ") ": [0]state [11]utime [12]stime [17]threads [19]starttime [21]rss
+  const makeStat = (pid, comm, st, ut, stime, thr, start, rss) => {
+    const f = new Array(22).fill('0');
+    f[0] = st; f[11] = String(ut); f[12] = String(stime); f[17] = String(thr); f[19] = String(start); f[21] = String(rss);
+    return pid + ' (' + comm + ') ' + f.join(' ') + '\n';
+  };
+  fs.writeFileSync(path.join(procDir, 'stat'), 'cpu  100 0 100 800 0 0 0 0\ncpu0 25 0 25 200 0 0 0 0\ncpu1 25 0 25 200 0 0 0 0\ncpu2 25 0 25 200 0 0 0 0\ncpu3 25 0 25 200 0 0 0 0\n', 'utf8');
+  fs.writeFileSync(path.join(procDir, '101', 'stat'), makeStat(101, 'node', 'R', 10, 5, 4, 1000, 25600), 'utf8');
+  fs.writeFileSync(path.join(procDir, '101', 'status'), 'Uid:\t15001\t15001\t15001\t15001\nVmSwap:\t2048 kB\n', 'utf8');
+  fs.writeFileSync(path.join(procDir, '101', 'cgroup'), '1:name=systemd:/system.slice/oap.service\n', 'utf8');
+  fs.writeFileSync(path.join(procDir, '101', 'cmdline'), 'node\0--secret=TOP_SECRET_CMDLINE_TOKEN\0', 'utf8');
+  fs.writeFileSync(path.join(procDir, '202', 'stat'), makeStat(202, 'carplay', 'S', 50, 20, 8, 2000, 12800), 'utf8');
+  fs.writeFileSync(path.join(procDir, '202', 'status'), 'Uid:\t13002\t13002\t13002\t13002\n', 'utf8');
+  fs.writeFileSync(path.join(procDir, '202', 'cgroup'), '1:name=systemd:/system.slice/carplay.service\n', 'utf8');
+  fs.writeFileSync(path.join(procDir, '202', 'cmdline'), 'carplay\0--vin=WBA12345678901234\0', 'utf8');
+  const before = sampleProcesses(procDir);
+  fs.writeFileSync(path.join(procDir, 'stat'), 'cpu  200 0 150 1050 0 0 0 0\ncpu0 50 0 38 262 0 0 0 0\ncpu1 50 0 38 262 0 0 0 0\ncpu2 50 0 37 263 0 0 0 0\ncpu3 50 0 37 263 0 0 0 0\n', 'utf8');
+  fs.writeFileSync(path.join(procDir, '101', 'stat'), makeStat(101, 'node', 'R', 20, 5, 4, 1000, 25600), 'utf8');
+  fs.writeFileSync(path.join(procDir, '202', 'stat'), makeStat(202, 'carplay', 'S', 110, 40, 8, 2000, 12800), 'utf8');
+  const after = sampleProcesses(procDir);
+  const text = formatProcessesText(before, after, 1.0, procDir, statePath);
+  assert.ok(text.includes('robertn_store: node'), 'must map UID to app id from state.json');
+  assert.ok(text.includes('carplay: carplay'), 'must map systemd unit name');
+  assert.ok(text.includes('CPU1%') && text.includes('ALL%') && text.includes('no cmdline'), 'must label both CPU bases and no cmdline');
+  assert.ok(text.indexOf('carplay: carplay') < text.indexOf('robertn_store: node'), 'must sort busiest process first');
+  assert.ok(!text.includes('TOP_SECRET_CMDLINE_TOKEN') && !text.includes('WBA12345678901234'), 'must never read or emit cmdline');
+  assert.ok(text.includes('MemAvailable: 1200000 kB') && text.includes('load 12.34'), 'must include loadavg and meminfo');
+
+  // Verify collectAndPack embeds processes.txt when provided
+  const logsDir = path.join(tmp, 'logs');
+  const res = collectAndPack({
+    logsDir,
+    shmDir: path.join(tmp, 'shm'),
+    diagDir: path.join(tmp, 'diag'),
+    framesDir: path.join(tmp, 'frames'),
+    tracePath: path.join(tmp, 'trace.jsonl'),
+    stageRoot: path.join(tmp, 'stage'),
+    version: '0.10.3',
+    processesText: text,
+  });
+  if (!res.error && res.saved) {
+    const tarList = childProcess.spawnSync('tar', ['-tzf', path.join(res.archiveDir, res.saved)], { encoding: 'utf8' });
+    if (tarList.status === 0) {
+      assert.ok(String(tarList.stdout).includes('processes.txt'), 'exported archive must include processes.txt');
+    }
+  }
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+async function testExportLifecycleAndHotspotSelection() {
+  const net = require('net');
+  const logsMod = require(path.join(ROOT, 'tools', 'cockpit-fullview', 'files', 'cockpit_logs.js'));
+  const tmp = mkTempDir();
+  const sockPath = process.platform === 'win32'
+    ? ('\\\\.\\pipe\\cockpit-logs-test-' + process.pid + '-' + Date.now())
+    : path.join(tmp, 'logs.sock');
+
+  // 1. Export lifecycle: parallel calibration + stop cancels sampling & stops late listen callback;
+  //    state reports saving=true; repeated export coalesces; listen error cleans up exportBusy.
+  let packCalls = 0;
+  let sampleCbs = [];
+  let sampleCancels = 0;
+  let startCbs = [];
+  let lateStopCalls = 0;
+  let failNextListen = false;
+  const daemon = logsMod.runDaemon({
+    listenPath: sockPath,
+    noProcessExit: true,
+    manageFirewall: false,
+    calibrationHost: { ip: '127.0.0.1', iface: 'wlan0' },
+    calibrationPort: 0,
+    exportHost: { ip: '127.0.0.1', iface: 'wlan0' },
+    httpPort: 0,
+    sampleProcessesAsync: (cb) => {
+      sampleCbs.push(cb);
+      return () => { sampleCancels++; };
+    },
+    packFn: () => {
+      packCalls++;
+      return {
+        archiveDir: tmp,
+        error: null,
+        saved: 'cockpit-logs-20261223-120000-v0.10.3.tar.gz',
+        savedSize: 1234,
+        localTime: '2026-12-23 12:00:00',
+        durationSec: 10,
+        version: 'v0.10.3',
+      };
+    },
+    createExportServerFn: () => ({
+      start: (cb) => {
+        if (failNextListen) {
+          failNextListen = false;
+          setImmediate(() => cb(Object.assign(new Error('EADDRINUSE'), { code: 'EADDRINUSE' }), null));
+          return;
+        }
+        startCbs.push(cb);
+      },
+      stop: () => { lateStopCalls++; },
+    }),
+  });
+  await new Promise((r) => daemon.once('listening', r));
+
+  const connectClient = () => new Promise((resolve, reject) => {
+    const c = net.createConnection(sockPath);
+    const msgs = [];
+    let buf = '';
+    c.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (line) msgs.push(JSON.parse(line));
+      }
+    });
+    c.once('connect', () => resolve({ c, msgs }));
+    c.once('error', reject);
+  });
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  const calib = await connectClient();
+  const ctl = await connectClient();
+  calib.c.write('{"cmd":"calibrate"}\n');
+  await sleep(60);
+  // Start export -> state must report saving: true
+  ctl.c.write('{"cmd":"export","version":"0.10.3"}\n');
+  await sleep(40);
+  assert.strictEqual(sampleCbs.length, 1);
+  ctl.c.write('{"cmd":"state"}\n');
+  await sleep(40);
+  const stateWhileSaving = ctl.msgs.find((m) => m.reason === 'state');
+  assert.ok(stateWhileSaving && stateWhileSaving.saving === true, 'state must report saving=true while export is in flight');
+  // Stop while calibration keeps daemon alive -> sampling cancelled and late callback ignored
+  ctl.c.write('{"cmd":"stop"}\n');
+  await sleep(40);
+  assert.strictEqual(sampleCancels, 1, 'stop must cancel active process sampling timer');
+  sampleCbs.shift()('');
+  await sleep(40);
+  assert.strictEqual(packCalls, 0, 'cancelled sampling callback must NOT pack');
+
+  // Late listen callback arriving after stop must immediately stop the late server
+  ctl.c.write('{"cmd":"export","version":"0.10.3"}\n');
+  await sleep(30);
+  const cb2 = sampleCbs.shift();
+  cb2('');
+  await sleep(30);
+  assert.strictEqual(packCalls, 1);
+  assert.strictEqual(startCbs.length, 1);
+  const lateStartCb = startCbs.shift();
+  ctl.c.write('{"cmd":"stop"}\n');
+  await sleep(30);
+  const stopsBeforeLate = lateStopCalls;
+  lateStartCb(null, { url: 'http://127.0.0.1:18778/late/', port: 18778 });
+  await sleep(30);
+  assert.strictEqual(lateStopCalls, stopsBeforeLate + 1, 'late listen callback after stop must stop server immediately');
+  assert.ok(!ctl.msgs.some((m) => m.url && m.url.indexOf('/late/') >= 0), 'cancelled export must never broadcast late URL');
+
+  // Repeated export during busy must coalesce and run a follow-up export instead of dropping
+  ctl.c.write('{"cmd":"export","version":"0.10.3"}\n');
+  await sleep(30);
+  ctl.c.write('{"cmd":"export","version":"0.10.3"}\n');
+  await sleep(30);
+  sampleCbs.shift()('');
+  await sleep(30);
+  startCbs.shift()(null, { url: 'http://127.0.0.1:18778/ok1/', port: 18778 });
+  await sleep(40);
+  assert.strictEqual(sampleCbs.length, 1, 'coalesced repeat export must kick off follow-up cycle');
+  sampleCbs.shift()('');
+  await sleep(40);
+  assert.strictEqual(packCalls, 3, 'coalesced repeat export must pack follow-up recording');
+
+  // Listen failure clears exportBusy cleanly and reports error
+  ctl.c.write('{"cmd":"stop"}\n');
+  await sleep(30);
+  failNextListen = true;
+  ctl.c.write('{"cmd":"export","version":"0.10.3"}\n');
+  await sleep(30);
+  sampleCbs.shift()('');
+  await sleep(50);
+  const errDone = ctl.msgs.filter((m) => m.reason === 'export_done').slice(-1)[0];
+  assert.ok(errDone && errDone.saving === false && errDone.error === 'EADDRINUSE', 'listen failure must clear saving and report EADDRINUSE');
+
+  calib.c.destroy();
+  ctl.c.destroy();
+  daemon.shutdownDaemon();
+  await sleep(30);
+
+  // 2. processes.txt sanitization, oversized state.json guard, and unknown delta marking
+  const procDir = path.join(tmp, 'proc2');
+  const bigState = path.join(tmp, 'big_state.json');
+  fs.mkdirSync(path.join(procDir, '303'), { recursive: true });
+  fs.writeFileSync(bigState, 'x'.repeat(300 * 1024), 'utf8');
+  const mkStat = (pid, comm, st, ut, stime, thr, start, rss) => {
+    const f = new Array(22).fill('0');
+    f[0] = st; f[11] = String(ut); f[12] = String(stime); f[17] = String(thr); f[19] = String(start); f[21] = String(rss);
+    return pid + ' (' + comm + ') ' + f.join(' ') + '\n';
+  };
+  fs.writeFileSync(path.join(procDir, 'stat'), 'cpu  100 0 0 900 0 0 0 0\ncpu0 100 0 0 900 0 0 0 0\n', 'utf8');
+  fs.writeFileSync(path.join(procDir, '303', 'stat'), mkStat(303, 'bad$name/with spaces\tvery_long_proc_name_123456', 'S', 10, 0, 2, 500, 1024), 'utf8');
+  fs.writeFileSync(path.join(procDir, '303', 'status'), 'Uid:\t15002\t15002\n', 'utf8');
+  fs.writeFileSync(path.join(procDir, '303', 'cgroup'), '1:name=systemd:/system.slice/carplay@MyPhoneName.service\n', 'utf8');
+  const sCur = logsMod.sampleProcesses(procDir);
+  const pTxt = logsMod.formatProcessesText(null, sCur, 1.0, procDir, bigState);
+  assert.ok(pTxt.includes('carplay@<inst>'), 'dynamic systemd unit must generalize instance name');
+  assert.ok(!pTxt.includes('MyPhoneName'), 'instance name must not leak into processes.txt');
+  assert.ok(pTxt.includes('unk'), 'missing baseline sample must report unk instead of 0.0');
+  assert.ok(pTxt.includes('page=4096B') && pTxt.includes('fallback=100Hz') && pTxt.includes('sync scans'));
+  assert.ok(!pTxt.includes('bad$name/with spaces'), 'COMM must be sanitized to allowlisted chars');
+
+  // 3. detectHotspotInfo across dual-NIC, iPhone, Android/home Wi-Fi, active CarPlay, and no-IP
+  const dualIfaces = {
+    wlan_bridge: [{ family: 'IPv4', internal: false, address: '172.16.222.1' }],
+    wlan0: [{ family: 'IPv4', internal: false, address: '192.168.43.88' }],
+  };
+  const androidHotspot = logsMod.detectHotspotInfo({
+    platform: 'linux',
+    interfaces: dualIfaces,
+    operstates: { wlan_bridge: 'up', wlan0: 'up' },
+    routeText: 'Iface\tDestination\tGateway\tFlags\nwlan0\t00000000\t012BA8C0\t0003\n',
+    arpText: 'IP address HW type Flags HW address Mask Device\n',
+    tcpText: 'sl local_address rem_address st\n',
+  });
+  assert.deepStrictEqual(androidHotspot, { ip: '192.168.43.88', iface: 'wlan0' }, 'active wlan0 default route must beat static wlan_bridge');
+
+  const iphoneHotspot = logsMod.detectHotspotInfo({
+    platform: 'linux',
+    interfaces: {
+      wlan_bridge: [{ family: 'IPv4', internal: false, address: '172.16.222.1' }],
+      wlan0: [{ family: 'IPv4', internal: false, address: '172.20.10.2' }],
+    },
+    operstates: { wlan_bridge: 'up', wlan0: 'up' },
+    routeText: '', arpText: '', tcpText: '',
+  });
+  assert.deepStrictEqual(iphoneHotspot, { ip: '172.20.10.2', iface: 'wlan0' });
+
+  const carplayActive = logsMod.detectHotspotInfo({
+    platform: 'linux',
+    interfaces: dualIfaces,
+    operstates: { wlan_bridge: 'up', wlan0: 'down' },
+    routeText: '',
+    arpText: 'IP address HW type Flags HW address Mask Device\n172.16.222.2 0x1 0x2 AA:BB:CC:DD:EE:FF * wlan_bridge\n',
+    tcpText: '',
+  });
+  assert.deepStrictEqual(carplayActive, { ip: '172.16.222.1', iface: 'wlan_bridge' });
+
+  const noIp = logsMod.detectHotspotInfo({
+    platform: 'linux',
+    interfaces: { lo: [{ family: 'IPv4', internal: true, address: '127.0.0.1' }] },
+    operstates: {}, routeText: '', arpText: '', tcpText: '',
+  });
+  assert.deepStrictEqual(noIp, { ip: '', iface: '' }, 'no wireless IP must return empty instead of hardcoded 172.16.222.1');
+  assert.deepStrictEqual(logsMod.buildNftInsertArgs(18778, 'wlan0', 'ip'), ['insert', 'rule', 'ip', 'filter', 'input', 'iifname', 'wlan0', 'tcp', 'dport', '18778', 'accept', 'comment', 'cockpit-logs']);
+
+  // 4. Firewall partial nft failure rollback (both cockpit_logs.js and cockpit_vision_web.js)
+  const webMod = require(path.join(ROOT, 'tools', 'cockpit-fullview', 'files', 'cockpit_vision_web.js'));
+  const runFirewallScenario = (mod, comment, port, ipInsertOk, inetMode) => {
+    const rules = { ip: [], inet: [] };
+    let nextHandle = 1;
+    const deletes = [];
+    const runner = (cmd, args) => {
+      if (cmd !== 'nft') return { status: 1, stdout: '' };
+      if (args[0] === '-a' && args[1] === 'list') {
+        const fam = args[3];
+        if (fam === 'inet' && inetMode === 'throw_list') throw new Error('boom');
+        return {
+          status: 0,
+          stdout: rules[fam].map((h) => 'iifname "wlan0" tcp dport ' + port + ' accept comment "' + comment + '" # handle ' + h).join('\n'),
+        };
+      }
+      if (args[0] === 'insert') {
+        const fam = args[2];
+        if (fam === 'ip' && !ipInsertOk) return { status: 1, stdout: '' };
+        if (fam === 'inet' && inetMode === 'fail') return { status: 1, stdout: '' };
+        if (fam === 'inet' && inetMode === 'throw_insert') throw new Error('insert boom');
+        rules[fam].push(nextHandle++);
+        return { status: 0, stdout: '' };
+      }
+      if (args[0] === 'delete') {
+        const fam = args[2];
+        const h = Number(args[6]);
+        deletes.push(fam + ':' + h);
+        rules[fam] = rules[fam].filter((x) => x !== h);
+        return { status: 0, stdout: '' };
+      }
+      return { status: 1, stdout: '' };
+    };
+    const ok = mod.manageFirewall(port, true, 'wlan0', runner);
+    assert.strictEqual(ok, false, 'partial nft failure must return false');
+    assert.strictEqual(rules.ip.length, 0, 'ip rule must be rolled back on partial failure');
+    assert.strictEqual(rules.inet.length, 0, 'inet rule must be rolled back on partial failure');
+    assert.ok(deletes.length >= 1, 'rollback must issue nft delete for inserted family');
+  };
+  for (const [mod, comment, port] of [[logsMod, 'cockpit-logs', 18778], [webMod, 'cockpit-vision-calib', 18777]]) {
+    runFirewallScenario(mod, comment, port, true, 'fail');
+    runFirewallScenario(mod, comment, port, false, 'ok');
+    runFirewallScenario(mod, comment, port, true, 'throw_list');
+    runFirewallScenario(mod, comment, port, true, 'throw_insert');
+  }
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+
 async function main() {
   const tests = [
     testBuildCockpitProfileDisablesPodsOnly,
@@ -1416,7 +1773,9 @@ async function main() {
     testFullviewUpstreamPatcherAndExtraCatalog,
     testSimplifiedChineseLocaleAndPackage,
     testVisionCalibrationWebServer,
-    testAmapOemLaneInjectorLogic
+    testAmapOemLaneInjectorLogic,
+    testProcessesSnapshotPrivacyAndPacking,
+    testExportLifecycleAndHotspotSelection
   ];
   for (const fn of tests) {
     await fn();

@@ -113,6 +113,10 @@ bool detectGuidanceHeader(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelF
 // into BMW TurnDirection enum names for OEM native lane injection.
 std::vector<ParsedLane> classifyLaneArrows(const ImageRgba &cutout, bool isDarkCard);
 
+// Validate extracted lane cutout before restoring glyph columns onto the HUD.
+bool isValidLaneCutout(const ImageRgba &cutout, const std::vector<ParsedLane> &lanes,
+                       bool strictCardBottom);
+
 // Extract transparent RGBA lane cutout + structured lane list (dynamic card/junction anchor + ROI fallback).
 bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
                        const VisionConfig &cfg, LaneResult *out, int precomputedSide = -1,

@@ -2067,7 +2067,7 @@ class OverlayRenderer {
         const belowSpeedLine2 = s.belowSpeedLine2 || 'off';
         const showBsLine1 = belowSpeedLine1 !== 'off';
         const showBsLine2 = belowSpeedLine2 !== 'off';
-        const brakeMode = s.brakeIndicator || 'bar_num';
+        const brakeMode = s.brakeIndicator || 'off';
         const cornerLeftMode = s.cornerLeftDisplay || 'oil_cool';
         const hvSocGaugeEnabled = !safeMinimal && s.hvSocGauge !== false;
         const cabinTempEnabled = !safeMinimal && s.cabinTempDisplay !== false;

@@ -17,7 +17,7 @@ const UPSTREAM_PINS = {
   idriveAppsRepo: 'robertnisipeanu/idrive-apps',
   idriveAppsCommit: '2cafdd61153b2b285aa34c2ba6c79347f2b53926',
   clusterRenderVersion: '2.9.12',
-  wazeOnClusterVersion: '2.9.14',
+  wazeOnClusterVersion: '2.9.15',
   robertnWazeAppVersion: '0.7.1'
 };
 
@@ -1600,6 +1600,150 @@ function patchCompositorFullviewTests(crDir) {
   fs.writeFileSync(ctPath, ct, 'utf8');
 }
 
+function patchDisableDltAutoFollow(wocDir) {
+  // Surgical backport of robertnisipeanu/idrive-apps PR #438 (90302d3, waze-on-cluster@0.20.1):
+  // Reading DLT continuously during every wireless CarPlay/Android Auto session burns
+  // ~14-30% of a core in dlt-receive and ~4-9% in patchd (1000-2900 lines/s).
+  // Keep dlt-receive active ONLY while the owner opens an explicit capture window.
+  const patchdPath = path.join(wocDir, 'patch', 'patchd.js');
+  let patchd = fs.readFileSync(patchdPath, 'utf8');
+  if (patchd.indexOf('COCKPIT_NO_DLT_FOLLOW') === -1) {
+    patchd = replaceExactOrThrow(
+      patchd,
+      "function dltWanted() { return !quitting && (captureWindow || followState === 'open'); }",
+      "/* COCKPIT_NO_DLT_FOLLOW */\nfunction dltWanted() { return !quitting && captureWindow; }",
+      'patch/patchd.js dltWanted'
+    );
+    patchd = replaceExactOrThrow(
+      patchd,
+      [
+        'function followSync() {',
+        '    if (quitting) return;',
+        '    var now = monoMs(), session = projection.poll(now);',
+        '    if (session) {',
+        '        /* a session begins when none ran, or another app\'s or process\'s does */',
+        '        if (!followApp || followApp.name !== session.name || followApp.pid !== session.pid) followApp = { name: session.name, pid: session.pid, since: now };',
+        '        sessionSeen = now;',
+        '    }',
+        '    if (followApp && now - sessionSeen < SESSION_END_MS) {',
+        "        captureCommand({ cmd: 'follow', app: followApp.name, session: followApp.name + '-' + followApp.pid + '-' + followApp.since }, function () {});",
+        "    } else if (followState !== 'off') {",
+        '        followApp = null;',
+        "        captureCommand('unfollow', function (st) { if (st.state === 'unavailable') log('DLT follow: not ended yet (' + st.error + ')'); });",
+        '    } else followApp = null;',
+        '}'
+      ].join('\n'),
+      [
+        'function followSync() {',
+        '    if (quitting) return;',
+        '    followApp = null;',
+        "    if (followState !== 'off') {",
+        "        captureCommand('unfollow', function (st) { if (st.state === 'unavailable') log('DLT follow: not ended yet (' + st.error + ')'); });",
+        '    }',
+        '}'
+      ].join('\n'),
+      'patch/patchd.js followSync'
+    );
+    fs.writeFileSync(patchdPath, patchd, 'utf8');
+  }
+
+  // Keep upstream patchd_dlt_test.js aligned with PR #438 so CI `make test` passes.
+  const testPath = path.join(wocDir, 'patch', 'test', 'patchd_dlt_test.js');
+  if (fs.existsSync(testPath)) {
+    let t = fs.readFileSync(testPath, 'utf8');
+    if (t.indexOf('COCKPIT_NO_DLT_FOLLOW') === -1) {
+      t = replaceExactOrThrow(
+        t,
+        '    var until = Date.now() + 10000;\n    while (starts.length < 6 && Date.now() < until) {',
+        '    var backoffDeadline = Date.now() + 10000;\n    while (starts.length < 6 && Date.now() < backoffDeadline) {',
+        'patch/test/patchd_dlt_test.js backoffDeadline'
+      );
+      t = replaceExactOrThrow(
+        t,
+        "    ok('capture: asked for its follow while a session runs', fake.follows >= 2, fake.follows);",
+        "    /* COCKPIT_NO_DLT_FOLLOW */\n    ok('capture: no automatic follow while a session runs', fake.follows === 0, fake.follows);",
+        'patch/test/patchd_dlt_test.js capturePolls'
+      );
+      t = replaceExactOrThrow(
+        t,
+        '    var defaultCapture = fakeCapture(DEFAULT_CAPTURE_SOCK);',
+        "    var defaultCapture = fakeCapture(DEFAULT_CAPTURE_SOCK);\n    defaultCapture.state = 'open';",
+        'patch/test/patchd_dlt_test.js defaultCapture'
+      );
+      t = replaceExactOrThrow(
+        t,
+        [
+          '    await capturePolls();',
+          '    await sessionGates();',
+          '    await followRaces();'
+        ].join('\n'),
+        [
+          '    await capturePolls();',
+          '    await (async function cockpitWindowGates() {',
+          "        var fake = fakeCapture(path.join(dir, 'capture-w.sock'));",
+          "        var d = path.join(dir, 'gate-w'), env = session(d, true);",
+          "        setMode('hold');",
+          "        var p = startPatchd('gw', FAKE, Object.assign({ WOC_CAPTURE_SOCK: path.join(dir, 'capture-w.sock') }, env));",
+          "        await waitFor(p, 'patchd up', function (r) { return r; });",
+          '        await sleep(600);',
+          '        var r = await logs(p);',
+          "        ok('session without capture window: no follow, no dlt-receive', fake.follows === 0 && r.dlt.runs === 0 && r.dlt.state === 'idle',",
+          "            'follows=' + fake.follows + ' ' + JSON.stringify(r.dlt));",
+          "        fake.state = 'open';",
+          "        r = await waitFor(p, 'window opens dlt-receive', function (r) { return r.dlt.runs === 1; });",
+          "        fake.state = 'closed';",
+          "        await waitFor(p, 'patchd observes window closed', function (r) { return r.dlt.window && r.dlt.window.state === 'closed'; });",
+          "        setMode('quit');",
+          "        r = await waitFor(p, 'window closed: dlt-receive returns idle', function (r) { return r.dlt.state === 'idle'; });",
+          '        await sleep(300);',
+          '        r = await logs(p);',
+          "        ok('window closed: dlt-receive stays idle', r.dlt.runs === 1 && r.dlt.state === 'idle', JSON.stringify(r.dlt));",
+          "        fake.state = 'open';",
+          '        fake.delay = 800;',
+          '        var c = await client(p);',
+          '        for (var wi = 0; wi < 100 && !fake.held; wi++) await sleep(20);',
+          "        c.c.write('{\"cmd\":\"capture-stop\"}\\n');",
+          '        for (wi = 0; wi < 100 && fake.held; wi++) await sleep(20);',
+          '        await sleep(300);',
+          '        r = await logs(p);',
+          "        ok('stale status before stop does not start dlt-receive', r.dlt.runs === 1 && r.dlt.state === 'idle', JSON.stringify(r.dlt));",
+          '        c.c.destroy();',
+          "        p.child.kill('SIGTERM');",
+          '        fake.server.close();',
+          "        var f2 = fakeCapture(path.join(dir, 'capture-w2.sock'));",
+          "        f2.follow = 'open';",
+          '        f2.failUnfollow = 2;',
+          "        var p2 = startPatchd('gw2', FAKE, Object.assign({ WOC_CAPTURE_SOCK: path.join(dir, 'capture-w2.sock') }, env));",
+          "        await waitFor(p2, 'residual patchd up', function (r) { return r; });",
+          "        await until(function () { return f2.follow === 'off'; });",
+          '        await sleep(300);',
+          '        var r2 = await logs(p2);',
+          "        ok('residual follow unfollowed after retries without starting follow', f2.unfollows === 3 && f2.follows === 0 &&",
+          "            count(r2.patchd, /DLT follow: off/) === 1 && r2.dlt.runs === 0,",
+          "            'unfollows=' + f2.unfollows + ' follows=' + f2.follows + ' ' + JSON.stringify(r2.dlt));",
+          "        f2.follow = 'open';",
+          '        f2.delay = 800;',
+          '        var c2 = await client(p2);',
+          '        for (wi = 0; wi < 100 && !f2.held; wi++) await sleep(20);',
+          "        c2.c.write('{\"cmd\":\"capture-status\"}\\n');",
+          '        for (wi = 0; wi < 200 && f2.held; wi++) await sleep(20);',
+          "        await until(function () { return f2.follow === 'off'; });",
+          '        await sleep(300);',
+          '        r2 = await logs(p2);',
+          "        ok('late follow status does not restart follow or dlt-receive', f2.follow === 'off' && f2.follows === 0 && r2.dlt.runs === 0,",
+          "            'follow=' + f2.follow + ' follows=' + f2.follows + ' ' + JSON.stringify(r2.dlt));",
+          '        c2.c.destroy();',
+          "        p2.child.kill('SIGTERM');",
+          '        f2.server.close();',
+          '    })();'
+        ].join('\n'),
+        'patch/test/patchd_dlt_test.js main'
+      );
+      fs.writeFileSync(testPath, t, 'utf8');
+    }
+  }
+}
+
 function patchIdriveApps(rootDir) {
   const crDir = path.join(rootDir, 'native', 'cluster-render');
   const wocDir = path.join(rootDir, 'native', 'waze-on-cluster');
@@ -1715,6 +1859,9 @@ function patchIdriveApps(rootDir) {
     fs.writeFileSync(patchdPath, patchd, 'utf8');
   }
 
+  // 4b. Backport PR #438 (90302d3): disable continuous DLT auto-follow during wireless CarPlay/AA
+  patchDisableDltAutoFollow(wocDir);
+
   // 5. Bump waze-on-cluster SemVer (> 2.0.29 forks), ensure uninstallable & align app release/UI
   const wocCompPath = path.join(wocDir, 'component.json');
   const wocComp = JSON.parse(fs.readFileSync(wocCompPath, 'utf8'));
@@ -1794,5 +1941,6 @@ module.exports = {
   patchHostVideoMask,
   patchNativeMapZoom,
   patchHudJunctionOverlay,
+  patchDisableDltAutoFollow,
   patchIdriveApps
 };

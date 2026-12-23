@@ -2864,7 +2864,7 @@ class SignalHub {
         const wantConsumption = (enabled && wantPanel && s.widgetTrip !== false) || forceAll;
         const wantIceReason = (enabled && veh !== 'ice' && (
             (wantPanel && s.widgetTrip !== false) ||
-            (s.iceChargeBar !== false && ((wantCluster && (s.brakeIndicator || 'bar_num') !== 'off') || (wantHud && anyHudBrake)))
+            (s.iceChargeBar !== false && ((wantCluster && (s.brakeIndicator || 'off') !== 'off') || (wantHud && anyHudBrake)))
         )) || forceAll;
 
         this._demand = {
@@ -2874,7 +2874,7 @@ class SignalHub {
             nav: wantNav,
             effReason: wantIceReason,
             consumption: wantConsumption,
-            brakeUds: (enabled && ((wantCluster && (s.brakeIndicator || 'bar_num') !== 'off') || (wantHud && anyHudBrake))) || forceAll,
+            brakeUds: (enabled && ((wantCluster && (s.brakeIndicator || 'off') !== 'off') || (wantHud && anyHudBrake))) || forceAll,
             hvUds: (enabled && veh !== 'ice') || forceAll,
             v12Uds: (enabled && (smartAlerts || (wantPanel && (s.widgetTrip !== false || Boolean(s.widgetTpms))) || (wantCluster && (crMode === 'auto' || crMode === 'v12')))) || forceAll,
             gbxUds: (enabled && (smartAlerts || (wantPanel && (s.widgetTrip !== false || Boolean(s.widgetTpms))) || (wantCluster && (clMode === 'oil_gbx' || crMode === 'gbx')))) || forceAll,

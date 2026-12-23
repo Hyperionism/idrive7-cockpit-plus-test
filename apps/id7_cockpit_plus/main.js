@@ -1300,10 +1300,23 @@ mgu.run({
         let cachedDonateQrPng = null;
         function syncSupportScreen() {
             const ver = (ctx.spec && ctx.spec.version) ? ('v' + ctx.spec.version) : '';
-            setTwoRow('SUPPORT_INFO', tr('Support the project') + ' · ' + tr('Voluntary donation'),
-                tr('Donations do not affect access to software features.') + ' | ' + DONATE_URL);
-            setTwoRow('SUPPORT_NOTICE', 'ID7 Cockpit+ ' + ver + ' · Copyright (C) 2026 Hyperionism',
-                'GPL-3.0-only · NO WARRANTY · Redistribute with LICENSE & NOTICE (Sec. 7) | github.com/Hyperionism/idrive7-cockpit-plus');
+            const lc = getLanguage();
+            const isTw = lc === 'zh-TW' || lc === 'zh-Hant';
+            const isCn = lc === 'zh-CN' || lc === 'zh-Hans' || (typeof lc === 'string' && lc.indexOf('zh') === 0 && !isTw);
+            const supTitle = isCn ? '支持项目 · 自愿捐赠' : (isTw ? '支持專案 · 自願捐贈' : (tr('Support the project') + ' · ' + tr('Voluntary donation')));
+            const supDesc = isCn ? '捐赠不影响软件功能的使用。' : (isTw ? '捐贈不影響軟體功能的使用。' : tr('Donations do not affect access to software features.'));
+            const authorLine = isCn
+                ? ('ID7 Cockpit+ ' + ver + ' · 版权所有 (C) 2026 Hyperionism / 国境线')
+                : (isTw
+                    ? ('ID7 Cockpit+ ' + ver + ' · 版權所有 (C) 2026 Hyperionism / 國境線')
+                    : ('ID7 Cockpit+ ' + ver + ' · Copyright (C) 2026 Hyperionism'));
+            const legalLine = isCn
+                ? '任何再分发、商业安装或修改版本，均须保留作者署名（Hyperionism / 国境线）、LICENSE / NOTICE 文件及车机内「支持项目与关于」页面的法定声明，明确标注修改内容，并按 GPL-3.0 Section 6 提供或承诺提供完整对应源码。'
+                : (isTw
+                    ? '任何再分發、商業安裝或修改版本，均須保留作者署名（Hyperionism / 國境線）、LICENSE / NOTICE 檔案及車機內「支持專案與關於」頁面的法定聲明，明確標註修改內容，並按 GPL-3.0 Section 6 提供或承諾提供完整對應原始碼。'
+                    : 'GPL-3.0-only · NO WARRANTY · Any redistribution, commercial installation, or modified version must keep attribution (Hyperionism), LICENSE / NOTICE & legal notice, mark changes, and offer complete source per Sec. 6.');
+            setTwoRow('SUPPORT_INFO', supTitle, supDesc + ' | ' + DONATE_URL);
+            setTwoRow('SUPPORT_NOTICE', authorLine, legalLine + ' | github.com/Hyperionism/idrive7-cockpit-plus');
             if (!cachedDonateQrPng) {
                 try { cachedDonateQrPng = renderQrPng(DONATE_URL, { size: 260 }); } catch (e) { /* ignore */ }
             }

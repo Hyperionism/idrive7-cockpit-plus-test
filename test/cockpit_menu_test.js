@@ -387,11 +387,35 @@ module.exports = async function testMenu(save) {
                     assert(aboutTgt, 'system-about target must be reachable for ' + lc);
                     texts = [];
                     aboutTgt.run(); await wait();
-                    assert(texts.length > 0, 'about page must draw text for ' + lc);
+                    assert(texts.length > 0, 'aboutSupport must draw text for ' + lc);
                     const truncated = texts.filter(s => s.indexOf('...') >= 0);
-                    assert.strictEqual(truncated.length, 0, 'Studio about page must NOT truncate text in ' + lc + ', got: ' + JSON.stringify(truncated));
-                    assert(texts.some(s => s.indexOf('Hyperionism/idrive7-cockpit-plus') >= 0), 'about page must show full repo path in ' + lc);
-                    assert(texts.some(s => s.indexOf('hyperionism.github.io/cockpit-plus-donate') >= 0), 'about page must show full donate URL in ' + lc);
+                    assert.strictEqual(truncated.length, 0, 'Studio aboutSupport must NOT truncate text in ' + lc + ', got: ' + JSON.stringify(truncated));
+                    assert(texts.some(s => s.indexOf('Hyperionism/idrive7-cockpit-plus') >= 0), 'aboutSupport must show full repo path in ' + lc);
+                    assert(texts.some(s => s.indexOf('hyperionism.github.io/cockpit-plus-donate') >= 0), 'aboutSupport must show full donate URL in ' + lc);
+                    assert(texts.some(s => s.indexOf('WeChat Pay') >= 0), 'aboutSupport must keep donate description in ' + lc);
+
+                    const licTgt = display.pageTargets.find(x => x.key === 'about-aboutLicense');
+                    assert(licTgt, 'about-aboutLicense target must exist for ' + lc);
+                    texts = [];
+                    const yPositions = [];
+                    let canvasH = 0;
+                    const prevOrigCanvas = display.canvas;
+                    display.canvas = (...args) => {
+                        const r = prevOrigCanvas(...args);
+                        canvasH = Math.max(canvasH, (r.h || 0) + (r.extra || 0));
+                        const ot = r.text.bind(r);
+                        r.text = (s, tx, ty, ...rest) => { yPositions.push(ty); return ot(s, tx, ty, ...rest); };
+                        return r;
+                    };
+                    licTgt.run(); await wait();
+                    display.canvas = prevOrigCanvas;
+                    assert.strictEqual(texts.filter(s => s.indexOf('...') >= 0).length, 0, 'Studio aboutLicense must NOT truncate text in ' + lc);
+                    assert(texts.some(s => s.indexOf('hyperionism.github.io/cockpit-plus-donate') >= 0), 'aboutLicense must keep donate URL in ' + lc);
+                    const joined = texts.join('');
+                    assert(joined.indexOf('GPL-3.0 Section 6') >= 0 && joined.indexOf('Hyperionism') >= 0, 'aboutLicense must show full GPL-3.0 Sec. 6 legal notice in ' + lc);
+                    // Display canvas maps logical y=0..416 into scaled output (1.25x + top bar offset)
+                    const yLimit = canvasH > 450 ? (canvasH - 16) : 400;
+                    assert(yPositions.every(y => y <= yLimit), 'aboutLicense text must stay within canvas bottom (' + yLimit + ') in ' + lc + ': ' + JSON.stringify(yPositions));
                 }
             } finally {
                 display.canvas = origCanvas;

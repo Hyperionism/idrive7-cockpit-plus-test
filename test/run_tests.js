@@ -333,7 +333,7 @@ function inBox(x, y, box) {
         modelBase.telemetry.program = 'D';
         ['P', 'R', 'N'].forEach((st) => {
             modelBase.telemetry.stage = st;
-            r.render(modelBase, { enabled: true, gearDisplay: 'next_to_d' }, 1600);
+            r.render(modelBase, { enabled: true, gearDisplay: 'next_to_d', brakeIndicator: 'bar_num' }, 1600);
             assert.strictEqual(r.layers.gear_d.visible, false);
             assert.strictEqual(r.layers.brake_rail.visible, st !== 'P', 'brake_rail must hide in Park (P) and stay visible in ' + st);
         });
@@ -342,14 +342,14 @@ function inBox(x, y, box) {
         modelBase.telemetry.stage = null;
         modelBase.telemetry.gear = null;
         modelBase.telemetry.speedKmh = 0;
-        r.render(modelBase, { enabled: true, gearDisplay: 'next_to_d' }, 1800);
+        r.render(modelBase, { enabled: true, gearDisplay: 'next_to_d', brakeIndicator: 'bar_num' }, 1800);
         assert.strictEqual(r.layers.brake_rail.visible, false, 'brake_rail must hide when parked/charging with stage=null');
 
         // Stopped at traffic light in D (stage='D', speed=0) must keep brake_rail visible
         modelBase.telemetry.stage = 'D';
         modelBase.telemetry.gear = 1;
         modelBase.telemetry.speedKmh = 0;
-        r.render(modelBase, { enabled: true, gearDisplay: 'next_to_d' }, 1900);
+        r.render(modelBase, { enabled: true, gearDisplay: 'next_to_d', brakeIndicator: 'bar_num' }, 1900);
         assert.strictEqual(r.layers.brake_rail.visible, true, 'brake_rail must remain visible when stopped in D');
     });
 
@@ -416,7 +416,7 @@ function inBox(x, y, box) {
                 telemetry: scenarios[si].telemetry,
                 efficiency: scenarios[si].efficiency,
             }, {
-                enabled: true, gearDisplay: 'next_to_d',
+                enabled: true, gearDisplay: 'next_to_d', brakeIndicator: 'bar_num',
                 belowSpeedLine1: 'efficiency', belowSpeedLine2: 'power',
                 hudLine1: 'efficiency_gear', hudLine2: 'power', hudLine3: 'brake',
             }, 3000);
@@ -2895,7 +2895,7 @@ function inBox(x, y, box) {
                 return Promise.resolve({ shutdown() { closed = true; }, get closed() { return closed; } });
             },
         };
-        hub.syncDemand({ enabled: true, vehicle: 'phev', iceChargeBar: true, widgetTrip: false }, {});
+        hub.syncDemand({ enabled: true, vehicle: 'phev', brakeIndicator: 'bar_num', iceChargeBar: true, widgetTrip: false }, {});
         assert.strictEqual(hub.activeWatchers().effReason, true, 'effReason must watch when iceChargeBar is enabled on PHEV');
         hub.syncDemand({ enabled: true, vehicle: 'phev', iceChargeBar: false, widgetTrip: true }, {});
         assert.strictEqual(hub.activeWatchers().effReason, true, 'effReason must watch when Efficiency widget (widgetTrip) is enabled on PHEV');
@@ -8657,12 +8657,148 @@ function inBox(x, y, box) {
         assert.strictEqual(mg.visible, true, 'offline-changed GPU marquee must reveal once drained');
         rReal.close();
 
-        // 8. app.json must keep default 192 MB budget (no memoryKB override) and synced 0.10.2 / 1.2.21 versions
+        // 8. app.json must keep default 192 MB budget (no memoryKB override), brakeIndicator default 'off', and synced 0.10.3 / 1.2.22 / 2.9.15 versions
         const appSpec2 = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'app.json'), 'utf8'));
         assert.strictEqual(appSpec2.memoryKB, undefined, 'app.json must NOT set memoryKB override');
-        assert.strictEqual(appSpec2.version, '0.10.2', 'app.json version must be 0.10.2');
-        assert.strictEqual(appSpec2.requires['cockpit-fullview'], '1.2.21', 'app.json must require cockpit-fullview 1.2.21');
+        assert.strictEqual(appSpec2.version, '0.10.3', 'app.json version must be 0.10.3');
+        assert.strictEqual(appSpec2.requires['cockpit-fullview'], '1.2.22', 'app.json must require cockpit-fullview 1.2.22');
+        assert.strictEqual(appSpec2.requires['waze-on-cluster'], '2.9.15', 'app.json must require waze-on-cluster 2.9.15');
+        const brakeItem = appSpec2.settings.find((it) => it && it.key === 'brakeIndicator');
+        assert.strictEqual(brakeItem && brakeItem.default, 'off', 'brakeIndicator default in app.json must be off');
         r.close();
+    });
+
+    await test('C044 media refetch dedupe, AA->CarPlay switch, cover_diag privacy & brakeIndicator demand', async () => {
+        const { MediaTracker, setCoverDiagProbe } = require(path.join(APP_DIR, 'media_tracker'));
+        const { SignalHub } = require(path.join(APP_DIR, 'signals'));
+
+        // 1. Virtual clock check: repeated PLAYING & lyric updates do NOT delay or restart 1-cycle refetch
+        const realSetTimeout = global.setTimeout;
+        const realClearTimeout = global.clearTimeout;
+        const realNow = Date.now;
+        let vNow = 100000;
+        let nextId = 1;
+        const timers = new Map();
+        const queries = [];
+        const diagEvents = [];
+        setCoverDiagProbe((ev) => diagEvents.push(ev));
+        Date.now = () => vNow;
+        global.setTimeout = (fn, ms) => {
+            const id = nextId++;
+            timers.set(id, { fn, at: vNow + (ms || 0) });
+            return { id, unref() {} };
+        };
+        global.clearTimeout = (t) => { if (t && t.id) timers.delete(t.id); };
+        const advanceTo = async (targetMs) => {
+            while (true) {
+                let earliest = null;
+                let earliestId = null;
+                for (const [id, entry] of timers.entries()) {
+                    if (entry.at <= targetMs && (!earliest || entry.at < earliest.at)) {
+                        earliest = entry;
+                        earliestId = id;
+                    }
+                }
+                if (!earliest) break;
+                timers.delete(earliestId);
+                vNow = earliest.at;
+                earliest.fn();
+                await Promise.resolve();
+            }
+            vNow = targetMs;
+        };
+        try {
+            const mt = new MediaTracker({});
+            mt._hmiSub = { proxy: { getValue: (k) => { queries.push({ ch: 'hmi', k, at: vNow }); return Promise.resolve(null); } } };
+            mt._mpSubs = [{ inst: 'CarPlayMedia', sub: { proxy: { getValue: (k) => { queries.push({ ch: 'mp', k, at: vNow }); return Promise.resolve(null); } } } }];
+            mt.feedHmiMetadata({ firstLineText: 'QWER', firstLineType: 1, secondLineText: 'MANITO', secondLineType: 2 }, vNow);
+            // Repeated PLAYING with slot.meta === null -> nometa query fires promptly on CarPlayMedia without HMI coverArt pull!
+            mt.feedMediaPlayerState(1, vNow, 'CarPlayMedia');
+            await advanceTo(vNow + 250);
+            mt.feedMediaPlayerState(1, vNow, 'CarPlayMedia');
+            await advanceTo(100600);
+            const nometaQ = queries.filter((q) => q.ch === 'mp');
+            assert.strictEqual(nometaQ.length, 1, 'repeated PLAYING must not delay or duplicate first 450ms nometa query');
+            assert.strictEqual(nometaQ[0].at, 100450, 'first query must fire at 450ms even after repeated PLAYING');
+            assert.strictEqual(queries.filter((q) => q.ch === 'hmi' && q.at >= 100450).length, 0, 'nometa query must NOT pull old HMI coverArt');
+
+            // First valid metadata arrives with same artist (QWER) and NO cover -> allowed to open 1 real 4-stage cycle
+            queries.length = 0;
+            mt.feedMediaPlayerMetadata([{ key: 3, value: 'T.B.H' }, { key: 5, value: 'QWER' }], vNow, 'CarPlayMedia');
+            await advanceTo(vNow + 5200);
+            const mpTimes = queries.filter((q) => q.ch === 'mp').map((q) => q.at - 100600);
+            assert.deepStrictEqual(mpTimes, [450, 1800, 3200, 5000], 'first valid metadata must run exactly 4 stages: ' + JSON.stringify(mpTimes));
+            // Coverless track after cycle completes -> repeated PLAYING and lyric updates trigger 0 extra queries
+            queries.length = 0;
+            mt.feedMediaPlayerState(1, vNow, 'CarPlayMedia');
+            mt.feedMediaPlayerMetadata([{ key: 3, value: 'Lyric line 2' }, { key: 5, value: 'QWER' }], vNow, 'CarPlayMedia');
+            await advanceTo(vNow + 6000);
+            assert.strictEqual(queries.length, 0, 'exhausted coverless track must NOT restart polling on repeat PLAYING or lyrics');
+
+            // cover_diag privacy & allowlist verification (must NOT leak titles, artists, paths, URIs, or raw bytes)
+            mt.feedHmiCoverArt({ sink: 1, coverArt: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]), uri: 'file:///secret/QWER/T.B.H.jpg' });
+            const diagDump = JSON.stringify(diagEvents);
+            assert.ok(diagEvents.length > 0, 'cover_diag must emit allowlisted events while recording');
+            assert.ok(!diagDump.includes('T.B.H') && !diagDump.includes('MANITO') && !diagDump.includes('Lyric line 2') && !diagDump.includes('/secret/'), 'cover_diag must NEVER leak title, artist, lyrics, or URI path');
+            assert.ok(diagEvents.every((e) => ['none', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'unknown'].indexOf(e.magic) >= 0), 'cover_diag magic must be allowlisted enum');
+            mt.stop();
+
+            // T041: With old HMI cover present (_coverOwnerInst===''), switching to slot.meta===null CarPlayMedia
+            // MUST still trigger nometa currentItemMetadata queries, update title, clear mismatched old cover, and refetch.
+            const { Canvas } = require(path.join(ROOT, 'vendor', 'cauliflowermossgrape-idrive7-apps', 'kit', 'runtime', 'canvas'));
+            const cv32 = new Canvas(32, 32);
+            cv32.fillRect(0, 0, 32, 32, '#ff0000');
+            const hmiPng = cv32.png();
+            const qWithCover = [];
+            let returnNewMeta = false;
+            const mtCov = new MediaTracker({});
+            mtCov._hmiSub = { proxy: { getValue: () => Promise.resolve(null) } };
+            mtCov._mpSubs = [{ inst: 'CarPlayMedia', sub: { proxy: { getValue: (k) => {
+                qWithCover.push({ k, at: vNow });
+                if (returnNewMeta && k === 'currentItemMetadata') {
+                    return Promise.resolve([{ key: 3, value: 'NewSong' }, { key: 5, value: 'NewArtist' }]);
+                }
+                return Promise.resolve(null);
+            } } } }];
+            mtCov.feedHmiMetadata({ firstLineText: 'OldTrack', firstLineType: 3, secondLineText: 'OldArtist', secondLineType: 1 }, vNow);
+            mtCov.feedHmiCoverArt({ totalSize: hmiPng.length, offset: 0, coverArt: hmiPng }, true);
+            assert.ok(mtCov.cover && mtCov._coverOwnerInst === '', 'setup must have old HMI cover with empty ownerInst');
+            const tStart = vNow;
+            for (let k = 0; k < 6; k++) {
+                mtCov.feedMediaPlayerState(1, vNow, 'CarPlayMedia');
+                await advanceTo(vNow + 950);
+            }
+            assert.ok(qWithCover.length >= 1, 'old HMI cover must NOT block nometa query on CarPlayMedia');
+            assert.strictEqual(qWithCover[0].at, tStart + 450, 'nometa query must fire promptly at 450ms even with old HMI cover');
+            // Now deliver first valid metadata for a different track with no cover -> clears stale HMI cover & opens cover cycle
+            qWithCover.length = 0;
+            returnNewMeta = true;
+            mtCov.feedMediaPlayerMetadata([{ key: 3, value: 'NewSong' }, { key: 5, value: 'NewArtist' }], vNow, 'CarPlayMedia');
+            assert.strictEqual(mtCov.mpMeta && mtCov.mpMeta.title, 'NewSong', 'first valid metadata must update title');
+            assert.strictEqual(mtCov.cover === null, true, 'mismatched old HMI cover must clear when new track arrives without cover');
+            await advanceTo(vNow + 5200);
+            assert.strictEqual(qWithCover.length, 4, 'first valid metadata must run 4-stage cover refetch cycle');
+            mtCov.stop();
+        } finally {
+            setCoverDiagProbe(null);
+            Date.now = realNow;
+            global.setTimeout = realSetTimeout;
+            global.clearTimeout = realClearTimeout;
+        }
+
+        // 2. brakeIndicator demand coupling: missing key -> off, explicit bar_num/bar_only -> on, HUD-only brake -> on, forceAll -> on
+        const mkHub = () => new SignalHub({ log: { info() {}, warn() {} }, settings: { get: () => undefined } });
+        const hub = mkHub();
+        const dMissing = hub.syncDemand({ enabled: true, displayTarget: 'cluster', vehicle: 'phev', widgetTrip: false }, {});
+        assert.strictEqual(dMissing.brakeUds, false, 'missing brakeIndicator must default to off (no DSC UDS polling)');
+        assert.strictEqual(dMissing.effReason, false, 'missing brakeIndicator with no trip panel must not poll effReason');
+        assert.strictEqual(hub.syncDemand({ enabled: true, brakeIndicator: 'off', displayTarget: 'cluster' }, {}).brakeUds, false);
+        assert.strictEqual(hub.syncDemand({ enabled: true, brakeIndicator: 'bar_num', displayTarget: 'cluster' }, {}).brakeUds, true);
+        assert.strictEqual(hub.syncDemand({ enabled: true, brakeIndicator: 'bar_only', displayTarget: 'cluster' }, {}).brakeUds, true);
+        assert.strictEqual(hub.syncDemand({ enabled: true, brakeIndicator: 'off', displayTarget: 'hud', hudLine1: 'brake' }, {}).brakeUds, true, 'HUD-only brake readout must keep brakeUds enabled');
+        assert.strictEqual(hub.syncDemand({ enabled: true, brakeIndicator: 'off', displayTarget: 'hud', hudLine1: 'brake', iceChargeBar: false, vehicle: 'phev', widgetTrip: false }, {}).effReason, false, 'iceChargeBar=false must disable effReason polling');
+        assert.strictEqual(hub.syncDemand({ enabled: true, brakeIndicator: 'bar_num', displayTarget: 'cluster', iceChargeBar: true, vehicle: 'phev', widgetTrip: false }, {}).effReason, true, 'iceChargeBar=true + brakeIndicator on must enable effReason');
+        assert.strictEqual(hub.syncDemand({ enabled: true, brakeIndicator: 'off', displayTarget: 'cluster' }, { diagVisible: true }).brakeUds, true, 'forceAll (diagVisible) must override brakeIndicator=off');
     });
 
     console.log('\nAll ' + passed + ' tests passed.');

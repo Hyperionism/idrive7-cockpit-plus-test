@@ -45,32 +45,116 @@ function writeAtomic(filePath, content) {
     }
 }
 
-function detectHotspotInfo() {
-    const ifaces = os.networkInterfaces();
-    const preferred = ['wlan_bridge', 'ap0', 'wlan0', 'uap0'];
-    for (let i = 0; i < preferred.length; i++) {
-        const list = ifaces[preferred[i]];
+const WIRELESS_IFACE_RE = /^(?:wlan_bridge|ap0|wlan0|uap0|wlan\d+|p2p-[A-Za-z0-9_-]+)$/;
+const PRIVATE_IPV4_RE = /^(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}$/;
+
+function _readNetText(filePath) {
+    try { return fs.readFileSync(filePath, 'utf8'); } catch (e) { return ''; }
+}
+
+function _parseRouteIfaces(routeText) {
+    const def = Object.create(null);
+    const lines = String(routeText || '').split(/\r?\n/);
+    for (let i = 1; i < lines.length; i++) {
+        const cols = lines[i].trim().split(/\s+/);
+        if (cols.length >= 4 && cols[1] === '00000000' && (parseInt(cols[3], 16) & 0x2) !== 0) def[cols[0]] = true;
+    }
+    return def;
+}
+
+function _parseArpActiveIfaces(arpText) {
+    const active = Object.create(null);
+    const lines = String(arpText || '').split(/\r?\n/);
+    for (let i = 1; i < lines.length; i++) {
+        const cols = lines[i].trim().split(/\s+/);
+        if (cols.length >= 6 && (parseInt(cols[2], 16) & 0x2) !== 0 && cols[3] !== '00:00:00:00:00:00') active[cols[5]] = true;
+    }
+    return active;
+}
+
+function _ipToProcHexLE(ip) {
+    const p = String(ip || '').split('.');
+    if (p.length !== 4) return '';
+    let out = '';
+    for (let i = 3; i >= 0; i--) {
+        const n = Number(p[i]);
+        if (!isFinite(n) || n < 0 || n > 255) return '';
+        out += (n < 16 ? '0' : '') + n.toString(16).toUpperCase();
+    }
+    return out;
+}
+
+function _parseEstablishedLocalIps(tcpText) {
+    const ips = Object.create(null);
+    const lines = String(tcpText || '').split(/\r?\n/);
+    for (let i = 1; i < lines.length; i++) {
+        const cols = lines[i].trim().split(/\s+/);
+        if (cols.length >= 4 && cols[3] === '01') {
+            const hexIp = String(cols[1]).split(':')[0];
+            if (hexIp && hexIp !== '0100007F' && hexIp !== '00000000') ips[hexIp.toUpperCase()] = true;
+        }
+    }
+    return ips;
+}
+
+function detectHotspotInfo(opts) {
+    const o = opts || {};
+    const platform = o.platform || process.platform;
+    const ifaces = o.interfaces || os.networkInterfaces();
+    const isLinux = platform === 'linux';
+    const hasCustomNet = o.routeText !== undefined || o.arpText !== undefined || o.tcpText !== undefined || o.operstates !== undefined;
+    const routeText = o.routeText !== undefined ? o.routeText : (isLinux ? _readNetText('/proc/net/route') : '');
+    const arpText = o.arpText !== undefined ? o.arpText : (isLinux ? _readNetText('/proc/net/arp') : '');
+    const tcpText = o.tcpText !== undefined ? o.tcpText : (isLinux ? _readNetText('/proc/net/tcp') : '');
+    const defRoutes = _parseRouteIfaces(routeText);
+    const arpActive = _parseArpActiveIfaces(arpText);
+    const estIps = _parseEstablishedLocalIps(tcpText);
+    const getOper = (name) => {
+        if (o.operstates && typeof o.operstates[name] === 'string') return o.operstates[name].trim().toLowerCase();
+        if (!isLinux) return 'up';
+        return _readNetText('/sys/class/net/' + name + '/operstate').trim().toLowerCase() || 'unknown';
+    };
+    const keys = Object.keys(ifaces || {});
+    const cands = [];
+    for (let i = 0; i < keys.length; i++) {
+        const name = keys[i];
+        const isWifi = WIRELESS_IFACE_RE.test(name);
+        if (isLinux && !isWifi) continue;
+        if (!isLinux && /^(?:lo|loopback|veth|docker|br-)/i.test(name)) continue;
+        const list = ifaces[name];
         if (!Array.isArray(list)) continue;
+        const oper = getOper(name);
         for (let j = 0; j < list.length; j++) {
-            if (list[j].family === 'IPv4' && !list[j].internal) {
-                return { ip: list[j].address, iface: preferred[i] };
-            }
+            const addr = list[j];
+            if (!addr || (addr.family !== 'IPv4' && addr.family !== 4) || addr.internal) continue;
+            const ip = String(addr.address || '');
+            if (!PRIVATE_IPV4_RE.test(ip)) continue;
+            const isBridge = /^(?:wlan_bridge|ap0|uap0|p2p-)/.test(name);
+            const isIphone = /^172\.20\.10\./.test(ip);
+            const isUp = oper === 'up';
+            const isDown = oper === 'down';
+            const hasDefRoute = Boolean(defRoutes[name]);
+            const hasArp = Boolean(arpActive[name]);
+            const hex = _ipToProcHexLE(ip);
+            const hasEstTcp = Boolean(hex && estIps[hex]);
+            let score = 0;
+            if (isWifi) score += 20;
+            if (isUp) score += 40;
+            else if (isDown) score -= 80;
+            if (isIphone && !isDown && !isBridge) score += 120;
+            if (hasDefRoute && !isDown && !isBridge) score += 100;
+            if (!isBridge && hasArp && !isDown) score += 50;
+            if (isBridge && !isDown && (hasArp || hasEstTcp)) score += 110;
+            if (hasEstTcp && !isDown && !isBridge) score += 40;
+            if (!hasCustomNet && !isLinux && isWifi) score += 30;
+            if (isBridge) score += 10;
+            else if (name === 'wlan0') score += 5;
+            cands.push({ ip, iface: name, score });
         }
     }
-    const keys = Object.keys(ifaces);
-    const patterns = [/^172\.16\./, /^172\.20\.10\./, /^192\.168\./];
-    for (let p = 0; p < patterns.length; p++) {
-        for (let i = 0; i < keys.length; i++) {
-            const list = ifaces[keys[i]];
-            if (!Array.isArray(list)) continue;
-            for (let j = 0; j < list.length; j++) {
-                if (list[j].family === 'IPv4' && !list[j].internal && patterns[p].test(list[j].address)) {
-                    return { ip: list[j].address, iface: keys[i] };
-                }
-            }
-        }
-    }
-    return { ip: '172.16.222.1', iface: 'wlan_bridge' };
+    if (!cands.length) return { ip: '', iface: '' };
+    cands.sort((a, b) => (b.score - a.score) || (a.iface < b.iface ? -1 : a.iface > b.iface ? 1 : 0));
+    return { ip: cands[0].ip, iface: cands[0].iface };
 }
 
 function detectHotspotIp() {

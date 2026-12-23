@@ -1436,18 +1436,22 @@ std::string detectNavApp(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFo
     const int spY = (int)((uint64_t)569 * fh / 720);
     const int badgeW = std::max(24, (int)((uint64_t)36 * fw / 1920));
     const int badgeH = std::max(24, (int)((uint64_t)34 * fh / 720));
-    if (hasBlueMapBadge(frame, fw, fh, fmt, fsX, fsY, 32, 34) ||
-        hasBlueMapBadge(frame, fw, fh, fmt, rhdX, rhdY, badgeW, badgeH) ||
-        hasBlueMapBadge(frame, fw, fh, fmt, spX, spY, 38, 36)) {
+    const bool allowLhdBadge = (!card || !card->valid || card->side == 1);
+    const bool allowRhdBadge = (!card || !card->valid || card->side == 2);
+    if ((allowLhdBadge && hasBlueMapBadge(frame, fw, fh, fmt, fsX, fsY, 32, 34)) ||
+        (allowRhdBadge && hasBlueMapBadge(frame, fw, fh, fmt, rhdX, rhdY, badgeW, badgeH)) ||
+        (allowLhdBadge && hasBlueMapBadge(frame, fw, fh, fmt, spX, spY, 38, 36))) {
         return "amap";
     }
-    const int rhdScanY1 = (int)((uint64_t)656 * fh / 720);
-    const int rhdScanY2 = (int)((uint64_t)663 * fh / 720);
-    for (int sx1920 = 84; sx1920 <= 180; sx1920 += 18) {
-        const int sx = (int)((uint64_t)sx1920 * fw / 1920);
-        if (hasBlueMapBadge(frame, fw, fh, fmt, sx, rhdScanY1, badgeW, badgeH) ||
-            hasBlueMapBadge(frame, fw, fh, fmt, sx, rhdScanY2, badgeW, badgeH)) {
-            return "amap";
+    if (allowRhdBadge) {
+        const int rhdScanY1 = (int)((uint64_t)656 * fh / 720);
+        const int rhdScanY2 = (int)((uint64_t)663 * fh / 720);
+        for (int sx1920 = 84; sx1920 <= 180; sx1920 += 18) {
+            const int sx = (int)((uint64_t)sx1920 * fw / 1920);
+            if (hasBlueMapBadge(frame, fw, fh, fmt, sx, rhdScanY1, badgeW, badgeH) ||
+                hasBlueMapBadge(frame, fw, fh, fmt, sx, rhdScanY2, badgeW, badgeH)) {
+                return "amap";
+            }
         }
     }
 
@@ -1461,8 +1465,14 @@ std::string detectNavApp(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFo
             readRgb(frame, fw, fmt, x, y, cR, cG, cB);
             const int mx = std::max(cR, std::max(cG, cB));
             const int ch = chromaOf(cR, cG, cB);
-            if (mx < 28 || (cB <= 60 && (int)cB >= (int)cR + 6 && (int)cB > (int)cG + 3)) amapDark++;
-            else if ((mx <= 58 && ch <= 14) || lumaOf(cR, cG, cB) >= 176) baiduNeutral++;
+            if ((cB <= 60 && (int)cB >= (int)cR + 6 && (int)cB > (int)cG + 3) ||
+                (mx < 28 && (int)cB >= (int)cR + 3 && (int)cB >= (int)cG + 2)) {
+                amapDark++;
+            } else if (mx >= 28 && ((mx <= 58 && ch <= 14) || lumaOf(cR, cG, cB) >= 176)) {
+                baiduNeutral++;
+            }
+            // Neutral very dark pixels (mx < 28 without blue bias) stay in `samples` as unknown,
+            // preventing Waze/Baidu pure-black cards from opening either amap or baidu paths.
             samples++;
         }
     }
@@ -1698,6 +1708,50 @@ static std::vector<ParsedLane> classifyLaneSpans(const ImageRgba &cutout, bool k
     return out;
 }
 
+bool isValidLaneCutout(const ImageRgba &cutout, const std::vector<ParsedLane> &lanes,
+                       bool strictCardBottom) {
+    if (!cutout.w || !cutout.h || cutout.rgba.size() != (size_t)cutout.w * cutout.h * 4) return false;
+    bool hasRealArrow = false;
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        if (!lanes[i].follows.empty() || !lanes[i].others.empty()) { hasRealArrow = true; break; }
+    }
+    if (!hasRealArrow) return false;
+    const int w = (int)cutout.w;
+    const int h = (int)cutout.h;
+    const size_t total = (size_t)w * (size_t)h;
+    size_t op = 0, midChroma = 0, flatWhite = 0;
+    int minX = w, maxX = -1, denseCols = 0;
+    for (int x = 0; x < w; ++x) {
+        int colOp = 0;
+        for (int y = 0; y < h; ++y) {
+            const size_t o = ((size_t)y * (size_t)w + (size_t)x) * 4;
+            if (cutout.rgba[o + 3] < 64) continue;
+            const uint8_t cr = cutout.rgba[o], cg = cutout.rgba[o + 1], cb = cutout.rgba[o + 2];
+            const int ch = chromaOf(cr, cg, cb);
+            const int mn = std::min(cr, std::min(cg, cb));
+            ++op;
+            ++colOp;
+            if (ch >= 40) ++midChroma;
+            if (mn >= 235 && ch <= 20) ++flatWhite;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+        }
+        if (colOp * 100 >= h * 85) ++denseCols;
+    }
+    if (op < 16 || maxX < minX) return false;
+    // Reject colored POI / map polygon slices (real Amap arrows are neutral white/gray).
+    if (midChroma * 100 >= op * 35) return false;
+    // Reject giant opaque flat slabs / solid white map regions.
+    if (op * 100 > total * 72) return false;
+    if (op * 100 > total * 55 && flatWhite * 100 >= op * 55) return false;
+    if (denseCols * 100 > w * 40) return false;
+    const int spanW = maxX - minX + 1;
+    // Clipped one-sided POI artifacts leave the majority of the strip empty; wide multi-lane bars stay balanced.
+    if (strictCardBottom && w >= 64 && spanW * 100 < w * 55) return false;
+    if ((float)w > (float)h * 5.2f && (spanW * 100 < w * 70 || midChroma * 100 >= op * 25)) return false;
+    return true;
+}
+
 std::vector<ParsedLane> classifyLaneArrows(const ImageRgba &cutout, bool /*isDarkCard*/) {
     return classifyLaneSpans(cutout, false);
 }
@@ -1727,11 +1781,28 @@ bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     auto acceptLane = [&](const RoiPct &roi, const char *tag, bool matchCardBg = false,
                           int dashPol = 0, int *bgLumaOut = nullptr) -> bool {
         if (roi.w < 6.0f || roi.h < 4.0f || roi.y >= 96.0f) return false;
+        const bool strictCardBottom = (std::string(tag) == "laneCardBottom" || std::string(tag) == "laneCardBottom_rhd");
         LaneColumns columns;
         if (tryExtractLaneRoi(frame, fw, fh, fmt, roi, &out->img, &isDark, &out->box, card, matchCardBg, card && card->dashboard, &columns, card && card->dashboard ? out : nullptr, dashPol, bgLumaOut)) {
             out->detail = "classify";
             out->lanes = classifyLaneSpans(out->img, true);
             if (out->lanes.empty()) return false;
+            if (!isValidLaneCutout(out->img, out->lanes, strictCardBottom)) {
+                out->detail = "cutout_guard";
+                out->lanes.clear();
+                return false;
+            }
+            if (!columns.display.empty()) {
+                ImageRgba displayImg;
+                displayImg.w = out->img.w;
+                displayImg.h = out->img.h;
+                displayImg.rgba = columns.display;
+                if (!isValidLaneCutout(displayImg, out->lanes, strictCardBottom)) {
+                    out->detail = "cutout_guard";
+                    out->lanes.clear();
+                    return false;
+                }
+            }
             if (!columns.restore(out->lanes)) out->lanes.clear();
             else if (!columns.display.empty()) {
                 out->img.rgba.swap(columns.display);
