@@ -9339,6 +9339,8 @@ function inBox(x, y, box) {
             ? ('\\\\.\\pipe\\cockpit-c049-' + process.pid + '-' + Date.now())
             : path.join(os.tmpdir(), 'cockpit-c049-' + process.pid + '-' + Date.now() + '.sock');
         let mode = 'slow_truncate';
+        let slowTruncateMs = 180;
+        let onFirstPayload = null;
         let srvConns = 0;
         const probeEvs = [];
         imgMod.setCoverProbe((ev) => probeEvs.push(ev));
@@ -9352,8 +9354,13 @@ function inBox(x, y, box) {
                 chunks.push(c); total += c.length;
                 if (!expected && total >= 16) expected = 16 + Buffer.concat(chunks, total).readUInt32LE(8);
                 if (expected && total >= expected) {
+                    if (typeof onFirstPayload === 'function') {
+                        const cb = onFirstPayload;
+                        onFirstPayload = null;
+                        cb();
+                    }
                     if (mode === 'slow_truncate') {
-                        const t = setTimeout(() => { try { conn.end(Buffer.alloc(4)); } catch (e) {} }, 180);
+                        const t = setTimeout(() => { try { conn.end(Buffer.alloc(4)); } catch (e) {} }, slowTruncateMs);
                         t.unref();
                     } else if (mode === 'overflow') {
                         conn.end(Buffer.alloc(20 + 32 * 32 * 4 + 64));
@@ -9420,23 +9427,35 @@ function inBox(x, y, box) {
             assert.ok(mt.cover && mt.cover.d[0] === 17 && mt.cover.d[1] === 136 && mt.cover.d[2] === 238, 'final cover must match last requested image');
             mt.stop();
 
-            // 6 rapid different HMI CoverArt PNGs with payload ALREADY sent (100ms apart, server holds 500ms) => strictly 2 connections (first + last)
+            // 6 rapid different HMI CoverArt PNGs with payload ALREADY sent (server holds 500ms) => strictly 2 connections (first + last)
             mode = 'slow_truncate';
+            slowTruncateMs = 500;
             srvConns = 0;
             probeEvs.length = 0;
+            let firstPayloadResolve = null;
+            const firstPayloadReady = new Promise((r) => { firstPayloadResolve = r; });
+            onFirstPayload = () => { if (firstPayloadResolve) firstPayloadResolve(); };
             const mtTh = new MediaTracker({ log: { info() {}, warn() {}, error() {} } });
             mtTh._coverSockPath = sockPath;
-            for (let i = 0; i < colors.length; i++) {
+            const b0 = makeSolidPng(32, 32, 2, 0, colors[0], 255, 'throttle-0');
+            mtTh.feedHmiCoverArt({ coverArtId: 100, trackId: 100, totalSize: b0.length, offset: 0, coverArt: b0 }, false);
+            await firstPayloadReady;
+            for (let i = 1; i < colors.length; i++) {
                 const b = makeSolidPng(32, 32, 2, 0, colors[i], 255, 'throttle-' + i);
                 mtTh.feedHmiCoverArt({ coverArtId: 100 + i, trackId: 100 + i, totalSize: b.length, offset: 0, coverArt: b }, false);
-                if (i === 0) await sleep(100);
-                else await sleep(20);
+                await sleep(20);
             }
-            await sleep(900);
+            const waitStart = Date.now();
+            while ((!mtTh.cover || srvConns < 2) && Date.now() - waitStart < 2500) {
+                await sleep(20);
+            }
+            await sleep(80);
             assert.strictEqual(srvConns, 2, 'already-sent payload throttle must send strictly first+last (got ' + srvConns + ')');
             assert.strictEqual(probeEvs.filter((e) => e.backend === 'js_fallback').length, 1, 'only final image may run js_fallback');
             assert.ok(mtTh.cover && mtTh.cover.d[0] === 17 && mtTh.cover.d[1] === 136 && mtTh.cover.d[2] === 238);
             mtTh.stop();
+            slowTruncateMs = 180;
+            onFirstPayload = null;
 
             // 9 rapid identical HMI CoverArt repeats while native is slow (160ms) => coalesced to 1 socket connection, no starvation
             mode = 'ok_slow';
