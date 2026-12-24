@@ -896,8 +896,13 @@ mgu.run({
                 ui.visible('BTN_STOP_EXPORT', Boolean(exp.active || exp.busy));
                 ui.visible('DIAG_LOG_QR', Boolean(!st.active && exp.active && !exp.busy && !exp.error && exp.qrPng));
             }
+            const recCrashTag = getLanguage() === 'zh-CN'
+                ? ' [含崩溃前记录] '
+                : (getLanguage() === 'zh-TW' ? ' [含崩潰前記錄] ' : ' [includes pre-crash trace] ');
             const recDesc = st.active
-                ? (tr('Recording') + ' (' + Math.ceil(st.remainSec / 60) + 'm | ' + st.events + ' ev / ' + st.frames + ' img)')
+                ? (tr('Recording') + (st.recovered ? recCrashTag : ' ') +
+                    '(' + (st.totalElapsedSec > 0 ? (Math.ceil(st.totalElapsedSec / 60) + 'm total / ') : '') +
+                    Math.ceil(st.remainSec / 60) + 'm left | ' + st.events + ' ev / ' + st.frames + ' img)')
                 : tr('Recording Idle');
             let expDesc = tr('Phone QR idle');
             if (exp.busy) expDesc = tr('Packing logs...');

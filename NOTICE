@@ -57,6 +57,7 @@ UPSTREAM & THIRD-PARTY ATTRIBUTIONS
 - robertnisipeanu/idrive-apps (cluster-render client/protocol/kit): MPL-2.0
 - robertnisipeanu/idrive-apps (cluster-render service, waze-on-cluster, robertn_waze_cluster): GPL-3.0-or-later
 - jpeg-js 0.4.4 (jpeg_decoder.js): Apache-2.0 / BSD-3-Clause
+- stb_image v2.34 (native/cockpit-cid-vision/stb_image.h, nothings/stb@21866938): Public Domain / MIT License
 - Ubuntu Font (kit/fonts/*.json): Ubuntu Font Licence 1.0
 - Noto Sans & Noto Sans CJK (latin_auto.pack, cjk_gothic.pack): SIL Open Font License 1.1
 - Cockpit Hangul (subset of Nanum Gothic Regular, Copyright (c) 2010 NHN Corporation): SIL Open Font License 1.1

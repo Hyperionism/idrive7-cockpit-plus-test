@@ -942,6 +942,22 @@ function collectAndPack(opts) {
                 }
             }
         } catch (e) { /* ignore */ }
+        // Pre-crash snapshot frames preserved across process restart
+        try {
+            const preCrashDir = path.join(diagDir, 'frames_pre_crash');
+            if (fs.existsSync(preCrashDir)) {
+                const pcImgs = fs.readdirSync(preCrashDir)
+                    .filter((n) => /^(?:cid|junc|lane)_.*\.png$/.test(n))
+                    .sort()
+                    .slice(-12);
+                if (pcImgs.length) {
+                    mkdirp(path.join(stageDir, 'frames_pre_crash'));
+                    for (let i = 0; i < pcImgs.length; i++) {
+                        safeCopyBinary(path.join(preCrashDir, pcImgs[i]), path.join(stageDir, 'frames_pre_crash', pcImgs[i]), 512 * 1024);
+                    }
+                }
+            }
+        } catch (e) { /* ignore */ }
 
         // System info + journalctl logs (Linux MGU only)
         if (process.platform === 'linux') {

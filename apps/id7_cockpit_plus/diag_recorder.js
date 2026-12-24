@@ -124,6 +124,10 @@ class DiagRecorder {
         this.expiresAt = 0;
         this.eventsWritten = 0;
         this.framesWritten = 0;
+        this._recoveredFromCrash = false;
+        this._priorStartTs = 0;
+        this._priorSegments = 0;
+        this._preCrashFrames = 0;
         this._queue = [];
         this._lastFlushMs = 0;
         this._lastSnapMs = 0;
@@ -148,6 +152,11 @@ class DiagRecorder {
         if (this.active) return true;
         this.active = true;
         this.startedAt = now;
+        const prior = this._inspectPriorTrace();
+        this._recoveredFromCrash = prior.recovered;
+        this._priorStartTs = prior.startTs;
+        this._priorSegments = prior.segments;
+        this._preCrashFrames = this._countPreCrashFrames();
         this._junctionStart = 0; this._junctionEpoch = null;
         // Peak accepted decoded RGBA output size (convertedKB) during this recording; rejected decodes report 0.
         this._coverPeakKB = 0;
@@ -206,13 +215,131 @@ class DiagRecorder {
         this._lastCoverDiagAt = 0;
         this._preview = this._perf = null;
         this._coverPeakKB = 0;
-        this._durationSec = Math.max(0,Math.round((now-this.startedAt)/1000));
-        this.recordEvent('rec_stop', { reason: reason || 'manual', events: this.eventsWritten, frames: this.framesWritten }, now);
+        this._durationSec = this._priorStartTs > 0
+            ? Math.max(0, Math.round((now - this._priorStartTs) / 1000))
+            : Math.max(0, Math.round((now - this.startedAt) / 1000));
+        this.recordEvent('rec_stop', {
+            reason: reason || 'manual',
+            events: this.eventsWritten,
+            frames: this.framesWritten,
+            recovered: Boolean(this._recoveredFromCrash),
+            priorSegments: this._priorSegments || 0,
+            totalElapsedSec: this._durationSec,
+        }, now);
         this.flush(now);
         this.active = false;
         this.expiresAt = 0;
+        if (reason === 'manual' || reason === 'ttl_30m') {
+            this._recoveredFromCrash = false;
+            this._priorStartTs = 0;
+            this._priorSegments = 0;
+        }
         this._hasTraceCheckedAt = 0;
         return true;
+    }
+
+    _readChunk(filePath, fromEnd, maxBytes) {
+        try {
+            if (!filePath || !fs.existsSync(filePath)) return '';
+            const st = fs.statSync(filePath);
+            if (!st.isFile() || st.size <= 0) return '';
+            const len = Math.min(st.size, maxBytes);
+            const off = fromEnd ? Math.max(0, st.size - len) : 0;
+            const buf = Buffer.allocUnsafe(len);
+            const fd = fs.openSync(filePath, 'r');
+            try {
+                const n = fs.readSync(fd, buf, 0, len, off);
+                return buf.slice(0, n).toString('utf8');
+            } finally {
+                fs.closeSync(fd);
+            }
+        } catch (e) {
+            return '';
+        }
+    }
+
+    _inspectPriorTrace() {
+        const res = { recovered: false, startTs: 0, segments: 0 };
+        if (!this.tracePath) return res;
+        const tailText = this._readChunk(this.tracePath, true, 16384);
+        if (!tailText) return res;
+        const tailLines = tailText.split('\n');
+        let lastKind = '';
+        let lastReason = '';
+        let lastStartTs = 0;
+        for (let i = 0; i < tailLines.length; i++) {
+            const ln = tailLines[i].trim();
+            if (!ln || ln.charAt(0) !== '{') continue;
+            let obj = null;
+            try { obj = JSON.parse(ln); } catch (e) { continue; }
+            if (!obj || typeof obj.k !== 'string') continue;
+            lastKind = obj.k;
+            if (obj.k === 'rec_stop') lastReason = (obj.d && obj.d.reason) ? String(obj.d.reason) : '';
+            if (obj.k === 'rec_start' && typeof obj.ts === 'number') {
+                lastStartTs = obj.ts;
+                res.segments++;
+            }
+        }
+        // Only treat the previous session as interrupted when it did NOT end with manual/ttl rec_stop.
+        const interrupted = Boolean(lastKind && !(lastKind === 'rec_stop' && (lastReason === 'manual' || lastReason === 'ttl_30m')));
+        if (!interrupted) return res;
+        res.recovered = true;
+        const headPath = fs.existsSync(this.tracePath + '.1') ? (this.tracePath + '.1') : this.tracePath;
+        const headText = this._readChunk(headPath, false, 16384);
+        const headLines = headText.split('\n');
+        for (let i = 0; i < headLines.length; i++) {
+            const ln = headLines[i].trim();
+            if (!ln || ln.charAt(0) !== '{') continue;
+            let obj = null;
+            try { obj = JSON.parse(ln); } catch (e) { continue; }
+            if (obj && obj.k === 'rec_start' && typeof obj.ts === 'number') {
+                res.startTs = obj.ts;
+                break;
+            }
+        }
+        if (!res.startTs && lastStartTs) res.startTs = lastStartTs;
+        if (res.segments < 1) res.segments = 1;
+        return res;
+    }
+
+    _countPreCrashFrames() {
+        const dstDir = path.join(this.diagDir, 'frames_pre_crash');
+        try {
+            if (!fs.existsSync(dstDir)) return 0;
+            return fs.readdirSync(dstDir).filter((n) => /^(?:cid|junc|lane)_.*\.png$/.test(n)).length;
+        } catch (e) {
+            return 0;
+        }
+    }
+
+    _snapshotPreCrashFrames() {
+        if (!this.framesDir || !this.diagDir) return 0;
+        try {
+            if (!fs.existsSync(this.framesDir)) return 0;
+            const srcFiles = fs.readdirSync(this.framesDir)
+                .filter((n) => /^(?:cid|junc|lane)_.*\.png$/.test(n))
+                .sort();
+            if (!srcFiles.length) return 0;
+            const dstDir = path.join(this.diagDir, 'frames_pre_crash');
+            ensureDir(dstDir);
+            const oldFiles = fs.readdirSync(dstDir);
+            for (let i = 0; i < oldFiles.length; i++) {
+                try { fs.unlinkSync(path.join(dstDir, oldFiles[i])); } catch (e) { /* ignore */ }
+            }
+            const keep = srcFiles.slice(Math.max(0, srcFiles.length - 12));
+            let copied = 0;
+            for (let i = 0; i < keep.length; i++) {
+                const sp = path.join(this.framesDir, keep[i]);
+                const st = fs.statSync(sp);
+                if (!st.isFile() || st.size <= 0 || st.size > 512 * 1024) continue;
+                fs.writeFileSync(path.join(dstDir, keep[i]), fs.readFileSync(sp));
+                copied++;
+            }
+            this._preCrashFrames = copied;
+            return copied;
+        } catch (e) {
+            return 0;
+        }
     }
 
     _probeTraceFilesOnDisk() {
@@ -246,6 +373,13 @@ class DiagRecorder {
             remainSec,
             events: this.eventsWritten,
             frames: this.framesWritten,
+            recovered: Boolean(this._recoveredFromCrash),
+            priorStartTs: this._priorStartTs || 0,
+            priorSegments: this._priorSegments || 0,
+            totalElapsedSec: this.active
+                ? Math.max(0, Math.round((now - (this._priorStartTs || this.startedAt || now)) / 1000))
+                : (this._durationSec || 0),
+            preCrashFrames: this._preCrashFrames || 0,
             exportState: this._exportState,
         };
     }
@@ -677,10 +811,12 @@ class DiagRecorder {
             mpRawCoverKB: Math.round(mpRawCoverBytes / 1024),
         }, now);
         this.flush(now);
+        this._snapshotPreCrashFrames();
         return true;
     }
 
     shutdown() {
+        if (this.active) this._snapshotPreCrashFrames();
         this.stop('shutdown', Date.now());
         if (this._exportState.active || this._exportState.busy) {
             this.stopExportServer();

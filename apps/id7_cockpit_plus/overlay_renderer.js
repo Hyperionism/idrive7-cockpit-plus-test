@@ -5452,12 +5452,13 @@ class OverlayRenderer {
         const srcW = Math.max(1, maxX - minX + 1);
         const srcH = Math.max(1, maxY - minY + 1);
 
-        // Normalize every cutout (1-lane .. 5-lane) to a consistent crisp optical arrow height
+        // Normalize every cutout (1-lane .. 5-lane) to a consistent crisp optical arrow height.
+        // Cap upscaling so transiently bottom-clipped cutouts never stretch into short fat arrows.
         const targetH = mode === 'cluster'
             ? clamp(38, 24, dh - 16)
             : clamp(34, 22, dh - 10);
         const maxW = mode === 'cluster' ? Math.max(24, dw - 28) : Math.max(24, dw - 16);
-        const scale = Math.min(targetH / srcH, maxW / srcW);
+        const scale = Math.min(1.10, targetH / srcH, maxW / srcW);
         const tw = Math.max(1, Math.round(srcW * scale));
         const th = Math.max(1, Math.round(srcH * scale));
         const ox = Math.floor((dw - tw) / 2);

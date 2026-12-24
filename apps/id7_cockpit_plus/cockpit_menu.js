@@ -34,6 +34,7 @@ const names = {
     diagModeBasic: ['Basic logs only (record first for issues)', '当前仅含基础日志（排障请先录制）', '目前僅含基礎日誌（排障請先錄製）'],
     diagModeFull: ['Full trace ready to export', '已录制全量轨迹，可直接导出', '已錄製全量軌跡，可直接匯出'],
     diagModeRec: ['Recording full diagnostic logs', '全量诊断日志录制中', '全量診斷日誌錄製中'],
+    diagModeRecCrash: ['Recording (includes pre-crash trace)', '录制中（含崩溃前记录）', '錄製中（含崩潰前記錄）'],
     diagDiff1: ['Basic: snapshot, system logs & saved traces', '基础日志：含快照、系统日志及已有轨迹', '基礎日誌：含快照、系統日誌及已有軌跡'],
     diagDiff2: ['Full: record -> reproduce -> stop & export', '全量日志：先录制复现问题再导出', '全量日誌：先錄製復現問題再匯出'],
     calibBox: ['Crosshair (30s)', '十字准星', '十字準星'],
@@ -334,6 +335,8 @@ function createMenu(ctx, actions) {
             const st = actions.recording();
             data.active = st.active;
             data.hasTrace = Boolean(st.hasTrace || st.active);
+            data.recovered = Boolean(st.recovered);
+            data.totalElapsedSec = st.totalElapsedSec || 0;
             const ex = st.exportState || {};
             data.busy = !!ex.busy; data.failed = !!ex.error;
             data.url = !st.active && ex.active && !ex.busy && !ex.error ? ex.url : '';
@@ -1013,7 +1016,9 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
             cv.fillRect(578, fy + 14, 658, 1, '#1f3042');
         });
         if (diag) {
-            const badgeText = data.active ? word('diagModeRec') : (data.hasTrace ? word('diagModeFull') : word('diagModeBasic'));
+            const badgeText = data.active
+                ? (data.recovered ? word('diagModeRecCrash') : word('diagModeRec'))
+                : (data.hasTrace ? word('diagModeFull') : word('diagModeBasic'));
             const badgeCol = data.active ? green : (data.hasTrace ? aqua : amber);
             const badgeBg = data.active ? '#0d261e' : (data.hasTrace ? '#0d2030' : '#261e0d');
             cv.roundRect(578, 258, 658, 34, 8, badgeBg);

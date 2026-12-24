@@ -1486,12 +1486,19 @@ async function testProcessesSnapshotPrivacyAndPacking() {
   assert.ok(!text.includes('TOP_SECRET_CMDLINE_TOKEN') && !text.includes('WBA12345678901234'), 'must never read or emit cmdline');
   assert.ok(text.includes('MemAvailable: 1200000 kB') && text.includes('load 12.34'), 'must include loadavg and meminfo');
 
-  // Verify collectAndPack embeds processes.txt when provided
+  // Verify collectAndPack embeds processes.txt and frames_pre_crash/*.png when provided
   const logsDir = path.join(tmp, 'logs');
+  const diagDir = path.join(tmp, 'diag');
+  const preCrashDir = path.join(diagDir, 'frames_pre_crash');
+  fs.mkdirSync(preCrashDir, { recursive: true });
+  const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+  fs.writeFileSync(path.join(preCrashDir, 'lane_001.png'), fakePng);
+  fs.writeFileSync(path.join(preCrashDir, 'cid_002.png'), fakePng);
+  fs.writeFileSync(path.join(preCrashDir, 'ignore.txt'), 'skip');
   const res = collectAndPack({
     logsDir,
     shmDir: path.join(tmp, 'shm'),
-    diagDir: path.join(tmp, 'diag'),
+    diagDir,
     framesDir: path.join(tmp, 'frames'),
     tracePath: path.join(tmp, 'trace.jsonl'),
     stageRoot: path.join(tmp, 'stage'),
@@ -1501,7 +1508,11 @@ async function testProcessesSnapshotPrivacyAndPacking() {
   if (!res.error && res.saved) {
     const tarList = childProcess.spawnSync('tar', ['-tzf', path.join(res.archiveDir, res.saved)], { encoding: 'utf8' });
     if (tarList.status === 0) {
-      assert.ok(String(tarList.stdout).includes('processes.txt'), 'exported archive must include processes.txt');
+      const listed = String(tarList.stdout);
+      assert.ok(listed.includes('processes.txt'), 'exported archive must include processes.txt');
+      assert.ok(listed.includes('frames_pre_crash/lane_001.png'), 'exported archive must include frames_pre_crash/lane_001.png');
+      assert.ok(listed.includes('frames_pre_crash/cid_002.png'), 'exported archive must include frames_pre_crash/cid_002.png');
+      assert.ok(!listed.includes('frames_pre_crash/ignore.txt'), 'exported archive must skip non-png files in frames_pre_crash');
     }
   }
   fs.rmSync(tmp, { recursive: true, force: true });

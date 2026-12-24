@@ -8678,11 +8678,11 @@ function inBox(x, y, box) {
         assert.strictEqual(mg.visible, true, 'offline-changed GPU marquee must reveal once drained');
         rReal.close();
 
-        // 8. app.json must keep default 192 MB budget (no memoryKB override), brakeIndicator default 'off', and synced 0.10.3 / 1.2.22 / 2.9.15 versions
+        // 8. app.json must keep default 192 MB budget (no memoryKB override), brakeIndicator default 'off', and synced 0.10.4 / 1.2.23 / 2.9.15 versions
         const appSpec2 = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'app.json'), 'utf8'));
         assert.strictEqual(appSpec2.memoryKB, undefined, 'app.json must NOT set memoryKB override');
-        assert.strictEqual(appSpec2.version, '0.10.3', 'app.json version must be 0.10.3');
-        assert.strictEqual(appSpec2.requires['cockpit-fullview'], '1.2.22', 'app.json must require cockpit-fullview 1.2.22');
+        assert.strictEqual(appSpec2.version, '0.10.4', 'app.json version must be 0.10.4');
+        assert.strictEqual(appSpec2.requires['cockpit-fullview'], '1.2.23', 'app.json must require cockpit-fullview 1.2.23');
         assert.strictEqual(appSpec2.requires['waze-on-cluster'], '2.9.15', 'app.json must require waze-on-cluster 2.9.15');
         const brakeItem = appSpec2.settings.find((it) => it && it.key === 'brakeIndicator');
         assert.strictEqual(brakeItem && brakeItem.default, 'off', 'brakeIndicator default in app.json must be off');
@@ -8820,6 +8820,192 @@ function inBox(x, y, box) {
         assert.strictEqual(hub.syncDemand({ enabled: true, brakeIndicator: 'off', displayTarget: 'hud', hudLine1: 'brake', iceChargeBar: false, vehicle: 'phev', widgetTrip: false }, {}).effReason, false, 'iceChargeBar=false must disable effReason polling');
         assert.strictEqual(hub.syncDemand({ enabled: true, brakeIndicator: 'bar_num', displayTarget: 'cluster', iceChargeBar: true, vehicle: 'phev', widgetTrip: false }, {}).effReason, true, 'iceChargeBar=true + brakeIndicator on must enable effReason');
         assert.strictEqual(hub.syncDemand({ enabled: true, brakeIndicator: 'off', displayTarget: 'cluster' }, { diagVisible: true }).brakeUds, true, 'forceAll (diagVisible) must override brakeIndicator=off');
+    });
+
+    await test('v0.10.4 regressions: coverFile repeat-PLAYING dedupe, crash trace recovery & clipped lane upscale cap', async () => {
+        const { MediaTracker } = require(path.join(APP_DIR, 'media_tracker'));
+        const { DiagRecorder } = require(path.join(APP_DIR, 'diag_recorder'));
+        const { OverlayRenderer } = require(path.join(APP_DIR, 'overlay_renderer'));
+        const { Canvas: KitCanvas } = require(path.join(ROOT, 'vendor', 'cauliflowermossgrape-idrive7-apps', 'kit', 'runtime', 'canvas'));
+
+        // 1. media_tracker: repeat PLAYING + lyric update on loaded coverFile must NOT re-read disk or bump _trackGen
+        const tmpCov = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-covfile-'));
+        try {
+            const cv = new KitCanvas(32, 32);
+            cv.fillRect(0, 0, 32, 32, '#2288ff');
+            const png1 = cv.png();
+            const f1 = path.join(tmpCov, 'cover1.png');
+            const f2 = path.join(tmpCov, 'cover2.png');
+            fs.writeFileSync(f1, png1);
+            fs.writeFileSync(f2, png1);
+            const mt = new MediaTracker({});
+            let loadCalls = 0;
+            const origLoad = mt._loadCoverFile.bind(mt);
+            mt._loadCoverFile = (...args) => { loadCalls++; return origLoad(...args); };
+            const u1 = 'file://' + f1;
+            const u2 = 'file://' + f2;
+            const waitCover = () => new Promise((resolve) => {
+                let tries = 0;
+                const poll = () => {
+                    if ((mt.cover && mt._mpInstances.CarPlayMedia && mt._mpInstances.CarPlayMedia.meta && mt._mpInstances.CarPlayMedia.meta.coverKey) || tries++ >= 40) return resolve();
+                    setTimeout(poll, 10);
+                };
+                poll();
+            });
+            mt.feedMediaPlayerMetadata([{ key: 3, value: 'Song A' }, { key: 5, value: 'Artist A' }, { key: 'COVER_ART', value: u1 }], 1000, 'CarPlayMedia');
+            mt.feedMediaPlayerState(1, 1050, 'CarPlayMedia');
+            await waitCover();
+            assert.ok(mt.cover && mt._coverOwnerInst === 'CarPlayMedia', 'initial coverFile must load and assign ownerInst');
+            const initialLoads = loadCalls;
+            const genBefore = mt._trackGen;
+            const keyBefore = mt._mpInstances.CarPlayMedia.meta.coverKey;
+            assert.ok(keyBefore, 'loaded coverFile must record coverKey on slot.meta');
+            // Lyric update keeps coverKey; repeat PLAYING heartbeats do NOT reload or bump _trackGen
+            mt.feedMediaPlayerMetadata([{ key: 3, value: 'Lyric Line 2' }, { key: 5, value: 'Artist A' }, { key: 'COVER_ART', value: u1 }], 2000, 'CarPlayMedia');
+            assert.strictEqual(mt._mpInstances.CarPlayMedia.meta.coverKey, keyBefore, 'lyric update must preserve coverKey for same coverFile');
+            mt.feedMediaPlayerState(1, 2100, 'CarPlayMedia');
+            mt.feedMediaPlayerState(1, 2500, 'CarPlayMedia');
+            assert.strictEqual(loadCalls, initialLoads, 'repeat PLAYING on loaded coverFile must NOT call _loadCoverFile again');
+            assert.strictEqual(mt._trackGen, genBefore, 'repeat PLAYING on loaded coverFile must NOT bump _trackGen');
+            // Even after LRU cache eviction, repeat PLAYING while cover is active must NOT re-read disk
+            mt.coverCache = [];
+            mt.feedMediaPlayerState(1, 2600, 'CarPlayMedia');
+            assert.strictEqual(loadCalls, initialLoads, 'evicted cache must NOT cause repeat PLAYING storm while cover is active');
+            // Changing coverFile clears old coverKey and triggers new load
+            mt.feedMediaPlayerMetadata([{ key: 3, value: 'Song B' }, { key: 5, value: 'Artist A' }, { key: 'COVER_ART', value: u2 }], 3000, 'CarPlayMedia');
+            assert.notStrictEqual(mt._mpInstances.CarPlayMedia.meta.coverKey, keyBefore, 'coverFileChanged must not keep old coverKey');
+            assert.ok(loadCalls > initialLoads, 'coverFileChanged must load new coverFile');
+            await waitCover();
+            mt.stop();
+        } finally {
+            fs.rmSync(tmpCov, { recursive: true, force: true });
+        }
+
+        // 2. diag_recorder: interrupted prior trace sets recovered=true, tracks totalElapsedSec, snapshots pre-crash frames, resets on manual stop
+        const tmpDiag = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-diag-rec-'));
+        try {
+            const framesDir = path.join(tmpDiag, 'frames');
+            const tracePath = path.join(tmpDiag, 'trace.jsonl');
+            fs.mkdirSync(framesDir, { recursive: true });
+            const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+            fs.writeFileSync(path.join(framesDir, 'lane_001.png'), fakePng);
+            fs.writeFileSync(path.join(framesDir, 'cid_002.png'), fakePng);
+            fs.writeFileSync(path.join(framesDir, 'ignore_me.txt'), 'nope');
+            fs.writeFileSync(tracePath, [
+                JSON.stringify({ ts: 1000000, k: 'rec_start', d: { version: '0.10.3' } }),
+                JSON.stringify({ ts: 1060000, k: 'snap', d: { speed: 40 } }),
+                JSON.stringify({ ts: 1120000, k: 'shutdown', d: { reason: 'MainApp' } }),
+            ].join('\n') + '\n', 'utf8');
+            const dr1 = new DiagRecorder({ diagDir: tmpDiag, tracePath, framesDir, shmDir: path.join(tmpDiag, 'shm') });
+            dr1.active = true;
+            dr1.recordShutdownSnapshot({ reason: 'MainApp' }, 1120000);
+            const pcDir = path.join(tmpDiag, 'frames_pre_crash');
+            assert.ok(fs.existsSync(path.join(pcDir, 'lane_001.png')), 'shutdown snapshot must preserve lane_*.png');
+            assert.ok(fs.existsSync(path.join(pcDir, 'cid_002.png')), 'shutdown snapshot must preserve cid_*.png');
+            assert.ok(!fs.existsSync(path.join(pcDir, 'ignore_me.txt')), 'non-png files must NOT be copied to frames_pre_crash');
+
+            const dr2 = new DiagRecorder({ diagDir: tmpDiag, tracePath, framesDir, shmDir: path.join(tmpDiag, 'shm') });
+            dr2.start(1180000);
+            const stRec = dr2.getStatus(1240000);
+            assert.strictEqual(stRec.recovered, true, 'interrupted prior trace must set recovered=true');
+            assert.strictEqual(stRec.priorStartTs, 1000000, 'must carry forward priorStartTs');
+            assert.ok(stRec.priorSegments >= 1, 'must report priorSegments >= 1');
+            assert.strictEqual(stRec.totalElapsedSec, 240, 'totalElapsedSec must span from priorStartTs');
+            assert.strictEqual(stRec.preCrashFrames, 2, 'preCrashFrames must count preserved PNGs');
+            dr2.stop('manual', 1240000);
+            const stAfter = dr2.getStatus(1250000);
+            assert.strictEqual(stAfter.recovered, false, 'manual stop must clear recovered flag');
+        } finally {
+            fs.rmSync(tmpDiag, { recursive: true, force: true });
+        }
+
+        // 3. overlay_renderer: _paintCidLaneBar caps extreme upscale at 1.10x for short clipped cutouts
+        const rLane = new OverlayRenderer({ allowPanel: false, allowHud: false });
+        const sw = 120, sh = 20;
+        const rgba = Buffer.alloc(sw * sh * 4);
+        for (let y = 0; y < sh; y++) {
+            for (let x = 20; x < 100; x++) {
+                const o = (y * sw + x) * 4;
+                rgba[o] = 248; rgba[o + 1] = 248; rgba[o + 2] = 250; rgba[o + 3] = 255;
+            }
+        }
+        const cvLane = new KitCanvas(220, 64);
+        rLane._paintCidLaneBar(cvLane, rgba, sw, sh, { mode: 'hud' });
+        // Measure the arrow body only (neutral bright pixels, excluding the cyan underline bar 2px below)
+        let minY = 64, maxY = -1;
+        for (let y = 0; y < 64; y++) {
+            for (let x = 0; x < 220; x++) {
+                const o = (y * 220 + x) * 4;
+                if (cvLane.d[o + 3] >= 120 && cvLane.d[o] >= 200 && cvLane.d[o + 1] >= 200 && cvLane.d[o + 2] >= 200) {
+                    if (y < minY) minY = y;
+                    if (y > maxY) maxY = y;
+                }
+            }
+        }
+        const paintedH = maxY >= minY ? (maxY - minY + 1) : 0;
+        assert.ok(paintedH > 0 && paintedH <= 23, 'clipped 20px cutout arrow must cap upscale at 1.10x (~22px), got ' + paintedH);
+        rLane.close();
+
+        // 4. image_decode: decodeCoverThumbAsync uses native C++ cover.sock protocol (backend='cpp', convertedKB=0)
+        //    and seamlessly falls back to pure-JS decoder (backend='js_fallback') when unavailable or failing.
+        const net = require('net');
+        const imgMod = require(path.join(APP_DIR, 'image_decode'));
+        const probeEvents = [];
+        imgMod.setCoverProbe((ev) => probeEvents.push(ev));
+        const cvArt = new KitCanvas(32, 32);
+        cvArt.fillRect(0, 0, 32, 32, '#11cc44');
+        const artPng = cvArt.png();
+        const sockPath = process.platform === 'win32'
+            ? ('\\\\.\\pipe\\cockpit-cover-test-' + process.pid + '-' + Date.now())
+            : path.join(os.tmpdir(), 'cockpit-cover-test-' + process.pid + '.sock');
+        let returnErr = false;
+        const srv = net.createServer((conn) => {
+            const chunks = [];
+            let total = 0;
+            let expected = 0;
+            conn.on('data', (c) => {
+                chunks.push(c);
+                total += c.length;
+                if (!expected && total >= 16) {
+                    const h = Buffer.concat(chunks, total);
+                    assert.strictEqual(h.readUInt32LE(0), 0x31525643, 'request magic must be CVR1');
+                    expected = 16 + h.readUInt32LE(8);
+                }
+                if (expected && total >= expected) {
+                    const req = Buffer.concat(chunks, total);
+                    const outSide = req.readUInt16LE(4);
+                    const resp = Buffer.alloc(20 + (returnErr ? 0 : outSide * outSide * 4));
+                    resp.writeUInt32LE(0x314F5643, 0);
+                    resp.writeUInt16LE(returnErr ? 3 : 0, 4);
+                    resp.writeUInt16LE(returnErr ? 0 : outSide, 6);
+                    resp[8] = 17; resp[9] = 204; resp[10] = 68; resp[11] = 2;
+                    resp.writeUInt16LE(32, 12); resp.writeUInt16LE(32, 14);
+                    resp.writeUInt32LE(returnErr ? 0 : outSide * outSide * 4, 16);
+                    if (!returnErr) {
+                        for (let i = 20; i < resp.length; i += 4) {
+                            resp[i] = 17; resp[i + 1] = 204; resp[i + 2] = 68; resp[i + 3] = 255;
+                        }
+                    }
+                    conn.end(resp);
+                }
+            });
+        });
+        await new Promise((resolve) => srv.listen(sockPath, resolve));
+        try {
+            const cppThumb = await new Promise((resolve) => imgMod.decodeCoverThumbAsync(artPng, 32, { sockPath }, resolve));
+            assert.ok(cppThumb && cppThumb.w === 32 && cppThumb.h === 32 && cppThumb.d[1] === 204 && cppThumb.accent[1] === 204, 'cpp offload must return decoded RGBA & accent');
+            assert.strictEqual(probeEvents[probeEvents.length - 1].backend, 'cpp');
+            assert.strictEqual(probeEvents[probeEvents.length - 1].convertedKB, 0);
+
+            returnErr = true;
+            const fbThumb = await new Promise((resolve) => imgMod.decodeCoverThumbAsync(artPng, 32, { sockPath }, resolve));
+            assert.ok(fbThumb && fbThumb.w === 32 && fbThumb.d.length === 32 * 32 * 4, 'native error must fall back cleanly to JS decoder');
+            assert.strictEqual(probeEvents[probeEvents.length - 1].backend, 'js_fallback');
+        } finally {
+            imgMod.setCoverProbe(null);
+            await new Promise((resolve) => srv.close(() => resolve()));
+            if (process.platform !== 'win32') { try { fs.unlinkSync(sockPath); } catch (e) { /* ignore */ } }
+        }
     });
 
     console.log('\nAll ' + passed + ' tests passed.');

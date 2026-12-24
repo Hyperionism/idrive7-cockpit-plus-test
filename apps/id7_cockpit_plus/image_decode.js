@@ -6,9 +6,21 @@
  * Strict ES2017: no optional chaining, no ??.
  */
 
+const net = require('net');
 const zlib = require('zlib');
 let JpegMod = null;
 try { JpegMod = require('./jpeg_decoder'); } catch (e) { JpegMod = null; }
+
+const DEFAULT_COVER_SOCK = '/dev/shm/cockpit-vision/cover.sock';
+const COVER_REQ_MAGIC = 0x31525643;  // "CVR1" LE
+const COVER_RESP_MAGIC = 0x314F5643; // "CVO1" LE
+const COVER_REQ_HDR_BYTES = 16;
+const COVER_RESP_HDR_BYTES = 20;
+const COVER_MIN_SIDE = 16;
+const COVER_MAX_SIDE = 256;
+const COVER_NATIVE_BACKOFF_MS = 10000;
+const COVER_NATIVE_TIMEOUT_MS = 1500;
+let _nativeBackoffUntil = 0;
 
 const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_SIDE = 1600;
@@ -370,7 +382,7 @@ function shrinkSquare(rgba, sw, sh, side) {
 let coverProbe = null;
 function setCoverProbe(callback) { coverProbe = callback; }
 
-function decodeCoverThumb(buf, side) {
+function decodeCoverThumb(buf, side, backendTag) {
     const probe = coverProbe;
     const start = probe ? Date.now() : 0;
     const before = probe ? process.memoryUsage() : null;
@@ -381,11 +393,165 @@ function decodeCoverThumb(buf, side) {
         const dim = Buffer.isBuffer(buf) && imageSize(buf);
         const after = process.memoryUsage();
         probe({ ms: Date.now() - start, format: dim && dim.kind, w: dim && dim.w, h: dim && dim.h,
+            backend: backendTag || 'js',
             convertedKB: img ? Math.round(img.rgba.length / 1024) : 0,
             rssBefore: Math.round(before.rss / 1048576), rssAfter: Math.round(after.rss / 1048576),
             externalDeltaKB: Math.round(((after.external || 0) - (before.external || 0)) / 1024) });
     }
     return thumb;
+}
+
+function resetNativeCoverBackoff() {
+    _nativeBackoffUntil = 0;
+}
+
+function _decodeCoverNative(buf, size, opts, cb) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const sockPath = o.sockPath || DEFAULT_COVER_SOCK;
+    const timeoutMs = (typeof o.timeoutMs === 'number' && o.timeoutMs > 0) ? o.timeoutMs : COVER_NATIVE_TIMEOUT_MS;
+    const isCustomSock = Boolean(o.sockPath);
+    if (!isCustomSock && Date.now() < _nativeBackoffUntil) {
+        cb(new Error('backoff'), null);
+        return;
+    }
+    const hdr = Buffer.alloc(COVER_REQ_HDR_BYTES);
+    hdr.writeUInt32LE(COVER_REQ_MAGIC, 0);
+    hdr.writeUInt16LE(size, 4);
+    hdr.writeUInt16LE(0, 6);
+    hdr.writeUInt32LE(buf.length, 8);
+    hdr.writeUInt32LE(0, 12);
+
+    let done = false;
+    let sock = null;
+    const chunks = [];
+    let totalBytes = 0;
+    let expectedTotal = 0;
+    const finish = (err, thumb, meta) => {
+        if (done) return;
+        done = true;
+        if (sock) {
+            try { sock.destroy(); } catch (e) { /* ignore */ }
+            sock = null;
+        }
+        cb(err, thumb, meta);
+    };
+
+    try {
+        sock = net.createConnection(sockPath);
+    } catch (e) {
+        if (!isCustomSock) _nativeBackoffUntil = Date.now() + COVER_NATIVE_BACKOFF_MS;
+        finish(e, null);
+        return;
+    }
+    sock.setTimeout(timeoutMs);
+    sock.once('timeout', () => {
+        finish(new Error('timeout'), null);
+    });
+    sock.once('error', (err) => {
+        const code = err && err.code;
+        if (!isCustomSock && (code === 'ENOENT' || code === 'ECONNREFUSED' || code === 'EACCES' || code === 'ENOTSOCK')) {
+            _nativeBackoffUntil = Date.now() + COVER_NATIVE_BACKOFF_MS;
+        }
+        finish(err || new Error('sock_err'), null);
+    });
+    sock.once('connect', () => {
+        try {
+            sock.write(hdr);
+            sock.end(buf);
+        } catch (e) {
+            finish(e, null);
+        }
+    });
+    sock.on('data', (chunk) => {
+        if (done || !chunk || !chunk.length) return;
+        chunks.push(chunk);
+        totalBytes += chunk.length;
+        if (expectedTotal === 0 && totalBytes >= COVER_RESP_HDR_BYTES) {
+            const head = Buffer.concat(chunks, totalBytes);
+            if (head.readUInt32LE(0) !== COVER_RESP_MAGIC) {
+                finish(new Error('bad_magic'), null);
+                return;
+            }
+            const status = head.readUInt16LE(4);
+            const rgbaLen = head.readUInt32LE(16);
+            if (status !== 0 || rgbaLen !== size * size * 4) {
+                finish(new Error('decode_status_' + status), null);
+                return;
+            }
+            expectedTotal = COVER_RESP_HDR_BYTES + rgbaLen;
+        }
+        if (expectedTotal > 0 && totalBytes > expectedTotal) {
+            finish(new Error('resp_overflow'), null);
+            return;
+        }
+        if (expectedTotal > 0 && totalBytes === expectedTotal) {
+            const full = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, expectedTotal);
+            const outSide = full.readUInt16LE(6);
+            if (outSide !== size) {
+                finish(new Error('bad_side'), null);
+                return;
+            }
+            const accent = [full[8], full[9], full[10]];
+            const fmtCode = full[11];
+            const srcW = full.readUInt16LE(12);
+            const srcH = full.readUInt16LE(14);
+            const d = Buffer.allocUnsafe(size * size * 4);
+            full.copy(d, 0, COVER_RESP_HDR_BYTES, COVER_RESP_HDR_BYTES + size * size * 4);
+            finish(null, { w: size, h: size, d, accent }, {
+                format: fmtCode === 1 ? 'jpeg' : (fmtCode === 2 ? 'png' : null),
+                w: srcW || null,
+                h: srcH || null,
+            });
+        }
+    });
+    sock.once('end', () => {
+        if (!done) finish(new Error('truncated'), null);
+    });
+}
+
+function decodeCoverThumbAsync(buf, side, opts, cb) {
+    const callback = typeof opts === 'function' ? opts : cb;
+    const o = (opts && typeof opts === 'object') ? opts : {};
+    const size = side || 176;
+    if (typeof callback !== 'function') return;
+    if (!Buffer.isBuffer(buf) || buf.length < 16 || buf.length > MAX_BYTES || size < COVER_MIN_SIDE || size > COVER_MAX_SIDE) {
+        callback(null);
+        return;
+    }
+    const dim = imageSize(buf);
+    if (!dim || dim.w > MAX_SIDE || dim.h > MAX_SIDE || (dim.kind !== 'jpeg' && dim.kind !== 'png')) {
+        callback(null);
+        return;
+    }
+    const probe = coverProbe;
+    const start = probe ? Date.now() : 0;
+    const before = probe ? process.memoryUsage() : null;
+    if (o.allowNative === false) {
+        callback(decodeCoverThumb(buf, size, 'js'));
+        return;
+    }
+    _decodeCoverNative(buf, size, o, (err, thumb, meta) => {
+        if (!err && thumb) {
+            if (probe) {
+                const after = process.memoryUsage();
+                probe({
+                    ms: Date.now() - start,
+                    format: (meta && meta.format) || dim.kind,
+                    w: (meta && meta.w) || dim.w,
+                    h: (meta && meta.h) || dim.h,
+                    backend: 'cpp',
+                    convertedKB: 0,
+                    rssBefore: Math.round(before.rss / 1048576),
+                    rssAfter: Math.round(after.rss / 1048576),
+                    externalDeltaKB: Math.round(((after.external || 0) - (before.external || 0)) / 1024),
+                });
+            }
+            callback(thumb);
+            return;
+        }
+        // Seamless fallback to pure-JS decoder when native cover.sock is absent, older, or times out.
+        callback(decodeCoverThumb(buf, size, 'js_fallback'));
+    });
 }
 
 function smoothstep(e0, e1, x) {
@@ -732,6 +898,9 @@ module.exports = {
     decodeImage,
     shrinkSquare,
     decodeCoverThumb,
+    decodeCoverThumbAsync,
+    resetNativeCoverBackoff,
+    DEFAULT_COVER_SOCK,
     setCoverProbe,
     buildStockBackdrop,
     buildWingJunctionImage,

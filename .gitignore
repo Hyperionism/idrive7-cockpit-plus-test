@@ -19,4 +19,5 @@ bench/assets/*.png
 
 # Local native test & build binaries
 native/cockpit-cid-vision/test_vision_core
+native/cockpit-cid-vision/test_cover_decode
 native/cockpit-cid-vision/cockpit-cid-vision

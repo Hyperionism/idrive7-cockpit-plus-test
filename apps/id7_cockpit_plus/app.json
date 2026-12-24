@@ -2,7 +2,7 @@
   "id": "id7_cockpit_plus",
   "title": "Cockpit+",
   "description": "Cockpit+ for BMW iDrive 7 (KOMBI4 + HUD): calibrated KOMBI4 bezel SDF FullView with 340/7 halo & custom fade width, symmetric Center Small Map (0x203), Pure Stock 0x100+0x200 mode, smooth BC card cycling, camera-clearance turn card & ETA pill, and bold HUD navigation",
-  "version": "0.10.3",
+  "version": "0.10.4",
   "autostart": true,
   "license": "GPL-3.0-only",
   "vendor": "idrive7-cockpit-plus",
@@ -71,6 +71,7 @@
     "- robertnisipeanu/idrive-apps (cluster-render client/protocol/kit): MPL-2.0",
     "- robertnisipeanu/idrive-apps (cluster-render service, waze-on-cluster, robertn_waze_cluster): GPL-3.0-or-later",
     "- jpeg-js 0.4.4 (jpeg_decoder.js): Apache-2.0 / BSD-3-Clause",
+    "- stb_image v2.34 (native/cockpit-cid-vision/stb_image.h, nothings/stb@21866938): Public Domain / MIT License",
     "- Ubuntu Font (kit/fonts/*.json): Ubuntu Font Licence 1.0",
     "- Noto Sans & Noto Sans CJK (latin_auto.pack, cjk_gothic.pack): SIL Open Font License 1.1",
     "- Cockpit Hangul (subset of Nanum Gothic Regular, Copyright (c) 2010 NHN Corporation): SIL Open Font License 1.1",
@@ -183,7 +184,7 @@
   "requires": {
     "cluster-render": "2.9.12",
     "waze-on-cluster": "2.9.15",
-    "cockpit-fullview": "1.2.22"
+    "cockpit-fullview": "1.2.23"
   },
   "signals": {
     "de.bmw.infotainment.controlelements.FrontCCU": {

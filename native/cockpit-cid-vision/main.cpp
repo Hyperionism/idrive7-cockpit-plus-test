@@ -7,6 +7,7 @@
 // and sleeping with 0% CPU / 0 wakeups (Linux inotify) whenever dormant.
 
 #include "vision_core.h"
+#include "cover_decode.h"
 
 #include <cerrno>
 #include <csignal>
@@ -19,8 +20,10 @@
 #include <spawn.h>
 #include <string>
 #include <sys/inotify.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -550,6 +553,145 @@ bool captureSingleFrame(const std::string &shmDir, std::vector<uint8_t> *frameBu
     return true;
 }
 
+class CoverSocketServer {
+public:
+    explicit CoverSocketServer(const std::string &sockPath) : path_(sockPath) {
+        listenFd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (listenFd_ < 0) return;
+        struct sockaddr_un addr;
+        std::memset(&addr, 0, sizeof(addr));
+        if (path_.size() >= sizeof(addr.sun_path)) {
+            ::close(listenFd_);
+            listenFd_ = -1;
+            return;
+        }
+        addr.sun_family = AF_UNIX;
+        std::strncpy(addr.sun_path, path_.c_str(), sizeof(addr.sun_path) - 1);
+        ::unlink(path_.c_str());
+        if (::bind(listenFd_, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0 ||
+            ::listen(listenFd_, 8) != 0) {
+            ::close(listenFd_);
+            listenFd_ = -1;
+            return;
+        }
+        ::chmod(path_.c_str(), 0666);
+    }
+
+    ~CoverSocketServer() {
+        if (listenFd_ >= 0) {
+            ::close(listenFd_);
+            ::unlink(path_.c_str());
+        }
+    }
+
+    int fd() const { return listenFd_; }
+
+    // Accepts and services all queued cover decode requests (bounded per-connection timeout).
+    void servicePending() {
+        if (listenFd_ < 0) return;
+        for (int served = 0; served < 4 && !gStop; ++served) {
+            const int cfd = ::accept4(listenFd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            if (cfd < 0) break;
+            handleClient(cfd);
+            ::close(cfd);
+        }
+    }
+
+    // Waits up to timeoutMs while immediately servicing any incoming cover decode request.
+    void waitOrService(int64_t timeoutMs) {
+        if (listenFd_ < 0) {
+            if (timeoutMs > 0) ::usleep((useconds_t)(timeoutMs * 1000));
+            return;
+        }
+        const int64_t deadline = nowMs() + std::max<int64_t>(0, timeoutMs);
+        while (!gStop) {
+            const int64_t rem = deadline - nowMs();
+            if (rem <= 0) break;
+            struct pollfd pfd{listenFd_, POLLIN, 0};
+            const int pr = ::poll(&pfd, 1, (int)std::min<int64_t>(rem, 1000));
+            if (pr > 0 && (pfd.revents & POLLIN)) {
+                servicePending();
+            } else if (pr <= 0) {
+                break;
+            }
+        }
+    }
+
+private:
+    static bool readExact(int fd, uint8_t *dst, size_t len, int64_t deadlineMs) {
+        size_t got = 0;
+        while (got < len && !gStop) {
+            const int64_t rem = deadlineMs - nowMs();
+            if (rem <= 0) return false;
+            struct pollfd pfd{fd, POLLIN, 0};
+            const int pr = ::poll(&pfd, 1, (int)std::min<int64_t>(rem, 1000));
+            if (pr <= 0) {
+                if (pr < 0 && errno == EINTR) continue;
+                return false;
+            }
+            const ssize_t n = ::read(fd, dst + got, len - got);
+            if (n > 0) {
+                got += (size_t)n;
+            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                continue;
+            } else {
+                return false;
+            }
+        }
+        return got == len;
+    }
+
+    static bool writeAll(int fd, const uint8_t *src, size_t len, int64_t deadlineMs) {
+        size_t sent = 0;
+        while (sent < len && !gStop) {
+            const int64_t rem = deadlineMs - nowMs();
+            if (rem <= 0) return false;
+            struct pollfd pfd{fd, POLLOUT, 0};
+            const int pr = ::poll(&pfd, 1, (int)std::min<int64_t>(rem, 1000));
+            if (pr <= 0) {
+                if (pr < 0 && errno == EINTR) continue;
+                return false;
+            }
+            const ssize_t n = ::write(fd, src + sent, len - sent);
+            if (n > 0) {
+                sent += (size_t)n;
+            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                continue;
+            } else {
+                return false;
+            }
+        }
+        return sent == len;
+    }
+
+    static void handleClient(int cfd) {
+        const int64_t deadline = nowMs() + 1500;
+        uint8_t hdr[cockpit_cover::kCoverReqHeaderSize];
+        cockpit_cover::CoverResult res;
+        std::vector<uint8_t> resp;
+        if (!readExact(cfd, hdr, sizeof(hdr), deadline)) return;
+
+        uint16_t side = 0;
+        uint32_t dataLen = 0;
+        if (!cockpit_cover::parseCoverRequestHeader(hdr, sizeof(hdr), &side, &dataLen)) {
+            res.status = cockpit_cover::kCoverBadRequest;
+            cockpit_cover::encodeCoverResponse(res, &resp);
+            writeAll(cfd, resp.data(), resp.size(), deadline);
+            return;
+        }
+
+        std::vector<uint8_t> payload(dataLen);
+        if (!readExact(cfd, payload.data(), payload.size(), deadline)) return;
+        cockpit_cover::decodeCoverThumb(payload.data(), payload.size(), side, &res);
+        std::vector<uint8_t>().swap(payload);
+        cockpit_cover::encodeCoverResponse(res, &resp);
+        writeAll(cfd, resp.data(), resp.size(), deadline);
+    }
+
+    std::string path_;
+    int listenFd_ = -1;
+};
+
 class DormantWatcher {
 public:
     explicit DormantWatcher(const std::string &dir) {
@@ -562,18 +704,31 @@ public:
         if (inFd_ >= 0) ::close(inFd_);
     }
 
-    // Blocks with 0% CPU / 0 wakeups until control.json or another file in shmDir changes, or SIGTERM arrives.
-    void waitForChange() {
+    // Blocks with 0% CPU / 0 wakeups until control.json changes, a cover request arrives, or SIGTERM fires.
+    // Returns true if inotify fired (control state may have changed), false if only cover socket was serviced.
+    bool waitForChange(CoverSocketServer *coverServer) {
+        const int coverFd = coverServer ? coverServer->fd() : -1;
         if (inFd_ < 0 || wd_ < 0) {
-            ::usleep(2000000);
-            return;
+            if (coverServer) coverServer->waitOrService(2000);
+            else ::usleep(2000000);
+            return true;
         }
-        struct pollfd pfd{inFd_, POLLIN, 0};
-        const int pr = ::poll(&pfd, 1, -1);
-        if (pr > 0 && (pfd.revents & POLLIN)) {
+        struct pollfd pfds[2];
+        int nfds = 0;
+        pfds[nfds++] = {inFd_, POLLIN, 0};
+        if (coverFd >= 0) pfds[nfds++] = {coverFd, POLLIN, 0};
+        const int pr = ::poll(pfds, nfds, -1);
+        if (pr <= 0) return false;
+        bool fsChanged = false;
+        if (pfds[0].revents & POLLIN) {
             char buf[512];
             while (::read(inFd_, buf, sizeof(buf)) > 0) { /* drain events */ }
+            fsChanged = true;
         }
+        if (coverServer && nfds > 1 && (pfds[1].revents & POLLIN)) {
+            coverServer->servicePending();
+        }
+        return fsChanged;
     }
 
 private:
@@ -602,6 +757,7 @@ int main(int argc, char **argv) {
     cockpit_vision::VisionPipeline pipeline;
     ControlTracker ctrlTracker;
     DormantWatcher dormantWatcher(shmDir);
+    CoverSocketServer coverServer(shmDir + "/cover.sock");
 
     // On-demand frame buffer: allocated only while actively grabbing, freed (0 B) when dormant
     std::vector<uint8_t> frameBuf;
@@ -701,15 +857,16 @@ int main(int argc, char **argv) {
                                cockpit_vision::CardBox(), diag, lastPreviewTs, framesRead, "unknown");
                 lastStateWriteMs = now;
             }
-            // Zero-polling kernel inotify sleep: 0 wakeups/hour, 0% CPU, never blocks MGU deep sleep!
-            dormantWatcher.waitForChange();
+            // Zero-polling kernel inotify + cover.sock sleep: 0 wakeups/hour, 0% CPU, never blocks MGU deep sleep!
+            dormantWatcher.waitForChange(&coverServer);
             continue;
         }
 
+        coverServer.servicePending();
         wasActive = true;
         if (now < nextGrabAtMs) {
             const int64_t waitMs = std::min<int64_t>(200, nextGrabAtMs - now);
-            ::usleep((useconds_t)(waitMs * 1000));
+            coverServer.waitOrService(waitMs);
             continue;
         }
 
