@@ -1036,7 +1036,7 @@ class MediaTracker {
         return this._mpMatchesHmiTrack(meta, false, hmiInfo);
     }
 
-    _applyCoverBytes(_hintKey, buf, syncDecode, ownerInst, doneCb, immediateAsync) {
+    _applyCoverBytes(_hintKey, buf, syncDecode, ownerInst, doneCb, immediateAsync, expectedCoverFile) {
         if (!buf || buf.length < 16 || buf.length > MAX_BYTES || !hasImageMagic(buf)) {
             if (typeof doneCb === 'function') doneCb(false);
             return false;
@@ -1062,6 +1062,10 @@ class MediaTracker {
             this._coverOwnerInst = owner;
             const slotMeta = owner && this._mpInstances && this._mpInstances[owner] ? this._mpInstances[owner].meta : null;
             if (slotMeta) slotMeta.coverKey = key;
+            const fwCached = this._coverFileWatch;
+            if (fwCached && fwCached.inst === owner && fwCached.oldKey && key !== fwCached.oldKey) {
+                this._clearCoverFileWatch();
+            }
             if (changed) {
                 this.coverRev++;
                 this._notifyMediaChange('cover');
@@ -1084,13 +1088,20 @@ class MediaTracker {
             this._clearRawCoverForKey(key);
             this.cover = thumb;
             this._coverOwnerInst = owner;
-            if (slotMeta && this._mpInstances && this._mpInstances[owner] && this._mpInstances[owner].meta === slotMeta) {
-                slotMeta.coverKey = key;
+            if (owner && this._mpInstances && this._mpInstances[owner] && this._mpInstances[owner].meta) {
+                const curMeta = this._mpInstances[owner].meta;
+                if (curMeta === slotMeta || (expectedCoverFile && curMeta.coverFile === expectedCoverFile && reqGen === (this._trackGen || 0))) {
+                    curMeta.coverKey = key;
+                }
             }
             this.coverRev++;
             this._coverClearAt = 0;
             this._coverPending = false;
             this._coverUpdatedAt = Date.now();
+            const fw = this._coverFileWatch;
+            if (fw && fw.inst === owner && fw.oldKey && key !== fw.oldKey) {
+                this._clearCoverFileWatch();
+            }
             this._notifyMediaChange('cover');
             return true;
         };
@@ -1401,6 +1412,84 @@ class MediaTracker {
         }
     }
 
+    _clearCoverFileWatch() {
+        const w = this._coverFileWatch;
+        if (w && w.timer) {
+            clearTimeout(w.timer);
+            w.timer = null;
+        }
+        this._coverFileWatch = null;
+    }
+
+    _startCoverFileWatch(inst, filePath, oldKey) {
+        this._clearCoverFileWatch();
+        if (!inst || !filePath || this._stopped) return;
+        this._coverFileWatch = {
+            inst,
+            filePath,
+            oldKey: oldKey || '',
+            reqGen: this._trackGen || 0,
+            untilMs: Date.now() + 4000,
+            baseStat: null,
+            timer: null,
+            step: 0,
+            readsDone: 0,
+            statInFlight: false,
+        };
+        this._scheduleCoverFileWatch();
+    }
+
+    _scheduleCoverFileWatch() {
+        const w = this._coverFileWatch;
+        if (!w || this._stopped) return;
+        const delays = [250, 250, 400, 700];
+        if (w.step >= delays.length || Date.now() > w.untilMs) {
+            this._clearCoverFileWatch();
+            return;
+        }
+        const waitMs = delays[w.step++];
+        w.timer = setTimeout(() => {
+            w.timer = null;
+            if (this._stopped || this._coverFileWatch !== w) return;
+            if (w.reqGen !== (this._trackGen || 0) || Date.now() > w.untilMs || !this._canMpOwnCover(w.inst, null)) {
+                this._clearCoverFileWatch();
+                return;
+            }
+            if (this._coverFileInFlight || w.statInFlight) {
+                this._scheduleCoverFileWatch();
+                return;
+            }
+            const localPath = w.resolvedPath || String(w.filePath).replace(/^file:\/\/(?:localhost)?/i, '').trim();
+            if (!localPath || localPath.length > 360 || localPath.indexOf('..') >= 0) {
+                this._clearCoverFileWatch();
+                return;
+            }
+            w.statInFlight = true;
+            fs.stat(localPath, (err, st) => {
+                w.statInFlight = false;
+                if (this._stopped || this._coverFileWatch !== w) return;
+                if (w.reqGen !== (this._trackGen || 0) || Date.now() > w.untilMs || !this._canMpOwnCover(w.inst, null)) {
+                    this._clearCoverFileWatch();
+                    return;
+                }
+                if (err || !st || !st.isFile() || st.size <= 0 || st.size > MAX_BYTES) {
+                    this._scheduleCoverFileWatch();
+                    return;
+                }
+                const mt = typeof st.mtimeMs === 'number' ? st.mtimeMs : (st.mtime ? st.mtime.getTime() : 0);
+                const changed = Boolean(w.baseStat && (
+                    st.size !== w.baseStat.size || mt !== w.baseStat.mtimeMs || st.ino !== w.baseStat.ino
+                ));
+                if ((changed || !w.baseStat || w.readsDone < 3) && !this._coverFileInFlight) {
+                    w.readsDone++;
+                    this._loadCoverFile(w.filePath, false, w.inst);
+                }
+                this._scheduleCoverFileWatch();
+            });
+        }, waitMs);
+        if (w.timer && typeof w.timer.unref === 'function') w.timer.unref();
+    }
+
     _loadCoverFile(rawPath, allowRetry, ownerInst) {
         const scheme = diagScheme(rawPath);
         const filePath = typeof rawPath === 'string' ? rawPath.replace(/^file:\/\/(?:localhost)?/i, '').trim() : '';
@@ -1417,13 +1506,14 @@ class MediaTracker {
         const fseq = ++this._coverFileSeq;
         this._coverFileInFlight = true;
         this._coverFileOwner = owner;
+        this._coverFilePath = rawPath;
         if (this._coverFileRetryTimer) {
             clearTimeout(this._coverFileRetryTimer);
             this._coverFileRetryTimer = null;
         }
         const t0 = Date.now();
         const onFail = (reason) => {
-            if (fseq === this._coverFileSeq) { this._coverFileInFlight = false; this._coverFileOwner = ''; }
+            if (fseq === this._coverFileSeq) { this._coverFileInFlight = false; this._coverFileOwner = ''; this._coverFilePath = ''; }
             this._emitCoverDiag({ ev: 'file', ownerInst: owner, scheme, result: 'err', rejectReason: reason || 'read_err', ms: Date.now() - t0 });
             if (!allowRetry || this._stopped || fseq !== this._coverFileSeq) return;
             if (owner && (reqGen !== (this._trackGen || 0) || !this._canMpOwnCover(owner, null))) return;
@@ -1453,24 +1543,32 @@ class MediaTracker {
                     onFail(st && st.size > MAX_BYTES ? 'too_large' : 'read_err');
                     return;
                 }
+                const fw = this._coverFileWatch;
+                if (fw && fw.inst === owner && fw.filePath === rawPath) {
+                    if (!fw.resolvedPath) fw.resolvedPath = candidate;
+                    if (!fw.baseStat) {
+                        const mt = typeof st.mtimeMs === 'number' ? st.mtimeMs : (st.mtime ? st.mtime.getTime() : 0);
+                        fw.baseStat = { size: st.size, mtimeMs: mt, ino: st.ino };
+                    }
+                }
                 fs.readFile(candidate, (err2, buf) => {
                     if (err2 || !buf || fseq !== this._coverFileSeq || this._stopped) {
                         onFail('read_err');
                         return;
                     }
                     if (owner && (reqGen !== (this._trackGen || 0) || !this._canMpOwnCover(owner, null))) {
-                        if (fseq === this._coverFileSeq) this._coverFileInFlight = false;
+                        if (fseq === this._coverFileSeq) { this._coverFileInFlight = false; this._coverFileOwner = ''; this._coverFilePath = ''; }
                         this._emitCoverDiag({ ev: 'file', ownerInst: owner, scheme, hasBuf: true, bufLen: buf.length, magic: diagMagic(buf), result: 'rejected', rejectReason: 'stale_gen', ms: Date.now() - t0 });
                         return;
                     }
                     this._applyCoverBytes('file:' + candidate, buf, false, owner, (ok, reason) => {
-                        if (fseq === this._coverFileSeq) this._coverFileInFlight = false;
+                        if (fseq === this._coverFileSeq) { this._coverFileInFlight = false; this._coverFileOwner = ''; this._coverFilePath = ''; }
                         this._emitCoverDiag({
                             ev: 'file', ownerInst: owner, scheme, hasBuf: true, bufLen: buf.length, magic: diagMagic(buf),
                             result: ok ? 'ok' : 'rejected', rejectReason: ok ? 'none' : (reason || 'bad_magic'), ms: Date.now() - t0,
                         });
                         if (!ok && reason !== 'stale_gen') onFail('bad_magic');
-                    }, true);
+                    }, true, rawPath);
                 });
             });
         };
@@ -1516,6 +1614,7 @@ class MediaTracker {
         this._hmiProgStallSince = 0;
         this.playing = false;
         this._coverClearAt = 0;
+        this._clearCoverFileWatch();
         this._cancelCoverTimers();
         if (this.cover) {
             this.cover = null;
@@ -2081,8 +2180,9 @@ class MediaTracker {
         const isLyricOnlyUpdate = Boolean(prev && !artistChanged && !albumChanged && !coverFileChanged && prevArtist && parsed.artist === prevArtist && prev.title !== parsed.title);
 
         const rawCover = (parsed.coverBytes && hasImageMagic(parsed.coverBytes)) ? parsed.coverBytes : null;
+        const explicitTrackChange = Boolean(trackChanged && !isLyricOnlyUpdate);
         const preserveFileKey = Boolean(
-            !rawCover && parsed.coverFile && prev && !trackChanged && !coverFileChanged &&
+            !rawCover && parsed.coverFile && prev && !explicitTrackChange && !coverFileChanged &&
             prev.coverFile === parsed.coverFile && prev.coverKey
         );
         parsed.coverKey = rawCover ? fnv1aHex(rawCover) : (preserveFileKey ? prev.coverKey : '');
@@ -2111,6 +2211,7 @@ class MediaTracker {
             this._coverFileSeq++;
             this._coverFileInFlight = false;
             this._coverFileOwner = '';
+            this._coverFilePath = '';
             if (this._coverFileRetryTimer) {
                 clearTimeout(this._coverFileRetryTimer);
                 this._coverFileRetryTimer = null;
@@ -2141,10 +2242,22 @@ class MediaTracker {
             this.trackSinceMs = now;
         }
         if (rawCover) {
+            this._clearCoverFileWatch();
             this._applyCoverBytes('mp:' + slot.inst, rawCover, false, slot.inst);
-        } else if (parsed.coverFile && (coverFileChanged || !this.cover || this._coverPending)) {
-            this._loadCoverFile(parsed.coverFile, true, slot.inst);
-        } else if (trackChanged && !isLyricOnlyUpdate) {
+        } else if (parsed.coverFile) {
+            const sameFileInFlight = Boolean(
+                this._coverFileInFlight && this._coverFileOwner === slot.inst &&
+                this._coverFilePath === parsed.coverFile
+            );
+            if (explicitTrackChange || coverFileChanged) {
+                // Re-read on explicit track change so players overwriting the same file path update art.
+                this._clearCoverFileWatch();
+                this._loadCoverFile(parsed.coverFile, true, slot.inst);
+            } else if ((!this.cover || this._coverPending) && !sameFileInFlight) {
+                // Share a single in-flight read/decode across rapid lyric updates for the same track & file.
+                this._loadCoverFile(parsed.coverFile, true, slot.inst);
+            }
+        } else if (explicitTrackChange) {
             this._scheduleCoverRefetch({ inst: slot.inst });
         } else if (!this.cover && !this._pendingDecode && !this._coverFileInFlight && !this._hasRefetchCycleFor(slot.inst)) {
             this._scheduleCoverRefetch({ inst: slot.inst });
@@ -2186,10 +2299,15 @@ class MediaTracker {
             this._notifyMediaChange('mp_pause');
         }
         if (durationChanged || trackRestarted) {
+            const prevKey = (slot.meta && slot.meta.coverKey) || (this.cover && this.cover.id) || '';
             this._markTrackChanged();
             if (slot.meta && slot.meta.coverFile) {
+                // Open a bounded post-reset watch (4 ticks over ~1.6s) so any arrival order of
+                // new title / old last lyric / delayed file overwrite updates the cover once.
+                this._startCoverFileWatch(slot.inst, slot.meta.coverFile, prevKey);
                 this._loadCoverFile(slot.meta.coverFile, true, slot.inst);
             } else {
+                this._clearCoverFileWatch();
                 this._scheduleCoverRefetch();
             }
         }
@@ -2599,6 +2717,7 @@ class MediaTracker {
             clearTimeout(this._hmiEmptyTimer);
             this._hmiEmptyTimer = null;
         }
+        this._clearCoverFileWatch();
         this._cancelCoverTimers();
         for (let i = 0; i < this._subs.length; i++) {
             const s = this._subs[i];

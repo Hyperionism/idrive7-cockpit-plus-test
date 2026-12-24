@@ -1486,15 +1486,38 @@ async function testProcessesSnapshotPrivacyAndPacking() {
   assert.ok(!text.includes('TOP_SECRET_CMDLINE_TOKEN') && !text.includes('WBA12345678901234'), 'must never read or emit cmdline');
   assert.ok(text.includes('MemAvailable: 1200000 kB') && text.includes('load 12.34'), 'must include loadavg and meminfo');
 
-  // Verify collectAndPack embeds processes.txt and frames_pre_crash/*.png when provided
+  // Verify collectAndPack embeds processes.txt and session-scoped frames_pre_crash/*.png ONLY for interrupted sessions
   const logsDir = path.join(tmp, 'logs');
   const diagDir = path.join(tmp, 'diag');
   const preCrashDir = path.join(diagDir, 'frames_pre_crash');
   fs.mkdirSync(preCrashDir, { recursive: true });
+  const sidA = 'aaaaaaaaaaaaaaaa';
+  const sidOther = 'bbbbbbbbbbbbbbbb';
   const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
-  fs.writeFileSync(path.join(preCrashDir, 'lane_001.png'), fakePng);
-  fs.writeFileSync(path.join(preCrashDir, 'cid_002.png'), fakePng);
+  fs.writeFileSync(path.join(preCrashDir, 'session'), sidA);
+  fs.writeFileSync(path.join(preCrashDir, 'lane_100_' + sidA + '.png'), fakePng);
+  fs.writeFileSync(path.join(preCrashDir, 'cid_101_' + sidA + '.png'), fakePng);
+  fs.writeFileSync(path.join(preCrashDir, 'lane_102_' + sidOther + '.png'), fakePng);
   fs.writeFileSync(path.join(preCrashDir, 'ignore.txt'), 'skip');
+  // 1) Clean session_state.json -> must NOT export stale frames_pre_crash files
+  fs.writeFileSync(path.join(diagDir, 'session_state.json'), JSON.stringify({
+    session: sidOther, active: false, stopReason: 'manual', recovered: false, preCrashSession: '',
+  }));
+  const resClean = collectAndPack({
+    logsDir, shmDir: path.join(tmp, 'shm'), diagDir, framesDir: path.join(tmp, 'frames'),
+    tracePath: path.join(tmp, 'trace.jsonl'), stageRoot: path.join(tmp, 'stage_clean'),
+    version: '0.10.4', processesText: text,
+  });
+  if (!resClean.error && resClean.saved) {
+    const tarClean = childProcess.spawnSync('tar', ['-tzf', path.join(resClean.archiveDir, resClean.saved)], { encoding: 'utf8' });
+    if (tarClean.status === 0) {
+      assert.ok(!String(tarClean.stdout).includes('frames_pre_crash/'), 'clean session must NOT export stale frames_pre_crash files');
+    }
+  }
+  // 2) Interrupted session_state.json matching sidA -> exports ONLY sidA PNGs
+  fs.writeFileSync(path.join(diagDir, 'session_state.json'), JSON.stringify({
+    session: sidOther, active: true, stopReason: '', recovered: true, preCrashSession: sidA,
+  }));
   const res = collectAndPack({
     logsDir,
     shmDir: path.join(tmp, 'shm'),
@@ -1502,7 +1525,7 @@ async function testProcessesSnapshotPrivacyAndPacking() {
     framesDir: path.join(tmp, 'frames'),
     tracePath: path.join(tmp, 'trace.jsonl'),
     stageRoot: path.join(tmp, 'stage'),
-    version: '0.10.3',
+    version: '0.10.4',
     processesText: text,
   });
   if (!res.error && res.saved) {
@@ -1510,9 +1533,27 @@ async function testProcessesSnapshotPrivacyAndPacking() {
     if (tarList.status === 0) {
       const listed = String(tarList.stdout);
       assert.ok(listed.includes('processes.txt'), 'exported archive must include processes.txt');
-      assert.ok(listed.includes('frames_pre_crash/lane_001.png'), 'exported archive must include frames_pre_crash/lane_001.png');
-      assert.ok(listed.includes('frames_pre_crash/cid_002.png'), 'exported archive must include frames_pre_crash/cid_002.png');
+      assert.ok(listed.includes('frames_pre_crash/lane_100_' + sidA + '.png'), 'exported archive must include matching session lane_*.png');
+      assert.ok(listed.includes('frames_pre_crash/cid_101_' + sidA + '.png'), 'exported archive must include matching session cid_*.png');
+      assert.ok(!listed.includes('frames_pre_crash/lane_102_' + sidOther + '.png'), 'exported archive must NOT leak another session frame');
       assert.ok(!listed.includes('frames_pre_crash/ignore.txt'), 'exported archive must skip non-png files in frames_pre_crash');
+    }
+  }
+  // 3) Just-stopped recovered chain (main.js exportLogs manual stop before pack) -> MUST still export sidA PNGs
+  fs.writeFileSync(path.join(diagDir, 'session_state.json'), JSON.stringify({
+    session: sidOther, active: false, stopReason: 'manual', recovered: false, preCrashSession: '', exportPreCrashSession: sidA,
+  }));
+  const resAfterStop = collectAndPack({
+    logsDir, shmDir: path.join(tmp, 'shm'), diagDir, framesDir: path.join(tmp, 'frames'),
+    tracePath: path.join(tmp, 'trace.jsonl'), stageRoot: path.join(tmp, 'stage_after_stop'),
+    version: '0.10.4', processesText: text,
+  });
+  if (!resAfterStop.error && resAfterStop.saved) {
+    const tarAfter = childProcess.spawnSync('tar', ['-tzf', path.join(resAfterStop.archiveDir, resAfterStop.saved)], { encoding: 'utf8' });
+    if (tarAfter.status === 0) {
+      const listed = String(tarAfter.stdout);
+      assert.ok(listed.includes('frames_pre_crash/lane_100_' + sidA + '.png'), 'exportLogs manual stop of recovered chain must preserve sidA PNGs');
+      assert.ok(!listed.includes('frames_pre_crash/lane_102_' + sidOther + '.png'), 'exportLogs must NOT leak unrelated session frame');
     }
   }
   fs.rmSync(tmp, { recursive: true, force: true });

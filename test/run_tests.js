@@ -8881,15 +8881,21 @@ function inBox(x, y, box) {
             fs.rmSync(tmpCov, { recursive: true, force: true });
         }
 
-        // 2. diag_recorder: interrupted prior trace sets recovered=true, tracks totalElapsedSec, snapshots pre-crash frames, resets on manual stop
+        // 2. diag_recorder: session-scoped pre-crash frames, clean sleep/manual stops & accurate elapsed duration
         const tmpDiag = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-diag-rec-'));
         try {
             const framesDir = path.join(tmpDiag, 'frames');
             const tracePath = path.join(tmpDiag, 'trace.jsonl');
+            const pcDir = path.join(tmpDiag, 'frames_pre_crash');
             fs.mkdirSync(framesDir, { recursive: true });
             const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
-            fs.writeFileSync(path.join(framesDir, 'lane_001.png'), fakePng);
-            fs.writeFileSync(path.join(framesDir, 'cid_002.png'), fakePng);
+
+            // 2a. Legacy fallback (no session_state.json) interrupted trace with session-tagged frames
+            const sidLegacy = '1111111111111111';
+            const sidOther = '9999999999999999';
+            fs.writeFileSync(path.join(framesDir, 'lane_1000_' + sidLegacy + '.png'), fakePng);
+            fs.writeFileSync(path.join(framesDir, 'cid_1001_' + sidLegacy + '.png'), fakePng);
+            fs.writeFileSync(path.join(framesDir, 'lane_1002_' + sidOther + '.png'), fakePng);
             fs.writeFileSync(path.join(framesDir, 'ignore_me.txt'), 'nope');
             fs.writeFileSync(tracePath, [
                 JSON.stringify({ ts: 1000000, k: 'rec_start', d: { version: '0.10.3' } }),
@@ -8898,10 +8904,11 @@ function inBox(x, y, box) {
             ].join('\n') + '\n', 'utf8');
             const dr1 = new DiagRecorder({ diagDir: tmpDiag, tracePath, framesDir, shmDir: path.join(tmpDiag, 'shm') });
             dr1.active = true;
-            dr1.recordShutdownSnapshot({ reason: 'MainApp' }, 1120000);
-            const pcDir = path.join(tmpDiag, 'frames_pre_crash');
-            assert.ok(fs.existsSync(path.join(pcDir, 'lane_001.png')), 'shutdown snapshot must preserve lane_*.png');
-            assert.ok(fs.existsSync(path.join(pcDir, 'cid_002.png')), 'shutdown snapshot must preserve cid_*.png');
+            dr1.session = sidLegacy;
+            dr1.recordShutdownSnapshot({ reason: 'MainApp' }, null, 1120000);
+            assert.ok(fs.existsSync(path.join(pcDir, 'lane_1000_' + sidLegacy + '.png')), 'shutdown snapshot must preserve matching session lane_*.png');
+            assert.ok(fs.existsSync(path.join(pcDir, 'cid_1001_' + sidLegacy + '.png')), 'shutdown snapshot must preserve matching session cid_*.png');
+            assert.ok(!fs.existsSync(path.join(pcDir, 'lane_1002_' + sidOther + '.png')), 'shutdown snapshot must NOT copy frames from another session');
             assert.ok(!fs.existsSync(path.join(pcDir, 'ignore_me.txt')), 'non-png files must NOT be copied to frames_pre_crash');
 
             const dr2 = new DiagRecorder({ diagDir: tmpDiag, tracePath, framesDir, shmDir: path.join(tmpDiag, 'shm') });
@@ -8911,12 +8918,244 @@ function inBox(x, y, box) {
             assert.strictEqual(stRec.priorStartTs, 1000000, 'must carry forward priorStartTs');
             assert.ok(stRec.priorSegments >= 1, 'must report priorSegments >= 1');
             assert.strictEqual(stRec.totalElapsedSec, 240, 'totalElapsedSec must span from priorStartTs');
-            assert.strictEqual(stRec.preCrashFrames, 2, 'preCrashFrames must count preserved PNGs');
+            assert.strictEqual(stRec.preCrashFrames, 0, 'legacy fallback without prior.session must not claim unverified frames');
             dr2.stop('manual', 1240000);
-            const stAfter = dr2.getStatus(1250000);
-            assert.strictEqual(stAfter.recovered, false, 'manual stop must clear recovered flag');
+            assert.strictEqual(dr2.getStatus(1250000).recovered, false, 'manual stop must clear recovered flag');
+
+            // 2b. Clean vehicle_sleep must NOT be reported as a crash 1 hour later
+            const drSleep = new DiagRecorder({ diagDir: tmpDiag, tracePath, framesDir, shmDir: path.join(tmpDiag, 'shm') });
+            drSleep.start(2000000);
+            fs.writeFileSync(path.join(framesDir, 'lane_2000_' + drSleep.session + '.png'), fakePng);
+            drSleep.stop('vehicle_sleep', 2060000);
+            const drAfterSleep = new DiagRecorder({ diagDir: tmpDiag, tracePath, framesDir, shmDir: path.join(tmpDiag, 'shm') });
+            drAfterSleep.start(2060000 + 3600000);
+            const stAfterSleep = drAfterSleep.getStatus(2060000 + 3600000);
+            assert.strictEqual(stAfterSleep.recovered, false, 'vehicle_sleep must NOT trigger crash recovery');
+            assert.strictEqual(stAfterSleep.totalElapsedSec, 0, 'session after vehicle_sleep must start elapsed at 0');
+            assert.strictEqual(stAfterSleep.preCrashFrames, 0, 'session after vehicle_sleep must have 0 preCrashFrames');
+            drAfterSleep.stop('manual', 2060000 + 3605000);
+
+            // 2c. Manual stop A -> 1h gap -> B starts at T+3600 -> B interrupted at T+3620 -> C reports 20s (NOT 3620s) & only B's frame
+            const drB = new DiagRecorder({ diagDir: tmpDiag, tracePath, framesDir, shmDir: path.join(tmpDiag, 'shm') });
+            const bStart = 2060000 + 3600000 + 3600000;
+            drB.start(bStart);
+            const sidB = drB.session;
+            fs.writeFileSync(path.join(framesDir, 'lane_3000_' + sidB + '.png'), fakePng);
+            drB.recordShutdownSnapshot({}, null, bStart + 20000);
+            drB.stop('shutdown', bStart + 20000);
+            const drC = new DiagRecorder({ diagDir: tmpDiag, tracePath, framesDir, shmDir: path.join(tmpDiag, 'shm') });
+            drC.start(bStart + 20000);
+            const stC = drC.getStatus(bStart + 20000);
+            assert.strictEqual(stC.recovered, true, 'session after shutdown must recover');
+            assert.strictEqual(stC.totalElapsedSec, 20, 'elapsed after B shutdown must be 20s, not spanning past A');
+            assert.strictEqual(stC.preCrashFrames, 1, 'must preserve only B frame');
+            assert.ok(fs.existsSync(path.join(pcDir, 'lane_3000_' + sidB + '.png')));
+            // P1-1: exportLogs order stops recovered C with 'manual' BEFORE packing -> MUST retain B's frames!
+            drC.stop('manual', bStart + 25000);
+            const stAfterC = JSON.parse(fs.readFileSync(path.join(tmpDiag, 'session_state.json'), 'utf8'));
+            assert.strictEqual(stAfterC.exportPreCrashSession, sidB, 'manual stop of recovered chain must retain exportPreCrashSession for exportLogs');
+            assert.ok(fs.existsSync(path.join(pcDir, 'lane_3000_' + sidB + '.png')), 'manual stop of recovered chain must keep frames_pre_crash until next start()');
+            // Starting a NEW independent recording D must wipe frames_pre_crash and exportPreCrashSession
+            const drD = new DiagRecorder({ diagDir: tmpDiag, tracePath, framesDir, shmDir: path.join(tmpDiag, 'shm') });
+            drD.start(bStart + 30000);
+            assert.strictEqual(fs.readdirSync(pcDir).length, 0, 'new independent start() must clear frames_pre_crash');
+            assert.strictEqual(drD.getStatus(bStart + 30000).recovered, false, 'new independent start() must not recover after manual stop');
+            drD.stop('manual', bStart + 35000);
+
+            // 2e (P1-2). Consecutive hard crashes A -> B -> C (no shutdown hook!) must prefer latest interrupted session B over A
+            const drH1 = new DiagRecorder({ diagDir: tmpDiag, tracePath, framesDir, shmDir: path.join(tmpDiag, 'shm') });
+            const hStart = bStart + 100000;
+            drH1.start(hStart);
+            const sidH1 = drH1.session;
+            fs.writeFileSync(path.join(framesDir, 'cid_5001_' + sidH1 + '.png'), fakePng);
+            // Simulate hard SIGKILL on A (active remains true in session_state.json)
+            const drH2 = new DiagRecorder({ diagDir: tmpDiag, tracePath, framesDir, shmDir: path.join(tmpDiag, 'shm') });
+            drH2.start(hStart + 20000);
+            const sidH2 = drH2.session;
+            assert.strictEqual(drH2._preCrashSession, sidH1, 'B must recover A frame after A hard crash');
+            fs.writeFileSync(path.join(framesDir, 'cid_5021_' + sidH2 + '.png'), fakePng);
+            // Simulate hard SIGKILL on B (active remains true in session_state.json)
+            const drH3 = new DiagRecorder({ diagDir: tmpDiag, tracePath, framesDir, shmDir: path.join(tmpDiag, 'shm') });
+            drH3.start(hStart + 40000);
+            const stH3 = drH3.getStatus(hStart + 40000);
+            assert.strictEqual(stH3.recovered, true);
+            assert.strictEqual(stH3.priorSegments, 2);
+            assert.strictEqual(stH3.totalElapsedSec, 40);
+            assert.strictEqual(drH3._preCrashSession, sidH2, 'C must prefer latest interrupted session B over older A');
+            assert.ok(fs.existsSync(path.join(pcDir, 'cid_5021_' + sidH2 + '.png')), 'C must snapshot B frame');
+            assert.ok(!fs.existsSync(path.join(pcDir, 'cid_5001_' + sidH1 + '.png')), 'C must not keep older A frame in place of B');
+            // And if B had only a 0-byte (incomplete) PNG and crashed, C MUST preserve A's verified snapshot & marker!
+            const drH4 = new DiagRecorder({ diagDir: tmpDiag, tracePath, framesDir, shmDir: path.join(tmpDiag, 'shm') });
+            drH4.start(hStart + 60000);
+            const sidH4 = drH4.session;
+            fs.writeFileSync(path.join(framesDir, 'cid_6001_' + sidH4 + '.png'), Buffer.alloc(0));
+            const drH5 = new DiagRecorder({ diagDir: tmpDiag, tracePath, framesDir, shmDir: path.join(tmpDiag, 'shm') });
+            drH5.start(hStart + 80000);
+            const stH5 = drH5.getStatus(hStart + 80000);
+            assert.strictEqual(drH5._preCrashSession, sidH2, '0-byte crash frame in B must keep previous verified A marker');
+            assert.strictEqual(stH5.preCrashFrames, 1, '0-byte crash frame in B must NOT delete previous verified A snapshot');
+            assert.ok(fs.existsSync(path.join(pcDir, 'cid_5021_' + sidH2 + '.png')), 'previous verified A PNG must remain intact');
+            drH5.stop('manual', hStart + 85000);
         } finally {
             fs.rmSync(tmpDiag, { recursive: true, force: true });
+        }
+
+        // 2d. media_tracker: 5 rapid lyric updates during an in-flight 80ms coverFile decode share 1 read & 1 decode;
+        //     explicit same-artist track change (new album, same overwritten path red -> green) updates cover.
+        {
+            const net = require('net');
+            const tmpIn = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-covinflight-'));
+            const sockPath = process.platform === 'win32'
+                ? ('\\\\.\\pipe\\cockpit-cov-inflight-' + process.pid + '-' + Date.now())
+                : path.join(tmpIn, 'cover.sock');
+            const cvR = new KitCanvas(24, 24); cvR.fillRect(0, 0, 24, 24, '#ee2222'); const redPng = cvR.png();
+            const cvG = new KitCanvas(24, 24); cvG.fillRect(0, 0, 24, 24, '#11cc44'); const greenPng = cvG.png();
+            const covFile = path.join(tmpIn, 'art.png');
+            fs.writeFileSync(covFile, redPng);
+            let decodeReqs = 0;
+            const srvIn = net.createServer((conn) => {
+                const chunks = []; let total = 0; let expected = 0;
+                conn.on('data', (c) => {
+                    chunks.push(c); total += c.length;
+                    if (!expected && total >= 16) {
+                        const h = Buffer.concat(chunks, total);
+                        expected = 16 + h.readUInt32LE(8);
+                    }
+                    if (expected && total >= expected) {
+                        decodeReqs++;
+                        const req = Buffer.concat(chunks, total);
+                        const outSide = req.readUInt16LE(4);
+                        const isGreen = req.equals(Buffer.concat([req.slice(0, 16), greenPng]));
+                        setTimeout(() => {
+                            const resp = Buffer.alloc(20 + outSide * outSide * 4);
+                            resp.writeUInt32LE(0x314F5643, 0);
+                            resp.writeUInt16LE(0, 4);
+                            resp.writeUInt16LE(outSide, 6);
+                            resp[8] = isGreen ? 17 : 238; resp[9] = isGreen ? 204 : 34; resp[10] = isGreen ? 68 : 34; resp[11] = 2;
+                            resp.writeUInt16LE(24, 12); resp.writeUInt16LE(24, 14);
+                            resp.writeUInt32LE(outSide * outSide * 4, 16);
+                            for (let i = 20; i < resp.length; i += 4) {
+                                resp[i] = resp[8]; resp[i + 1] = resp[9]; resp[i + 2] = resp[10]; resp[i + 3] = 255;
+                            }
+                            conn.end(resp);
+                        }, 80);
+                    }
+                });
+            });
+            await new Promise((resolve) => srvIn.listen(sockPath, resolve));
+            try {
+                const mtIn = new MediaTracker({});
+                mtIn._coverSockPath = sockPath;
+                let loadCalls = 0;
+                const origLoad = mtIn._loadCoverFile.bind(mtIn);
+                mtIn._loadCoverFile = (...args) => { loadCalls++; return origLoad(...args); };
+                const uri = 'file://' + covFile;
+                mtIn.feedMediaPlayerMetadata([{ key: 3, value: 'Track 1' }, { key: 5, value: 'Artist X' }, { key: 7, value: 'Album 1' }, { key: 'COVER_ART', value: uri }], 1000, 'CarPlayMedia');
+                for (let k = 1; k <= 5; k++) {
+                    mtIn.feedMediaPlayerMetadata([{ key: 3, value: 'Lyric ' + k }, { key: 5, value: 'Artist X' }, { key: 7, value: 'Album 1' }, { key: 'COVER_ART', value: uri }], 1000 + k * 5, 'CarPlayMedia');
+                }
+                const waitRed = () => new Promise((resolve) => {
+                    let t = 0; const p = () => { if ((mtIn.cover && mtIn.cover.d[0] === 238) || t++ >= 50) return resolve(); setTimeout(p, 15); }; p();
+                });
+                await waitRed();
+                assert.strictEqual(loadCalls, 1, '5 lyric updates during in-flight coverFile decode must trigger only 1 _loadCoverFile call');
+                assert.strictEqual(decodeReqs, 1, '5 lyric updates during in-flight coverFile decode must send only 1 decode request');
+                assert.strictEqual(mtIn.cover && mtIn.cover.d[0], 238, 'initial cover must be red');
+
+                // Same artist, new album (key 7), same file path overwritten from red -> green
+                fs.writeFileSync(covFile, greenPng);
+                mtIn.feedMediaPlayerMetadata([{ key: 3, value: 'Track 2' }, { key: 5, value: 'Artist X' }, { key: 7, value: 'Album 2' }, { key: 'COVER_ART', value: uri }], 2000, 'CarPlayMedia');
+                const waitGreen = () => new Promise((resolve) => {
+                    let t = 0; const p = () => { if ((mtIn.cover && mtIn.cover.d[1] === 204) || t++ >= 50) return resolve(); setTimeout(p, 15); }; p();
+                });
+                await waitGreen();
+                assert.strictEqual(mtIn.cover && mtIn.cover.d[1], 204, 'explicit track change with overwritten same-path file must update red -> green');
+
+                // P1-3: Same artist, same album, same coverFile: time reset fires FIRST -> file overwritten green -> red -> new title arrives
+                mtIn.feedMediaPlayerTime({ elapsed: 100, total: 180 }, 3000, 'CarPlayMedia');
+                mtIn.feedMediaPlayerTime({ elapsed: 0, total: 180 }, 3100, 'CarPlayMedia');
+                await new Promise((resolve) => setTimeout(resolve, 140));
+                const loadsBeforeOverwrite = loadCalls;
+                fs.writeFileSync(covFile, redPng);
+                mtIn.feedMediaPlayerMetadata([{ key: 3, value: 'Track 3' }, { key: 5, value: 'Artist X' }, { key: 7, value: 'Album 2' }, { key: 'COVER_ART', value: uri }], 3500, 'CarPlayMedia');
+                await waitRed();
+                assert.strictEqual(mtIn.cover && mtIn.cover.d[0], 238, 'time-reset then overwrite then new title (same album/path) must update green -> red');
+                const loadsAfterTitle = loadCalls;
+                assert.strictEqual(loadsAfterTitle, loadsBeforeOverwrite + 1, 'must perform 1 bounded post-reset re-read');
+                // Subsequent lyrics inside the 4s window must NOT re-read again
+                mtIn.feedMediaPlayerMetadata([{ key: 3, value: 'Track 3 Lyric 2' }, { key: 5, value: 'Artist X' }, { key: 7, value: 'Album 2' }, { key: 'COVER_ART', value: uri }], 3600, 'CarPlayMedia');
+                mtIn.feedMediaPlayerMetadata([{ key: 3, value: 'Track 3 Lyric 3' }, { key: 5, value: 'Artist X' }, { key: 7, value: 'Album 2' }, { key: 'COVER_ART', value: uri }], 3700, 'CarPlayMedia');
+                assert.strictEqual(loadCalls, loadsAfterTitle, 'follow-up lyrics after post-reset re-read must trigger 0 extra loads');
+                // P1-3 (T046 Order 1): reset -> +100ms new title (still old file) -> +400ms overwrite red -> lyric
+                fs.writeFileSync(covFile, greenPng);
+                mtIn.feedMediaPlayerMetadata([{ key: 3, value: 'Track 4' }, { key: 5, value: 'Artist X' }, { key: 7, value: 'Album 3' }, { key: 'COVER_ART', value: uri }], 4000, 'CarPlayMedia');
+                const waitGreen2 = () => new Promise((resolve) => {
+                    let t = 0; const p = () => { if ((mtIn.cover && mtIn.cover.d[1] === 204) || t++ >= 50) return resolve(); setTimeout(p, 15); }; p();
+                });
+                await waitGreen2();
+                assert.strictEqual(mtIn.cover && mtIn.cover.d[1], 204);
+                mtIn.feedMediaPlayerTime({ elapsed: 100, total: 180 }, 4100, 'CarPlayMedia');
+                mtIn.feedMediaPlayerTime({ elapsed: 0, total: 180 }, 4200, 'CarPlayMedia');
+                await new Promise((resolve) => setTimeout(resolve, 100));
+                mtIn.feedMediaPlayerMetadata([{ key: 3, value: 'Track 5' }, { key: 5, value: 'Artist X' }, { key: 7, value: 'Album 3' }, { key: 'COVER_ART', value: uri }], 4300, 'CarPlayMedia');
+                await new Promise((resolve) => setTimeout(resolve, 400));
+                fs.writeFileSync(covFile, redPng);
+                mtIn.feedMediaPlayerMetadata([{ key: 3, value: 'Track 5 Lyric' }, { key: 5, value: 'Artist X' }, { key: 7, value: 'Album 3' }, { key: 'COVER_ART', value: uri }], 4700, 'CarPlayMedia');
+                const waitRedOrder1 = () => new Promise((resolve) => {
+                    let t = 0; const p = () => { if ((mtIn.cover && mtIn.cover.d[0] === 238) || t++ >= 120) return resolve(); setTimeout(p, 20); }; p();
+                });
+                await waitRedOrder1();
+                assert.strictEqual(mtIn.cover && mtIn.cover.d[0], 238, 'T046 Order 1 (title before overwrite) must update green -> red');
+
+                // P1-3 (T046 Order 2): reset -> +100ms old last lyric (still old file) -> +300ms overwrite green + real new title
+                mtIn.feedMediaPlayerTime({ elapsed: 100, total: 180 }, 5000, 'CarPlayMedia');
+                mtIn.feedMediaPlayerTime({ elapsed: 0, total: 180 }, 5100, 'CarPlayMedia');
+                await new Promise((resolve) => setTimeout(resolve, 100));
+                mtIn.feedMediaPlayerMetadata([{ key: 3, value: 'Track 5 Last Lyric' }, { key: 5, value: 'Artist X' }, { key: 7, value: 'Album 3' }, { key: 'COVER_ART', value: uri }], 5200, 'CarPlayMedia');
+                await new Promise((resolve) => setTimeout(resolve, 300));
+                fs.writeFileSync(covFile, greenPng);
+                mtIn.feedMediaPlayerMetadata([{ key: 3, value: 'Track 6' }, { key: 5, value: 'Artist X' }, { key: 7, value: 'Album 3' }, { key: 'COVER_ART', value: uri }], 5500, 'CarPlayMedia');
+                // T047 P1: send lyric updates while async decode is in flight, then PAUSED -> PLAYING must NOT roll back to old coverKey!
+                mtIn.feedMediaPlayerMetadata([{ key: 3, value: 'Track 6 InFlight Lyric' }, { key: 5, value: 'Artist X' }, { key: 7, value: 'Album 3' }, { key: 'COVER_ART', value: uri }], 5530, 'CarPlayMedia');
+                const waitGreenOrder2 = () => new Promise((resolve) => {
+                    let t = 0; const p = () => { if ((mtIn.cover && mtIn.cover.d[1] === 204) || t++ >= 120) return resolve(); setTimeout(p, 20); }; p();
+                });
+                await waitGreenOrder2();
+                assert.strictEqual(mtIn.cover && mtIn.cover.d[1], 204, 'T046 Order 2 (old last lyric before overwrite+title) must update red -> green');
+                const greenKeyAfterCommit = mtIn.cover && mtIn.cover.id;
+                assert.strictEqual(mtIn.mpMeta && mtIn.mpMeta.coverKey, greenKeyAfterCommit, 'T047 P1: mpMeta.coverKey must match newly committed cover after in-flight lyric replacement');
+                mtIn.feedMediaPlayerState(2, 6200, 'CarPlayMedia'); // PAUSED
+                mtIn.feedMediaPlayerState(1, 6300, 'CarPlayMedia'); // PLAYING
+                await new Promise((resolve) => setTimeout(resolve, 60));
+                assert.strictEqual(mtIn.cover && mtIn.cover.d[1], 204, 'T047 P1: PAUSED -> PLAYING must NOT roll back to old red cover');
+                assert.strictEqual(mtIn.mpMeta && mtIn.mpMeta.coverKey, greenKeyAfterCommit, 'T047 P1: coverKey must remain green after PAUSED -> PLAYING');
+
+                // T047 P2: URL-encoded %20 path with space must work through watch resolvedPath
+                const spacedFile = path.join(tmpIn, 'cover art.png');
+                fs.writeFileSync(spacedFile, greenPng);
+                const spacedUri = 'file://' + spacedFile.replace(/ /g, '%20');
+                mtIn.feedMediaPlayerMetadata([{ key: 3, value: 'Spaced 1' }, { key: 5, value: 'Artist S' }, { key: 7, value: 'Album S' }, { key: 'COVER_ART', value: spacedUri }], 7000, 'CarPlayMedia');
+                const waitSpacedGreen = () => new Promise((resolve) => {
+                    let t = 0; const p = () => { if ((mtIn.cover && mtIn.cover.d[1] === 204) || t++ >= 60) return resolve(); setTimeout(p, 15); }; p();
+                });
+                await waitSpacedGreen();
+                assert.strictEqual(mtIn.cover && mtIn.cover.d[1], 204, 'T047 P2: initial %20 URI must load green');
+                mtIn.feedMediaPlayerTime({ elapsed: 100, total: 180 }, 7100, 'CarPlayMedia');
+                mtIn.feedMediaPlayerTime({ elapsed: 0, total: 180 }, 7200, 'CarPlayMedia');
+                await new Promise((resolve) => setTimeout(resolve, 100));
+                mtIn.feedMediaPlayerMetadata([{ key: 3, value: 'Spaced 2' }, { key: 5, value: 'Artist S' }, { key: 7, value: 'Album S' }, { key: 'COVER_ART', value: spacedUri }], 7300, 'CarPlayMedia');
+                await new Promise((resolve) => setTimeout(resolve, 350));
+                fs.writeFileSync(spacedFile, redPng);
+                const waitSpacedRed = () => new Promise((resolve) => {
+                    let t = 0; const p = () => { if ((mtIn.cover && mtIn.cover.d[0] === 238) || t++ >= 120) return resolve(); setTimeout(p, 20); }; p();
+                });
+                await waitSpacedRed();
+                assert.strictEqual(mtIn.cover && mtIn.cover.d[0], 238, 'T047 P2: watch must use resolved decoded path for %20 URI');
+                mtIn.stop();
+            } finally {
+                await new Promise((resolve) => srvIn.close(() => resolve()));
+                fs.rmSync(tmpIn, { recursive: true, force: true });
+            }
         }
 
         // 3. overlay_renderer: _paintCidLaneBar caps extreme upscale at 1.10x for short clipped cutouts

@@ -16,6 +16,7 @@
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <grp.h>
 #include <poll.h>
 #include <spawn.h>
 #include <string>
@@ -574,7 +575,13 @@ public:
             listenFd_ = -1;
             return;
         }
-        ::chmod(path_.c_str(), 0666);
+        // Scope cover.sock to tm_oap_app (0660) when the group exists on MGU; keep 0666 fallback for dev hosts.
+        struct group *oapGrp = ::getgrnam("tm_oap_app");
+        if (oapGrp && ::chown(path_.c_str(), (uid_t)-1, oapGrp->gr_gid) == 0) {
+            ::chmod(path_.c_str(), 0660);
+        } else {
+            ::chmod(path_.c_str(), 0666);
+        }
     }
 
     ~CoverSocketServer() {

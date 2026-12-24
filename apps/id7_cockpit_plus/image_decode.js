@@ -19,7 +19,7 @@ const COVER_RESP_HDR_BYTES = 20;
 const COVER_MIN_SIDE = 16;
 const COVER_MAX_SIDE = 256;
 const COVER_NATIVE_BACKOFF_MS = 10000;
-const COVER_NATIVE_TIMEOUT_MS = 1500;
+const COVER_NATIVE_TIMEOUT_MS = 3000;
 let _nativeBackoffUntil = 0;
 
 const MAX_BYTES = 2 * 1024 * 1024;

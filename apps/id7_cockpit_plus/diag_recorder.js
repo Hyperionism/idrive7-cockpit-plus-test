@@ -128,6 +128,8 @@ class DiagRecorder {
         this._priorStartTs = 0;
         this._priorSegments = 0;
         this._preCrashFrames = 0;
+        this._preCrashSession = '';
+        this.sessionStatePath = path.join(this.diagDir, 'session_state.json');
         this._queue = [];
         this._lastFlushMs = 0;
         this._lastSnapMs = 0;
@@ -153,10 +155,40 @@ class DiagRecorder {
         this.active = true;
         this.startedAt = now;
         const prior = this._inspectPriorTrace();
-        this._recoveredFromCrash = prior.recovered;
-        this._priorStartTs = prior.startTs;
-        this._priorSegments = prior.segments;
-        this._preCrashFrames = this._countPreCrashFrames();
+        this.session = require('crypto').randomBytes(8).toString('hex');
+        if (prior.recovered) {
+            this._recoveredFromCrash = true;
+            this._priorStartTs = prior.startTs || now;
+            this._priorSegments = prior.segments || 1;
+            const existingPcSid = this._readSessionMarker(path.join(this.diagDir, 'frames_pre_crash'));
+            // Always prefer the immediately interrupted prior.session over any older chain session.
+            if (prior.session && existingPcSid === prior.session) {
+                this._preCrashSession = prior.session;
+            } else if (prior.session && this._readSessionMarker(this.framesDir) === prior.session) {
+                const snapCount = this._snapshotPreCrashFrames(prior.session);
+                if (snapCount > 0) {
+                    this._preCrashSession = prior.session;
+                } else if (prior.preCrashSession && existingPcSid === prior.preCrashSession) {
+                    this._preCrashSession = prior.preCrashSession;
+                } else {
+                    this._clearPreCrashFrames();
+                    this._preCrashSession = '';
+                }
+            } else if (prior.preCrashSession && existingPcSid === prior.preCrashSession) {
+                this._preCrashSession = prior.preCrashSession;
+            } else {
+                this._clearPreCrashFrames();
+                this._preCrashSession = '';
+            }
+            this._preCrashFrames = this._countPreCrashFrames(this._preCrashSession);
+        } else {
+            this._clearPreCrashFrames();
+            this._recoveredFromCrash = false;
+            this._priorStartTs = 0;
+            this._priorSegments = 0;
+            this._preCrashSession = '';
+            this._preCrashFrames = 0;
+        }
         this._junctionStart = 0; this._junctionEpoch = null;
         // Peak accepted decoded RGBA output size (convertedKB) during this recording; rejected decodes report 0.
         this._coverPeakKB = 0;
@@ -189,7 +221,6 @@ class DiagRecorder {
         this.eventsWritten = 0;
         this._hasTraceCache = false;
         this._hasTraceCheckedAt = 0;
-        this.session = require('crypto').randomBytes(8).toString('hex');
         this.expiresAt = now + this.maxRecordMs;
         this._lastFlushMs = now;
         this._lastSnapMs = 0;
@@ -201,7 +232,17 @@ class DiagRecorder {
             fs.writeFileSync(marker + '.tmp', this.session);
             fs.renameSync(marker + '.tmp', marker);
         } catch (e) { this.session = ''; }
-        this.recordEvent('rec_start', { version: this.appVersion || '' }, now);
+        this._writeSessionState({
+            session: this.session,
+            startedAt: this._recoveredFromCrash ? this._priorStartTs : now,
+            segments: this._recoveredFromCrash ? (this._priorSegments + 1) : 1,
+            active: true,
+            stopReason: '',
+            stoppedAt: 0,
+            recovered: Boolean(this._recoveredFromCrash),
+            preCrashSession: this._preCrashSession || '',
+        });
+        this.recordEvent('rec_start', { version: this.appVersion || '', session: this.session }, now);
         this.flush(now);
         return true;
     }
@@ -215,11 +256,13 @@ class DiagRecorder {
         this._lastCoverDiagAt = 0;
         this._preview = this._perf = null;
         this._coverPeakKB = 0;
+        const stopReason = reason || 'manual';
+        const isCleanStop = (stopReason === 'manual' || stopReason === 'ttl_30m' || stopReason === 'vehicle_sleep');
         this._durationSec = this._priorStartTs > 0
             ? Math.max(0, Math.round((now - this._priorStartTs) / 1000))
             : Math.max(0, Math.round((now - this.startedAt) / 1000));
         this.recordEvent('rec_stop', {
-            reason: reason || 'manual',
+            reason: stopReason,
             events: this.eventsWritten,
             frames: this.framesWritten,
             recovered: Boolean(this._recoveredFromCrash),
@@ -229,10 +272,42 @@ class DiagRecorder {
         this.flush(now);
         this.active = false;
         this.expiresAt = 0;
-        if (reason === 'manual' || reason === 'ttl_30m') {
+        if (isCleanStop) {
+            // Preserve verified pre-crash frames strictly for exporting this just-ended recovered chain
+            // (main.js exportLogs calls stop('manual') before packing). The next start() clears them.
+            const keepExportPcSid = (this._recoveredFromCrash && this._preCrashSession &&
+                this._readSessionMarker(path.join(this.diagDir, 'frames_pre_crash')) === this._preCrashSession)
+                ? this._preCrashSession
+                : '';
+            if (!keepExportPcSid) this._clearPreCrashFrames();
+            this._writeSessionState({
+                session: this.session,
+                startedAt: 0,
+                segments: 0,
+                active: false,
+                stopReason,
+                stoppedAt: now,
+                recovered: false,
+                preCrashSession: '',
+                exportPreCrashSession: keepExportPcSid,
+            });
             this._recoveredFromCrash = false;
             this._priorStartTs = 0;
             this._priorSegments = 0;
+            this._preCrashSession = '';
+        } else {
+            const keepPcSid = this._preCrashSession || this.session || '';
+            this._writeSessionState({
+                session: this.session,
+                startedAt: this._priorStartTs || this.startedAt,
+                segments: Math.max(1, (this._priorSegments || 0) + 1),
+                active: false,
+                stopReason,
+                stoppedAt: now,
+                recovered: Boolean(this._recoveredFromCrash),
+                preCrashSession: keepPcSid,
+                exportPreCrashSession: '',
+            });
         }
         this._hasTraceCheckedAt = 0;
         return true;
@@ -258,86 +333,200 @@ class DiagRecorder {
         }
     }
 
-    _inspectPriorTrace() {
-        const res = { recovered: false, startTs: 0, segments: 0 };
-        if (!this.tracePath) return res;
-        const tailText = this._readChunk(this.tracePath, true, 16384);
-        if (!tailText) return res;
-        const tailLines = tailText.split('\n');
-        let lastKind = '';
-        let lastReason = '';
-        let lastStartTs = 0;
-        for (let i = 0; i < tailLines.length; i++) {
-            const ln = tailLines[i].trim();
+    _isCleanStopReason(reason) {
+        return reason === 'manual' || reason === 'ttl_30m' || reason === 'vehicle_sleep';
+    }
+
+    _readSessionMarker(dir) {
+        try {
+            if (!dir) return '';
+            const id = fs.readFileSync(path.join(dir, 'session'), 'utf8').trim();
+            return /^[a-f0-9]{16}$/.test(id) ? id : '';
+        } catch (e) {
+            return '';
+        }
+    }
+
+    _readSessionState() {
+        try {
+            if (!this.sessionStatePath || !fs.existsSync(this.sessionStatePath)) return null;
+            const st = fs.statSync(this.sessionStatePath);
+            if (!st.isFile() || st.size <= 0 || st.size > 16384) return null;
+            const obj = JSON.parse(fs.readFileSync(this.sessionStatePath, 'utf8'));
+            return (obj && typeof obj === 'object') ? obj : null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    _writeSessionState(state) {
+        if (!this.sessionStatePath || !this.diagDir) return;
+        try {
+            ensureDir(this.diagDir);
+            const tmp = this.sessionStatePath + '.tmp';
+            fs.writeFileSync(tmp, JSON.stringify(state), 'utf8');
+            fs.renameSync(tmp, this.sessionStatePath);
+        } catch (e) { /* ignore */ }
+    }
+
+    _clearPreCrashFrames() {
+        const dstDir = path.join(this.diagDir, 'frames_pre_crash');
+        try {
+            if (!fs.existsSync(dstDir)) {
+                this._preCrashFrames = 0;
+                return;
+            }
+            const oldFiles = fs.readdirSync(dstDir);
+            for (let i = 0; i < oldFiles.length; i++) {
+                try { fs.unlinkSync(path.join(dstDir, oldFiles[i])); } catch (e) { /* ignore */ }
+            }
+        } catch (e) { /* ignore */ }
+        this._preCrashFrames = 0;
+    }
+
+    _inspectTraceSegment(filePath) {
+        const out = { hasAny: false, lastKind: '', lastReason: '', startTsAfterClean: 0, segmentsAfterClean: 0, sawCleanStop: false };
+        const text = this._readChunk(filePath, true, 16384);
+        if (!text) return out;
+        const lines = text.split('\n');
+        for (let i = 0; i < lines.length; i++) {
+            const ln = lines[i].trim();
             if (!ln || ln.charAt(0) !== '{') continue;
             let obj = null;
             try { obj = JSON.parse(ln); } catch (e) { continue; }
             if (!obj || typeof obj.k !== 'string') continue;
-            lastKind = obj.k;
-            if (obj.k === 'rec_stop') lastReason = (obj.d && obj.d.reason) ? String(obj.d.reason) : '';
-            if (obj.k === 'rec_start' && typeof obj.ts === 'number') {
-                lastStartTs = obj.ts;
-                res.segments++;
+            out.hasAny = true;
+            out.lastKind = obj.k;
+            if (obj.k === 'rec_stop') {
+                const r = (obj.d && obj.d.reason) ? String(obj.d.reason) : '';
+                out.lastReason = r;
+                if (this._isCleanStopReason(r)) {
+                    out.sawCleanStop = true;
+                    out.startTsAfterClean = 0;
+                    out.segmentsAfterClean = 0;
+                }
+            } else if (obj.k === 'rec_start' && typeof obj.ts === 'number') {
+                if (!out.startTsAfterClean) out.startTsAfterClean = obj.ts;
+                out.segmentsAfterClean++;
             }
         }
-        // Only treat the previous session as interrupted when it did NOT end with manual/ttl rec_stop.
-        const interrupted = Boolean(lastKind && !(lastKind === 'rec_stop' && (lastReason === 'manual' || lastReason === 'ttl_30m')));
-        if (!interrupted) return res;
+        return out;
+    }
+
+    _inspectPriorTrace() {
+        const res = { recovered: false, startTs: 0, segments: 0, session: '', preCrashSession: '' };
+        // Prefer authoritative persisted session state (never confuses clean sleep/stop or crosses sessions).
+        const saved = this._readSessionState();
+        if (saved) {
+            const cleanStopped = saved.active === false && this._isCleanStopReason(String(saved.stopReason || ''));
+            if (cleanStopped) return res;
+            if (saved.active === true || (saved.active === false && saved.stopReason)) {
+                res.recovered = true;
+                res.startTs = (typeof saved.startedAt === 'number' && saved.startedAt > 0) ? saved.startedAt : 0;
+                res.segments = (typeof saved.segments === 'number' && saved.segments >= 1) ? saved.segments : 1;
+                res.session = /^[a-f0-9]{16}$/.test(String(saved.session || '')) ? String(saved.session) : '';
+                res.preCrashSession = /^[a-f0-9]{16}$/.test(String(saved.preCrashSession || '')) ? String(saved.preCrashSession) : '';
+                return res;
+            }
+            return res;
+        }
+        // Fallback when upgrading from an older version without session_state.json:
+        // inspect ONLY tail lines since the last clean stop (manual / ttl_30m / vehicle_sleep).
+        if (!this.tracePath) return res;
+        const cur = this._inspectTraceSegment(this.tracePath);
+        if (!cur.hasAny) return res;
+        if (cur.lastKind === 'rec_stop' && this._isCleanStopReason(cur.lastReason)) return res;
         res.recovered = true;
-        const headPath = fs.existsSync(this.tracePath + '.1') ? (this.tracePath + '.1') : this.tracePath;
-        const headText = this._readChunk(headPath, false, 16384);
-        const headLines = headText.split('\n');
-        for (let i = 0; i < headLines.length; i++) {
-            const ln = headLines[i].trim();
-            if (!ln || ln.charAt(0) !== '{') continue;
-            let obj = null;
-            try { obj = JSON.parse(ln); } catch (e) { continue; }
-            if (obj && obj.k === 'rec_start' && typeof obj.ts === 'number') {
-                res.startTs = obj.ts;
-                break;
-            }
+        res.startTs = cur.startTsAfterClean;
+        res.segments = cur.segmentsAfterClean;
+        if (!res.startTs && !cur.sawCleanStop && fs.existsSync(this.tracePath + '.1')) {
+            const prev = this._inspectTraceSegment(this.tracePath + '.1');
+            res.startTs = prev.startTsAfterClean;
+            res.segments += prev.segmentsAfterClean;
         }
-        if (!res.startTs && lastStartTs) res.startTs = lastStartTs;
         if (res.segments < 1) res.segments = 1;
         return res;
     }
 
-    _countPreCrashFrames() {
+    _countPreCrashFrames(expectedSession) {
         const dstDir = path.join(this.diagDir, 'frames_pre_crash');
         try {
-            if (!fs.existsSync(dstDir)) return 0;
-            return fs.readdirSync(dstDir).filter((n) => /^(?:cid|junc|lane)_.*\.png$/.test(n)).length;
+            const sid = /^[a-f0-9]{16}$/.test(String(expectedSession || ''))
+                ? String(expectedSession)
+                : this._readSessionMarker(dstDir);
+            if (!sid || !fs.existsSync(dstDir)) return 0;
+            if (this._readSessionMarker(dstDir) !== sid) return 0;
+            const re = new RegExp('^(?:cid|junc|lane)_\\d+_' + sid + '\\.png$');
+            return fs.readdirSync(dstDir).filter((n) => re.test(n)).length;
         } catch (e) {
             return 0;
         }
     }
 
-    _snapshotPreCrashFrames() {
-        if (!this.framesDir || !this.diagDir) return 0;
+    _snapshotPreCrashFrames(targetSession) {
+        const sid = /^[a-f0-9]{16}$/.test(String(targetSession || '')) ? String(targetSession) : '';
+        if (!sid || !this.framesDir || !this.diagDir) return 0;
+        const dstDir = path.join(this.diagDir, 'frames_pre_crash');
+        const stagedNames = [];
         try {
             if (!fs.existsSync(this.framesDir)) return 0;
-            const srcFiles = fs.readdirSync(this.framesDir)
-                .filter((n) => /^(?:cid|junc|lane)_.*\.png$/.test(n))
-                .sort();
-            if (!srcFiles.length) return 0;
-            const dstDir = path.join(this.diagDir, 'frames_pre_crash');
+            const re = new RegExp('^(?:cid|junc|lane)_\\d+_' + sid + '\\.png$');
+            // 1. Validate candidate files BEFORE touching any existing snapshot directory contents.
+            const validFiles = [];
+            const candidates = fs.readdirSync(this.framesDir).filter((n) => re.test(n)).sort();
+            for (let i = 0; i < candidates.length; i++) {
+                const name = candidates[i];
+                try {
+                    const st = fs.lstatSync(path.join(this.framesDir, name));
+                    if (st.isFile() && st.size > 0 && st.size <= 512 * 1024) validFiles.push(name);
+                } catch (e) { /* skip unreadable */ }
+            }
+            if (!validFiles.length) return 0;
+            const keep = validFiles.slice(Math.max(0, validFiles.length - 12));
+            // 2. Stage new files as *.new so a read/write failure never wipes an older verified snapshot.
             ensureDir(dstDir);
-            const oldFiles = fs.readdirSync(dstDir);
-            for (let i = 0; i < oldFiles.length; i++) {
-                try { fs.unlinkSync(path.join(dstDir, oldFiles[i])); } catch (e) { /* ignore */ }
-            }
-            const keep = srcFiles.slice(Math.max(0, srcFiles.length - 12));
-            let copied = 0;
             for (let i = 0; i < keep.length; i++) {
-                const sp = path.join(this.framesDir, keep[i]);
-                const st = fs.statSync(sp);
-                if (!st.isFile() || st.size <= 0 || st.size > 512 * 1024) continue;
-                fs.writeFileSync(path.join(dstDir, keep[i]), fs.readFileSync(sp));
-                copied++;
+                const name = keep[i];
+                try {
+                    const data = fs.readFileSync(path.join(this.framesDir, name));
+                    if (!data || data.length <= 0 || data.length > 512 * 1024) continue;
+                    fs.writeFileSync(path.join(dstDir, name + '.new'), data);
+                    stagedNames.push(name);
+                } catch (e) { /* skip failed copy */ }
             }
-            this._preCrashFrames = copied;
-            return copied;
+            if (!stagedNames.length) return 0;
+            // 3. Commit staged files, write new marker atomically, then prune superseded files.
+            const committedSet = Object.create(null);
+            let committed = 0;
+            for (let i = 0; i < stagedNames.length; i++) {
+                const name = stagedNames[i];
+                try {
+                    fs.renameSync(path.join(dstDir, name + '.new'), path.join(dstDir, name));
+                    committedSet[name] = true;
+                    committed++;
+                } catch (e) {
+                    try { fs.unlinkSync(path.join(dstDir, name + '.new')); } catch (e2) { /* ignore */ }
+                }
+            }
+            if (!committed) return 0;
+            const marker = path.join(dstDir, 'session');
+            fs.writeFileSync(marker + '.tmp', sid);
+            fs.renameSync(marker + '.tmp', marker);
+            committedSet.session = true;
+            const allFiles = fs.readdirSync(dstDir);
+            for (let i = 0; i < allFiles.length; i++) {
+                const fn = allFiles[i];
+                if (!committedSet[fn]) {
+                    try { fs.unlinkSync(path.join(dstDir, fn)); } catch (e) { /* ignore */ }
+                }
+            }
+            this._preCrashSession = sid;
+            this._preCrashFrames = committed;
+            return committed;
         } catch (e) {
+            for (let i = 0; i < stagedNames.length; i++) {
+                try { fs.unlinkSync(path.join(dstDir, stagedNames[i] + '.new')); } catch (e2) { /* ignore */ }
+            }
             return 0;
         }
     }
@@ -811,12 +1000,12 @@ class DiagRecorder {
             mpRawCoverKB: Math.round(mpRawCoverBytes / 1024),
         }, now);
         this.flush(now);
-        this._snapshotPreCrashFrames();
+        this._snapshotPreCrashFrames(this.session);
         return true;
     }
 
     shutdown() {
-        if (this.active) this._snapshotPreCrashFrames();
+        if (this.active) this._snapshotPreCrashFrames(this.session);
         this.stop('shutdown', Date.now());
         if (this._exportState.active || this._exportState.busy) {
             this.stopExportServer();

@@ -942,14 +942,30 @@ function collectAndPack(opts) {
                 }
             }
         } catch (e) { /* ignore */ }
-        // Pre-crash snapshot frames preserved across process restart
+        // Pre-crash snapshot frames preserved ONLY for an interrupted session matching session_state.json
         try {
             const preCrashDir = path.join(diagDir, 'frames_pre_crash');
-            if (fs.existsSync(preCrashDir)) {
-                const pcImgs = fs.readdirSync(preCrashDir)
-                    .filter((n) => /^(?:cid|junc|lane)_.*\.png$/.test(n))
-                    .sort()
-                    .slice(-12);
+            const statePath = path.join(diagDir, 'session_state.json');
+            let allowPreCrash = false;
+            let expectedSid = '';
+            if (fs.existsSync(statePath)) {
+                const st = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+                const sr = st && st.stopReason ? String(st.stopReason) : '';
+                const clean = sr === 'manual' || sr === 'ttl_30m' || sr === 'vehicle_sleep';
+                if (st && (st.recovered === true || st.active === true || (sr && !clean))) {
+                    expectedSid = /^[a-f0-9]{16}$/.test(String(st.preCrashSession || ''))
+                        ? String(st.preCrashSession)
+                        : (/^[a-f0-9]{16}$/.test(String(st.session || '')) ? String(st.session) : '');
+                    allowPreCrash = Boolean(expectedSid);
+                } else if (st && clean && /^[a-f0-9]{16}$/.test(String(st.exportPreCrashSession || ''))) {
+                    // Allow exporting the just-ended recovered chain (e.g. main.js exportLogs auto stop('manual'));
+                    // the next independent start() clears both frames_pre_crash/ and exportPreCrashSession.
+                    expectedSid = String(st.exportPreCrashSession);
+                    allowPreCrash = true;
+                }
+            }
+            if (allowPreCrash && fs.existsSync(preCrashDir) && sessionId(preCrashDir) === expectedSid) {
+                const pcImgs = sessionImages(preCrashDir).slice(-12);
                 if (pcImgs.length) {
                     mkdirp(path.join(stageDir, 'frames_pre_crash'));
                     for (let i = 0; i < pcImgs.length; i++) {
