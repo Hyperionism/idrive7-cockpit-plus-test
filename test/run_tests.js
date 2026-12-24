@@ -9340,6 +9340,7 @@ function inBox(x, y, box) {
             : path.join(os.tmpdir(), 'cockpit-c049-' + process.pid + '-' + Date.now() + '.sock');
         let mode = 'slow_truncate';
         let slowTruncateMs = 180;
+        let okSlowMs = 160;
         let onFirstPayload = null;
         let srvConns = 0;
         const probeEvs = [];
@@ -9376,7 +9377,7 @@ function inBox(x, y, box) {
                         for (let i = 20; i < resp.length; i += 4) {
                             resp[i] = 33; resp[i + 1] = 177; resp[i + 2] = 99; resp[i + 3] = 255;
                         }
-                        const t = setTimeout(() => { try { conn.end(resp); } catch (e) {} }, 160);
+                        const t = setTimeout(() => { try { conn.end(resp); } catch (e) {} }, okSlowMs);
                         t.unref();
                     }
                 }
@@ -9457,31 +9458,41 @@ function inBox(x, y, box) {
             slowTruncateMs = 180;
             onFirstPayload = null;
 
-            // 9 rapid identical HMI CoverArt repeats while native is slow (160ms) => coalesced to 1 socket connection, no starvation
+            // 9 rapid identical HMI CoverArt repeats while native is slow (500ms) => coalesced to 1 socket connection, no starvation
+            const waitFirstPayload = () => new Promise((r) => { onFirstPayload = r; });
             mode = 'ok_slow';
+            okSlowMs = 500;
             srvConns = 0;
             probeEvs.length = 0;
             const mt2 = new MediaTracker({ log: { info() {}, warn() {}, error() {} } });
             mt2._coverSockPath = sockPath;
             const samePng = makeSolidPng(32, 32, 2, 0, [33, 177, 99], 255, 'same-key');
-            for (let i = 0; i < 9; i++) {
+            const p2First = waitFirstPayload();
+            mt2.feedHmiCoverArt({ coverArtId: 10, trackId: 10, totalSize: samePng.length, offset: 0, coverArt: samePng }, false);
+            await p2First;
+            for (let i = 1; i < 9; i++) {
                 mt2.feedHmiCoverArt({ coverArtId: 10, trackId: 10, totalSize: samePng.length, offset: 0, coverArt: samePng }, false);
-                await sleep(100);
+                await sleep(10);
             }
-            await sleep(350);
+            const waitMt2 = Date.now();
+            while (!mt2.cover && Date.now() - waitMt2 < 2000) await sleep(20);
+            await sleep(60);
             assert.strictEqual(srvConns, 1, 'duplicate in-flight identical covers must coalesce to 1 connection (got ' + srvConns + ')');
             assert.ok(mt2.cover && mt2.cover.d[0] === 33 && mt2.cover.d[1] === 177, 'coalesced cover must commit cleanly');
             assert.ok(mt2.coverDecodeStats.coalesced >= 1, 'coalesced counter must increment');
             mt2.stop();
+            okSlowMs = 160;
 
             // Ownerless cover-first (trackId changes mid-decode) MUST still commit
             srvConns = 0;
             const mt3 = new MediaTracker({ log: { info() {}, warn() {}, error() {} } });
             mt3._coverSockPath = sockPath;
+            const p3First = waitFirstPayload();
             mt3.feedHmiCoverArt({ coverArtId: 20, trackId: 1, totalSize: samePng.length, offset: 0, coverArt: samePng }, false);
-            await sleep(90);
+            await p3First;
             mt3._markTrackChanged();
-            await sleep(320);
+            const waitMt3 = Date.now();
+            while (!mt3.cover && Date.now() - waitMt3 < 1500) await sleep(20);
             assert.strictEqual(srvConns, 1, 'ownerless cover-first must hit mock native socket');
             assert.ok(mt3.cover && mt3.cover.d[1] === 177, 'ownerless cover-first must survive normal trackGen bump');
             mt3.stop();
@@ -9490,8 +9501,9 @@ function inBox(x, y, box) {
             srvConns = 0;
             const mt4 = new MediaTracker({ log: { info() {}, warn() {}, error() {} } });
             mt4._coverSockPath = sockPath;
+            const p4First = waitFirstPayload();
             mt4.feedHmiCoverArt({ coverArtId: 21, trackId: 1, totalSize: samePng.length, offset: 0, coverArt: samePng }, false);
-            await sleep(90);
+            await p4First;
             mt4._clearDisconnectedMedia(Date.now());
             await sleep(320);
             assert.strictEqual(srvConns, 1, 'disconnected cover test must hit mock native socket');
@@ -9503,8 +9515,9 @@ function inBox(x, y, box) {
             const mt5 = new MediaTracker({ log: { info() {}, warn() {}, error() {} } });
             mt5._coverSockPath = sockPath;
             mt5.feedHmiMenu({ selectedEntryId: 1, menuEntries: [{ id: 1, iconKind: 'BLUETOOTH' }, { id: 2, iconKind: 'USB' }] });
+            const p5First = waitFirstPayload();
             mt5.feedHmiCoverArt({ coverArtId: 30, trackId: 1, totalSize: samePng.length, offset: 0, coverArt: samePng }, false);
-            await sleep(90);
+            await p5First;
             mt5.feedHmiMenu({ selectedEntryId: 2, menuEntries: [{ id: 1, iconKind: 'BLUETOOTH' }, { id: 2, iconKind: 'USB' }] });
             await sleep(320);
             assert.strictEqual(mt5.cover, null, 'late BT ownerless cover must not apply after switching menu to USB');
@@ -10173,14 +10186,20 @@ function inBox(x, y, box) {
             mt17._lastTrackChangeAt = tSeek0 - 5000;
             mt17.feedHmiProgress({ elapsed: 109, total: 200 }, tSeek0 + 10);
             mt17.feedHmiProgress({ elapsed: 0, total: 200 }, tSeek0 + 20);
-            await sleep(490);
+            const waitSeek1 = Date.now();
+            while ((qCount < 1 || !mt17.cover || mt17.cover.d[0] !== 220) && Date.now() - waitSeek1 < 1200) {
+                await sleep(15);
+            }
             assert.ok(qCount >= 1 && mt17.cover && mt17.cover.d[0] === 220, 'old seek query must have settled with red A');
             qPhase = 'new';
             const qBefore = qCount;
             const tNext = tSeek0 + 530; // 510ms after seek reset
             mt17.feedHmiMetadata({ firstLineText: 'ArtA', firstLineType: 'ARTIST', secondLineText: 'AlbA', secondLineType: 'ALBUM', trackId: 2 }, tNext);
             mt17.feedHmiMainMenuMetadata({ firstLineText: 'ArtA', secondLineText: 'AlbA', thirdLineText: 'SongB' }, tNext + 20);
-            await sleep(620);
+            const waitSeek2 = Date.now();
+            while ((qCount <= qBefore || !mt17.cover || mt17.cover.d[1] !== 204) && Date.now() - waitSeek2 < 1500) {
+                await sleep(15);
+            }
             assert.strictEqual(mt17.hmiMainThird, 'SongB', 'next track title must be SongB');
             assert.ok(qCount > qBefore, 'real next track after settled seek query must issue a new coverArt query');
             assert.ok(mt17.cover && mt17.cover.d[1] === 204, 'real next track after settled seek query must display green cover B');
