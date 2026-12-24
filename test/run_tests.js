@@ -8678,11 +8678,11 @@ function inBox(x, y, box) {
         assert.strictEqual(mg.visible, true, 'offline-changed GPU marquee must reveal once drained');
         rReal.close();
 
-        // 8. app.json must keep default 192 MB budget (no memoryKB override), brakeIndicator default 'off', and synced 0.10.4 / 1.2.23 / 2.9.15 versions
+        // 8. app.json must keep default 192 MB budget (no memoryKB override), brakeIndicator default 'off', and synced 0.10.5 / 1.2.24 / 2.9.15 versions
         const appSpec2 = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'app.json'), 'utf8'));
         assert.strictEqual(appSpec2.memoryKB, undefined, 'app.json must NOT set memoryKB override');
-        assert.strictEqual(appSpec2.version, '0.10.4', 'app.json version must be 0.10.4');
-        assert.strictEqual(appSpec2.requires['cockpit-fullview'], '1.2.23', 'app.json must require cockpit-fullview 1.2.23');
+        assert.strictEqual(appSpec2.version, '0.10.5', 'app.json version must be 0.10.5');
+        assert.strictEqual(appSpec2.requires['cockpit-fullview'], '1.2.24', 'app.json must require cockpit-fullview 1.2.24');
         assert.strictEqual(appSpec2.requires['waze-on-cluster'], '2.9.15', 'app.json must require waze-on-cluster 2.9.15');
         const brakeItem = appSpec2.settings.find((it) => it && it.key === 'brakeIndicator');
         assert.strictEqual(brakeItem && brakeItem.default, 'off', 'brakeIndicator default in app.json must be off');
@@ -9244,6 +9244,930 @@ function inBox(x, y, box) {
             imgMod.setCoverProbe(null);
             await new Promise((resolve) => srv.close(() => resolve()));
             if (process.platform !== 'win32') { try { fs.unlinkSync(sockPath); } catch (e) { /* ignore */ } }
+        }
+    });
+
+    await test('C049-P0: stale native cover cancel/coalesce/ownerless/overflow & PNG in-place + filter>4 reject', async () => {
+        const net = require('net');
+        const zlib = require('zlib');
+        const imgMod = require(path.join(APP_DIR, 'image_decode'));
+        const { MediaTracker } = require(path.join(APP_DIR, 'media_tracker'));
+
+        const crcTbl = (() => {
+            const t = new Uint32Array(256);
+            for (let n = 0; n < 256; n++) {
+                let c = n;
+                for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+                t[n] = c >>> 0;
+            }
+            return t;
+        })();
+        const pngChunk = (type, data) => {
+            const len = Buffer.alloc(4); len.writeUInt32BE(data.length, 0);
+            const tb = Buffer.from(type, 'ascii');
+            const body = Buffer.concat([tb, data]);
+            let c = 0xffffffff;
+            for (let i = 0; i < body.length; i++) c = crcTbl[(c ^ body[i]) & 0xff] ^ (c >>> 8);
+            const crc = Buffer.alloc(4); crc.writeUInt32BE((c ^ 0xffffffff) >>> 0, 0);
+            return Buffer.concat([len, body, crc]);
+        };
+        const makeSolidPng = (w, h, colorType, fType, rgb, alpha, extraText) => {
+            const ch = colorType === 6 ? 4 : (colorType === 2 ? 3 : (colorType === 4 ? 2 : 1));
+            const rowBytes = w * ch;
+            const prev = Buffer.alloc(rowBytes);
+            const raw = Buffer.alloc(h * (1 + rowBytes));
+            const paeth = (a, b, c) => {
+                const p = a + b - c;
+                const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+                return (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+            };
+            for (let y = 0; y < h; y++) {
+                const cur = Buffer.alloc(rowBytes);
+                for (let x = 0; x < w; x++) {
+                    if (colorType === 2) { cur[x * 3] = rgb[0]; cur[x * 3 + 1] = rgb[1]; cur[x * 3 + 2] = rgb[2]; }
+                    else if (colorType === 6) { cur[x * 4] = rgb[0]; cur[x * 4 + 1] = rgb[1]; cur[x * 4 + 2] = rgb[2]; cur[x * 4 + 3] = alpha; }
+                    else if (colorType === 0) { cur[x] = rgb[0]; }
+                    else if (colorType === 4) { cur[x * 2] = rgb[0]; cur[x * 2 + 1] = alpha; }
+                    else if (colorType === 3) { cur[x] = 1; }
+                }
+                const dst = y * (1 + rowBytes);
+                raw[dst] = fType;
+                for (let i = 0; i < rowBytes; i++) {
+                    const a = i >= ch ? cur[i - ch] : 0;
+                    const b = y > 0 ? prev[i] : 0;
+                    const c = (y > 0 && i >= ch) ? prev[i - ch] : 0;
+                    let v = cur[i];
+                    if (fType === 1) v = (v - a) & 0xff;
+                    else if (fType === 2) v = (v - b) & 0xff;
+                    else if (fType === 3) v = (v - ((a + b) >> 1)) & 0xff;
+                    else if (fType === 4) v = (v - paeth(a, b, c)) & 0xff;
+                    raw[dst + 1 + i] = v;
+                }
+                cur.copy(prev);
+            }
+            const ihdr = Buffer.alloc(13);
+            ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4);
+            ihdr[8] = 8; ihdr[9] = colorType;
+            const chunks = [Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), pngChunk('IHDR', ihdr)];
+            if (colorType === 3) chunks.push(pngChunk('PLTE', Buffer.from([0, 0, 0, rgb[0], rgb[1], rgb[2]])));
+            if (extraText) chunks.push(pngChunk('tEXt', Buffer.from('k\0' + extraText, 'ascii')));
+            chunks.push(pngChunk('IDAT', zlib.deflateSync(raw)));
+            chunks.push(pngChunk('IEND', Buffer.alloc(0)));
+            return Buffer.concat(chunks);
+        };
+
+        // 1. In-place PNG unfiltering across colorTypes 0/2/3/4/6 and filter types 0-4
+        for (const ct of [0, 2, 3, 4, 6]) {
+            for (const ft of [0, 1, 2, 3, 4]) {
+                const png = makeSolidPng(16, 12, ct, ft, [120, 80, 200], 222);
+                const img = imgMod.decodeImage(png, 64);
+                assert.ok(img && img.w === 16 && img.h === 12, `PNG ct=${ct} ft=${ft} must decode`);
+                const expR = 120, expG = (ct === 0 || ct === 4) ? 120 : 80, expB = (ct === 0 || ct === 4) ? 120 : 200;
+                const expA = (ct === 4 || ct === 6) ? 222 : 255;
+                assert.strictEqual(img.rgba[0], expR, `R ct=${ct} ft=${ft}`);
+                assert.strictEqual(img.rgba[1], expG, `G ct=${ct} ft=${ft}`);
+                assert.strictEqual(img.rgba[2], expB, `B ct=${ct} ft=${ft}`);
+                assert.strictEqual(img.rgba[3], expA, `A ct=${ct} ft=${ft}`);
+            }
+        }
+        // Intentional safety tightening: filter type 5 must be rejected
+        const badFilterPng = makeSolidPng(8, 8, 2, 5, [10, 20, 30], 255);
+        assert.strictEqual(imgMod.decodeImage(badFilterPng, 64), null, 'PNG filter type > 4 must be rejected');
+
+        // 2. Callback layering & overflow guard on decodeCoverThumbAsync
+        const sockPath = process.platform === 'win32'
+            ? ('\\\\.\\pipe\\cockpit-c049-' + process.pid + '-' + Date.now())
+            : path.join(os.tmpdir(), 'cockpit-c049-' + process.pid + '-' + Date.now() + '.sock');
+        let mode = 'slow_truncate';
+        let srvConns = 0;
+        const probeEvs = [];
+        imgMod.setCoverProbe((ev) => probeEvs.push(ev));
+        const srv = net.createServer((conn) => {
+            srvConns++;
+            conn.on('error', () => {});
+            const chunks = [];
+            let total = 0;
+            let expected = 0;
+            conn.on('data', (c) => {
+                chunks.push(c); total += c.length;
+                if (!expected && total >= 16) expected = 16 + Buffer.concat(chunks, total).readUInt32LE(8);
+                if (expected && total >= expected) {
+                    if (mode === 'slow_truncate') {
+                        const t = setTimeout(() => { try { conn.end(Buffer.alloc(4)); } catch (e) {} }, 180);
+                        t.unref();
+                    } else if (mode === 'overflow') {
+                        conn.end(Buffer.alloc(20 + 32 * 32 * 4 + 64));
+                    } else if (mode === 'ok_slow') {
+                        const outSide = Buffer.concat(chunks, total).readUInt16LE(4);
+                        const resp = Buffer.alloc(20 + outSide * outSide * 4);
+                        resp.writeUInt32LE(0x314F5643, 0);
+                        resp.writeUInt16LE(0, 4);
+                        resp.writeUInt16LE(outSide, 6);
+                        resp[8] = 33; resp[9] = 177; resp[10] = 99; resp[11] = 2;
+                        resp.writeUInt16LE(32, 12); resp.writeUInt16LE(32, 14);
+                        resp.writeUInt32LE(outSide * outSide * 4, 16);
+                        for (let i = 20; i < resp.length; i += 4) {
+                            resp[i] = 33; resp[i + 1] = 177; resp[i + 2] = 99; resp[i + 3] = 255;
+                        }
+                        const t = setTimeout(() => { try { conn.end(resp); } catch (e) {} }, 160);
+                        t.unref();
+                    }
+                }
+            });
+        });
+        await new Promise((resolve) => srv.listen(sockPath, resolve));
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        try {
+            // Direct stale check must return (null, 'stale_gen') and never invoke cpp probe or js_fallback
+            const pTest = makeSolidPng(32, 32, 2, 0, [20, 40, 200], 255);
+            let staleGot = null;
+            const resStale = await new Promise((resolve) => {
+                const h = imgMod.decodeCoverThumbAsync(pTest, 32, { sockPath, isCurrent: () => false }, (th, reason) => {
+                    staleGot = { th, reason };
+                    resolve();
+                });
+                assert.ok(h && typeof h.cancel === 'function');
+            });
+            assert.strictEqual(staleGot.th, null, 'stale request must never return a string or thumb');
+            assert.strictEqual(staleGot.reason, 'stale_gen');
+            assert.strictEqual(probeEvs.length, 0, 'stale request must not emit cpp or js_fallback probe');
+
+            // Overflow response must be rejected cleanly before concat and fall back once when still current
+            mode = 'overflow';
+            const ovRes = await new Promise((resolve) => {
+                imgMod.decodeCoverThumbAsync(pTest, 32, { sockPath }, (th, reason) => resolve({ th, reason }));
+            });
+            assert.ok(ovRes.th && ovRes.th.d.length === 32 * 32 * 4);
+            assert.strictEqual(probeEvs[probeEvs.length - 1].backend, 'js_fallback');
+            probeEvs.length = 0;
+
+            // 6 rapid different HMI CoverArt PNGs (100ms apart) with 220ms failing native socket =>
+            // strictly 1 active + 1 latest (2 connections, NOT 6!), and at most 1 js_fallback for the LAST image
+            mode = 'slow_truncate';
+            srvConns = 0;
+            const mt = new MediaTracker({ log: { info() {}, warn() {}, error() {} } });
+            mt._coverSockPath = sockPath;
+            const colors = [[200, 10, 10], [10, 200, 10], [10, 10, 200], [200, 200, 10], [200, 10, 200], [17, 136, 238]];
+            for (let i = 0; i < colors.length; i++) {
+                const b = makeSolidPng(32, 32, 2, 0, colors[i], 255, 'track-' + i);
+                mt.feedHmiCoverArt({ coverArtId: i + 1, trackId: i + 1, totalSize: b.length, offset: 0, coverArt: b }, false);
+                await sleep(30);
+            }
+            await sleep(900);
+            const fbCount = probeEvs.filter((e) => e.backend === 'js_fallback').length;
+            assert.strictEqual(fbCount, 1, '6 rapid stale failures must produce at most 1 js_fallback (got ' + fbCount + ')');
+            assert.ok(srvConns <= 2 && srvConns >= 1, 'physical throttle must send at most first+last (got ' + srvConns + ')');
+            assert.ok(mt.cover && mt.cover.d[0] === 17 && mt.cover.d[1] === 136 && mt.cover.d[2] === 238, 'final cover must match last requested image');
+            mt.stop();
+
+            // 6 rapid different HMI CoverArt PNGs with payload ALREADY sent (100ms apart, server holds 500ms) => strictly 2 connections (first + last)
+            mode = 'slow_truncate';
+            srvConns = 0;
+            probeEvs.length = 0;
+            const mtTh = new MediaTracker({ log: { info() {}, warn() {}, error() {} } });
+            mtTh._coverSockPath = sockPath;
+            for (let i = 0; i < colors.length; i++) {
+                const b = makeSolidPng(32, 32, 2, 0, colors[i], 255, 'throttle-' + i);
+                mtTh.feedHmiCoverArt({ coverArtId: 100 + i, trackId: 100 + i, totalSize: b.length, offset: 0, coverArt: b }, false);
+                if (i === 0) await sleep(100);
+                else await sleep(20);
+            }
+            await sleep(900);
+            assert.strictEqual(srvConns, 2, 'already-sent payload throttle must send strictly first+last (got ' + srvConns + ')');
+            assert.strictEqual(probeEvs.filter((e) => e.backend === 'js_fallback').length, 1, 'only final image may run js_fallback');
+            assert.ok(mtTh.cover && mtTh.cover.d[0] === 17 && mtTh.cover.d[1] === 136 && mtTh.cover.d[2] === 238);
+            mtTh.stop();
+
+            // 9 rapid identical HMI CoverArt repeats while native is slow (160ms) => coalesced to 1 socket connection, no starvation
+            mode = 'ok_slow';
+            srvConns = 0;
+            probeEvs.length = 0;
+            const mt2 = new MediaTracker({ log: { info() {}, warn() {}, error() {} } });
+            mt2._coverSockPath = sockPath;
+            const samePng = makeSolidPng(32, 32, 2, 0, [33, 177, 99], 255, 'same-key');
+            for (let i = 0; i < 9; i++) {
+                mt2.feedHmiCoverArt({ coverArtId: 10, trackId: 10, totalSize: samePng.length, offset: 0, coverArt: samePng }, false);
+                await sleep(100);
+            }
+            await sleep(350);
+            assert.strictEqual(srvConns, 1, 'duplicate in-flight identical covers must coalesce to 1 connection (got ' + srvConns + ')');
+            assert.ok(mt2.cover && mt2.cover.d[0] === 33 && mt2.cover.d[1] === 177, 'coalesced cover must commit cleanly');
+            assert.ok(mt2.coverDecodeStats.coalesced >= 1, 'coalesced counter must increment');
+            mt2.stop();
+
+            // Ownerless cover-first (trackId changes mid-decode) MUST still commit
+            srvConns = 0;
+            const mt3 = new MediaTracker({ log: { info() {}, warn() {}, error() {} } });
+            mt3._coverSockPath = sockPath;
+            mt3.feedHmiCoverArt({ coverArtId: 20, trackId: 1, totalSize: samePng.length, offset: 0, coverArt: samePng }, false);
+            await sleep(90);
+            mt3._markTrackChanged();
+            await sleep(320);
+            assert.strictEqual(srvConns, 1, 'ownerless cover-first must hit mock native socket');
+            assert.ok(mt3.cover && mt3.cover.d[1] === 177, 'ownerless cover-first must survive normal trackGen bump');
+            mt3.stop();
+
+            // Explicit disconnect MUST cancel/discard late ownerless cover (no resurrection)
+            srvConns = 0;
+            const mt4 = new MediaTracker({ log: { info() {}, warn() {}, error() {} } });
+            mt4._coverSockPath = sockPath;
+            mt4.feedHmiCoverArt({ coverArtId: 21, trackId: 1, totalSize: samePng.length, offset: 0, coverArt: samePng }, false);
+            await sleep(90);
+            mt4._clearDisconnectedMedia(Date.now());
+            await sleep(320);
+            assert.strictEqual(srvConns, 1, 'disconnected cover test must hit mock native socket');
+            assert.strictEqual(mt4.cover, null, 'disconnected ownerless late cover must not resurrect');
+            mt4.stop();
+
+            // C051: feedHmiMenu source switch BLUETOOTH -> USB discards late ownerless cover
+            srvConns = 0;
+            const mt5 = new MediaTracker({ log: { info() {}, warn() {}, error() {} } });
+            mt5._coverSockPath = sockPath;
+            mt5.feedHmiMenu({ selectedEntryId: 1, menuEntries: [{ id: 1, iconKind: 'BLUETOOTH' }, { id: 2, iconKind: 'USB' }] });
+            mt5.feedHmiCoverArt({ coverArtId: 30, trackId: 1, totalSize: samePng.length, offset: 0, coverArt: samePng }, false);
+            await sleep(90);
+            mt5.feedHmiMenu({ selectedEntryId: 2, menuEntries: [{ id: 1, iconKind: 'BLUETOOTH' }, { id: 2, iconKind: 'USB' }] });
+            await sleep(320);
+            assert.strictEqual(mt5.cover, null, 'late BT ownerless cover must not apply after switching menu to USB');
+            mt5.stop();
+
+            // C051: ownerless filePath cover read discarded on explicit disconnect (no epoch recapture)
+            const tmpCoverDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-c051-f-'));
+            const coverFile = path.join(tmpCoverDir, 'late.png');
+            fs.writeFileSync(coverFile, samePng);
+            const origReadFile = fs.readFile;
+            const mt6 = new MediaTracker({ log: { info() {}, warn() {}, error() {} } });
+            mt6._coverSockPath = sockPath;
+            fs.readFile = function (p, cb) {
+                if (p === coverFile) {
+                    const t = setTimeout(() => origReadFile.call(fs, p, cb), 150);
+                    t.unref();
+                    return;
+                }
+                return origReadFile.apply(fs, arguments);
+            };
+            try {
+                mt6.feedHmiCoverArt({ filePath: coverFile }, false);
+                await sleep(30);
+                mt6._clearDisconnectedMedia(Date.now());
+                await sleep(300);
+                assert.strictEqual(mt6.cover, null, 'late ownerless file cover after disconnect must not resurrect');
+
+                // T054 #1: CarPlay owned coverFile arriving ahead of HMI menu BLUETOOTH->CARPLAY MUST be preserved
+                const mt7 = new MediaTracker({ log: { info() {}, warn() {}, error() {} } });
+                mt7._coverSockPath = sockPath;
+                mt7.feedHmiMenu({ selectedEntryId: 1, menuEntries: [{ id: 1, iconKind: 'BLUETOOTH' }, { id: 2, iconKind: 'CARPLAY' }] });
+                mt7.feedMediaPlayerState('PLAYING', Date.now(), 'CarPlayMedia');
+                mt7.feedMediaPlayerMetadata([{ key: 3, value: 'Song' }, { key: 5, value: 'Artist' }, { key: 16, value: coverFile }], Date.now(), 'CarPlayMedia');
+                await sleep(30);
+                mt7.feedHmiMenu({ selectedEntryId: 2, menuEntries: [{ id: 1, iconKind: 'BLUETOOTH' }, { id: 2, iconKind: 'CARPLAY' }] });
+                await sleep(380);
+                assert.ok(mt7.cover && mt7._coverOwnerInst === 'CarPlayMedia', 'valid playing CarPlay coverFile must survive HMI menu switch');
+                mt7.stop();
+            } finally {
+                fs.readFile = origReadFile;
+                mt6.stop();
+                fs.rmSync(tmpCoverDir, { recursive: true, force: true });
+            }
+
+            // T054 #2: refresh() late coverArt promise after disconnect must be discarded
+            const mt8 = new MediaTracker({ log: { info() {}, warn() {}, error() {} } });
+            mt8._coverSockPath = sockPath;
+            let resolveLateCover = null;
+            mt8._hmiSub = { proxy: { getValue: (k) => k === 'coverArt' ? new Promise((r) => { resolveLateCover = r; }) : Promise.resolve(null) } };
+            mt8.refresh();
+            mt8._clearDisconnectedMedia(Date.now());
+            if (resolveLateCover) resolveLateCover({ coverArtId: 50, trackId: 1, totalSize: samePng.length, offset: 0, coverArt: samePng });
+            await sleep(280);
+            assert.strictEqual(mt8.cover, null, 'late refresh() coverArt after disconnect must not resurrect');
+            mt8.stop();
+
+            // T054 #3: cross-source chunked CoverArt (chunk 0 on BT -> switch USB -> chunk 1) must be rejected
+            const mt9 = new MediaTracker({ log: { info() {}, warn() {}, error() {} } });
+            mt9._coverSockPath = sockPath;
+            const half = Math.floor(samePng.length / 2);
+            mt9.feedHmiMenu({ selectedEntryId: 1, menuEntries: [{ id: 1, iconKind: 'BLUETOOTH' }, { id: 2, iconKind: 'USB' }] });
+            mt9.feedHmiCoverArt({ coverArtId: 60, trackId: 1, totalSize: samePng.length, offset: 0, coverArt: samePng.slice(0, half) }, false);
+            mt9.feedHmiMenu({ selectedEntryId: 2, menuEntries: [{ id: 1, iconKind: 'BLUETOOTH' }, { id: 2, iconKind: 'USB' }] });
+            mt9.feedHmiCoverArt({ coverArtId: 60, trackId: 1, totalSize: samePng.length, offset: half, coverArt: samePng.slice(half) }, false);
+            await sleep(280);
+            assert.strictEqual(mt9.cover, null, 'cross-source chunked CoverArt must be discarded');
+            mt9.stop();
+        } finally {
+            imgMod.setCoverProbe(null);
+            await new Promise((resolve) => srv.close(() => resolve()));
+            if (process.platform !== 'win32') { try { fs.unlinkSync(sockPath); } catch (e) { /* ignore */ } }
+        }
+    });
+
+    await test('C047: low-overhead forensics, event-loop lag, IPC backlog, mem_spike & two-slot breadcrumb', async () => {
+        const perfSampler = require(path.join(APP_DIR, 'perf_sampler'));
+        const { DiagRecorder } = require(path.join(APP_DIR, 'diag_recorder'));
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-c047-'));
+        const procDir = path.join(tmp, 'proc');
+        const dataDir = path.join(tmp, 'data');
+        const diagDir = path.join(tmp, 'diag');
+        const framesDir = path.join(tmp, 'frames');
+        const tracePath = path.join(tmp, 'trace.jsonl');
+        fs.mkdirSync(path.join(procDir, 'sys', 'kernel', 'random'), { recursive: true });
+        fs.mkdirSync(path.join(procDir, 'self'), { recursive: true });
+        fs.mkdirSync(path.join(procDir, 'cgroup', 'memory', 'oap'), { recursive: true });
+        fs.mkdirSync(dataDir, { recursive: true });
+        fs.mkdirSync(diagDir, { recursive: true });
+        fs.mkdirSync(framesDir, { recursive: true });
+
+        const bootA = '11111111-2222-3333-4444-555555555555';
+        const bootB = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+        fs.writeFileSync(path.join(procDir, 'sys', 'kernel', 'random', 'boot_id'), bootA + '\n');
+        fs.writeFileSync(path.join(procDir, 'uptime'), '123.45 456.78\n');
+        fs.writeFileSync(path.join(procDir, 'stat'), 'cpu  100 0 50 850 10 0 0 0\ncpu0 25 0 12 212 2 0 0 0\ncpu1 25 0 12 212 2 0 0 0\ncpu2 25 0 13 213 3 0 0 0\ncpu3 25 0 13 213 3 0 0 0\n');
+        fs.writeFileSync(path.join(procDir, 'meminfo'), 'MemAvailable: 1638400 kB\n');
+        fs.writeFileSync(path.join(procDir, 'loadavg'), '1.50 1.25 1.10 1/100 1234\n');
+        fs.writeFileSync(path.join(procDir, 'self', 'stat'), process.pid + ' (node) S 1 1 1 0 -1 0 0 0 0 0 10 20 0 0 20 0 1 0 99999 0 0\n');
+        fs.writeFileSync(path.join(procDir, 'self', 'status'), 'Name:\tnode\nVmHWM:\t184320 kB\nVmRSS:\t153600 kB\nVmSwap:\t2048 kB\nRssAnon:\t122880 kB\nRssFile:\t30720 kB\nRssShmem:\t0 kB\n');
+        fs.writeFileSync(path.join(procDir, 'self', 'smaps_rollup'), 'Rss: 153600 kB\nPss: 140000 kB\nAnonymous: 122880 kB\nPrivate_Dirty: 122880 kB\nPrivate_Clean: 1024 kB\nSwap: 2048 kB\n');
+        fs.writeFileSync(path.join(procDir, 'self', 'cgroup'), '5:memory:/oap\n');
+        fs.writeFileSync(path.join(procDir, 'self', 'mountinfo'), '28 20 0:25 / /cgroup/memory rw,relatime shared:10 - cgroup cgroup rw,memory\n');
+        fs.writeFileSync(path.join(procDir, 'cgroup', 'memory', 'oap', 'memory.usage_in_bytes'), String(150 * 1048576) + '\n');
+        fs.writeFileSync(path.join(procDir, 'cgroup', 'memory', 'oap', 'memory.limit_in_bytes'), '9223372036854771712\n');
+        fs.writeFileSync(path.join(procDir, 'cgroup', 'memory', 'oap', 'memory.failcnt'), '0\n');
+
+        try {
+            // 1. perf_sampler helpers: resident, cgroup v1 sentinel, smaps_rollup, selfMeta
+            const res = perfSampler.resident(procDir);
+            assert.strictEqual(res.VmHWMMB, 180);
+            assert.strictEqual(res.VmRSSMB, 150);
+            assert.strictEqual(res.VmSwapMB, 2);
+            const cg = perfSampler.readSelfCgroupMemory(procDir);
+            assert.strictEqual(cg.status, 'ok');
+            assert.strictEqual(cg.version, 1);
+            assert.strictEqual(cg.limitMB, 'unlimited', 'v1 huge sentinel must map to unlimited');
+            assert.strictEqual(cg.usageMB, 150);
+            assert.strictEqual(JSON.stringify(cg).indexOf('/oap'), -1, 'cgroup output must never leak path');
+            const sr = perfSampler.parseSmapsRollup(fs.readFileSync(path.join(procDir, 'self', 'smaps_rollup'), 'utf8'));
+            assert.strictEqual(sr.status, 'ok');
+            assert.strictEqual(sr.PssMB, 137);
+
+            // C051: nested bind-mount cgroup + missing limit_in_bytes must return null (not 'unlimited')
+            const nestProc = path.join(tmp, 'proc_nest');
+            fs.mkdirSync(path.join(nestProc, 'self'), { recursive: true });
+            fs.mkdirSync(path.join(nestProc, 'mount', 'oap'), { recursive: true });
+            fs.writeFileSync(path.join(nestProc, 'self', 'cgroup'), '5:memory:/slice/oap\n');
+            fs.writeFileSync(path.join(nestProc, 'self', 'mountinfo'), '28 20 0:25 /slice /mount rw,relatime - cgroup cgroup rw,memory\n');
+            fs.writeFileSync(path.join(nestProc, 'mount', 'oap', 'memory.usage_in_bytes'), String(96 * 1048576) + '\n');
+            const nestCg = perfSampler.readSelfCgroupMemory(nestProc);
+            assert.strictEqual(nestCg.status, 'ok', 'nested bind-mount cgroup must resolve /mount/oap');
+            assert.strictEqual(nestCg.usageMB, 96);
+            assert.strictEqual(nestCg.limitMB, null, 'missing limit_in_bytes must be null, never unlimited');
+
+            // 2. DiagRecorder: zero timers when inactive; starts/stops cleanly; IPC backlog + event-loop lag + HWM spike + cooldown
+            let ipcMock = { status: 'ok', connected: true, ready: true, blocked: true, curBufB: 62670, pendingImageCount: 2, pendingImageBytes: 8192, pendingVideoFrames: 0 };
+            const dr = new DiagRecorder({
+                tracePath, diagDir, framesDir, dataDir, procRoot: procDir, appVersion: '0.10.5',
+                getIpcDiag: () => ipcMock,
+                getMediaDiag: () => ({ aborted: 1, staleSkipped: 2, coalesced: 3, jsFallback: 0 }),
+            });
+            assert.strictEqual(dr._lagTimer, null, 'inactive recorder must have no lag timer');
+            assert.strictEqual(dr._memTimer, null, 'inactive recorder must have no mem timer');
+            dr.start(10000);
+            assert.ok(dr._lagTimer && dr._memTimer, 'active recorder must start lag and mem timers');
+            dr._recordLagSample(540);
+            dr._recordLagSample(260);
+            assert.strictEqual(dr._lagWin.maxMs, 290);
+            assert.strictEqual(dr._lagWin.over200, 1);
+
+            // Trigger HWM spike (+30 MiB) then a second HIGHER spike (+60 MiB) inside 60s cooldown:
+            // deep detail stays throttled to 1, while the higher peak MUST still flush light evidence immediately.
+            dr._rssAbsTriggered = true;
+            dr._sampleMemRingAndCheckSpike(11000);
+            fs.writeFileSync(path.join(procDir, 'self', 'status'), 'Name:\tnode\nVmHWM:\t215040 kB\nVmRSS:\t153600 kB\nVmSwap:\t2048 kB\nRssAnon:\t122880 kB\nRssFile:\t30720 kB\nRssShmem:\t0 kB\n');
+            fs.writeFileSync(path.join(procDir, 'cgroup', 'memory', 'oap', 'memory.failcnt'), '9\n');
+            dr._sampleMemRingAndCheckSpike(12000);
+            await new Promise((r) => setTimeout(r, 80));
+            fs.writeFileSync(path.join(procDir, 'self', 'status'), 'Name:\tnode\nVmHWM:\t245760 kB\nVmRSS:\t153600 kB\nVmSwap:\t2048 kB\nRssAnon:\t122880 kB\nRssFile:\t30720 kB\nRssShmem:\t0 kB\n');
+            dr._sampleMemRingAndCheckSpike(13000); // within 60s cooldown, higher HWM 240 MiB
+            dr.tick({ telemetry: { hudNav: { routeActive: true }, media: { playing: true } }, cidVision: {} }, { uploadKB: 10 }, 16000);
+            dr.flush(16000);
+            const lines = fs.readFileSync(tracePath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+            const spikes = lines.filter((x) => x.k === 'mem_spike');
+            const details = lines.filter((x) => x.k === 'mem_spike_detail');
+            assert.strictEqual(details.length, 1, 'deep smaps_rollup must respect 60s cooldown');
+            assert.strictEqual(spikes.filter((s) => s.d.deep === true).length, 1);
+            assert.ok(spikes.some((s) => s.d.suppressedDeep === true && s.d.hwmMB === 240), 'higher second HWM spike must still record light evidence immediately');
+            assert.strictEqual(dr._breadcrumbDoc.current.spikeMaxHwmMB, 240);
+            assert.strictEqual(dr._breadcrumbDoc.current.cgroup.failcnt, 9, 'cgroup failcnt must refresh dynamically during recording');
+            assert.strictEqual(dr._breadcrumbDoc.current.cgroup.failcntDelta, 9, 'failcntDelta must be computed from start baseline');
+            assert.strictEqual(details[0].d.id, spikes.find((s) => s.d.deep === true).d.id);
+            const perfEv = lines.filter((x) => x.k === 'perf').pop();
+            assert.ok(perfEv && perfEv.d.ipcBacklog && perfEv.d.ipcBacklog.sampledPeakBufB === 62670 && perfEv.d.ipcBacklog.sampledBlocked === true);
+            assert.ok(perfEv.d.ipcBacklog.pendingImageBytes === 8192);
+            assert.ok(perfEv.d.coverDecodeStats && perfEv.d.coverDecodeStats.coalesced === 3);
+            assert.ok(perfEv.d.memSpikeStats && perfEv.d.memSpikeStats.maxHwmMB === 240 && perfEv.d.memSpikeStats.suppressed >= 1);
+
+            // T054 #4: same DiagRecorder instance stop() -> start() must reset current session spike stats to 0
+            dr._stopDiagMonitors();
+            dr.active = false;
+            fs.writeFileSync(path.join(procDir, 'sys', 'kernel', 'random', 'boot_id'), bootB + '\n');
+            dr.start(19000);
+            assert.strictEqual(dr._breadcrumbDoc.current.spikeTotal, 0, 'new session on same instance must reset spikeTotal to 0');
+            assert.strictEqual(dr._breadcrumbDoc.current.spikeMaxHwmMB, 0, 'new session on same instance must reset spikeMaxHwmMB to 0');
+            assert.strictEqual(dr._breadcrumbDoc.prior.spikeMaxHwmMB, 240, 'prior slot must retain previous session peak');
+            dr.stop('manual', 19500);
+
+            // Simulate cross-boot crash (no stop written) -> next start() preserves interrupted session in `prior`
+            const dr2 = new DiagRecorder({ tracePath, diagDir, framesDir, dataDir, procRoot: procDir, appVersion: '0.10.5' });
+            dr2.start(20000);
+            assert.strictEqual(dr2._breadcrumbDoc.prevExitKind, 'clean');
+            assert.strictEqual(dr2._breadcrumbDoc.prior.bootId, bootA, 'interrupted prior slot must be preserved across clean restart');
+            dr2.recordShutdownSnapshot({ uploadKB: 20 }, null, 21000);
+            assert.strictEqual(dr2._breadcrumbDoc.current.shutdownRequested, true);
+            dr2.stop('manual', 21500);
+            assert.strictEqual(dr2._lagTimer, null);
+            assert.strictEqual(dr2._memTimer, null);
+
+            // prepareSnapshot stages validated breadcrumb; missing/corrupt source clears stale staged file
+            dr2.prepareSnapshot({ ok: true });
+            const stagedPath = path.join(diagDir, 'crash_breadcrumb.json');
+            assert.ok(fs.existsSync(stagedPath));
+            const staged = JSON.parse(fs.readFileSync(stagedPath, 'utf8'));
+            assert.strictEqual(staged.prior.bootId, bootA);
+            assert.ok(fs.statSync(path.join(dataDir, 'crash_breadcrumb.json')).size <= 32 * 1024);
+
+            // T054 #5: renameSync EIO during staging MUST invalidate previous staged breadcrumb
+            const origRename = fs.renameSync;
+            fs.renameSync = function (src, dst) {
+                if (dst === stagedPath) { const e = new Error('EIO'); e.code = 'EIO'; throw e; }
+                return origRename.apply(fs, arguments);
+            };
+            try {
+                const okStage = dr2._stageBreadcrumbForExport();
+                assert.strictEqual(okStage, false);
+                const afterEio = fs.existsSync(stagedPath) ? JSON.parse(fs.readFileSync(stagedPath, 'utf8')) : { status: 'unavailable' };
+                assert.strictEqual(afterEio.status, 'unavailable', 'rename EIO must never leave old session staged');
+            } finally {
+                fs.renameSync = origRename;
+            }
+
+            fs.unlinkSync(path.join(dataDir, 'crash_breadcrumb.json'));
+            dr2.prepareSnapshot({ ok: true });
+            const cleared = JSON.parse(fs.readFileSync(stagedPath, 'utf8'));
+            assert.strictEqual(cleared.status, 'unavailable', 'missing source must clear stale staged breadcrumb');
+
+            // Empty {} breadcrumb must be rejected as unavailable
+            fs.writeFileSync(path.join(dataDir, 'crash_breadcrumb.json'), '{}');
+            dr2.prepareSnapshot({ ok: true });
+            const emptyCleared = JSON.parse(fs.readFileSync(stagedPath, 'utf8'));
+            assert.strictEqual(emptyCleared.status, 'unavailable', 'empty {} breadcrumb must be rejected');
+
+            // Missing startTicks on same boot must report 'unknown' (not 'same_boot_restart')
+            assert.strictEqual(dr2._computePrevExitKind({ bootId: bootB, pid: process.pid + 1, startTicks: 'unknown', stopReason: '' }, { bootId: bootB, pid: process.pid, startTicks: '99999' }), 'unknown');
+
+            // OverlayRenderer.getIpcDiag() reads mock client backlog without touching vendor/
+            const { OverlayRenderer } = require(path.join(APP_DIR, 'overlay_renderer'));
+            const r = new OverlayRenderer({ log: { info() {}, warn() {}, error() {} }, allowPanel: true });
+            r.cr = {
+                connected: true, ready: true, blocked: true,
+                sock: { bufferSize: 12345 },
+                pendingFrames: new Map([[1, Buffer.alloc(10)]]),
+                layers: new Map([[2, { kind: 'image', whole: false, dirty: [{ x: 0, y: 0, w: 4, h: 4 }], dirtyBytes: 64 }]]),
+            };
+            const ipcD = r.getIpcDiag();
+            assert.strictEqual(ipcD.curBufB, 12345);
+            assert.strictEqual(ipcD.blocked, true);
+            assert.strictEqual(ipcD.pendingImageCount, 1);
+            assert.strictEqual(ipcD.pendingImageBytes, 64);
+            assert.strictEqual(ipcD.pendingVideoFrames, 1);
+        } finally {
+            fs.rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+
+    await test('C048: HMI lyric decoupling, authoritative trackId, explicitAlbum, lagging MP, prog coalescing & T055 refresh P2', async () => {
+        const zlib = require('zlib');
+        const { MediaTracker } = require(path.join(APP_DIR, 'media_tracker'));
+        const makeTinyPng = (r, g, b) => {
+            const crcTbl = (() => {
+                const t = new Uint32Array(256);
+                for (let n = 0; n < 256; n++) {
+                    let c = n;
+                    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+                    t[n] = c >>> 0;
+                }
+                return t;
+            })();
+            const chunk = (type, data) => {
+                const len = Buffer.alloc(4); len.writeUInt32BE(data.length, 0);
+                const tb = Buffer.from(type, 'ascii');
+                const body = Buffer.concat([tb, data]);
+                let c = 0xffffffff;
+                for (let i = 0; i < body.length; i++) c = crcTbl[(c ^ body[i]) & 0xff] ^ (c >>> 8);
+                const crc = Buffer.alloc(4); crc.writeUInt32BE((c ^ 0xffffffff) >>> 0, 0);
+                return Buffer.concat([len, body, crc]);
+            };
+            const w = 16, h = 16, raw = Buffer.alloc(h * (1 + w * 3));
+            for (let y = 0; y < h; y++) {
+                raw[y * (1 + w * 3)] = 0;
+                for (let x = 0; x < w; x++) {
+                    const o = y * (1 + w * 3) + 1 + x * 3;
+                    raw[o] = r; raw[o + 1] = g; raw[o + 2] = b;
+                }
+            }
+            const ihdr = Buffer.alloc(13);
+            ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2;
+            return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
+        };
+        const png = makeTinyPng(17, 204, 68);
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-c048-'));
+        const coverFile = path.join(tmp, 'cp.png');
+        fs.writeFileSync(coverFile, png);
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const noopLog = { info() {}, warn() {}, error() {} };
+        try {
+            // 1. Trusted active CarPlayMedia + 5 main-menu lyric changes => gen+0, refetch+0
+            const mt1 = new MediaTracker({ log: noopLog });
+            let refetches1 = 0;
+            mt1._scheduleCoverRefetch = () => { refetches1++; };
+            mt1.feedHmiMetadata({ firstLineText: 'ArtistA', firstLineType: 'ARTIST', secondLineText: 'AlbumA', secondLineType: 'ALBUM', trackId: 42 }, 1000);
+            mt1.feedMediaPlayerState('PLAYING', 1000, 'CarPlayMedia');
+            mt1.feedMediaPlayerMetadata([{ key: 3, value: 'SongA' }, { key: 5, value: 'ArtistA' }, { key: 16, value: coverFile }], 1000, 'CarPlayMedia');
+            await sleep(220);
+            const g0 = mt1._trackGen || 0;
+            refetches1 = 0;
+            for (let i = 1; i <= 5; i++) {
+                mt1.feedHmiMainMenuMetadata({ firstLineText: 'ArtistA', secondLineText: 'AlbumA', thirdLineText: 'Lyric ' + i });
+            }
+            assert.strictEqual(mt1._trackGen || 0, g0, '5 main-menu lyrics under trusted active MP must not bump trackGen');
+            assert.strictEqual(refetches1, 0, '5 main-menu lyrics under trusted active MP must not trigger refetch');
+            assert.strictEqual(mt1.hmiMainThird, 'Lyric 5', 'lyric text must still update');
+            mt1.stop();
+
+            // 2. In-flight 120ms coverFile read + lyric at 20ms => NOT interrupted as stale_gen
+            const origRead = fs.readFile;
+            const mt2 = new MediaTracker({ log: noopLog });
+            fs.readFile = function (p, cb) {
+                if (p === coverFile) {
+                    const t = setTimeout(() => origRead.call(fs, p, cb), 120);
+                    t.unref();
+                    return;
+                }
+                return origRead.apply(fs, arguments);
+            };
+            try {
+                mt2.feedHmiMetadata({ firstLineText: 'ArtistA', firstLineType: 'ARTIST', secondLineText: 'AlbumA', secondLineType: 'ALBUM', trackId: 42 }, 1000);
+                mt2.feedMediaPlayerState('PLAYING', 1000, 'CarPlayMedia');
+                mt2.feedMediaPlayerMetadata([{ key: 3, value: 'SongA' }, { key: 5, value: 'ArtistA' }, { key: 16, value: coverFile }], 1000, 'CarPlayMedia');
+                await sleep(20);
+                mt2.feedHmiMainMenuMetadata({ firstLineText: 'ArtistA', secondLineText: 'AlbumA', thirdLineText: 'Lyric Mid Read' });
+                await sleep(280);
+                assert.ok(mt2.cover && mt2.cover.d[1] === 204, 'in-flight file read must not be aborted by main-menu lyric');
+            } finally {
+                fs.readFile = origRead;
+                mt2.stop();
+            }
+
+            // 3. Pure HMI (no MP) stable trackId=42, Song A -> Song B => gen+1, refetch+1, hmiTitle=Song B
+            const mt3 = new MediaTracker({ log: noopLog });
+            let refetches3 = 0;
+            mt3._scheduleCoverRefetch = () => { refetches3++; };
+            mt3.feedHmiMetadata({ firstLineText: 'ArtistA', firstLineType: 'ARTIST', secondLineText: 'AlbumA', secondLineType: 'ALBUM', trackId: 42 }, 1000);
+            mt3.feedHmiMainMenuMetadata({ firstLineText: 'ArtistA', secondLineText: 'AlbumA', thirdLineText: 'Song A' });
+            const g3 = mt3._trackGen || 0;
+            refetches3 = 0;
+            mt3.feedHmiMainMenuMetadata({ firstLineText: 'ArtistA', secondLineText: 'AlbumA', thirdLineText: 'Song B' });
+            assert.strictEqual((mt3._trackGen || 0) - g3, 1, 'pure HMI Song A->B must bump gen+1');
+            assert.strictEqual(refetches3, 1, 'pure HMI Song A->B must trigger refetch');
+            assert.strictEqual(mt3._resolveHmiTrack().hmiTitle, 'Song B');
+            mt3.stop();
+
+            // 4. Authoritative trackId 1 -> 2 with identical fallback prevKey===nextKey => gen+1, refetch+1, notify>=1
+            const mt4 = new MediaTracker({ log: noopLog });
+            let refetches4 = 0;
+            let notifies4 = 0;
+            mt4._scheduleCoverRefetch = () => { refetches4++; };
+            mt4.onMediaChange = () => { notifies4++; };
+            mt4.feedHmiMetadata({ firstLineText: 'ArtistA', firstLineType: 'ARTIST', secondLineText: 'AlbumA', secondLineType: 'ALBUM', trackId: 1 }, 1000);
+            const g4 = mt4._trackGen || 0;
+            refetches4 = 0;
+            notifies4 = 0;
+            mt4.feedHmiMetadata({ firstLineText: 'ArtistA', firstLineType: 'ARTIST', secondLineText: 'AlbumA', secondLineType: 'ALBUM', trackId: 2 }, 2000);
+            assert.strictEqual((mt4._trackGen || 0) - g4, 1, 'trackId 1->2 with identical fallback key must bump gen+1');
+            assert.strictEqual(refetches4, 1);
+            assert.ok(notifies4 >= 1, 'authoritative trackId 1->2 must notify media listeners');
+            assert.strictEqual(mt4.trackGenReasons.track_id, 1);
+            mt4.stop();
+
+            // 5. threeRowText lyric landing in fallback album (explicitAlbum=false) => gen+0
+            const mt5 = new MediaTracker({ log: noopLog });
+            let refetches5 = 0;
+            mt5._scheduleCoverRefetch = () => { refetches5++; };
+            mt5.feedHmiMetadata({ firstLineText: 'Song A', firstLineType: 'TITLE', secondLineText: 'ArtistA', secondLineType: 'ARTIST', threeRowText: 'Song A\nArtistA\nLyric one', trackId: 77 }, 1000);
+            const g5 = mt5._trackGen || 0;
+            refetches5 = 0;
+            mt5.feedHmiMetadata({ firstLineText: 'Song A', firstLineType: 'TITLE', secondLineText: 'ArtistA', secondLineType: 'ARTIST', threeRowText: 'Song A\nArtistA\nLyric two', trackId: 77 }, 2000);
+            assert.strictEqual((mt5._trackGen || 0) - g5, 0, 'threeRowText fallback album lyric must not bump gen');
+            assert.strictEqual(refetches5, 0);
+            mt5.stop();
+
+            // 6. Lagging CarPlayMedia playing=true while HMI menu selected BLUETOOTH => pure HMI BT Song A->B still bumps gen+1
+            const mt6 = new MediaTracker({ log: noopLog });
+            let refetches6 = 0;
+            mt6._scheduleCoverRefetch = () => { refetches6++; };
+            mt6.feedMediaPlayerState('PLAYING', 1000, 'CarPlayMedia');
+            mt6.feedMediaPlayerMetadata([{ key: 3, value: 'CPSong' }, { key: 5, value: 'CPArt' }, { key: 16, value: coverFile }], 1000, 'CarPlayMedia');
+            mt6.feedHmiMenu({ selectedEntryId: 2, menuEntries: [{ id: 1, iconKind: 'CARPLAY' }, { id: 2, iconKind: 'BLUETOOTH' }] });
+            mt6.feedHmiMetadata({ firstLineText: 'BTArtist', firstLineType: 'ARTIST', secondLineText: 'BTAlbum', secondLineType: 'ALBUM', trackId: 5 }, 1000);
+            mt6.feedHmiMainMenuMetadata({ firstLineText: 'BTArtist', secondLineText: 'BTAlbum', thirdLineText: 'BTSong A' });
+            const g6 = mt6._trackGen || 0;
+            refetches6 = 0;
+            mt6.feedHmiMainMenuMetadata({ firstLineText: 'BTArtist', secondLineText: 'BTAlbum', thirdLineText: 'BTSong B' });
+            assert.strictEqual((mt6._trackGen || 0) - g6, 1, 'lagging CarPlay MP must not suppress BT HMI Song A->B');
+            assert.strictEqual(refetches6, 1);
+            mt6.stop();
+
+            // 7. progress reset first -> id/title within 600ms coalesces to gen+1 (not gen+2), next track still bumps
+            const mt7 = new MediaTracker({ log: noopLog });
+            mt7.feedHmiMetadata({ firstLineText: 'ArtistA', firstLineType: 'ARTIST', secondLineText: 'AlbumA', secondLineType: 'ALBUM', trackId: 1 }, 1000);
+            mt7.feedHmiProgress({ elapsed: 109, total: 200 }, 2000);
+            const g7 = mt7._trackGen || 0;
+            mt7.feedHmiProgress({ elapsed: 0, total: 210 }, 3000);
+            mt7.feedHmiMetadata({ firstLineText: 'ArtistA', firstLineType: 'ARTIST', secondLineText: 'AlbumA', secondLineType: 'ALBUM', trackId: 2 }, 3150);
+            assert.strictEqual((mt7._trackGen || 0) - g7, 1, 'progress reset + trackId within 600ms must coalesce to gen+1');
+            mt7.feedHmiMetadata({ firstLineText: 'ArtistA', firstLineType: 'ARTIST', secondLineText: 'AlbumA', secondLineType: 'ALBUM', trackId: 3 }, 3300);
+            assert.strictEqual((mt7._trackGen || 0) - g7, 2, 'subsequent distinct trackId must still bump gen');
+            mt7.stop();
+
+            // 8. T055 P2: same-batch refresh() playerMetadata at 10ms + coverArt at 60ms commits in 1 batch
+            const mt8 = new MediaTracker({ log: noopLog });
+            let coverGets = 0;
+            mt8._hmiSub = {
+                proxy: {
+                    getValue: (k) => {
+                        if (k === 'playerMetadata') return new Promise((r) => setTimeout(() => r({ firstLineText: 'SongX', firstLineType: 'TITLE', secondLineText: 'ArtX', secondLineType: 'ARTIST', trackId: 9 }), 10));
+                        if (k === 'coverArt') { coverGets++; return new Promise((r) => setTimeout(() => r({ coverArtId: 9, trackId: 9, totalSize: png.length, offset: 0, coverArt: png }), 60)); }
+                        return Promise.resolve(null);
+                    },
+                },
+            };
+            mt8.refresh();
+            await sleep(220);
+            assert.strictEqual(coverGets, 1);
+            assert.ok(mt8.cover && mt8.cover.d[1] === 204, 'same-batch refresh() coverArt must commit after metadata');
+            mt8.stop();
+
+            // 9. T056 #1a: Trusted CarPlay + 120ms in-flight coverFile + HMI ID flap 77->0->77->0->77->0 => gen+0, refetch+0, cover commits; 77->0->88 => gen+1
+            const mt9 = new MediaTracker({ log: noopLog });
+            let refetches9 = 0;
+            mt9._scheduleCoverRefetch = () => { refetches9++; };
+            const origRead9 = fs.readFile;
+            fs.readFile = function (p, cb) {
+                if (p === coverFile) {
+                    const t = setTimeout(() => origRead9.call(fs, p, cb), 120);
+                    t.unref();
+                    return;
+                }
+                return origRead9.apply(fs, arguments);
+            };
+            try {
+                mt9.feedHmiMetadata({ firstLineText: 'ArtistA', firstLineType: 'ARTIST', secondLineText: 'AlbumA', secondLineType: 'ALBUM', trackId: 77 }, 1000);
+                mt9.feedMediaPlayerState('PLAYING', 1000, 'CarPlayMedia');
+                mt9.feedMediaPlayerMetadata([{ key: 3, value: 'SongA' }, { key: 5, value: 'ArtistA' }, { key: 16, value: coverFile }], 1000, 'CarPlayMedia');
+                const g9 = mt9._trackGen || 0;
+                refetches9 = 0;
+                await sleep(20);
+                const flapIds = [0, 77, 0, 77, 0];
+                for (let i = 0; i < flapIds.length; i++) {
+                    mt9.feedHmiMetadata({ firstLineText: 'ArtistA', firstLineType: 'ARTIST', secondLineText: 'AlbumA', secondLineType: 'ALBUM', trackId: flapIds[i] }, 1050 + i * 10);
+                }
+                assert.strictEqual((mt9._trackGen || 0) - g9, 0, 'HMI trackId 77<->0 flap must not bump gen');
+                assert.strictEqual(refetches9, 0, 'HMI trackId 77<->0 flap must not trigger refetch');
+                await sleep(280);
+                assert.ok(mt9.cover && mt9.cover.d[1] === 204, 'in-flight CarPlay coverFile must commit despite 77<->0 flap');
+                assert.strictEqual(mt9._coverOwnerInst, 'CarPlayMedia');
+                mt9.feedHmiMetadata({ firstLineText: 'ArtistA', firstLineType: 'ARTIST', secondLineText: 'AlbumA', secondLineType: 'ALBUM', trackId: 88 }, 2000);
+                assert.strictEqual((mt9._trackGen || 0) - g9, 1, '77->0->88 must bump gen exactly once');
+            } finally {
+                fs.readFile = origRead9;
+                mt9.stop();
+            }
+
+            // 10. T056 #2a: late refresh() playerMetadata A + coverArt A after external B (trackId=2) must NOT back-fill A
+            const mt10 = new MediaTracker({ log: noopLog });
+            mt10.feedHmiMetadata({ firstLineText: 'SongA', firstLineType: 'TITLE', secondLineText: 'ArtA', secondLineType: 'ARTIST', trackId: 1 }, 1000);
+            const pngRed = makeTinyPng(220, 20, 20);
+            mt10._hmiSub = {
+                proxy: {
+                    getValue: (k) => {
+                        if (k === 'playerMetadata') return new Promise((r) => setTimeout(() => r({ firstLineText: 'SongA', firstLineType: 'TITLE', secondLineText: 'ArtA', secondLineType: 'ARTIST', trackId: 1 }), 80));
+                        if (k === 'coverArt') return new Promise((r) => setTimeout(() => r({ coverArtId: 1, trackId: 1, totalSize: pngRed.length, offset: 0, coverArt: pngRed }), 120));
+                        return Promise.resolve(null);
+                    },
+                },
+            };
+            mt10.refresh();
+            await sleep(20);
+            mt10.feedHmiMetadata({ firstLineText: 'SongB', firstLineType: 'TITLE', secondLineText: 'ArtB', secondLineType: 'ARTIST', trackId: 2 }, 2000);
+            const g10 = mt10._trackGen || 0;
+            await sleep(180);
+            assert.strictEqual(mt10.hmiMeta.trackId, 2, 'late refresh() playerMetadata A must not overwrite external B');
+            assert.strictEqual(mt10._trackGen || 0, g10, 'late refresh() A must not bump gen');
+            assert.strictEqual(mt10.cover, null, 'late refresh() coverArt A must be rejected');
+            mt10.stop();
+
+            // 11. T056 #2b: late refresh() BT mainMenuMetadata SongA after BT->USB + SongB must be rejected
+            const mt11 = new MediaTracker({ log: noopLog });
+            mt11.feedHmiMenu({ selectedEntryId: 2, menuEntries: [{ id: 1, iconKind: 'USB' }, { id: 2, iconKind: 'BLUETOOTH' }] });
+            mt11.feedHmiMetadata({ firstLineText: 'BTArt', firstLineType: 'ARTIST', secondLineText: 'BTAlb', secondLineType: 'ALBUM', trackId: 1 }, 1000);
+            mt11._hmiSub = {
+                proxy: {
+                    getValue: (k) => {
+                        if (k === 'mainMenuMetadata') return new Promise((r) => setTimeout(() => r({ firstLineText: 'BTArt', secondLineText: 'BTAlb', thirdLineText: 'OldBTSongA' }), 90));
+                        return Promise.resolve(null);
+                    },
+                },
+            };
+            mt11.refresh();
+            await sleep(15);
+            mt11.feedHmiMenu({ selectedEntryId: 1, menuEntries: [{ id: 1, iconKind: 'USB' }, { id: 2, iconKind: 'BLUETOOTH' }] });
+            mt11.feedHmiMetadata({ firstLineText: 'USBArt', firstLineType: 'ARTIST', secondLineText: 'USBAlb', secondLineType: 'ALBUM', trackId: 2 }, 1500);
+            mt11.feedHmiMainMenuMetadata({ firstLineText: 'USBArt', secondLineText: 'USBAlb', thirdLineText: 'USBSongB' }, 1510);
+            const g11 = mt11._trackGen || 0;
+            await sleep(150);
+            assert.strictEqual(mt11.hmiMainThird, 'USBSongB', 'late BT mainMenuMetadata must not overwrite USB SongB');
+            assert.strictEqual(mt11._trackGen || 0, g11, 'late BT mainMenuMetadata must not bump gen');
+            mt11.stop();
+
+            // 12. T056 #2c: overlapping refresh() invalidates earlier batch; reliable coverArt.trackId mismatch rejected
+            const mt12 = new MediaTracker({ log: noopLog });
+            mt12.feedHmiMetadata({ firstLineText: 'ArtA', firstLineType: 'ARTIST', secondLineText: 'AlbA', secondLineType: 'ALBUM', trackId: 2 }, 1000);
+            mt12._hmiSub = {
+                proxy: {
+                    getValue: (k) => {
+                        if (k === 'coverArt') return new Promise((r) => setTimeout(() => r({ coverArtId: 1, trackId: 1, totalSize: pngRed.length, offset: 0, coverArt: pngRed }), 40));
+                        return Promise.resolve(null);
+                    },
+                },
+            };
+            mt12.refresh();
+            await sleep(120);
+            assert.strictEqual(mt12.cover, null, 'coverArt with conflicting reliable trackId must be rejected');
+            mt12.stop();
+
+            // 12b. T056 #2d: second overlapping refresh() cancels first refresh's late playerMetadata/coverArt
+            const mt12b = new MediaTracker({ log: noopLog });
+            mt12b.feedHmiMetadata({ firstLineText: 'ArtBase', firstLineType: 'ARTIST', secondLineText: 'AlbBase', secondLineType: 'ALBUM', trackId: 10 }, 1000);
+            let rCall = 0;
+            mt12b._hmiSub = {
+                proxy: {
+                    getValue: (k) => {
+                        const myCall = rCall;
+                        if (k === 'playerMetadata') {
+                            return myCall === 1
+                                ? new Promise((r) => setTimeout(() => r({ firstLineText: 'ArtOld', firstLineType: 'ARTIST', secondLineText: 'AlbOld', secondLineType: 'ALBUM', trackId: 11 }), 90))
+                                : new Promise((r) => setTimeout(() => r({ firstLineText: 'ArtNew', firstLineType: 'ARTIST', secondLineText: 'AlbNew', secondLineType: 'ALBUM', trackId: 12 }), 20));
+                        }
+                        if (k === 'coverArt') {
+                            return myCall === 1
+                                ? new Promise((r) => setTimeout(() => r({ coverArtId: 11, trackId: 11, totalSize: pngRed.length, offset: 0, coverArt: pngRed }), 100))
+                                : Promise.resolve(null);
+                        }
+                        return Promise.resolve(null);
+                    },
+                },
+            };
+            rCall = 1; mt12b.refresh();
+            await sleep(5);
+            rCall = 2; mt12b.refresh();
+            await sleep(170);
+            assert.strictEqual(mt12b.hmiMeta.trackId, 12, 'overlapping refresh() must keep newer batch trackId 12');
+            assert.strictEqual(mt12b.cover, null, 'first overlapping refresh() late coverArt must be rejected');
+            mt12b.stop();
+
+            // 13. T056 #3a/#3b: bound coalescing across meta+main, prog+main+meta (preserving 2.15/210), and distinct trackId 3
+            const mt13 = new MediaTracker({ log: noopLog });
+            let refetches13 = 0;
+            mt13._scheduleCoverRefetch = () => { refetches13++; };
+            mt13.feedHmiMetadata({ firstLineText: 'ArtA', firstLineType: 'ARTIST', secondLineText: 'AlbA', secondLineType: 'ALBUM', trackId: 1 }, 1000);
+            mt13.feedHmiMainMenuMetadata({ firstLineText: 'ArtA', secondLineText: 'AlbA', thirdLineText: 'SongA' }, 1000);
+            mt13.feedHmiProgress({ elapsed: 109, total: 200 }, 2000);
+            const g13a = mt13._trackGen || 0;
+            refetches13 = 0;
+            mt13.feedHmiMetadata({ firstLineText: 'ArtA', firstLineType: 'ARTIST', secondLineText: 'AlbA', secondLineType: 'ALBUM', trackId: 2 }, 3000);
+            mt13.feedHmiMainMenuMetadata({ firstLineText: 'ArtA', secondLineText: 'AlbA', thirdLineText: 'SongB' }, 3050);
+            assert.strictEqual((mt13._trackGen || 0) - g13a, 1, 'ID 1->2 + main SongB within 600ms must coalesce to gen+1');
+            assert.strictEqual(refetches13, 1, 'ID 1->2 + main SongB must refetch once');
+            // Next track via prog -> advance(2.15/210) -> main -> meta(trackId=3)
+            mt13.feedHmiProgress({ elapsed: 109, total: 200 }, 3500);
+            const g13b = mt13._trackGen || 0;
+            refetches13 = 0;
+            mt13.feedHmiProgress({ elapsed: 0, total: 210 }, 4000);
+            mt13.feedHmiProgress({ elapsed: 2.15, total: 210 }, 4050);
+            mt13.feedHmiMainMenuMetadata({ firstLineText: 'ArtA', secondLineText: 'AlbA', thirdLineText: 'SongC' }, 4080);
+            mt13.feedHmiMetadata({ firstLineText: 'ArtA', firstLineType: 'ARTIST', secondLineText: 'AlbA', secondLineType: 'ALBUM', trackId: 3 }, 4150);
+            assert.strictEqual((mt13._trackGen || 0) - g13b, 1, 'prog+main+meta(3) must coalesce to gen+1');
+            assert.strictEqual(refetches13, 1, 'prog+main+meta(3) must refetch once');
+            assert.ok(mt13.time && mt13.time.elapsedSec === 2.15 && mt13.time.totalSec === 210, 'coalesced prog->meta must preserve elapsedSec=2.15 / totalSec=210');
+            // Subsequent distinct trackId 4 must still bump
+            mt13.feedHmiMetadata({ firstLineText: 'ArtA', firstLineType: 'ARTIST', secondLineText: 'AlbA', secondLineType: 'ALBUM', trackId: 4 }, 4300);
+            assert.strictEqual((mt13._trackGen || 0) - g13b, 2, 'subsequent distinct trackId 4 must still bump gen');
+            mt13.stop();
+
+            // 14. T056 #3c: BT progress reset -> BT->USB switch -> USB trackId 2 must NOT be swallowed
+            const mt14 = new MediaTracker({ log: noopLog });
+            let refetches14 = 0;
+            mt14._scheduleCoverRefetch = () => { refetches14++; };
+            mt14.feedHmiMenu({ selectedEntryId: 2, menuEntries: [{ id: 1, iconKind: 'USB' }, { id: 2, iconKind: 'BLUETOOTH' }] });
+            mt14.feedHmiMetadata({ firstLineText: 'BTArt', firstLineType: 'ARTIST', secondLineText: 'BTAlb', secondLineType: 'ALBUM', trackId: 1 }, 1000);
+            mt14.feedHmiProgress({ elapsed: 109, total: 200 }, 2000);
+            mt14.feedHmiProgress({ elapsed: 0, total: 200 }, 3000);
+            const g14 = mt14._trackGen || 0;
+            refetches14 = 0;
+            mt14.feedHmiMenu({ selectedEntryId: 1, menuEntries: [{ id: 1, iconKind: 'USB' }, { id: 2, iconKind: 'BLUETOOTH' }] });
+            mt14.feedHmiMetadata({ firstLineText: 'USBArt', firstLineType: 'ARTIST', secondLineText: 'USBAlb', secondLineType: 'ALBUM', trackId: 2 }, 3150);
+            assert.strictEqual((mt14._trackGen || 0) - g14, 1, 'USB trackId 2 after BT progress reset must NOT be swallowed');
+            assert.strictEqual(refetches14, 1);
+            mt14.stop();
+
+            // 15. T056 P2: coverQueryStats & MP trackGenReasons populated
+            const mt15 = new MediaTracker({ log: noopLog });
+            mt15.feedMediaPlayerState('PLAYING', 1000, 'CarPlayMedia');
+            mt15.feedMediaPlayerMetadata([{ key: 3, value: 'S1' }, { key: 5, value: 'A1' }, { key: 16, value: coverFile }], 1000, 'CarPlayMedia');
+            await sleep(220);
+            assert.ok(mt15.coverQueryStats && mt15.coverQueryStats.ok >= 1, 'coverQueryStats.ok must increment on loaded file');
+            assert.ok(mt15.trackGenReasons && mt15.trackGenReasons.mp_meta >= 1, 'trackGenReasons.mp_meta must increment');
+            assert.strictEqual(mt15.trackGenReasons.other, 0, 'MP track change must not fall into other');
+            mt15.stop();
+
+            // 16. T057 A: normal warm refresh() across all 3 orders (meta->main->cover, main->meta->cover, cover->meta->main) updates title & cover to SongB
+            const warmOrders = [
+                { name: 'meta->main->cover', metaMs: 10, mainMs: 50, coverMs: 90 },
+                { name: 'main->meta->cover', metaMs: 50, mainMs: 10, coverMs: 90 },
+                { name: 'cover->meta->main', metaMs: 50, mainMs: 90, coverMs: 10 },
+            ];
+            for (let oi = 0; oi < warmOrders.length; oi++) {
+                const ord = warmOrders[oi];
+                const mtw = new MediaTracker({ log: noopLog });
+                mtw.feedHmiMetadata({ firstLineText: 'ArtA', firstLineType: 'ARTIST', secondLineText: 'AlbA', secondLineType: 'ALBUM', trackId: 1 }, Date.now());
+                mtw.feedHmiMainMenuMetadata({ firstLineText: 'ArtA', secondLineText: 'AlbA', thirdLineText: 'SongA' }, Date.now());
+                mtw.feedHmiCoverArt({ coverArtId: 1, trackId: 1, totalSize: pngRed.length, offset: 0, coverArt: pngRed }, true, true);
+                assert.ok(mtw.cover && mtw.cover.d[0] === 220, ord.name + ' initial cover must be red');
+                mtw._hmiSub = {
+                    proxy: {
+                        getValue: (k) => {
+                            if (k === 'playerMetadata') return new Promise((r) => setTimeout(() => r({ firstLineText: 'ArtA', firstLineType: 'ARTIST', secondLineText: 'AlbA', secondLineType: 'ALBUM', trackId: 2 }), ord.metaMs));
+                            if (k === 'mainMenuMetadata') return new Promise((r) => setTimeout(() => r({ firstLineText: 'ArtA', secondLineText: 'AlbA', thirdLineText: 'SongB' }), ord.mainMs));
+                            if (k === 'coverArt') return new Promise((r) => setTimeout(() => r({ coverArtId: 2, trackId: 2, totalSize: png.length, offset: 0, coverArt: png }), ord.coverMs));
+                            return Promise.resolve(null);
+                        },
+                    },
+                };
+                mtw.refresh();
+                await sleep(260);
+                assert.strictEqual(mtw.hmiMeta.trackId, 2, ord.name + ' must update trackId to 2');
+                assert.strictEqual(mtw.hmiMainThird, 'SongB', ord.name + ' must update title to SongB');
+                assert.ok(mtw.cover && mtw.cover.d[1] === 204, ord.name + ' must commit new green cover B');
+                mtw.stop();
+            }
+
+            // 17. T057 B: real seek -> settled old query (red A) -> 510ms real next track (trackId 2 + SongB) must refetch and show green B
+            const mt17 = new MediaTracker({ log: noopLog });
+            let qPhase = 'old';
+            let qCount = 0;
+            mt17._hmiSub = {
+                proxy: {
+                    getValue: (k) => {
+                        if (k === 'coverArt') {
+                            qCount++;
+                            const img = qPhase === 'old' ? pngRed : png;
+                            const tid = qPhase === 'old' ? 1 : 2;
+                            return Promise.resolve({ coverArtId: tid, trackId: tid, totalSize: img.length, offset: 0, coverArt: img });
+                        }
+                        return Promise.resolve(null);
+                    },
+                },
+            };
+            const tSeek0 = Date.now();
+            mt17.feedHmiMetadata({ firstLineText: 'ArtA', firstLineType: 'ARTIST', secondLineText: 'AlbA', secondLineType: 'ALBUM', trackId: 1 }, tSeek0 - 5000);
+            mt17.feedHmiMainMenuMetadata({ firstLineText: 'ArtA', secondLineText: 'AlbA', thirdLineText: 'SongA' }, tSeek0 - 5000);
+            mt17.feedHmiCoverArt({ coverArtId: 1, trackId: 1, totalSize: pngRed.length, offset: 0, coverArt: pngRed }, true, true);
+            // Song A has been playing long enough before the seek (>1200ms coverJustArrived window).
+            mt17._coverUpdatedAt = tSeek0 - 5000;
+            mt17._lastTrackChangeAt = tSeek0 - 5000;
+            mt17.feedHmiProgress({ elapsed: 109, total: 200 }, tSeek0 + 10);
+            mt17.feedHmiProgress({ elapsed: 0, total: 200 }, tSeek0 + 20);
+            await sleep(490);
+            assert.ok(qCount >= 1 && mt17.cover && mt17.cover.d[0] === 220, 'old seek query must have settled with red A');
+            qPhase = 'new';
+            const qBefore = qCount;
+            const tNext = tSeek0 + 530; // 510ms after seek reset
+            mt17.feedHmiMetadata({ firstLineText: 'ArtA', firstLineType: 'ARTIST', secondLineText: 'AlbA', secondLineType: 'ALBUM', trackId: 2 }, tNext);
+            mt17.feedHmiMainMenuMetadata({ firstLineText: 'ArtA', secondLineText: 'AlbA', thirdLineText: 'SongB' }, tNext + 20);
+            await sleep(620);
+            assert.strictEqual(mt17.hmiMainThird, 'SongB', 'next track title must be SongB');
+            assert.ok(qCount > qBefore, 'real next track after settled seek query must issue a new coverArt query');
+            assert.ok(mt17.cover && mt17.cover.d[1] === 204, 'real next track after settled seek query must display green cover B');
+            mt17.stop();
+        } finally {
+            fs.rmSync(tmp, { recursive: true, force: true });
         }
     });
 

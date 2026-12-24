@@ -331,6 +331,7 @@ function parseHmiPlayerMetadata(v) {
     else if (l2 && l2 !== rawTitle) rawArtist = l2;
 
     let rawAlbum = (t1 === 'ALBUM' && l1) ? l1 : ((t2 === 'ALBUM' && l2) ? l2 : '');
+    const explicitAlbum = Boolean(rawAlbum);
     if (!rawAlbum && l3Unique.length > 0) {
         for (let i = 0; i < l3Unique.length; i++) {
             const cand = l3Unique[i];
@@ -351,6 +352,7 @@ function parseHmiPlayerMetadata(v) {
         artist: title ? artist : album,
         album,
         explicitTitle,
+        explicitAlbum,
         firstType: t1,
         secondType: t2,
         trackId,
@@ -628,6 +630,17 @@ class MediaTracker {
         this._coverFileInFlight = false;
         this._coverFileOwner = '';
         this._decodeSeq = 0;
+        this._sourceEpoch = 0;
+        this._activeDecode = null;
+        this._nextDecode = null;
+        this._nextDecodeWaitTimer = null;
+        this.coverDecodeStats = { aborted: 0, staleSkipped: 0, coalesced: 0, jsFallback: 0 };
+        this.coverQueryStats = { ok: 0, empty: 0, skipped: 0, aborted: 0, staleGen: 0, jsFallback: 0 };
+        this.trackGenReasons = { hmi_meta: 0, hmi_main: 0, hmi_prog: 0, mp_meta: 0, mp_state: 0, mp_prog: 0, track_id: 0, other: 0 };
+        this._lastReliableTrackId = null;
+        this._lastReliableTrackEpoch = -1;
+        this._refreshBatchSeq = 0;
+        this._boundToken = null;
         this._coverFileSeq = 0;
         this._hmiSub = null;
         this._mpSub = null;
@@ -705,6 +718,120 @@ class MediaTracker {
         }
     }
 
+    _notifyDoneCbs(cbs, ok, reason) {
+        if (!Array.isArray(cbs) || !cbs.length) return;
+        for (let i = 0; i < cbs.length; i++) {
+            const fn = cbs[i];
+            if (typeof fn === 'function') fn(ok, reason);
+        }
+    }
+
+    _clearNextDecode(reason) {
+        if (this._nextDecodeWaitTimer) {
+            clearTimeout(this._nextDecodeWaitTimer);
+            this._nextDecodeWaitTimer = null;
+        }
+        const next = this._nextDecode;
+        this._nextDecode = null;
+        if (next) {
+            if (reason === 'stale_gen') this.coverDecodeStats.staleSkipped++;
+            this._notifyDoneCbs(next.doneCbs, false, reason || 'stale_gen');
+        }
+    }
+
+    _cancelActiveDecode(reason, forceDestroy) {
+        const cur = this._activeDecode;
+        if (!cur) return;
+        if (!cur.cancelled) {
+            cur.cancelled = true;
+            this.coverDecodeStats.aborted++;
+            if (this.coverQueryStats) this.coverQueryStats.aborted++;
+        }
+        // If payload was already sent to the single-threaded C++ daemon and we are merely
+        // superseding it with a newer request (not shutting down/disconnecting), keep `cur`
+        // as the physical active slot until its response/deadline settles so we truly enforce
+        // at most 1 active + 1 latest pending native request without flooding the daemon.
+        if (cur.payloadSent && !forceDestroy) {
+            return;
+        }
+        if (cur.handle && typeof cur.handle.cancel === 'function') {
+            cur.handle.cancel();
+        }
+        // Identity-safe cleanup: handle.cancel() may invoke the callback synchronously.
+        if (this._activeDecode === cur) {
+            this._activeDecode = null;
+            this._notifyDoneCbs(cur.doneCbs, false, reason || 'stale_gen');
+        }
+    }
+
+    _flushNextDecodeSoon(delayMs) {
+        if (this._stopped || !this._nextDecode || this._nextDecodeWaitTimer) return;
+        const ms = (typeof delayMs === 'number' && delayMs >= 0) ? delayMs : 0;
+        this._nextDecodeWaitTimer = setTimeout(() => {
+            this._nextDecodeWaitTimer = null;
+            if (this._stopped || !this._nextDecode) return;
+            if (this._activeDecode) return;
+            const job = this._nextDecode;
+            this._nextDecode = null;
+            this._launchDecodeJob(job);
+        }, ms);
+        if (this._nextDecodeWaitTimer && typeof this._nextDecodeWaitTimer.unref === 'function') {
+            this._nextDecodeWaitTimer.unref();
+        }
+    }
+
+    _isDecodeJobCurrent(job) {
+        if (!job || this._stopped || job.cancelled || job.seq !== this._decodeSeq) return false;
+        if (job.owner) {
+            return job.reqGen === (this._trackGen || 0) && this._canMpOwnCover(job.owner, null);
+        }
+        return job.sourceEpoch === (this._sourceEpoch || 0);
+    }
+
+    _launchDecodeJob(job) {
+        if (!job || !this._isDecodeJobCurrent(job)) {
+            if (job && this._pendingDecode && this._pendingDecode.seq === job.seq) {
+                this._pendingDecode = null;
+            }
+            if (job) {
+                this.coverDecodeStats.staleSkipped++;
+                this._notifyDoneCbs(job.doneCbs, false, 'stale_gen');
+            }
+            return;
+        }
+        this._activeDecode = job;
+        job.startedAt = Date.now();
+        job.deadlineAt = job.startedAt + 3000;
+        const opts = this._coverSockPath ? { sockPath: this._coverSockPath } : {};
+        opts.isCurrent = () => this._isDecodeJobCurrent(job);
+        opts.onSent = () => { job.payloadSent = true; };
+        const handle = decodeCoverThumbAsync(job.buf, COVER_SIDE, opts, (thumb, reason) => {
+            const wasActive = (this._activeDecode === job);
+            if (wasActive) this._activeDecode = null;
+            if (reason === 'js_fallback') {
+                this.coverDecodeStats.jsFallback++;
+                if (this.coverQueryStats) this.coverQueryStats.jsFallback++;
+            }
+            if (reason === 'stale_gen') {
+                this.coverDecodeStats.staleSkipped++;
+                if (this.coverQueryStats) this.coverQueryStats.staleGen++;
+            }
+            const ok = (reason !== 'stale_gen') ? job.commitThumb(thumb) : false;
+            if (!ok && this._pendingDecode && this._pendingDecode.seq === job.seq) {
+                this._pendingDecode = null;
+            }
+            const outReason = ok ? 'none' : (reason === 'stale_gen' || !this._isDecodeJobCurrent(job) ? 'stale_gen' : 'bad_magic');
+            this._notifyDoneCbs(job.doneCbs, ok, outReason);
+            if (this._nextDecode && !this._activeDecode) {
+                this._flushNextDecodeSoon(0);
+            }
+        });
+        // Register handle only if callback did not already settle synchronously.
+        if (this._activeDecode === job) {
+            job.handle = handle;
+        }
+    }
+
     _flushAndCancelPendingDecode(forNewInst) {
         if (this._decodeTimer) {
             clearTimeout(this._decodeTimer);
@@ -727,18 +854,80 @@ class MediaTracker {
     }
 
     _cancelPendingDecodeForInst(inst) {
-        if (!inst || !this._pendingDecode || this._pendingDecode.inst !== inst) return;
-        this._pendingDecode = null;
-        if (this._decodeTimer) {
-            clearTimeout(this._decodeTimer);
-            this._decodeTimer = null;
+        if (!inst) return;
+        let touched = false;
+        if (this._pendingDecode && this._pendingDecode.inst === inst) {
+            this._pendingDecode = null;
+            if (this._decodeTimer) {
+                clearTimeout(this._decodeTimer);
+                this._decodeTimer = null;
+            }
+            touched = true;
         }
-        this._decodeSeq++;
+        if (this._activeDecode && this._activeDecode.owner === inst) {
+            touched = true;
+            this._cancelActiveDecode('stale_gen', true);
+        }
+        if (this._nextDecode && this._nextDecode.owner === inst) {
+            touched = true;
+            this._clearNextDecode('stale_gen');
+        }
+        // Only invalidate global _decodeSeq if no OTHER owner holds a newer active/next job.
+        if (touched && (!this._activeDecode || this._activeDecode.owner === inst) && (!this._nextDecode || this._nextDecode.owner === inst)) {
+            this._decodeSeq++;
+        }
+    }
+
+    _isReliableTrackId(id) {
+        return typeof id === 'number' && isFinite(id) && id > 0;
+    }
+
+    _tryCoalesceTrackBound(kind, now, relTrackId, mainSig, preTrackId) {
+        const curEpoch = this._sourceEpoch || 0;
+        const curGen = this._trackGen || 0;
+        const tok = this._boundToken;
+        const hasRel = this._isReliableTrackId(relTrackId);
+        if (tok && !tok.settled && tok.epoch === curEpoch && tok.gen === curGen && (now - tok.atMs) >= 0 && (now - tok.atMs) <= 600) {
+            const idConflict = Boolean(hasRel && this._isReliableTrackId(tok.trackId) && relTrackId !== tok.trackId);
+            const matchesPreOnly = Boolean(kind === 'meta' && hasRel && this._isReliableTrackId(tok.preTrackId) && relTrackId === tok.preTrackId);
+            const alreadySeen = Boolean(tok.kinds[kind]);
+            if (!idConflict && !matchesPreOnly && !alreadySeen) {
+                tok.kinds[kind] = true;
+                if (hasRel && !this._isReliableTrackId(tok.trackId)) tok.trackId = relTrackId;
+                if (mainSig && !tok.mainSig) tok.mainSig = mainSig;
+                return { coalesced: true, hadProg: Boolean(tok.kinds.prog && kind !== 'prog') };
+            }
+        }
+        const kinds = Object.create(null);
+        kinds[kind] = true;
+        this._boundToken = {
+            epoch: curEpoch,
+            gen: curGen,
+            atMs: now,
+            kinds,
+            trackId: hasRel ? relTrackId : null,
+            preTrackId: this._isReliableTrackId(preTrackId) ? preTrackId : null,
+            mainSig: mainSig || '',
+            settled: false,
+        };
+        return { coalesced: false, hadProg: false };
+    }
+
+    _syncBoundTokenGen() {
+        if (this._boundToken && this._boundToken.epoch === (this._sourceEpoch || 0)) {
+            this._boundToken.gen = this._trackGen || 0;
+        }
     }
 
     _emitCoverDiag(fields) {
-        if (!_coverDiagProbe) return;
         const f = fields || {};
+        if (this.coverQueryStats && (f.ev === 'query' || f.ev === 'refetch_skip' || f.ev === 'file')) {
+            if (f.result === 'ok') this.coverQueryStats.ok++;
+            else if (f.result === 'empty') this.coverQueryStats.empty++;
+            else if (f.result === 'skipped') this.coverQueryStats.skipped++;
+            if (f.rejectReason === 'stale_gen') this.coverQueryStats.staleGen++;
+        }
+        if (!_coverDiagProbe) return;
         const instKeys = Object.keys(this._mpInstances || {});
         const mpInsts = [];
         for (let i = 0; i < instKeys.length && i < 8; i++) mpInsts.push(diagInst(instKeys[i]));
@@ -953,9 +1142,30 @@ class MediaTracker {
         return best;
     }
 
-    _markTrackChanged() {
+    _hasTrustedActiveMpOwner() {
+        const slot = this._pickActiveMp();
+        if (!slot || slot.playing !== true || !slot.meta) return false;
+        if (!slot.meta.coverFile && !slot.meta.coverKey) return false;
+        const hk = this._hmiSourceKind || '';
+        const src = String(slot.source || '').toUpperCase();
+        if (hk) {
+            // Do not trust a lagging CarPlay/BT MP slot when HMI menu explicitly selected a different source.
+            if (/CARPLAY/.test(hk) && src !== 'CARPLAY') return false;
+            if (/^(BT|BLUETOOTH|A2DP)/.test(hk) && src !== 'BLUETOOTH') return false;
+            if (/^(USB|IPOD|MTP)/.test(hk) && src !== 'USB') return false;
+            if (/^(ANDROID|AAP|PROJECTED)/.test(hk) && src !== 'ANDROID AUTO') return false;
+            if (/^(FM|AM|DAB|TUNER|RADIO|HD_RADIO|FM_DAB|SDARS|SXM)/.test(hk)) return false;
+        }
+        return true;
+    }
+
+    _markTrackChanged(reason) {
+        if (this.trackGenReasons) {
+            const rk = (reason && Object.prototype.hasOwnProperty.call(this.trackGenReasons, reason)) ? reason : 'other';
+            this.trackGenReasons[rk]++;
+        }
         const wallNow = Date.now();
-        const coverJustArrived = Boolean(
+        const coverJustArrived = (reason === 'track_id') ? false : Boolean(
             this.cover &&
             this._coverUpdatedAt > 0 &&
             (wallNow - this._coverUpdatedAt) <= 1200 &&
@@ -1036,19 +1246,46 @@ class MediaTracker {
         return this._mpMatchesHmiTrack(meta, false, hmiInfo);
     }
 
-    _applyCoverBytes(_hintKey, buf, syncDecode, ownerInst, doneCb, immediateAsync, expectedCoverFile) {
+    _applyCoverBytes(_hintKey, buf, syncDecode, ownerInst, doneCb, immediateAsync, expectedCoverFile, expectedSourceEpoch) {
         if (!buf || buf.length < 16 || buf.length > MAX_BYTES || !hasImageMagic(buf)) {
             if (typeof doneCb === 'function') doneCb(false);
             return false;
         }
         const owner = ownerInst || '';
         const reqGen = this._trackGen || 0;
+        const curSourceEpoch = (typeof expectedSourceEpoch === 'number') ? expectedSourceEpoch : (this._sourceEpoch || 0);
+        if (!owner && curSourceEpoch !== (this._sourceEpoch || 0)) {
+            if (typeof doneCb === 'function') doneCb(false, 'stale_gen');
+            return false;
+        }
         if (owner && !this._canMpOwnCover(owner, null)) {
             if (typeof doneCb === 'function') doneCb(false);
             return false;
         }
         // Key by FNV-1a byte hash + length so Int64 coverArtId objects or reused IDs NEVER collide!
         const key = fnv1aHex(buf);
+        // Coalesce duplicate in-flight async requests for the same owner/source epoch/key so
+        // rapid HMI CoverArt repeats do not cancel and starve the single-threaded native decoder.
+        if (!syncDecode) {
+            const matchJob = (j) => Boolean(
+                j && !j.cancelled && j.key === key && j.owner === owner &&
+                (owner ? (j.reqGen === reqGen) : (j.sourceEpoch === curSourceEpoch))
+            );
+            if (matchJob(this._activeDecode)) {
+                if (typeof doneCb === 'function' && this._activeDecode.doneCbs.length < 12) {
+                    this._activeDecode.doneCbs.push(doneCb);
+                }
+                this.coverDecodeStats.coalesced++;
+                return true;
+            }
+            if (matchJob(this._nextDecode)) {
+                if (typeof doneCb === 'function' && this._nextDecode.doneCbs.length < 12) {
+                    this._nextDecode.doneCbs.push(doneCb);
+                }
+                this.coverDecodeStats.coalesced++;
+                return true;
+            }
+        }
         this._coverClearAt = 0;
         this._coverPending = false;
         this._cancelCoverTimers();
@@ -1057,6 +1294,8 @@ class MediaTracker {
         const cached = this._cacheGet(key);
         if (cached) {
             this._decodeSeq++;
+            this._clearNextDecode('stale_gen');
+            this._cancelActiveDecode('stale_gen');
             const changed = this.cover !== cached || this._coverOwnerInst !== owner;
             this.cover = cached;
             this._coverOwnerInst = owner;
@@ -1074,14 +1313,22 @@ class MediaTracker {
             return true;
         }
         const seq = ++this._decodeSeq;
+        if (syncDecode) {
+            this._clearNextDecode('stale_gen');
+            this._cancelActiveDecode('stale_gen');
+        }
         const slotMeta = owner && this._mpInstances && this._mpInstances[owner] ? this._mpInstances[owner].meta : null;
         const trackSig = slotMeta ? (slotMeta.coverTrackSig || ((slotMeta.title || '') + '|' + (slotMeta.artist || ''))) : '';
         const commitThumb = (thumb) => {
-            if (this._pendingDecode && this._pendingDecode.key === key && this._pendingDecode.inst === owner) {
+            if (this._pendingDecode && this._pendingDecode.seq === seq) {
                 this._pendingDecode = null;
             }
             if (this._stopped || seq !== this._decodeSeq) return false;
-            if (owner && (reqGen !== (this._trackGen || 0) || !this._canMpOwnCover(owner, null))) return false;
+            if (owner) {
+                if (reqGen !== (this._trackGen || 0) || !this._canMpOwnCover(owner, null)) return false;
+            } else if (curSourceEpoch !== (this._sourceEpoch || 0)) {
+                return false;
+            }
             if (!thumb) return false;
             thumb.id = key;
             this._cachePut(key, thumb);
@@ -1110,34 +1357,48 @@ class MediaTracker {
             if (typeof doneCb === 'function') doneCb(ok);
             return ok;
         }
-        const runAsyncDecode = () => {
-            this._decodeTimer = null;
-            if (this._stopped || seq !== this._decodeSeq) {
-                if (this._pendingDecode && this._pendingDecode.key === key && this._pendingDecode.inst === owner) {
-                    this._pendingDecode = null;
-                }
-                if (typeof doneCb === 'function') doneCb(false, 'stale_gen');
-                return;
-            }
-            if (owner && (reqGen !== (this._trackGen || 0) || !this._canMpOwnCover(owner, null))) {
-                if (this._pendingDecode && this._pendingDecode.key === key && this._pendingDecode.inst === owner) {
-                    this._pendingDecode = null;
-                }
-                if (typeof doneCb === 'function') doneCb(false, 'stale_gen');
-                return;
-            }
-            const opts = this._coverSockPath ? { sockPath: this._coverSockPath } : {};
-            decodeCoverThumbAsync(buf, COVER_SIDE, opts, (thumb) => {
-                const ok = commitThumb(thumb);
-                if (typeof doneCb === 'function') doneCb(ok, ok ? 'none' : (seq !== this._decodeSeq ? 'stale_gen' : 'bad_magic'));
-            });
+        const job = {
+            seq,
+            owner,
+            key,
+            reqGen,
+            sourceEpoch: curSourceEpoch,
+            buf,
+            handle: null,
+            payloadSent: false,
+            cancelled: false,
+            startedAt: 0,
+            deadlineAt: 0,
+            doneCbs: typeof doneCb === 'function' ? [doneCb] : [],
+            commitThumb,
         };
-        this._pendingDecode = owner ? { inst: owner, key, trackSig, buf } : null;
+        this._pendingDecode = owner ? { inst: owner, key, trackSig, buf, seq } : null;
+        const scheduleJob = () => {
+            this._decodeTimer = null;
+            if (!this._isDecodeJobCurrent(job)) {
+                if (this._pendingDecode && this._pendingDecode.seq === seq) this._pendingDecode = null;
+                this.coverDecodeStats.staleSkipped++;
+                this._notifyDoneCbs(job.doneCbs, false, 'stale_gen');
+                return;
+            }
+            if (this._activeDecode) {
+                this._clearNextDecode('stale_gen');
+                this._nextDecode = job;
+                this._cancelActiveDecode('stale_gen', false);
+                // If _activeDecode was NOT payloadSent, cancel settled it synchronously and cleared it.
+                if (!this._activeDecode) {
+                    this._flushNextDecodeSoon(0);
+                }
+                return;
+            }
+            this._clearNextDecode('stale_gen');
+            this._launchDecodeJob(job);
+        };
         if (immediateAsync) {
-            runAsyncDecode();
+            scheduleJob();
             return true;
         }
-        this._decodeTimer = setTimeout(runAsyncDecode, 60);
+        this._decodeTimer = setTimeout(scheduleJob, 60);
         if (this._decodeTimer && typeof this._decodeTimer.unref === 'function') this._decodeTimer.unref();
         return true;
     }
@@ -1282,11 +1543,12 @@ class MediaTracker {
         const px = this._hmiSub && this._hmiSub.proxy;
         if (px && typeof px.getValue === 'function' && !this._hmiQueryInFlight) {
             this._hmiQueryInFlight = true;
+            const reqSourceEpoch = this._sourceEpoch || 0;
             const h0 = Date.now();
             px.getValue('coverArt', 2500).then((v) => {
                 this._hmiQueryInFlight = false;
                 const ms = Date.now() - h0;
-                if (this._stopped || reqGen !== (this._trackGen || 0)) {
+                if (this._stopped || reqGen !== (this._trackGen || 0) || reqSourceEpoch !== (this._sourceEpoch || 0)) {
                     this._emitCoverDiag({ ev: 'query', ownerInst: '', stage: stageName, result: 'rejected', rejectReason: 'stale_gen', ms });
                     return;
                 }
@@ -1295,6 +1557,9 @@ class MediaTracker {
                     return;
                 }
                 const ok = this.feedHmiCoverArt(v, false, true);
+                if (ok && this._boundToken && this._boundToken.epoch === reqSourceEpoch && this._boundToken.gen === reqGen) {
+                    this._boundToken.settled = true;
+                }
                 this._emitCoverDiag({ ev: 'query', ownerInst: '', stage: stageName, result: ok ? 'ok' : 'empty', ms });
             }).catch(() => {
                 this._hmiQueryInFlight = false;
@@ -1380,16 +1645,85 @@ class MediaTracker {
 
     refresh() {
         if (this._stopped) return;
+        const myBatchId = ++this._refreshBatchSeq;
+        const batch = {
+            epoch: this._sourceEpoch || 0,
+            gen: this._trackGen || 0,
+            metaGen: -1,
+            mainGen: -1,
+            metaDone: false,
+            metaTrackId: null,
+            pendingCover: null,
+            pendingCoverTid: null,
+        };
+        const isBatchAlive = () => !this._stopped && myBatchId === this._refreshBatchSeq && batch.epoch === (this._sourceEpoch || 0);
+        const isAllowedGen = (g) => (
+            g === batch.gen ||
+            (batch.metaGen >= 0 && g === batch.metaGen) ||
+            (batch.mainGen >= 0 && g === batch.mainGen)
+        );
         const px = this._hmiSub && this._hmiSub.proxy;
         if (px && typeof px.getValue === 'function') {
             px.getValue('playerMetadata', 2500).then((v) => {
-                if (!this._stopped && v) this.feedHmiMetadata(v, Date.now());
-            }).catch(() => {});
+                if (!isBatchAlive()) return;
+                if (!v) {
+                    batch.metaDone = true;
+                    batch.pendingCover = null;
+                    batch.pendingCoverTid = null;
+                    return;
+                }
+                // Allow either unchanged initial gen or this batch's own mainMenuMetadata gen;
+                // still strictly reject if an external track change advanced _trackGen.
+                const curGen = this._trackGen || 0;
+                if (curGen !== batch.gen && !(batch.mainGen >= 0 && curGen === batch.mainGen)) return;
+                this.feedHmiMetadata(v, Date.now());
+                batch.metaDone = true;
+                if (!isBatchAlive()) {
+                    batch.pendingCover = null;
+                    batch.pendingCoverTid = null;
+                    return;
+                }
+                batch.metaGen = this._trackGen || 0;
+                const tid = this.hmiMeta ? this.hmiMeta.trackId : null;
+                batch.metaTrackId = this._isReliableTrackId(tid) ? tid : null;
+                const pc = batch.pendingCover;
+                const pTid = batch.pendingCoverTid;
+                batch.pendingCover = null;
+                batch.pendingCoverTid = null;
+                if (pc && batch.metaTrackId !== null && pTid === batch.metaTrackId) {
+                    this.feedHmiCoverArt(pc, false, true);
+                }
+            }).catch(() => {
+                batch.metaDone = true;
+                batch.pendingCover = null;
+                batch.pendingCoverTid = null;
+            });
             px.getValue('mainMenuMetadata', 2500).then((v) => {
-                if (!this._stopped && v) this.feedHmiMainMenuMetadata(v);
+                if (!isBatchAlive() || !v) return;
+                const beforeGen = this._trackGen || 0;
+                if (!isAllowedGen(beforeGen)) return;
+                this.feedHmiMainMenuMetadata(v);
+                const afterGen = this._trackGen || 0;
+                if (afterGen === beforeGen + 1 && isBatchAlive()) {
+                    batch.mainGen = afterGen;
+                }
             }).catch(() => {});
             px.getValue('coverArt', 2500).then((v) => {
-                if (!this._stopped && v) this.feedHmiCoverArt(v, false, true);
+                if (!isBatchAlive() || !v) return;
+                const curGen = this._trackGen || 0;
+                if (!isAllowedGen(curGen)) return;
+                const vTid = (v && typeof v === 'object' && v.trackId !== undefined && v.trackId !== null) ? Number(v.trackId) : null;
+                const curRelId = (this._lastReliableTrackEpoch === batch.epoch && this._isReliableTrackId(this._lastReliableTrackId))
+                    ? this._lastReliableTrackId : null;
+                if (this._isReliableTrackId(vTid) && curRelId !== null && vTid !== curRelId) {
+                    // Hold at most one candidate for cover-first warm refresh until playerMetadata settles.
+                    if (!batch.metaDone) {
+                        batch.pendingCover = v;
+                        batch.pendingCoverTid = vTid;
+                    }
+                    return;
+                }
+                this.feedHmiCoverArt(v, false, true);
             }).catch(() => {});
         }
         const mpList = this._mpSubs.length
@@ -1499,6 +1833,7 @@ class MediaTracker {
         }
         const owner = ownerInst || '';
         const reqGen = this._trackGen || 0;
+        const reqSourceEpoch = this._sourceEpoch || 0;
         if (owner && !this._canMpOwnCover(owner, null)) {
             this._emitCoverDiag({ ev: 'file', ownerInst: owner, scheme, result: 'rejected', rejectReason: 'foreign_owner' });
             return;
@@ -1512,16 +1847,19 @@ class MediaTracker {
             this._coverFileRetryTimer = null;
         }
         const t0 = Date.now();
+        const isFileReqStale = () => {
+            if (this._stopped || fseq !== this._coverFileSeq) return true;
+            if (owner) return reqGen !== (this._trackGen || 0) || !this._canMpOwnCover(owner, null);
+            return reqSourceEpoch !== (this._sourceEpoch || 0);
+        };
         const onFail = (reason) => {
             if (fseq === this._coverFileSeq) { this._coverFileInFlight = false; this._coverFileOwner = ''; this._coverFilePath = ''; }
             this._emitCoverDiag({ ev: 'file', ownerInst: owner, scheme, result: 'err', rejectReason: reason || 'read_err', ms: Date.now() - t0 });
-            if (!allowRetry || this._stopped || fseq !== this._coverFileSeq) return;
-            if (owner && (reqGen !== (this._trackGen || 0) || !this._canMpOwnCover(owner, null))) return;
+            if (!allowRetry || isFileReqStale()) return;
             this._scheduleCoverRefetch({ inst: owner });
             this._coverFileRetryTimer = setTimeout(() => {
                 this._coverFileRetryTimer = null;
-                if (!this._stopped && fseq === this._coverFileSeq) {
-                    if (owner && (reqGen !== (this._trackGen || 0) || !this._canMpOwnCover(owner, null))) return;
+                if (!isFileReqStale()) {
                     this._loadCoverFile(filePath, false, owner);
                 }
             }, 700);
@@ -1531,7 +1869,11 @@ class MediaTracker {
         };
         const tryReadPath = (candidate, canDecodeFallback) => {
             fs.stat(candidate, (err, st) => {
-                if (err || !st || !st.isFile() || st.size <= 0 || st.size > MAX_BYTES || fseq !== this._coverFileSeq || this._stopped) {
+                if (err || !st || !st.isFile() || st.size <= 0 || st.size > MAX_BYTES || isFileReqStale()) {
+                    if (isFileReqStale()) {
+                        if (fseq === this._coverFileSeq) { this._coverFileInFlight = false; this._coverFileOwner = ''; this._coverFilePath = ''; }
+                        return;
+                    }
                     if (canDecodeFallback && candidate.indexOf('%') >= 0) {
                         let decoded = '';
                         try { decoded = decodeURIComponent(candidate); } catch (e) { decoded = ''; }
@@ -1553,10 +1895,11 @@ class MediaTracker {
                 }
                 fs.readFile(candidate, (err2, buf) => {
                     if (err2 || !buf || fseq !== this._coverFileSeq || this._stopped) {
-                        onFail('read_err');
+                        if (fseq === this._coverFileSeq) { this._coverFileInFlight = false; this._coverFileOwner = ''; this._coverFilePath = ''; }
+                        if (!isFileReqStale()) onFail('read_err');
                         return;
                     }
-                    if (owner && (reqGen !== (this._trackGen || 0) || !this._canMpOwnCover(owner, null))) {
+                    if (isFileReqStale()) {
                         if (fseq === this._coverFileSeq) { this._coverFileInFlight = false; this._coverFileOwner = ''; this._coverFilePath = ''; }
                         this._emitCoverDiag({ ev: 'file', ownerInst: owner, scheme, hasBuf: true, bufLen: buf.length, magic: diagMagic(buf), result: 'rejected', rejectReason: 'stale_gen', ms: Date.now() - t0 });
                         return;
@@ -1568,7 +1911,7 @@ class MediaTracker {
                             result: ok ? 'ok' : 'rejected', rejectReason: ok ? 'none' : (reason || 'bad_magic'), ms: Date.now() - t0,
                         });
                         if (!ok && reason !== 'stale_gen') onFail('bad_magic');
-                    }, true, rawPath);
+                    }, true, rawPath, reqSourceEpoch);
                 });
             });
         };
@@ -1614,6 +1957,19 @@ class MediaTracker {
         this._hmiProgStallSince = 0;
         this.playing = false;
         this._coverClearAt = 0;
+        this._sourceEpoch = (this._sourceEpoch || 0) + 1;
+        this._refreshBatchSeq++;
+        this._boundToken = null;
+        this._lastReliableTrackId = null;
+        this._lastReliableTrackEpoch = -1;
+        this._chunkState = null;
+        this._coverFileSeq++;
+        this._coverFileInFlight = false;
+        this._coverFileOwner = '';
+        this._coverFilePath = '';
+        this._decodeSeq++;
+        this._clearNextDecode('stale_gen');
+        this._cancelActiveDecode('stale_gen', true);
         this._clearCoverFileWatch();
         this._cancelCoverTimers();
         if (this.cover) {
@@ -1639,7 +1995,31 @@ class MediaTracker {
         }
         if (!hit) return;
         const rawKind = hit.iconKind !== undefined ? String(hit.iconKind) : '';
-        this._hmiSourceKind = rawKind.toUpperCase();
+        const nextKind = rawKind.toUpperCase();
+        const prevKind = this._hmiSourceKind || '';
+        this._hmiSourceKind = nextKind;
+        if (prevKind && nextKind && prevKind !== nextKind) {
+            this._sourceEpoch = (this._sourceEpoch || 0) + 1;
+            this._refreshBatchSeq++;
+            this._boundToken = null;
+            this._lastReliableTrackId = null;
+            this._lastReliableTrackEpoch = -1;
+            this._chunkState = null;
+            // Only cancel ownerless file reads or reads whose owner lost cover rights;
+            // preserve valid MediaPlayer-owned coverFile reads that arrived ahead of HMI menu!
+            if (this._coverFileInFlight && (!this._coverFileOwner || !this._canMpOwnCover(this._coverFileOwner, null))) {
+                this._coverFileSeq++;
+                this._coverFileInFlight = false;
+                this._coverFileOwner = '';
+                this._coverFilePath = '';
+            }
+            if (this._activeDecode && !this._activeDecode.owner) {
+                this._cancelActiveDecode('stale_gen', false);
+            }
+            if (this._nextDecode && !this._nextDecode.owner) {
+                this._clearNextDecode('stale_gen');
+            }
+        }
         if (this._isTunerSource() && this._tunerCoverBuf && !this.mpPlaying) {
             this._applyCoverBytes('tuner:' + this._tunerCoverKey, this._tunerCoverBuf, false);
         }
@@ -1719,7 +2099,7 @@ class MediaTracker {
         return false;
     }
 
-    feedHmiMainMenuMetadata(v) {
+    feedHmiMainMenuMetadata(v, nowMs) {
         if (!isObj(v)) return;
         const l1 = typeof v.firstLineText === 'string' ? v.firstLineText.replace(/\0/g, '').trim() : '';
         const l2 = typeof v.secondLineText === 'string' ? v.secondLineText.replace(/\0/g, '').trim() : '';
@@ -1739,12 +2119,18 @@ class MediaTracker {
         }
         const nextMainSig = this.hmiMain ? (this.hmiMain.l1 + '|' + this.hmiMain.l2 + '|' + this.hmiMain.l3) : '';
         if (this.hmiMainThird !== prevThird || nextMainSig !== prevMainSig) {
-            this._hmiMainAt = Date.now();
+            const wallNow = typeof nowMs === 'number' ? nowMs : Date.now();
+            this._hmiMainAt = wallNow;
             const hMetaOnly = Boolean(this.hmiMeta && !this.hmiMeta.explicitTitle &&
                 (this.hmiMeta.firstType === 'ARTIST' || this.hmiMeta.firstType === 'ALBUM' || !this.hmiMeta.title));
-            if (hMetaOnly && nextMainSig && nextMainSig !== prevMainSig) {
-                this._markTrackChanged();
-                this._scheduleCoverRefetch();
+            if (hMetaOnly && nextMainSig && nextMainSig !== prevMainSig && !this._hasTrustedActiveMpOwner()) {
+                const preId = (this._lastReliableTrackEpoch === (this._sourceEpoch || 0)) ? this._lastReliableTrackId : null;
+                const coal = this._tryCoalesceTrackBound('main', wallNow, null, nextMainSig, preId);
+                if (!coal.coalesced) {
+                    this._markTrackChanged('hmi_main');
+                    this._syncBoundTokenGen();
+                    this._scheduleCoverRefetch();
+                }
             }
             this._notifyMediaChange('hmi_main');
         }
@@ -1792,23 +2178,54 @@ class MediaTracker {
             this.mpMeta.title !== parsed.title) {
             this.mpMeta = null;
         }
-        const trackIdChanged = parsed.trackId !== null && prevTrackId !== null && parsed.trackId !== prevTrackId;
-        const albumChanged = Boolean(prevAlbum && parsed.album && parsed.album !== prevAlbum);
+        const curEpoch = this._sourceEpoch || 0;
+        const curRelId = this._isReliableTrackId(parsed.trackId) ? parsed.trackId : null;
+        const prevRelId = (this._lastReliableTrackEpoch === curEpoch && this._isReliableTrackId(this._lastReliableTrackId))
+            ? this._lastReliableTrackId : null;
+        const trackIdChanged = Boolean(curRelId !== null && prevRelId !== null && curRelId !== prevRelId);
+        if (curRelId !== null) {
+            this._lastReliableTrackId = curRelId;
+            this._lastReliableTrackEpoch = curEpoch;
+        }
+        // Only treat albumChanged as authoritative when BOTH old and new came from an explicit ALBUM field
+        // (threeRowText lyrics can otherwise land in parsed.album and trigger false storms).
+        const albumChanged = Boolean(
+            parsed.explicitAlbum && prevMeta && prevMeta.explicitAlbum &&
+            prevAlbum && parsed.album && parsed.album !== prevAlbum
+        );
+        const authoritativeBoundary = Boolean(trackIdChanged || albumChanged);
+        const hasTrustedMp = this._hasTrustedActiveMpOwner();
         const isMetaOnlyShape = parsed.firstType === 'ARTIST' || parsed.firstType === 'ALBUM';
-        const isLyricOnlyUpdate = !isMetaOnlyShape && !trackIdChanged && !albumChanged &&
-            Boolean(prevArtist && parsed.artist === prevArtist);
-        if (!prevKey || (prevKey !== nextKey && !isLyricOnlyUpdate)) {
-            if (prevKey) this.time = null;
-            this._lastHmiProg = null;
-            this._hmiProgAdvCount = 0;
-            this._hmiProgStallSince = 0;
+        const isSameTrackIdLyric = Boolean(
+            prevMeta && curRelId !== null && prevRelId !== null && curRelId === prevRelId &&
+            !albumChanged && prevArtist && parsed.artist === prevArtist && parsed.explicitTitle
+        );
+        const isLyricOnlyUpdate = !authoritativeBoundary && (
+            isSameTrackIdLyric ||
+            (!isMetaOnlyShape && Boolean(prevArtist && parsed.artist === prevArtist)) ||
+            (hasTrustedMp && isMetaOnlyShape)
+        );
+        if (!prevKey || authoritativeBoundary || (prevKey !== nextKey && !isLyricOnlyUpdate)) {
+            const coal = prevKey
+                ? this._tryCoalesceTrackBound('meta', now, curRelId, '', prevRelId)
+                : { coalesced: false, hadProg: false };
+            // Preserve newly received progress when coalescing meta into an earlier progress reset.
+            if (prevKey && !coal.hadProg) {
+                this.time = null;
+                this._lastHmiProg = null;
+                this._hmiProgAdvCount = 0;
+                this._hmiProgStallSince = 0;
+            }
             this.trackSinceMs = now;
-            this._markTrackChanged();
-            this._scheduleCoverRefetch();
+            if (!coal.coalesced) {
+                this._markTrackChanged(trackIdChanged ? 'track_id' : 'hmi_meta');
+                this._syncBoundTokenGen();
+                this._scheduleCoverRefetch();
+            }
         } else if (!this.trackSinceMs) {
             this.trackSinceMs = now;
         }
-        if (prevKey !== nextKey) {
+        if (prevKey !== nextKey || prevAlbum !== parsed.album || authoritativeBoundary) {
             this._notifyMediaChange('hmi_meta');
         }
     }
@@ -1834,8 +2251,13 @@ class MediaTracker {
             if (durationChanged || trackRestarted) {
                 this._hmiProgAdvCount = 0;
                 this._hmiProgStallSince = 0;
-                this._markTrackChanged();
-                this._scheduleCoverRefetch();
+                const preId = (this._lastReliableTrackEpoch === (this._sourceEpoch || 0)) ? this._lastReliableTrackId : null;
+                const coal = this._tryCoalesceTrackBound('prog', now, null, '', preId);
+                if (!coal.coalesced) {
+                    this._markTrackChanged('hmi_prog');
+                    this._syncBoundTokenGen();
+                    this._scheduleCoverRefetch();
+                }
             }
             if ((dElap > 0.15 && dtMs >= 0 && dtMs < 15000) || (durationChanged && t.elapsedSec > 0)) {
                 this._hmiProgAdvAt = now;
@@ -1944,15 +2366,17 @@ class MediaTracker {
             return this._applyCoverBytes(cid, full, Boolean(syncDecode));
         }
 
-        // Multi-chunk CoverArt reassembly: require chunk 0 to start, reject orphaned/gapped trailing chunks
+        // Multi-chunk CoverArt reassembly: require chunk 0 to start, bind to sourceEpoch, reject orphaned/cross-source chunks
+        const chunkEpoch = this._sourceEpoch || 0;
         if (offset === 0) {
             this._chunkState = {
                 id: cid,
+                sourceEpoch: chunkEpoch,
                 totalSize,
                 buf: Buffer.alloc(totalSize),
                 written: 0,
             };
-        } else if (!this._chunkState || this._chunkState.id !== cid || this._chunkState.totalSize !== totalSize || offset > this._chunkState.written) {
+        } else if (!this._chunkState || this._chunkState.sourceEpoch !== chunkEpoch || this._chunkState.id !== cid || this._chunkState.totalSize !== totalSize || offset > this._chunkState.written) {
             return false;
         }
         const st = this._chunkState;
@@ -2070,7 +2494,7 @@ class MediaTracker {
                         !prevSlotPlaying || prevActiveInst !== slot.inst || this._coverPending
                     );
                     if (needFileLoad && !this._coverFileInFlight) {
-                        this._markTrackChanged();
+                        this._markTrackChanged('mp_state');
                         this._loadCoverFile(slot.meta.coverFile, true, slot.inst);
                     }
                 } else if (conflictsCurrentCover && (this.cover || !prevSlotPlaying || prevActiveInst !== slot.inst)) {
@@ -2079,7 +2503,7 @@ class MediaTracker {
                         this._coverOwnerInst = '';
                         this.coverRev++;
                     }
-                    this._markTrackChanged();
+                    this._markTrackChanged('mp_state');
                     this._scheduleCoverRefetch({ inst: slot.inst });
                 } else if (!this.cover && !this._pendingDecode && !this._coverFileInFlight) {
                     this._scheduleCoverRefetch({ inst: slot.inst });
@@ -2230,7 +2654,7 @@ class MediaTracker {
             }
             this._hmiProgAdvCount = 0;
             this.trackSinceMs = now;
-            this._markTrackChanged();
+            this._markTrackChanged('mp_meta');
             if (!rawCover && !parsed.coverFile && this.cover &&
                 ((this._coverOwnerInst && this._coverOwnerInst !== slot.inst) ||
                  (this._coverOwnerInst === '' && !this._mpMatchesHmiTrack(parsed, false, this._resolveHmiTrack())))) {
@@ -2300,7 +2724,7 @@ class MediaTracker {
         }
         if (durationChanged || trackRestarted) {
             const prevKey = (slot.meta && slot.meta.coverKey) || (this.cover && this.cover.id) || '';
-            this._markTrackChanged();
+            this._markTrackChanged('mp_prog');
             if (slot.meta && slot.meta.coverFile) {
                 // Open a bounded post-reset watch (4 ticks over ~1.6s) so any arrival order of
                 // new title / old last lyric / delayed file overwrite updates the cover once.
@@ -2708,11 +3132,20 @@ class MediaTracker {
 
     stop() {
         this._stopped = true;
+        this._sourceEpoch = (this._sourceEpoch || 0) + 1;
+        this._refreshBatchSeq++;
+        this._boundToken = null;
+        this._lastReliableTrackId = null;
+        this._lastReliableTrackEpoch = -1;
+        this._chunkState = null;
+        this._decodeSeq++;
         this._pendingDecode = null;
         if (this._decodeTimer) {
             clearTimeout(this._decodeTimer);
             this._decodeTimer = null;
         }
+        this._clearNextDecode('stale_gen');
+        this._cancelActiveDecode('stale_gen', true);
         if (this._hmiEmptyTimer) {
             clearTimeout(this._hmiEmptyTimer);
             this._hmiEmptyTimer = null;

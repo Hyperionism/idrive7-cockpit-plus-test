@@ -244,9 +244,11 @@ function decodePng8(buf) {
     const raw = inflateBoundedSync(Buffer.concat(idat, idatTotalLen), expectedRaw, expectedRaw);
     if (!raw || raw.length < expectedRaw) return null;
 
-    const recon = Buffer.allocUnsafe(h * rowBytes);
+    // In-place unfiltering: read offset y*(1+rowBytes)+1+i always leads write offset y*rowBytes+i by y+1 bytes.
+    const recon = raw.slice(0, h * rowBytes);
     for (let y = 0; y < h; y++) {
         const fType = raw[y * (1 + rowBytes)];
+        if (fType > 4) return null;
         const srcOff = y * (1 + rowBytes) + 1;
         const dstOff = y * rowBytes;
         const prevOff = (y - 1) * rowBytes;
@@ -405,14 +407,21 @@ function resetNativeCoverBackoff() {
     _nativeBackoffUntil = 0;
 }
 
+function _makeCodedError(msg, code) {
+    const e = new Error(msg);
+    e.code = code;
+    return e;
+}
+
 function _decodeCoverNative(buf, size, opts, cb) {
     const o = opts && typeof opts === 'object' ? opts : {};
     const sockPath = o.sockPath || DEFAULT_COVER_SOCK;
     const timeoutMs = (typeof o.timeoutMs === 'number' && o.timeoutMs > 0) ? o.timeoutMs : COVER_NATIVE_TIMEOUT_MS;
     const isCustomSock = Boolean(o.sockPath);
+    const maxAllowedBytes = COVER_RESP_HDR_BYTES + size * size * 4;
     if (!isCustomSock && Date.now() < _nativeBackoffUntil) {
-        cb(new Error('backoff'), null);
-        return;
+        cb(_makeCodedError('backoff', 'BACKOFF'), null);
+        return () => {};
     }
     const hdr = Buffer.alloc(COVER_REQ_HDR_BYTES);
     hdr.writeUInt32LE(COVER_REQ_MAGIC, 0);
@@ -423,29 +432,53 @@ function _decodeCoverNative(buf, size, opts, cb) {
 
     let done = false;
     let sock = null;
+    let deadlineTimer = null;
     const chunks = [];
     let totalBytes = 0;
     let expectedTotal = 0;
     const finish = (err, thumb, meta) => {
         if (done) return;
         done = true;
+        if (deadlineTimer) {
+            clearTimeout(deadlineTimer);
+            deadlineTimer = null;
+        }
+        chunks.length = 0;
         if (sock) {
-            try { sock.destroy(); } catch (e) { /* ignore */ }
+            const s = sock;
             sock = null;
+            try {
+                s.removeAllListeners('data');
+                s.removeAllListeners('end');
+                s.removeAllListeners('timeout');
+                s.removeAllListeners('connect');
+                s.removeAllListeners('error');
+                s.on('error', () => { /* swallow late teardown errors */ });
+                s.destroy();
+            } catch (e) { /* ignore */ }
         }
         cb(err, thumb, meta);
     };
+
+    const cancel = () => {
+        finish(_makeCodedError('cancelled', 'CANCELLED'), null);
+    };
+
+    deadlineTimer = setTimeout(() => {
+        finish(_makeCodedError('timeout', 'ETIMEDOUT'), null);
+    }, timeoutMs);
+    if (deadlineTimer && typeof deadlineTimer.unref === 'function') deadlineTimer.unref();
 
     try {
         sock = net.createConnection(sockPath);
     } catch (e) {
         if (!isCustomSock) _nativeBackoffUntil = Date.now() + COVER_NATIVE_BACKOFF_MS;
         finish(e, null);
-        return;
+        return cancel;
     }
     sock.setTimeout(timeoutMs);
     sock.once('timeout', () => {
-        finish(new Error('timeout'), null);
+        finish(_makeCodedError('timeout', 'ETIMEDOUT'), null);
     });
     sock.once('error', (err) => {
         const code = err && err.code;
@@ -455,19 +488,25 @@ function _decodeCoverNative(buf, size, opts, cb) {
         finish(err || new Error('sock_err'), null);
     });
     sock.once('connect', () => {
+        if (done || !sock) return;
         try {
             sock.write(hdr);
             sock.end(buf);
+            if (typeof o.onSent === 'function') o.onSent();
         } catch (e) {
             finish(e, null);
         }
     });
     sock.on('data', (chunk) => {
         if (done || !chunk || !chunk.length) return;
-        chunks.push(chunk);
         totalBytes += chunk.length;
+        if (totalBytes > maxAllowedBytes) {
+            finish(_makeCodedError('resp_overflow', 'OVERFLOW'), null);
+            return;
+        }
+        chunks.push(chunk);
         if (expectedTotal === 0 && totalBytes >= COVER_RESP_HDR_BYTES) {
-            const head = Buffer.concat(chunks, totalBytes);
+            const head = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalBytes);
             if (head.readUInt32LE(0) !== COVER_RESP_MAGIC) {
                 finish(new Error('bad_magic'), null);
                 return;
@@ -481,7 +520,7 @@ function _decodeCoverNative(buf, size, opts, cb) {
             expectedTotal = COVER_RESP_HDR_BYTES + rgbaLen;
         }
         if (expectedTotal > 0 && totalBytes > expectedTotal) {
-            finish(new Error('resp_overflow'), null);
+            finish(_makeCodedError('resp_overflow', 'OVERFLOW'), null);
             return;
         }
         if (expectedTotal > 0 && totalBytes === expectedTotal) {
@@ -507,30 +546,71 @@ function _decodeCoverNative(buf, size, opts, cb) {
     sock.once('end', () => {
         if (!done) finish(new Error('truncated'), null);
     });
+    return cancel;
 }
 
 function decodeCoverThumbAsync(buf, side, opts, cb) {
     const callback = typeof opts === 'function' ? opts : cb;
     const o = (opts && typeof opts === 'object') ? opts : {};
     const size = side || 176;
-    if (typeof callback !== 'function') return;
+    const isCurrent = typeof o.isCurrent === 'function' ? o.isCurrent : null;
+    const handle = {
+        cancelled: false,
+        payloadSent: false,
+        _cancelNative: null,
+        cancel: () => {
+            if (handle.cancelled) return;
+            handle.cancelled = true;
+            if (typeof handle._cancelNative === 'function') {
+                const fn = handle._cancelNative;
+                handle._cancelNative = null;
+                fn();
+            }
+        },
+    };
+    if (typeof callback !== 'function') return handle;
+    const checkStale = () => handle.cancelled || (isCurrent !== null && !isCurrent());
+    if (checkStale()) {
+        callback(null, 'stale_gen');
+        return handle;
+    }
     if (!Buffer.isBuffer(buf) || buf.length < 16 || buf.length > MAX_BYTES || size < COVER_MIN_SIDE || size > COVER_MAX_SIDE) {
-        callback(null);
-        return;
+        callback(null, 'invalid');
+        return handle;
     }
     const dim = imageSize(buf);
     if (!dim || dim.w > MAX_SIDE || dim.h > MAX_SIDE || (dim.kind !== 'jpeg' && dim.kind !== 'png')) {
-        callback(null);
-        return;
+        callback(null, 'invalid');
+        return handle;
     }
     const probe = coverProbe;
     const start = probe ? Date.now() : 0;
     const before = probe ? process.memoryUsage() : null;
     if (o.allowNative === false) {
-        callback(decodeCoverThumb(buf, size, 'js'));
-        return;
+        if (checkStale()) {
+            callback(null, 'stale_gen');
+            return handle;
+        }
+        callback(decodeCoverThumb(buf, size, 'js'), 'js');
+        return handle;
     }
-    _decodeCoverNative(buf, size, o, (err, thumb, meta) => {
+    const nativeOpts = {
+        sockPath: o.sockPath,
+        timeoutMs: o.timeoutMs,
+        onSent: () => {
+            handle.payloadSent = true;
+            if (typeof o.onSent === 'function') o.onSent();
+        },
+    };
+    let settled = false;
+    const cancelFn = _decodeCoverNative(buf, size, nativeOpts, (err, thumb, meta) => {
+        if (settled) return;
+        settled = true;
+        handle._cancelNative = null;
+        if (checkStale() || (err && err.code === 'CANCELLED')) {
+            callback(null, 'stale_gen');
+            return;
+        }
         if (!err && thumb) {
             if (probe) {
                 const after = process.memoryUsage();
@@ -546,12 +626,17 @@ function decodeCoverThumbAsync(buf, side, opts, cb) {
                     externalDeltaKB: Math.round(((after.external || 0) - (before.external || 0)) / 1024),
                 });
             }
-            callback(thumb);
+            callback(thumb, 'none');
             return;
         }
-        // Seamless fallback to pure-JS decoder when native cover.sock is absent, older, or times out.
-        callback(decodeCoverThumb(buf, size, 'js_fallback'));
+        // Seamless fallback to pure-JS decoder ONLY for requests that are still current.
+        callback(decodeCoverThumb(buf, size, 'js_fallback'), 'js_fallback');
     });
+    if (!settled) {
+        if (handle.cancelled && typeof cancelFn === 'function') cancelFn();
+        else handle._cancelNative = cancelFn;
+    }
+    return handle;
 }
 
 function smoothstep(e0, e1, x) {

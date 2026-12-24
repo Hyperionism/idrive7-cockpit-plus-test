@@ -202,6 +202,15 @@ function createBackgroundRuntime(bg) {
         log,
         dataDir,
         appVersion: (bg && bg.spec && bg.spec.version) || '',
+        getIpcDiag: () => renderer.getIpcDiag(),
+        getMediaDiag: () => {
+            const mt = hub && hub.mediaTracker;
+            if (!mt) return null;
+            return Object.assign({}, mt.coverDecodeStats || {}, {
+                queryStats: mt.coverQueryStats ? Object.assign({}, mt.coverQueryStats) : undefined,
+                trackGenReasons: mt.trackGenReasons ? Object.assign({}, mt.trackGenReasons) : undefined,
+            });
+        },
     });
     let shutdownFlushed = false;
     const flushOnShutdown = () => {
