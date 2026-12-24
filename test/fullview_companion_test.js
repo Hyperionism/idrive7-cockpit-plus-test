@@ -1813,6 +1813,157 @@ async function testExportLifecycleAndHotspotSelection() {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 
+function testC047BootForensicsPrivacyAndBudget() {
+  const logsMod = require(path.join(ROOT, 'tools', 'cockpit-fullview', 'files', 'cockpit_logs.js'));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-c047-comp-'));
+  const procDir = path.join(tmp, 'proc');
+  const pstoreDir = path.join(tmp, 'pstore');
+  fs.mkdirSync(path.join(procDir, 'sys', 'kernel', 'random'), { recursive: true });
+  fs.mkdirSync(pstoreDir, { recursive: true });
+  const bootPrev = '11111111-2222-3333-4444-555555555555';
+  const bootCur = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  fs.writeFileSync(path.join(procDir, 'sys', 'kernel', 'random', 'boot_id'), bootCur + '\n');
+  fs.writeFileSync(path.join(procDir, 'uptime'), '300.1 600.2\n');
+  fs.writeFileSync(path.join(pstoreDir, 'dmesg-ramoops-0'), 'Dec 24 12:00:01 mgu kernel: Out of memory: Killed process 123 PC=0xffff00001234 /home/secret/file\n');
+
+  try {
+    // 1. sanitizeBreadcrumbFile strips unknown fields & rejects oversize/bad JSON
+    const crumbPath = path.join(tmp, 'crash_breadcrumb.json');
+    fs.writeFileSync(crumbPath, JSON.stringify({
+      schema: 1,
+      prevExitKind: 'cross_boot_reboot',
+      secretExtra: 'should_be_stripped',
+      current: { bootId: bootCur, uptimeSec: 300, pid: 100, startTicks: '12345', session: '0123456789abcdef', appVersion: '0.10.5', stopReason: 'manual', cgroup: { status: 'ok', version: 2, usageMB: 100, limitMB: 'unlimited', events: { oom: 0 } }, events: [] },
+      prior: { bootId: bootPrev, uptimeSec: 900, pid: 88, startTicks: '100', session: 'fedcba9876543210', appVersion: '0.10.4', stopReason: '', shutdownRequested: false, cgroup: { status: 'unavailable' }, events: [] },
+    }));
+    const crumb = logsMod.sanitizeBreadcrumbFile(crumbPath);
+    assert.ok(crumb && crumb.prevExitKind === 'cross_boot_reboot');
+    assert.strictEqual(crumb.secretExtra, undefined);
+
+    const bigPath = path.join(tmp, 'big.json');
+    fs.writeFileSync(bigPath, 'x'.repeat(70 * 1024));
+    assert.strictEqual(logsMod.sanitizeBreadcrumbFile(bigPath), null, 'oversize breadcrumb must be rejected');
+
+    const emptyObjPath = path.join(tmp, 'empty.json');
+    fs.writeFileSync(emptyObjPath, '{}');
+    assert.strictEqual(logsMod.sanitizeBreadcrumbFile(emptyObjPath), null, 'empty {} breadcrumb must be rejected');
+
+    // 4b. C051: A crashed -> B crashed -> C booted (no new recording) must pick LATEST interrupted slot B (-1), NOT older A (-2)
+    const bootC = 'cccccccc-dddd-eeee-ffff-000000000000';
+    const procC = path.join(tmp, 'proc_c');
+    fs.mkdirSync(path.join(procC, 'sys', 'kernel', 'random'), { recursive: true });
+    fs.writeFileSync(path.join(procC, 'sys', 'kernel', 'random', 'boot_id'), bootC + '\n');
+    fs.writeFileSync(path.join(procC, 'uptime'), '42.0 84.0\n');
+    const abcCrumb = {
+      schema: 1,
+      prevExitKind: 'cross_boot_reboot',
+      priorInterrupted: true,
+      current: { bootId: bootCur, uptimeSec: 120, pid: 100, startTicks: '10', session: 'bbbbbbbbbbbbbbbb', appVersion: '0.10.5', stopReason: '', shutdownRequested: false, cgroup: { status: 'unavailable' }, events: [] },
+      prior: { bootId: bootPrev, uptimeSec: 90, pid: 88, startTicks: '5', session: 'aaaaaaaaaaaaaaaa', appVersion: '0.10.4', stopReason: '', shutdownRequested: false, cgroup: { status: 'unavailable' }, events: [] },
+    };
+    const abcBoots = '-2 11111111222233334444555555555555 Thu\n-1 aaaaaaaabbbbccccddddeeeeeeeeeeee Thu\n 0 ccccccccddddeeeeffff000000000000 Thu\n';
+    const abcSeen = [];
+    const abcText = logsMod.buildBootForensics({
+      procRoot: procC,
+      pstoreDir,
+      breadcrumb: abcCrumb,
+      budgetMs: 3500,
+      runProbe: (cmd, args) => {
+        abcSeen.push(args.join(' '));
+        if (args[0] === '--list-boots') return { status: 0, stdout: abcBoots };
+        if (args[0] === '-b' && args[1] === '-1' && args[2] === '-t') return { status: 0, stdout: 'Dec 24 16:22:02 mgu oap: shutdown requested by MainApp\n' };
+        return { status: 0, stdout: '' };
+      },
+    });
+    assert.ok(abcText.indexOf('selected_slot: current') >= 0, 'must select latest interrupted current slot B');
+    assert.ok(abcText.indexOf('selected_session: bbbbbbbbbbbbbbbb') >= 0);
+    assert.ok(abcSeen.some((a) => a.indexOf('-b -1 -k') === 0), 'must query boot -1 (B), not -2 (A)');
+    assert.ok(abcSeen.some((a) => a.indexOf('-b -1 -t OA7C') === 0), 'must summarize OA7C on matched boot');
+    assert.ok(abcText.indexOf('prev_boot_oa7c_summary: mainapp_shutdown=1@16:22:02') >= 0);
+
+    // T054 #6: A interrupted (priorInterrupted=true) -> B clean manual stop on cross-boot -> C export picks A (-2), NOT clean B (-1)
+    const cleanBCrumb = {
+      schema: 1,
+      prevExitKind: 'clean',
+      priorInterrupted: true,
+      current: { bootId: bootCur, uptimeSec: 120, pid: 100, startTicks: '10', session: 'bbbbbbbbbbbbbbbb', appVersion: '0.10.5', stopReason: 'manual', shutdownRequested: false, cgroup: { status: 'unavailable' }, events: [] },
+      prior: { bootId: bootPrev, uptimeSec: 90, pid: 88, startTicks: '5', session: 'aaaaaaaaaaaaaaaa', appVersion: '0.10.4', stopReason: '', shutdownRequested: false, cgroup: { status: 'unavailable' }, events: [] },
+    };
+    const pickSeen = [];
+    const pickText = logsMod.buildBootForensics({
+      procRoot: procC,
+      pstoreDir,
+      breadcrumb: cleanBCrumb,
+      budgetMs: 3500,
+      runProbe: (cmd, args) => {
+        pickSeen.push(args.join(' '));
+        if (args[0] === '--list-boots') return { status: 0, stdout: abcBoots };
+        return { status: 0, stdout: '' };
+      },
+    });
+    assert.ok(pickText.indexOf('selected_slot: prior') >= 0, 'must prefer interrupted prior A over clean cross-boot B');
+    assert.ok(pickText.indexOf('selected_session: aaaaaaaaaaaaaaaa') >= 0);
+    assert.ok(pickSeen.some((a) => a.indexOf('-b -2 -k') === 0), 'must query interrupted boot -2 (A), not clean -1 (B)');
+
+    // T054 #5: expectedSession mismatch rejects stale staged breadcrumb
+    assert.strictEqual(logsMod.sanitizeBreadcrumbFile(crumbPath, { expectedSession: '9999999999999999' }), null, 'stale session mismatch must reject staged breadcrumb');
+    assert.ok(logsMod.sanitizeBreadcrumbFile(crumbPath, { expectedSession: '0123456789abcdef' }), 'matching session must accept staged breadcrumb');
+
+    // 2. summarizeForensicKeywords never leaks raw addresses, paths, IPv6, or coords
+    const rawLog = 'Dec 24 16:22:01 mgu kernel: Out of memory: Killed process 999 PC=0xffffff8008123456 /var/secret/user.txt fe80::1 lat=30.123,lon=104.456\nDec 24 16:22:02 mgu oap: shutdown requested by MainApp\n';
+    const kw = logsMod.summarizeForensicKeywords(rawLog);
+    assert.strictEqual(kw.counts.oom, 1);
+    assert.strictEqual(kw.counts.mainapp_shutdown, 1);
+    assert.strictEqual(kw.latest.oom, '16:22:01');
+    assert.strictEqual(JSON.stringify(kw).indexOf('0xffffff'), -1);
+    assert.strictEqual(JSON.stringify(kw).indexOf('/var/secret'), -1);
+
+    // 3. matchJournalBootIndex matches exact boot_id and refuses missing boot_id
+    const bootsTxt = '-2 11111111222233334444555555555555 Thu\n-1 99999999999999999999999999999999 Thu\n 0 aaaaaaaabbbbccccddddeeeeeeeeeeee Thu\n';
+    assert.strictEqual(logsMod.matchJournalBootIndex(bootsTxt, bootPrev), '-2');
+    assert.strictEqual(logsMod.matchJournalBootIndex(bootsTxt, '22222222-2222-2222-2222-222222222222'), null);
+
+    // 4. buildBootForensics outputs whitelisted summaries, respects exact boot_id, and never leaks raw lines
+    const seenArgs = [];
+    const text = logsMod.buildBootForensics({
+      procRoot: procDir,
+      pstoreDir,
+      breadcrumb: crumb,
+      budgetMs: 3500,
+      runProbe: (cmd, args) => {
+        seenArgs.push(args.join(' '));
+        if (args[0] === '--list-boots') return { status: 0, stdout: bootsTxt };
+        if (args[0] === '-b' && args[1] === '-2' && args[2] === '-k') return { status: 0, stdout: rawLog };
+        if (args[0] === '-b' && args[1] === '-2' && args[2] === '-u') return { status: 0, stdout: 'Dec 24 16:22:03 mgu systemd[1]: Failed with result\n' };
+        return { status: 1, stdout: '' };
+      },
+    });
+    assert.ok(seenArgs.some((a) => a.indexOf('-b -2 -k') === 0), 'must query matched boot index -2, not blindly -1');
+    assert.ok(text.indexOf('prev_boot_kernel_summary: oom=1@16:22:01 mainapp_shutdown=1@16:22:02') >= 0);
+    assert.ok(text.indexOf('prev_boot_units_summary: unit_fail=1@16:22:03') >= 0);
+    assert.ok(text.indexOf('pstore: entry0(B=') >= 0 && text.indexOf('oom=1') >= 0);
+    assert.strictEqual(text.indexOf('0xffffff'), -1, 'forensics must strip kernel addresses');
+    assert.strictEqual(text.indexOf('/home/secret'), -1, 'forensics must strip pstore paths');
+    assert.strictEqual(text.indexOf('fe80::1'), -1, 'forensics must strip IPv6');
+    assert.ok(Buffer.byteLength(text, 'utf8') <= 64 * 1024);
+
+    // 5. Missing boot_id in journalctl & zero budget cleanly emit unavailable without throwing
+    const missText = logsMod.buildBootForensics({
+      procRoot: procDir,
+      pstoreDir: path.join(tmp, 'nonexistent'),
+      breadcrumb: crumb,
+      budgetMs: 3500,
+      runProbe: () => ({ status: 0, stdout: ' 0 aaaaaaaabbbbccccddddeeeeeeeeeeee Thu\n' }),
+    });
+    assert.ok(missText.indexOf('prev_boot_journal: unavailable:boot_id_not_in_journal') >= 0);
+    assert.ok(missText.indexOf('pstore: unavailable:missing') >= 0);
+    const budgetText = logsMod.buildBootForensics({ procRoot: procDir, pstoreDir, breadcrumb: crumb, budgetMs: 0 });
+    assert.ok(budgetText.indexOf('prev_boot_journal: unavailable:budget_exceeded') >= 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const tests = [
     testBuildCockpitProfileDisablesPodsOnly,
@@ -1827,7 +1978,8 @@ async function main() {
     testVisionCalibrationWebServer,
     testAmapOemLaneInjectorLogic,
     testProcessesSnapshotPrivacyAndPacking,
-    testExportLifecycleAndHotspotSelection
+    testExportLifecycleAndHotspotSelection,
+    testC047BootForensicsPrivacyAndBudget
   ];
   for (const fn of tests) {
     await fn();

@@ -74,13 +74,218 @@ function sample(prev, now, root) {
     }
     return { next, data };
 }
-function resident() {
-    const s = read('/proc/self/status');
+function resident(root) {
+    const dir = root || '/proc';
+    const s = read(dir + '/self/status');
     const result = {};
-    s.replace(/^(VmHWM|RssAnon|RssFile|RssShmem):\s+(\d+) kB/gm, (line, k, v) => {
+    s.replace(/^(VmHWM|VmRSS|VmSwap|RssAnon|RssFile|RssShmem):\s+(\d+) kB/gm, (line, k, v) => {
         result[k + 'MB'] = Math.round(Number(v) / 1024);
         return line;
     });
     return result;
 }
-module.exports = { sample, resident };
+function workerMem(tasks, root) {
+    const dir = root || '/proc';
+    const out = {};
+    if (!tasks || typeof tasks !== 'object') return out;
+    const keys = Object.keys(tasks);
+    for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (k === 'oap') continue;
+        const old = tasks[k];
+        if (!old || !old.id) continue;
+        const pid = String(old.id).split(':')[0];
+        if (!/^\d+$/.test(pid)) continue;
+        const cur = task(read(dir + '/' + pid + '/stat'));
+        if (!cur || cur.id !== old.id) continue;
+        const st = read(dir + '/' + pid + '/status');
+        if (!st) continue;
+        const rec = {};
+        st.replace(/^(VmRSS|VmSwap):\s+(\d+) kB/gm, (line, nm, v) => {
+            rec[nm === 'VmRSS' ? 'rssMB' : 'swapMB'] = Math.round(Number(v) / 1024);
+            return line;
+        });
+        if (rec.rssMB !== undefined || rec.swapMB !== undefined) out[k] = rec;
+    }
+    return out;
+}
+function readSelfMeta(root) {
+    const dir = root || '/proc';
+    const rawBoot = read(dir + '/sys/kernel/random/boot_id').trim().toLowerCase();
+    const bootId = /^[0-9a-f-]{16,64}$/.test(rawBoot) ? rawBoot : 'unknown';
+    const upRaw = read(dir + '/uptime').trim().split(/\s+/)[0];
+    const upNum = Number(upRaw);
+    const uptimeSec = (upRaw !== '' && Number.isFinite(upNum) && upNum >= 0) ? Math.round(upNum) : null;
+    const selfTask = task(read(dir + '/self/stat'));
+    const startTicks = selfTask && selfTask.id ? String(selfTask.id).split(':')[1] : 'unknown';
+    return { bootId, uptimeSec, pid: process.pid, startTicks };
+}
+function parseSmapsRollup(text) {
+    if (!text || typeof text !== 'string') return { status: 'unavailable' };
+    const out = {};
+    let hits = 0;
+    text.replace(/^(Rss|Pss|Anonymous|Private_Dirty|Private_Clean|Swap):\s+(\d+) kB/gm, (line, k, v) => {
+        out[k + 'MB'] = Math.round(Number(v) / 1024);
+        hits++;
+        return line;
+    });
+    if (!hits) return { status: 'unavailable' };
+    out.status = 'ok';
+    return out;
+}
+function readSmapsRollupAsync(cb, root) {
+    if (typeof cb !== 'function') return;
+    const dir = root || '/proc';
+    const file = dir + '/self/smaps_rollup';
+    try {
+        fs.readFile(file, 'utf8', (err, text) => {
+            if (err || !text) {
+                cb({ status: 'unavailable' });
+                return;
+            }
+            cb(parseSmapsRollup(text));
+        });
+    } catch (e) {
+        cb({ status: 'unavailable' });
+    }
+}
+function readMemAvailableMB(root) {
+    const dir = root || '/proc';
+    const mem = /^MemAvailable:\s+(\d+)/m.exec(read(dir + '/meminfo'));
+    return mem ? Math.round(Number(mem[1]) / 1024) : null;
+}
+function _unescapeMount(s) {
+    return String(s || '').replace(/\\([0-7]{3})/g, (_, oct) => String.fromCharCode(parseInt(oct, 8)));
+}
+function _parseCgroupLimitMB(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return null;
+    if (s === 'max') return 'unlimited';
+    if (!/^\d+$/.test(s)) return null;
+    // Handle cgroup v1 huge sentinel values safely in Node 8 without BigInt.
+    if (s.length >= 16) return 'unlimited';
+    const n = Number(s);
+    if (!Number.isFinite(n) || n < 0 || n >= 1125899906842624) return 'unlimited';
+    return Math.round(n / 1048576);
+}
+function _parseCgroupInt(raw) {
+    const s = String(raw || '').trim();
+    if (!/^\d+$/.test(s) || s.length >= 16) return null;
+    const n = Number(s);
+    return Number.isFinite(n) ? n : null;
+}
+function readSelfCgroupMemory(root) {
+    const dir = root || '/proc';
+    const cgText = read(dir + '/self/cgroup');
+    const mountText = read(dir + '/self/mountinfo');
+    if (!cgText || !mountText) return { status: 'unavailable' };
+    const cgLines = cgText.split(/\r?\n/);
+    let v1Rel = '';
+    let v2Rel = '';
+    for (let i = 0; i < cgLines.length; i++) {
+        const parts = cgLines[i].split(':');
+        if (parts.length < 3) continue;
+        const ctrls = parts[1];
+        const rel = parts.slice(2).join(':').trim();
+        if (!rel || rel.indexOf('..') >= 0) continue;
+        if (ctrls === '') v2Rel = rel;
+        else if (ctrls.split(',').indexOf('memory') >= 0) v1Rel = rel;
+    }
+    const mLines = mountText.split(/\r?\n/);
+    const fsRootPrefix = root ? dir : '';
+    const joinSafe = (mRoot, mp, rel) => {
+        if (!mp || mp.indexOf('..') >= 0) return '';
+        let r = rel || '/';
+        const mr = mRoot || '/';
+        // Strip bind-mount root prefix so nested mounts map to the real filesystem path.
+        if (mr !== '/') {
+            if (r === mr) r = '';
+            else if (r.indexOf(mr + '/') === 0) r = r.slice(mr.length);
+            else return '';
+        }
+        const cleanRel = (r === '/' ? '' : r.replace(/^\/+/, ''));
+        const base = fsRootPrefix ? (fsRootPrefix + mp) : mp;
+        if (!cleanRel) return base;
+        return base.replace(/\/+$/, '') + '/' + cleanRel;
+    };
+    const v1Candidates = [];
+    const v2Candidates = [];
+    for (let i = 0; i < mLines.length; i++) {
+        const ln = mLines[i];
+        const sep = ln.indexOf(' - ');
+        if (sep < 0) continue;
+        const left = ln.slice(0, sep).split(' ');
+        const right = ln.slice(sep + 3).split(' ');
+        if (left.length < 5 || right.length < 3) continue;
+        const mRoot = _unescapeMount(left[3]);
+        const mp = _unescapeMount(left[4]);
+        const fsType = right[0];
+        const superOpts = right[2] || '';
+        if (fsType === 'cgroup2') v2Candidates.push({ mRoot, mp });
+        else if (fsType === 'cgroup' && superOpts.split(',').indexOf('memory') >= 0) v1Candidates.push({ mRoot, mp });
+    }
+    const pickBase = (cands, rel) => {
+        // Prefer longest matching mountinfo root prefix for nested mounts.
+        const sorted = cands.slice().sort((a, b) => b.mRoot.length - a.mRoot.length);
+        for (let i = 0; i < sorted.length; i++) {
+            const p = joinSafe(sorted[i].mRoot, sorted[i].mp, rel);
+            if (p) return p;
+        }
+        return '';
+    };
+    if (v2Candidates.length && v2Rel) {
+        const base = pickBase(v2Candidates, v2Rel);
+        if (base) {
+            const curRaw = read(base + '/memory.current').trim();
+            const maxRaw = read(base + '/memory.max').trim();
+            if (curRaw || maxRaw) {
+                const curNum = _parseCgroupInt(curRaw);
+                const evText = read(base + '/memory.events');
+                const ev = {};
+                evText.replace(/^(low|high|max|oom|oom_kill)\s+(\d+)/gm, (line, k, v) => {
+                    const n = _parseCgroupInt(v);
+                    if (n !== null) ev[k] = n;
+                    return line;
+                });
+                return {
+                    status: 'ok',
+                    version: 2,
+                    usageMB: curNum !== null ? Math.round(curNum / 1048576) : null,
+                    limitMB: _parseCgroupLimitMB(maxRaw),
+                    events: Object.keys(ev).length ? ev : undefined,
+                };
+            }
+        }
+    }
+    if (v1Candidates.length && v1Rel) {
+        const base = pickBase(v1Candidates, v1Rel);
+        if (base) {
+            const curRaw = read(base + '/memory.usage_in_bytes').trim();
+            const limRaw = read(base + '/memory.limit_in_bytes').trim();
+            if (curRaw || limRaw) {
+                const curNum = _parseCgroupInt(curRaw);
+                const failCnt = _parseCgroupInt(read(base + '/memory.failcnt').trim());
+                const memswLim = _parseCgroupLimitMB(read(base + '/memory.memsw.limit_in_bytes').trim());
+                return {
+                    status: 'ok',
+                    version: 1,
+                    usageMB: curNum !== null ? Math.round(curNum / 1048576) : null,
+                    limitMB: _parseCgroupLimitMB(limRaw),
+                    failcnt: failCnt,
+                    memswLimitMB: memswLim,
+                };
+            }
+        }
+    }
+    return { status: 'unavailable' };
+}
+module.exports = {
+    sample,
+    resident,
+    workerMem,
+    readMemAvailableMB,
+    readSelfMeta,
+    parseSmapsRollup,
+    readSmapsRollupAsync,
+    readSelfCgroupMemory,
+};

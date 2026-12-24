@@ -1515,6 +1515,38 @@ class OverlayRenderer {
         return out;
     }
 
+    getIpcDiag() {
+        const cr = this.cr;
+        if (!cr) return { status: 'unavailable' };
+        const sock = cr.sock;
+        const curBufB = (sock && typeof sock.bufferSize === 'number' && isFinite(sock.bufferSize)) ? sock.bufferSize : null;
+        let pendingImageCount = 0;
+        let pendingImageBytes = 0;
+        if (cr.layers && typeof cr.layers.forEach === 'function') {
+            cr.layers.forEach((l) => {
+                if (!l || (l.kind !== 'image' && l.kind !== 'asset')) return;
+                if (l.whole) {
+                    pendingImageCount++;
+                    pendingImageBytes += (l.image && typeof l.image.length === 'number') ? l.image.length : 0;
+                } else if (l.dirty && l.dirty.length > 0) {
+                    pendingImageCount += l.dirty.length;
+                    pendingImageBytes += (typeof l.dirtyBytes === 'number' && isFinite(l.dirtyBytes)) ? l.dirtyBytes : 0;
+                }
+            });
+        }
+        const pendingVideoFrames = (cr.pendingFrames && typeof cr.pendingFrames.size === 'number') ? cr.pendingFrames.size : 0;
+        return {
+            status: sock ? 'ok' : 'no_sock',
+            connected: Boolean(cr.connected),
+            ready: Boolean(cr.ready),
+            blocked: Boolean(cr.blocked),
+            curBufB,
+            pendingImageCount,
+            pendingImageBytes,
+            pendingVideoFrames,
+        };
+    }
+
     _canUseMarqueeGpu() {
         return Boolean(
             this.cr && this.ready && !this._marqueeGpuFailed &&

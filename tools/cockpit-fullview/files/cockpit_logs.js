@@ -260,6 +260,433 @@ function scrubText(text) {
         .replace(/(--?(?:token|password|passwd|secret|auth|api[-_]?key)\s+)([^\s-][^\s'"&,;]*)/gi, '$1[REDACTED]');
 }
 
+const O_NOFOLLOW_FLAG = (fs.constants && typeof fs.constants.O_NOFOLLOW === 'number') ? fs.constants.O_NOFOLLOW : 0;
+const O_NONBLOCK_FLAG = (fs.constants && typeof fs.constants.O_NONBLOCK === 'number') ? fs.constants.O_NONBLOCK : 0;
+const BOOT_FORENSICS_BUDGET_MS = 3500;
+const BOOT_FORENSICS_MAX_BUF = 256 * 1024;
+const BOOT_FORENSICS_MAX_BYTES = 64 * 1024;
+const PSTORE_MAX_FILES = 4;
+const PSTORE_MAX_FILE_BYTES = 8 * 1024;
+const EXPORT_TOTAL_BUDGET_MS = 30000;
+const EXPORT_TAR_RESERVE_MS = 15000;
+
+function isSafeNonSymlinkDir(dirPath, checkPerms) {
+    try {
+        if (!dirPath) return false;
+        const resolved = path.resolve(dirPath);
+        const st = fs.lstatSync(resolved);
+        if (!st.isDirectory() || st.isSymbolicLink()) return false;
+        // Reject ancestor symlinks (realpath must match resolved path on trusted staging dirs).
+        if (fs.realpathSync(resolved) !== resolved) return false;
+        // On POSIX, reject world-writable staging directory (prevents local unprivileged replacement).
+        if (checkPerms && process.platform !== 'win32' && ((st.mode & 0o002) !== 0)) return false;
+        return true;
+    } catch (e) {
+        return false;
+    }
+}
+
+function readProcTextSmall(filePath, maxBytes) {
+    // Dedicated reader for real Linux procfs pseudo-files whose st.size is 0.
+    const cap = maxBytes || 1024;
+    let fd = -1;
+    try {
+        const flags = ((fs.constants && fs.constants.O_RDONLY) || 0) | O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG;
+        fd = fs.openSync(filePath, flags);
+        const st = fs.fstatSync(fd);
+        if (!st.isFile()) return '';
+        const chunks = [];
+        let total = 0;
+        const scratch = Buffer.allocUnsafe(Math.min(1024, cap));
+        while (total < cap) {
+            const want = Math.min(scratch.length, cap - total);
+            const n = fs.readSync(fd, scratch, 0, want, null);
+            if (n <= 0) break;
+            chunks.push(Buffer.from(scratch.slice(0, n)));
+            total += n;
+        }
+        return total > 0 ? Buffer.concat(chunks, total).toString('utf8').trim() : '';
+    } catch (e) {
+        return '';
+    } finally {
+        if (fd >= 0) {
+            try { fs.closeSync(fd); } catch (e) { /* ignore */ }
+        }
+    }
+}
+
+function readBoundedRegularFile(filePath, maxBytes, checkPerms) {
+    let fd = -1;
+    try {
+        if (!isSafeNonSymlinkDir(path.dirname(filePath), Boolean(checkPerms))) return { error: 'unsafe_parent', buf: null, stat: null };
+        const flags = ((fs.constants && fs.constants.O_RDONLY) || 0) | O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG;
+        fd = fs.openSync(filePath, flags);
+        const st = fs.fstatSync(fd);
+        if (!st.isFile() || st.size < 0 || st.size > maxBytes) return { error: 'invalid_file', buf: null, stat: st };
+        if (checkPerms && process.platform !== 'win32' && ((st.mode & 0o002) !== 0)) return { error: 'unsafe_mode', buf: null, stat: st };
+        if (st.size === 0) return { error: null, buf: Buffer.alloc(0), stat: st };
+        const buf = Buffer.allocUnsafe(st.size);
+        let pos = 0;
+        while (pos < st.size) {
+            const n = fs.readSync(fd, buf, pos, st.size - pos, pos);
+            if (n <= 0) break;
+            pos += n;
+        }
+        return { error: null, buf: buf.slice(0, pos), stat: st };
+    } catch (e) {
+        return { error: (e && e.code) ? String(e.code) : 'read_err', buf: null, stat: null };
+    } finally {
+        if (fd >= 0) {
+            try { fs.closeSync(fd); } catch (e) { /* ignore */ }
+        }
+    }
+}
+
+function normalizeBootId(raw) {
+    const s = String(raw || '').toLowerCase().replace(/-/g, '').trim();
+    return /^[0-9a-f]{32}$/.test(s) ? s : '';
+}
+
+function safeIntVal(v) {
+    return (typeof v === 'number' && isFinite(v)) ? Math.round(v) : null;
+}
+
+function sanitizeCgroupObj(cg) {
+    if (!cg || typeof cg !== 'object' || cg.status !== 'ok') return { status: 'unavailable' };
+    const out = {
+        status: 'ok',
+        version: cg.version === 2 ? 2 : 1,
+        usageMB: safeIntVal(cg.usageMB),
+        limitMB: cg.limitMB === 'unlimited' ? 'unlimited' : safeIntVal(cg.limitMB),
+    };
+    if (cg.version === 1) {
+        out.failcnt = safeIntVal(cg.failcnt);
+        if (cg.failcntDelta !== undefined) out.failcntDelta = safeIntVal(cg.failcntDelta);
+        out.memswLimitMB = cg.memswLimitMB === 'unlimited' ? 'unlimited' : safeIntVal(cg.memswLimitMB);
+    } else if (cg.events && typeof cg.events === 'object') {
+        const ev = {};
+        const allow = ['low', 'high', 'max', 'oom', 'oom_kill'];
+        for (let i = 0; i < allow.length; i++) {
+            const k = allow[i];
+            if (typeof cg.events[k] === 'number' && isFinite(cg.events[k])) ev[k] = Math.round(cg.events[k]);
+        }
+        if (Object.keys(ev).length) out.events = ev;
+        if (cg.oomDelta !== undefined) out.oomDelta = safeIntVal(cg.oomDelta);
+    }
+    return out;
+}
+
+function sanitizeBreadcrumbSlot(slot) {
+    if (!slot || typeof slot !== 'object') return null;
+    const rawEv = Array.isArray(slot.events) ? slot.events.slice(-12) : [];
+    const events = [];
+    for (let i = 0; i < rawEv.length; i++) {
+        const e = rawEv[i];
+        if (!e || typeof e !== 'object') continue;
+        events.push({
+            ts: safeIntVal(e.ts),
+            ev: /^(start|hb|mem_spike|stop|sleep|shutdown)$/.test(String(e.ev || '')) ? String(e.ev) : 'hb',
+            stopReason: /^[a-z0-9_]{0,24}$/.test(String(e.stopReason || '')) ? String(e.stopReason || '') : '',
+            rssMB: safeIntVal(e.rssMB),
+            anonMB: safeIntVal(e.anonMB),
+            fileMB: safeIntVal(e.fileMB),
+            hwmMB: safeIntVal(e.hwmMB),
+            swapMB: safeIntVal(e.swapMB),
+            heapTotalMB: safeIntVal(e.heapTotalMB),
+            extMB: safeIntVal(e.extMB),
+            availMB: safeIntVal(e.availMB),
+            lagMaxMs: safeIntVal(e.lagMaxMs),
+            ipcBufB: safeIntVal(e.ipcBufB),
+            ipcBlocked: Boolean(e.ipcBlocked),
+            visionRssMB: safeIntVal(e.visionRssMB),
+            navActive: Boolean(e.navActive),
+            mediaActive: Boolean(e.mediaActive),
+        });
+    }
+    const rawBoot = String(slot.bootId || '').toLowerCase();
+    const rawVer = String(slot.appVersion || '');
+    const rawSess = String(slot.session || '');
+    const rawSr = String(slot.stopReason || '');
+    const rawRel = String(slot.bootRelation || 'unknown');
+    const allowRel = { same_boot: 1, cross_boot: 1, unknown: 1 };
+    const cleanSess = /^[a-f0-9]{16}$/.test(rawSess) ? rawSess : '';
+    if (!cleanSess) return null;
+    return {
+        bootId: /^[0-9a-f-]{16,64}$/.test(rawBoot) ? rawBoot : 'unknown',
+        uptimeSec: safeIntVal(slot.uptimeSec),
+        pid: safeIntVal(slot.pid),
+        startTicks: /^\d{1,20}$/.test(String(slot.startTicks || '')) ? String(slot.startTicks) : 'unknown',
+        session: cleanSess,
+        appVersion: /^[0-9A-Za-z._-]{0,24}$/.test(rawVer) ? rawVer : '',
+        startedAt: safeIntVal(slot.startedAt),
+        updatedAt: safeIntVal(slot.updatedAt),
+        stoppedAt: safeIntVal(slot.stoppedAt),
+        stopReason: /^(manual|ttl_30m|vehicle_sleep|shutdown|error|)?$/.test(rawSr) ? rawSr : '',
+        shutdownRequested: Boolean(slot.shutdownRequested),
+        bootRelation: allowRel[rawRel] ? rawRel : 'unknown',
+        spikeTotal: safeIntVal(slot.spikeTotal),
+        spikeMaxRssMB: safeIntVal(slot.spikeMaxRssMB),
+        spikeMaxHwmMB: safeIntVal(slot.spikeMaxHwmMB),
+        cgroup: sanitizeCgroupObj(slot.cgroup),
+        events,
+    };
+}
+
+function sanitizeBreadcrumbFile(srcPath, opts) {
+    const o = opts || {};
+    const checkPerms = o.checkPerms !== false;
+    const r = readBoundedRegularFile(srcPath, 64 * 1024, checkPerms);
+    if (r.error || !r.buf || !r.buf.length) return null;
+    try {
+        const doc = JSON.parse(r.buf.toString('utf8'));
+        if (!doc || typeof doc !== 'object') return null;
+        if (doc.status === 'unavailable') return { status: 'unavailable' };
+        if (doc.schema !== 1) return null;
+        const current = sanitizeBreadcrumbSlot(doc.current);
+        const prior = sanitizeBreadcrumbSlot(doc.prior);
+        if (!current && !prior) return null;
+        // Reject stale staged breadcrumb if caller provides a newer expected session_state session id.
+        if (o.expectedSession && /^[a-f0-9]{16}$/.test(String(o.expectedSession))) {
+            const want = String(o.expectedSession);
+            const matchCur = Boolean(current && current.session === want);
+            const matchPri = Boolean(prior && prior.session === want);
+            if (!matchCur && !matchPri) return null;
+        }
+        const rawKind = String(doc.prevExitKind || 'unknown');
+        const allowKind = { none: 1, clean: 1, shutdown_requested: 1, same_boot_restart: 1, cross_boot_reboot: 1, unknown: 1 };
+        return {
+            schema: 1,
+            prevExitKind: allowKind[rawKind] ? rawKind : 'unknown',
+            priorInterrupted: Boolean(doc.priorInterrupted),
+            current,
+            prior,
+        };
+    } catch (e) {
+        return null;
+    }
+}
+
+function summarizeForensicKeywords(text) {
+    // Strictly structured whitelist summary: NEVER returns raw log lines, addresses, paths, or coordinates.
+    const counts = {
+        oom: 0,
+        watchdog: 0,
+        reset: 0,
+        thermal: 0,
+        panic: 0,
+        segfault: 0,
+        mainapp_shutdown: 0,
+        unit_start: 0,
+        unit_stop: 0,
+        unit_fail: 0,
+    };
+    const latest = {};
+    if (!text || typeof text !== 'string') return { counts, latest };
+    const rules = [
+        ['oom', /\b(?:out of memory|oom[-_ ]?killer|killed process|memory cgroup out of memory)\b/i],
+        ['watchdog', /\b(?:watchdog|wdt|soft lockup|hard lockup)\b/i],
+        ['reset', /\b(?:reboot|system reset|cold reset|warm reset)\b/i],
+        ['thermal', /\b(?:thermal|overheat|temperature critical)\b/i],
+        ['panic', /\b(?:kernel panic|BUG:|Oops:|call trace)\b/i],
+        ['segfault', /\b(?:segfault|SIGSEGV|SIGABRT|SIGBUS)\b/i],
+        ['mainapp_shutdown', /shutdown requested by MainApp/i],
+        ['unit_start', /\b(?:Started|Starting)\b/],
+        ['unit_stop', /\b(?:Stopped|Stopping)\b/],
+        ['unit_fail', /\b(?:Failed with result|Main process exited.*status=|Entered failed state)\b/i],
+    ];
+    const lines = text.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+        const ln = lines[i];
+        if (!ln) continue;
+        const tm = /\b(\d{2}:\d{2}:\d{2})\b/.exec(ln);
+        const tsStr = tm ? tm[1] : '';
+        for (let j = 0; j < rules.length; j++) {
+            const k = rules[j][0];
+            if (rules[j][1].test(ln)) {
+                counts[k]++;
+                if (tsStr) latest[k] = tsStr;
+            }
+        }
+    }
+    return { counts, latest };
+}
+
+function matchJournalBootIndex(listBootsText, targetBootId) {
+    const want = normalizeBootId(targetBootId);
+    if (!want || !listBootsText || typeof listBootsText !== 'string') return null;
+    const lines = listBootsText.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+        const m = /^\s*(-?\d+)\s+([0-9a-fA-F]{32})\b/.exec(lines[i]);
+        if (m && m[2].toLowerCase() === want) return m[1];
+    }
+    return null;
+}
+
+function buildBootForensics(opts) {
+    const o = opts || {};
+    const deadlineMs = Date.now() + (typeof o.budgetMs === 'number' ? o.budgetMs : BOOT_FORENSICS_BUDGET_MS);
+    const procRoot = o.procRoot || '/proc';
+    const pstoreDir = o.pstoreDir || '/sys/fs/pstore';
+    const crumb = o.breadcrumb && o.breadcrumb.status !== 'unavailable' ? o.breadcrumb : null;
+    const runProbe = typeof o.runProbe === 'function' ? o.runProbe : (cmd, args, timeout) => childProcess.spawnSync(cmd, args, {
+        encoding: 'utf8',
+        timeout,
+        maxBuffer: BOOT_FORENSICS_MAX_BUF,
+    });
+    const out = [];
+    const curBootRaw = readProcTextSmall(path.join(procRoot, 'sys/kernel/random/boot_id'), 128);
+    const curBootNorm = normalizeBootId(curBootRaw);
+    out.push('cur_boot_id: ' + (curBootNorm || 'unavailable'));
+    const upRaw = readProcTextSmall(path.join(procRoot, 'uptime'), 128).split(/\s+/)[0];
+    const upNum = Number(upRaw);
+    out.push('uptime_sec: ' + (upRaw && isFinite(upNum) && upNum >= 0 ? Math.round(upNum) : 'unavailable'));
+
+    if (crumb) {
+        out.push('breadcrumb_prev_exit_kind: ' + String(crumb.prevExitKind || 'unknown'));
+        out.push('breadcrumb_prior_interrupted: ' + (crumb.priorInterrupted ? '1' : '0'));
+        if (crumb.current) {
+            const cBoot = normalizeBootId(crumb.current.bootId);
+            out.push('breadcrumb_current_boot_match: ' + (cBoot && curBootNorm ? (cBoot === curBootNorm ? 'same' : 'different') : 'unknown'));
+            out.push('breadcrumb_current_boot_relation: ' + String(crumb.current.bootRelation || 'unknown'));
+            out.push('breadcrumb_current_stop_reason: ' + (crumb.current.stopReason || 'active_or_interrupted'));
+            out.push('breadcrumb_current_shutdown_requested: ' + (crumb.current.shutdownRequested ? '1' : '0'));
+            out.push('breadcrumb_current_spikes: total=' + (crumb.current.spikeTotal || 0) + ' maxRss=' + (crumb.current.spikeMaxRssMB || 0) + ' maxHwm=' + (crumb.current.spikeMaxHwmMB || 0));
+            out.push('breadcrumb_oap_cgroup: ' + JSON.stringify(sanitizeCgroupObj(crumb.current.cgroup)));
+        }
+        if (crumb.prior) {
+            const pBoot = normalizeBootId(crumb.prior.bootId);
+            out.push('breadcrumb_prior_boot_id: ' + (pBoot || 'unknown'));
+            out.push('breadcrumb_prior_stop_reason: ' + (crumb.prior.stopReason || 'interrupted'));
+            out.push('breadcrumb_prior_shutdown_requested: ' + (crumb.prior.shutdownRequested ? '1' : '0'));
+            out.push('breadcrumb_prior_oap_cgroup: ' + JSON.stringify(sanitizeCgroupObj(crumb.prior.cgroup)));
+        }
+    } else {
+        out.push('breadcrumb: unavailable');
+    }
+
+    const fmtSummary = (label, txt) => {
+        const s = summarizeForensicKeywords(txt);
+        const parts = [];
+        const keys = Object.keys(s.counts);
+        for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            if (s.counts[k] > 0) parts.push(k + '=' + s.counts[k] + (s.latest[k] ? '@' + s.latest[k] : ''));
+        }
+        return label + ': ' + (parts.length ? parts.join(' ') : 'no_match');
+    };
+
+    // Select the LATEST EXPLICITLY INTERRUPTED slot first so a later clean cross-boot recording stop
+    // never hides a retained prior crash (e.g. A interrupted -> B manual stop -> C export).
+    const isCleanSr = (sr) => sr === 'manual' || sr === 'ttl_30m' || sr === 'vehicle_sleep';
+    let selectedSlotName = 'none';
+    let selectedSlot = null;
+    if (crumb && crumb.current && !isCleanSr(crumb.current.stopReason)) {
+        selectedSlotName = 'current';
+        selectedSlot = crumb.current;
+    } else if (crumb && crumb.prior && (!isCleanSr(crumb.prior.stopReason) || crumb.priorInterrupted)) {
+        selectedSlotName = 'prior';
+        selectedSlot = crumb.prior;
+    }
+    const targetBootId = selectedSlot ? normalizeBootId(selectedSlot.bootId) : '';
+    const selectedRel = (targetBootId && curBootNorm) ? (targetBootId === curBootNorm ? 'same_boot' : 'cross_boot') : 'unknown';
+    out.push('selected_slot: ' + selectedSlotName);
+    if (selectedSlot) {
+        out.push('selected_session: ' + (selectedSlot.session || 'unknown'));
+        out.push('selected_boot_id: ' + (targetBootId || 'unknown'));
+        out.push('selected_relation: ' + selectedRel);
+    }
+
+    const remMs = () => deadlineMs - Date.now();
+    if (!o.skipJournal && remMs() >= 400) {
+        const rBoots = runProbe('journalctl', ['--list-boots', '--no-pager'], Math.min(1000, remMs()));
+        if (!rBoots || rBoots.error || rBoots.status !== 0) {
+            out.push('prev_boot_journal: unavailable:list_boots');
+        } else if (!targetBootId) {
+            out.push('prev_boot_journal: unavailable:no_target_boot_id');
+        } else {
+            const idx = matchJournalBootIndex(String(rBoots.stdout || ''), targetBootId);
+            if (!idx) {
+                out.push('prev_boot_journal: unavailable:boot_id_not_in_journal');
+            } else {
+                out.push('prev_boot_journal_idx: ' + idx);
+                if (remMs() >= 400) {
+                    const rk = runProbe('journalctl', ['-b', idx, '-k', '-n', '200', '--no-pager'], Math.min(1000, remMs()));
+                    if (rk && !rk.error && rk.status === 0) {
+                        out.push(fmtSummary('prev_boot_kernel_summary', String(rk.stdout || '')));
+                    } else {
+                        out.push('prev_boot_kernel_summary: unavailable:read_err');
+                    }
+                } else {
+                    out.push('prev_boot_kernel_summary: unavailable:budget_exceeded');
+                }
+                if (remMs() >= 400) {
+                    const ru = runProbe('journalctl', ['-b', idx, '-u', 'waze-on-cluster', '-u', 'cluster-render', '-u', 'cockpit-cid-vision', '-u', 'cockpit-lane-inject', '-n', '120', '--no-pager'], Math.min(900, remMs()));
+                    if (ru && !ru.error && ru.status === 0) {
+                        out.push(fmtSummary('prev_boot_units_summary', String(ru.stdout || '')));
+                    } else {
+                        out.push('prev_boot_units_summary: unavailable:read_err');
+                    }
+                } else {
+                    out.push('prev_boot_units_summary: unavailable:budget_exceeded');
+                }
+                if (remMs() >= 400) {
+                    const ro = runProbe('journalctl', ['-b', idx, '-t', 'OA7C', '-n', '120', '--no-pager'], Math.min(700, remMs()));
+                    if (ro && !ro.error && ro.status === 0) {
+                        out.push(fmtSummary('prev_boot_oa7c_summary', String(ro.stdout || '')));
+                    } else {
+                        out.push('prev_boot_oa7c_summary: unavailable:read_err');
+                    }
+                } else {
+                    out.push('prev_boot_oa7c_summary: unavailable:budget_exceeded');
+                }
+            }
+        }
+    } else if (!o.skipJournal) {
+        out.push('prev_boot_journal: unavailable:budget_exceeded');
+    }
+
+    // /sys/fs/pstore read-only bounded metadata & whitelist category summary (zero raw dumps, reject symlink dir)
+    try {
+        if (!fs.existsSync(pstoreDir)) {
+            out.push('pstore: unavailable:missing');
+        } else if (!isSafeNonSymlinkDir(pstoreDir)) {
+            out.push('pstore: unavailable:unsafe_dir');
+        } else {
+            const entries = fs.readdirSync(pstoreDir).filter((n) => /^[A-Za-z0-9._-]{1,64}$/.test(n)).sort();
+            const picked = entries.slice(0, PSTORE_MAX_FILES);
+            if (!picked.length) {
+                out.push('pstore: empty');
+            } else {
+                const items = [];
+                for (let i = 0; i < picked.length; i++) {
+                    if (remMs() <= 50) {
+                        items.push('truncated=budget');
+                        break;
+                    }
+                    const r = readBoundedRegularFile(path.join(pstoreDir, picked[i]), PSTORE_MAX_FILE_BYTES);
+                    if (r.error || !r.buf) {
+                        items.push('entry' + i + '=unavailable:' + (r.error || 'err'));
+                        continue;
+                    }
+                    const s = summarizeForensicKeywords(r.buf.toString('utf8'));
+                    const hits = Object.keys(s.counts).filter((k) => s.counts[k] > 0).map((k) => k + '=' + s.counts[k]);
+                    items.push('entry' + i + '(B=' + r.buf.length + '):' + (hits.length ? hits.join(',') : 'no_match'));
+                }
+                if (entries.length > picked.length) items.push('omitted=' + (entries.length - picked.length));
+                out.push('pstore: ' + items.join(' ; '));
+            }
+        }
+    } catch (e) {
+        out.push('pstore: unavailable:read_err');
+    }
+
+    let text = out.join('\n') + '\n';
+    if (Buffer.byteLength(text, 'utf8') > BOOT_FORENSICS_MAX_BYTES) {
+        text = text.slice(0, BOOT_FORENSICS_MAX_BYTES - 24) + '\n[truncated_cap]\n';
+    }
+    return text;
+}
+
 function mkdirp(dirPath) {
     if (!dirPath || fs.existsSync(dirPath)) return;
     const parent = path.dirname(dirPath);
@@ -975,13 +1402,38 @@ function collectAndPack(opts) {
             }
         } catch (e) { /* ignore */ }
 
-        // System info + journalctl logs (Linux MGU only)
+        // C047 staged crash_breadcrumb.json (validated, bounded <= 64 KiB, regular non-symlink, safe dir/mode, session-matched)
+        let stagedBreadcrumb = null;
+        try {
+            let expectedSession = '';
+            try {
+                const stPath = path.join(diagDir, 'session_state.json');
+                const sr = readBoundedRegularFile(stPath, 8192, false);
+                if (!sr.error && sr.buf && sr.buf.length) {
+                    const stObj = JSON.parse(sr.buf.toString('utf8'));
+                    if (stObj && /^[a-f0-9]{16}$/.test(String(stObj.session || ''))) expectedSession = String(stObj.session);
+                }
+            } catch (e2) { /* optional session match */ }
+            const crumbSrc = path.join(diagDir, 'crash_breadcrumb.json');
+            stagedBreadcrumb = sanitizeBreadcrumbFile(crumbSrc, { checkPerms: true, expectedSession });
+            if (stagedBreadcrumb) {
+                fs.writeFileSync(path.join(stageDir, 'crash_breadcrumb.json'), JSON.stringify(stagedBreadcrumb) + '\n', 'utf8');
+            }
+        } catch (e) { /* optional breadcrumb */ }
+
+        // System info + journalctl logs (Linux MGU only) under a single monotonic deadline reserving time for tar.
         if (process.platform === 'linux') {
-            const spawnProbe = (cmd, args, timeout) => childProcess.spawnSync(cmd, args, {
-                encoding: 'utf8',
-                timeout: timeout || 2000,
-                maxBuffer: 4 * 1024 * 1024,
-            });
+            const exportDeadlineMs = Date.now() + EXPORT_TOTAL_BUDGET_MS;
+            const probeRemMs = () => exportDeadlineMs - EXPORT_TAR_RESERVE_MS - Date.now();
+            const spawnProbe = (cmd, args, timeout) => {
+                const rem = probeRemMs();
+                if (rem < 250) return { error: new Error('budget_exceeded'), status: null, stdout: '' };
+                return childProcess.spawnSync(cmd, args, {
+                    encoding: 'utf8',
+                    timeout: Math.min(timeout || 2000, rem),
+                    maxBuffer: 4 * 1024 * 1024,
+                });
+            };
             const runCmdOut = (cmd, args, timeout) => {
                 const r = spawnProbe(cmd, args, timeout);
                 if (r.error || r.status !== 0) return formatProbeError(cmd, r);
@@ -1022,6 +1474,11 @@ function collectAndPack(opts) {
                     fs.writeFileSync(path.join(stageDir, 'journal_OA7C.txt'), scrubText(oa7cOut), 'utf8');
                 }
             } catch (e) { /* ignore */ }
+            try {
+                const fBudget = Math.max(0, Math.min(BOOT_FORENSICS_BUDGET_MS, probeRemMs()));
+                const forensics = buildBootForensics({ breadcrumb: stagedBreadcrumb, budgetMs: fBudget });
+                fs.writeFileSync(path.join(stageDir, 'boot_forensics.txt'), forensics, 'utf8');
+            } catch (e) { /* optional forensics must never block export */ }
         }
 
         const outPath = path.join(targetLogsDir, archiveName);
@@ -1576,6 +2033,11 @@ module.exports = {
     formatProcessesText,
     collectProcessesTextAsync,
     formatFontPathsResult,
+    readProcTextSmall,
+    sanitizeBreadcrumbFile,
+    summarizeForensicKeywords,
+    matchJournalBootIndex,
+    buildBootForensics,
     collectAndPack,
     createLogExportServer,
     runDaemon,
