@@ -38,6 +38,8 @@ const SPIKE_RSS_DELTA_MB = 20;
 const SPIKE_HWM_DELTA_MB = 20;
 const SPIKE_RSS_ABS_MB = 190;
 const SPIKE_COOLDOWN_MS = 60000;
+const SPIKE_SEVERE_DELTA_MB = 25;
+const SPIKE_SEVERE_BYPASS_MIN_GAP_MS = 10000;
 const SPIKE_MAX_DEEP = 6;
 const O_NOFOLLOW_FLAG = (fs.constants && typeof fs.constants.O_NOFOLLOW === 'number') ? fs.constants.O_NOFOLLOW : 0;
 const O_NONBLOCK_FLAG = (fs.constants && typeof fs.constants.O_NONBLOCK === 'number') ? fs.constants.O_NONBLOCK : 0;
@@ -328,6 +330,7 @@ class DiagRecorder {
         this._rssAbsTriggered = false;
         this._hwmAbsTriggered = false;
         this._lastSpikeDeepMs = 0;
+        this._lastSpikeDeepSevere = false;
         this._spikeSeq = 0;
         this._spikeTotal = 0;
         this._spikeDeepCount = 0;
@@ -833,7 +836,8 @@ class DiagRecorder {
         while (this._memRing.length > MEM_RING_MAX) this._memRing.shift();
 
         const reasons = [];
-        if ((rssMB - minRecentRss) >= SPIKE_RSS_DELTA_MB) reasons.push('rss_jump');
+        const rssDeltaMB = rssMB - minRecentRss;
+        if (rssDeltaMB >= SPIKE_RSS_DELTA_MB) reasons.push('rss_jump');
         if (hwmMB > 0 && this._sessionHwmBaseMB > 0 && (hwmMB - Math.max(this._sessionHwmBaseMB, this._lastHwmTriggeredMB)) >= SPIKE_HWM_DELTA_MB) {
             this._lastHwmTriggeredMB = hwmMB;
             reasons.push('hwm_jump');
@@ -847,19 +851,27 @@ class DiagRecorder {
             reasons.push('hwm_190');
         }
         if (reasons.length) {
-            this._handleMemSpike(reasons, entry, now);
+            this._handleMemSpike(reasons, entry, now, rssDeltaMB);
         }
     }
 
-    _handleMemSpike(reasons, entry, now) {
+    _handleMemSpike(reasons, entry, now, rssDeltaMB) {
         this._spikeTotal++;
         const isNewHighRss = entry.rssMB > this._spikeMaxRssMB;
         const isNewHighHwm = (entry.hwmMB || 0) > this._spikeMaxHwmMB;
         if (isNewHighRss) this._spikeMaxRssMB = entry.rssMB;
         if (isNewHighHwm) this._spikeMaxHwmMB = entry.hwmMB || 0;
 
+        const deltaMB = typeof rssDeltaMB === 'number' ? rssDeltaMB : 0;
+        const isSevere = Boolean(
+            (reasons && (reasons.indexOf('rss_190') >= 0 || reasons.indexOf('hwm_190') >= 0)) ||
+            deltaMB >= SPIKE_SEVERE_DELTA_MB
+        );
+        const sinceDeep = this._lastSpikeDeepMs === 0 ? Infinity : (now - this._lastSpikeDeepMs);
+        const cooldownReady = this._lastSpikeDeepMs === 0 || sinceDeep >= SPIKE_COOLDOWN_MS;
+        const severeEscalation = !cooldownReady && isSevere && !this._lastSpikeDeepSevere && sinceDeep >= SPIKE_SEVERE_BYPASS_MIN_GAP_MS;
         const canDeep = (this._spikeDeepCount < SPIKE_MAX_DEEP) &&
-            (this._lastSpikeDeepMs === 0 || (now - this._lastSpikeDeepMs >= SPIKE_COOLDOWN_MS)) &&
+            (cooldownReady || severeEscalation) &&
             !this._smapsInFlight;
         const isNotableNewHigh = Boolean(isNewHighHwm || isNewHighRss);
         if (!canDeep) {
@@ -886,6 +898,7 @@ class DiagRecorder {
         const spikeId = ++this._spikeSeq;
         this._spikeDeepCount++;
         this._lastSpikeDeepMs = now;
+        this._lastSpikeDeepSevere = isSevere;
         const sid = this.session;
         const smapsGen = ++this._smapsGen;
         let mediaStats = null;
@@ -895,6 +908,7 @@ class DiagRecorder {
         this.recordEvent('mem_spike', {
             id: spikeId,
             deep: true,
+            severeEscalation: severeEscalation || undefined,
             reasons,
             rssMB: entry.rssMB,
             hwmMB: entry.hwmMB,
@@ -945,6 +959,7 @@ class DiagRecorder {
         this._rssAbsTriggered = false;
         this._hwmAbsTriggered = false;
         this._lastSpikeDeepMs = 0;
+        this._lastSpikeDeepSevere = false;
         this._spikeSeq = 0;
         this._spikeTotal = 0;
         this._spikeDeepCount = 0;

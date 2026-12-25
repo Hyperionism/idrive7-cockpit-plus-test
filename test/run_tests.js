@@ -8678,10 +8678,10 @@ function inBox(x, y, box) {
         assert.strictEqual(mg.visible, true, 'offline-changed GPU marquee must reveal once drained');
         rReal.close();
 
-        // 8. app.json must keep default 192 MB budget (no memoryKB override), brakeIndicator default 'off', and synced 0.10.5 / 1.2.24 / 2.9.15 versions
+        // 8. app.json must keep default 192 MB budget (no memoryKB override), brakeIndicator default 'off', and synced 0.10.6 / 1.2.24 / 2.9.15 versions
         const appSpec2 = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'app.json'), 'utf8'));
         assert.strictEqual(appSpec2.memoryKB, undefined, 'app.json must NOT set memoryKB override');
-        assert.strictEqual(appSpec2.version, '0.10.5', 'app.json version must be 0.10.5');
+        assert.strictEqual(appSpec2.version, '0.10.6', 'app.json version must be 0.10.6');
         assert.strictEqual(appSpec2.requires['cockpit-fullview'], '1.2.24', 'app.json must require cockpit-fullview 1.2.24');
         assert.strictEqual(appSpec2.requires['waze-on-cluster'], '2.9.15', 'app.json must require waze-on-cluster 2.9.15');
         const brakeItem = appSpec2.settings.find((it) => it && it.key === 'brakeIndicator');
@@ -10187,10 +10187,11 @@ function inBox(x, y, box) {
             mt17.feedHmiProgress({ elapsed: 109, total: 200 }, tSeek0 + 10);
             mt17.feedHmiProgress({ elapsed: 0, total: 200 }, tSeek0 + 20);
             const waitSeek1 = Date.now();
-            while ((qCount < 1 || !mt17.cover || mt17.cover.d[0] !== 220) && Date.now() - waitSeek1 < 1200) {
+            while ((qCount < 1 || !(mt17._boundToken && mt17._boundToken.settled) || !mt17.cover || mt17.cover.d[0] !== 220) && Date.now() - waitSeek1 < 1200) {
                 await sleep(15);
             }
-            assert.ok(qCount >= 1 && mt17.cover && mt17.cover.d[0] === 220, 'old seek query must have settled with red A');
+            assert.ok(qCount >= 1 && mt17._boundToken && mt17._boundToken.settled && mt17.cover && mt17.cover.d[0] === 220, 'old seek query must have settled with red A');
+            await sleep(25);
             qPhase = 'new';
             const qBefore = qCount;
             const tNext = tSeek0 + 530; // 510ms after seek reset
@@ -10204,6 +10205,150 @@ function inBox(x, y, box) {
             assert.ok(qCount > qBefore, 'real next track after settled seek query must issue a new coverArt query');
             assert.ok(mt17.cover && mt17.cover.d[1] === 204, 'real next track after settled seek query must display green cover B');
             mt17.stop();
+        } finally {
+            fs.rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+
+    await test('C052 v0.10.6: legacy CJK 8KB pack index, severe RSS spike escalation & classic SUPPORT cleanup', async () => {
+        const os = require('os');
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-c052-'));
+        try {
+            // 1. Verify cjk_legacy_index.pack matches vendor cjk.json byte-for-byte & all 65,536 BMP bits
+            const cjkIdx = require(path.join(__dirname, '..', 'scripts', 'build_cjk_legacy_index'));
+            const verifyRes = cjkIdx.verifyPackBuffer();
+            assert.strictEqual(verifyRes.bytes, 8208, 'cjk_legacy_index.pack must be 8208 bytes');
+            assert.strictEqual(verifyRes.bmpCount, 7373, 'cjk_legacy_index.pack must contain 7373 BMP glyphs');
+            assert.strictEqual(verifyRes.extraCount, 0, 'cjk_legacy_index.pack must have 0 extra non-BMP glyphs');
+            if (process.env.REQUIRE_DIST === '1') {
+                const distPack = path.join(__dirname, '..', 'dist', 'id7_cockpit_plus', 'source', 'javascript', 'cjk_legacy_index.pack');
+                assert.ok(fs.existsSync(distPack), 'dist bundle must include cjk_legacy_index.pack');
+                assert.ok(fs.readFileSync(distPack).equals(fs.readFileSync(cjkIdx.DEFAULT_PACK_PATH)), 'dist cjk_legacy_index.pack must equal source pack');
+            }
+
+            // 2. Runtime bmw_font.js: missing codepoints return exact '?' width WITHOUT reading cjk.json; malformed/mismatch falls back safely
+            const fontsPath = require.resolve(path.join(__dirname, '..', 'vendor', 'cauliflowermossgrape-idrive7-apps', 'kit', 'runtime', 'fonts'));
+            const bmwFontPath = require.resolve(path.join(APP_DIR, 'bmw_font'));
+            delete require.cache[fontsPath];
+            delete require.cache[bmwFontPath];
+            const freshFonts = require(fontsPath);
+            const freshBmw = require(bmwFontPath);
+            const labelFont = freshFonts.get('label', 24);
+            const origQ = freshFonts.baked.resolveGlyph(labelFont, 63);
+            const origQWidth = freshFonts.baked.measureMixed(labelFont, 24, '\u{10FFFF}', 0);
+            let cjkJsonReads = 0;
+            const origReadSync = fs.readFileSync;
+            fs.readFileSync = function (p) {
+                if (typeof p === 'string' && p.indexOf('cjk.json') >= 0) cjkJsonReads++;
+                return origReadSync.apply(fs, arguments);
+            };
+            try {
+                freshBmw._resetLegacyCjkIndexForTest();
+                freshBmw.installStockBmwFonts(freshFonts, { cacheDir: tmp });
+                const rMissing = freshFonts.resolveGlyph(labelFont, 0x10ffff);
+                const rEmoji = freshFonts.resolveGlyph(labelFont, 0x1f600);
+                assert.ok(rMissing && rMissing.g && rMissing.g === origQ.g, 'U+10FFFF missing glyph must preserve exact "?" glyph');
+                assert.ok(rEmoji && rEmoji.g && rEmoji.g === origQ.g, 'Emoji missing glyph must preserve exact "?" glyph');
+                assert.strictEqual(freshFonts.measureMixed(labelFont, 24, '\u{10FFFF}', 0), origQWidth, 'missing glyph measureMixed width must match "?"');
+                assert.strictEqual(cjkJsonReads, 0, 'missing codepoints must NOT read cjk.json when 8KB pack index is valid');
+                assert.strictEqual(freshBmw._getLegacyCjkIndexState(), 1, 'valid pack index must enter ready state');
+
+                // Malformed/truncated pack must fail-open safely (state -1, no throw)
+                const badPack = path.join(tmp, 'bad.pack');
+                fs.writeFileSync(badPack, Buffer.from('BAD!'));
+                freshBmw._resetLegacyCjkIndexForTest({ packPath: badPack });
+                const rBad = freshFonts.resolveGlyph(labelFont, 0x10ffff);
+                assert.ok(rBad && rBad.g, 'truncated pack must fail-open safely');
+                assert.strictEqual(freshBmw._getLegacyCjkIndexState(), -1, 'truncated pack must mark index unavailable');
+
+                // Size-mismatch cjk.json must fail-open safely
+                const wrongJson = path.join(tmp, 'cjk_wrong.json');
+                fs.writeFileSync(wrongJson, '{}');
+                freshBmw._resetLegacyCjkIndexForTest({ jsonPath: wrongJson });
+                const rMis = freshFonts.resolveGlyph(labelFont, 0x10ffff);
+                assert.ok(rMis && rMis.g, 'size-mismatched cjk.json must fail-open safely');
+                assert.strictEqual(freshBmw._getLegacyCjkIndexState(), -1, 'size mismatch must mark index unavailable');
+            } finally {
+                fs.readFileSync = origReadSync;
+                freshBmw._resetLegacyCjkIndexForTest();
+            }
+
+            // 3. diag_recorder.js severe RSS spike escalation (169 -> 49s -> 203 -> 217 -> 205 + all guards)
+            const { DiagRecorder } = require(path.join(APP_DIR, 'diag_recorder'));
+            const tracePath = path.join(tmp, 'diag_trace.jsonl');
+            const diagDir = path.join(tmp, 'diag');
+            const framesDir = path.join(tmp, 'frames');
+            const dataDir = path.join(tmp, 'data');
+            fs.mkdirSync(diagDir, { recursive: true });
+            fs.mkdirSync(framesDir, { recursive: true });
+            fs.mkdirSync(dataDir, { recursive: true });
+            const dr = new DiagRecorder({ tracePath, diagDir, framesDir, dataDir, appVersion: '0.10.6' });
+            dr.active = true;
+            dr.session = 's-c052';
+            const recorded = [];
+            dr.recordEvent = (type, payload) => { recorded.push({ type, payload }); };
+            dr.flush = () => {};
+            dr._updateBreadcrumb = () => {};
+            dr._sessionHwmBaseMB = 149;
+
+            // Minor deep capture at t=100000 (169 MB, hwm_jump)
+            dr._handleMemSpike(['hwm_jump'], { rssMB: 169, hwmMB: 169 }, 100000, 12);
+            dr._smapsInFlight = false;
+            assert.strictEqual(dr._spikeDeepCount, 1);
+            assert.strictEqual(dr._lastSpikeDeepSevere, false);
+
+            // Severe spike <10s later (t=105000) MUST be blocked
+            dr._handleMemSpike(['rss_jump', 'rss_190'], { rssMB: 195, hwmMB: 195 }, 105000, 30);
+            assert.strictEqual(dr._spikeDeepCount, 1, 'severe spike <10s after deep capture must be blocked');
+
+            // Severe spike 49s later (t=149000, 203 MB, delta 36) MUST escalate (deepCount 1->2)
+            dr._handleMemSpike(['rss_jump', 'hwm_jump', 'rss_190', 'hwm_190'], { rssMB: 203, hwmMB: 203 }, 149000, 36);
+            assert.strictEqual(dr._spikeDeepCount, 2, 'severe spike 49s after minor deep capture must escalate');
+            assert.strictEqual(dr._lastSpikeDeepSevere, true);
+            const escEv = recorded.find((e) => e.type === 'mem_spike' && e.payload.rssMB === 203);
+            assert.ok(escEv && escEv.payload.deep === true && escEv.payload.severeEscalation === true);
+
+            // While _smapsInFlight is true, 217 MB at +1s MUST stay light-only
+            dr._handleMemSpike(['rss_jump', 'hwm_jump'], { rssMB: 217, hwmMB: 217 }, 150000, 30);
+            assert.strictEqual(dr._spikeDeepCount, 2, 'in-flight smaps must keep 217 MB light-only');
+            dr._smapsInFlight = false;
+
+            // Consecutive severe spike within <60s (t=170000) MUST be blocked because _lastSpikeDeepSevere===true
+            dr._handleMemSpike(['rss_jump'], { rssMB: 220, hwmMB: 220 }, 170000, 30);
+            assert.strictEqual(dr._spikeDeepCount, 2, 'consecutive severe spike within 60s must be blocked');
+
+            // Normal minor deep capture after >=60s (t=215000) MUST reset _lastSpikeDeepSevere to false
+            dr._handleMemSpike(['hwm_jump'], { rssMB: 175, hwmMB: 225 }, 215000, 10);
+            dr._smapsInFlight = false;
+            assert.strictEqual(dr._spikeDeepCount, 3);
+            assert.strictEqual(dr._lastSpikeDeepSevere, false, 'normal minor deep capture after 60s must restore escalation eligibility');
+
+            // Next severe spike 15s later (t=230000) escalates again (deepCount 3->4)
+            dr._handleMemSpike(['rss_jump'], { rssMB: 228, hwmMB: 228 }, 230000, 28);
+            dr._smapsInFlight = false;
+            assert.strictEqual(dr._spikeDeepCount, 4);
+
+            // Hard cap SPIKE_MAX_DEEP = 6 is never exceeded
+            dr._handleMemSpike(['hwm_jump'], { rssMB: 180, hwmMB: 230 }, 300000, 10);
+            dr._smapsInFlight = false;
+            dr._handleMemSpike(['rss_jump'], { rssMB: 235, hwmMB: 235 }, 320000, 30);
+            dr._smapsInFlight = false;
+            assert.strictEqual(dr._spikeDeepCount, 6);
+            dr._handleMemSpike(['rss_jump', 'rss_190'], { rssMB: 245, hwmMB: 245 }, 400000, 40);
+            assert.strictEqual(dr._spikeDeepCount, 6, 'SPIKE_MAX_DEEP = 6 must never be exceeded');
+
+            // _resetSessionDiagCounters resets _lastSpikeDeepSevere
+            dr._resetSessionDiagCounters();
+            assert.strictEqual(dr._lastSpikeDeepSevere, false, '_resetSessionDiagCounters must reset _lastSpikeDeepSevere');
+            assert.strictEqual(dr._spikeDeepCount, 0);
+
+            // 4. Classic SUPPORT screen in main.js clears cachedDonateQrPng on hide & stop and has accurate GPL-3.0 wording (no GPU-missing '§')
+            const mainSrc = fs.readFileSync(path.join(APP_DIR, 'main.js'), 'utf8');
+            assert.ok(mainSrc.indexOf('else cachedDonateQrPng = null;') >= 0, 'main.js must clear cachedDonateQrPng when SUPPORT hides');
+            assert.ok(mainSrc.indexOf('Sec. 15-16') >= 0 && mainSrc.indexOf('Sec. 5/7') >= 0, 'main.js classic SUPPORT must cite GPL-3.0 Sec. 15-16 and Sec. 5/7');
+            assert.strictEqual(mainSrc.indexOf('\u00a7'), -1, 'main.js must not use § missing from GPU baked studio font');
+            const gitAttr = fs.readFileSync(path.join(__dirname, '..', '.gitattributes'), 'utf8');
+            assert.ok(gitAttr.indexOf('vendor/cauliflowermossgrape-idrive7-apps/kit/runtime/fonts/cjk.json text eol=lf') >= 0, '.gitattributes must pin cjk.json to LF');
         } finally {
             fs.rmSync(tmp, { recursive: true, force: true });
         }

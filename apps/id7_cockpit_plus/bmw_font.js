@@ -31,6 +31,10 @@ const MGU_FONT_CANDIDATES = [
 const SHARED_FONT_DIR = '/var/opt/cockpit-fullview/fonts';
 const LATIN_PACK_FILENAME = 'latin_auto.pack';
 const CJK_PACK_FILENAME = 'cjk_gothic.pack';
+const LEGACY_CJK_INDEX_FILENAME = 'cjk_legacy_index.pack';
+const LEGACY_CJK_HEADER_BYTES = 16;
+const LEGACY_CJK_BMP_BYTES = 8192;
+const LEGACY_CJK_MIN_BYTES = LEGACY_CJK_HEADER_BYTES + LEGACY_CJK_BMP_BYTES;
 const GLYPH_CACHE_MAX = 700;
 const EMPTY_ALPHA = new Uint8Array(0);
 const PLAIN_FALLBACK = {
@@ -719,6 +723,83 @@ let stockDir = '';
 let stockCjk = null;
 let extraCjk = null;
 let extraTried = false;
+let legacyCjkState = 0; // 0=unloaded, 1=ready, -1=unavailable/fail-open
+let legacyCjkBmpBits = null;
+let legacyCjkExtra = null;
+let legacyCjkPackPathOverride = null;
+let legacyCjkJsonPathOverride = null;
+
+function findPairedLegacyCjkJson() {
+    if (legacyCjkJsonPathOverride) {
+        try {
+            if (fs.statSync(legacyCjkJsonPathOverride).isFile()) return legacyCjkJsonPathOverride;
+        } catch (e) { /* ignore */ }
+        return null;
+    }
+    const candidates = [
+        path.join(__dirname, 'kit', 'fonts', 'cjk.json'),
+        path.join(__dirname, '..', '..', 'vendor', 'cauliflowermossgrape-idrive7-apps', 'kit', 'runtime', 'fonts', 'cjk.json'),
+    ];
+    for (let i = 0; i < candidates.length; i++) {
+        try {
+            if (fs.statSync(candidates[i]).isFile()) return candidates[i];
+        } catch (e) { /* ignore */ }
+    }
+    return null;
+}
+
+function ensureLegacyCjkIndexLoaded() {
+    if (legacyCjkState !== 0) return legacyCjkState === 1;
+    legacyCjkState = -1;
+    legacyCjkBmpBits = null;
+    legacyCjkExtra = null;
+    try {
+        const packPath = legacyCjkPackPathOverride || path.join(__dirname, LEGACY_CJK_INDEX_FILENAME);
+        const buf = fs.readFileSync(packPath);
+        if (!Buffer.isBuffer(buf) || buf.length < LEGACY_CJK_MIN_BYTES) return false;
+        if (((buf.length - LEGACY_CJK_MIN_BYTES) % 4) !== 0) return false;
+        if (buf[0] !== 0x43 || buf[1] !== 0x4c || buf[2] !== 0x49 || buf[3] !== 0x58) return false;
+        const expectedJsonSize = buf.readUInt32LE(4);
+        if (!(expectedJsonSize > 0)) return false;
+        const jsonPath = findPairedLegacyCjkJson();
+        if (!jsonPath) return false;
+        if (fs.statSync(jsonPath).size !== expectedJsonSize) return false;
+        legacyCjkBmpBits = buf.slice(LEGACY_CJK_HEADER_BYTES, LEGACY_CJK_MIN_BYTES);
+        if (buf.length > LEGACY_CJK_MIN_BYTES) {
+            const extra = new Set();
+            for (let off = LEGACY_CJK_MIN_BYTES; off < buf.length; off += 4) {
+                extra.add(buf.readUInt32LE(off));
+            }
+            legacyCjkExtra = extra;
+        }
+        legacyCjkState = 1;
+        return true;
+    } catch (e) {
+        return false;
+    }
+}
+
+function hasLegacyCjkGlyph(cp) {
+    if (typeof cp !== 'number' || cp < 0) return false;
+    if (!ensureLegacyCjkIndexLoaded()) return true; // fail-open to origResolveFn
+    if (cp <= 0xffff) {
+        return Boolean(legacyCjkBmpBits[cp >> 3] & (1 << (cp & 7)));
+    }
+    return Boolean(legacyCjkExtra && legacyCjkExtra.has(cp));
+}
+
+function _resetLegacyCjkIndexForTest(opts) {
+    const o = opts || {};
+    legacyCjkState = 0;
+    legacyCjkBmpBits = null;
+    legacyCjkExtra = null;
+    legacyCjkPackPathOverride = o.packPath || null;
+    legacyCjkJsonPathOverride = o.jsonPath || null;
+}
+
+function _getLegacyCjkIndexState() {
+    return legacyCjkState;
+}
 
 function supportsCjk(font) {
     return font && [0x4e2d, 0x8def, 0x8f66, 0x5bfc].every(cp => font.cmapLookup(cp));
@@ -1213,7 +1294,7 @@ function ensureFontsHooked(fontsMod, log) {
                         return getOrRasterizeGlyph(sfbs[fi].ttf, cjkTag, sz, cjkEmb, cp, 0, 1);
                     }
                 }
-                if (origResolveFn) {
+                if (origResolveFn && hasLegacyCjkGlyph(cp)) {
                     const legacy = origResolveFn.call(fontsMod, primaryFont, cp);
                     if (legacy && legacy.g) return legacy;
                 }
@@ -1269,6 +1350,12 @@ function ensureFontsHooked(fontsMod, log) {
                     }
                 }
             }
+        }
+        if (cp > 0x7e && !hasLegacyCjkGlyph(cp)) {
+            if (primaryFont.glyphs && Object.prototype.hasOwnProperty.call(primaryFont.glyphs, 63)) {
+                return { font: primaryFont, g: primaryFont.glyphs[63] };
+            }
+            return null;
         }
         return origResolveFn ? origResolveFn.call(fontsMod, primaryFont, cp) : null;
     };
@@ -1411,4 +1498,6 @@ module.exports = {
     warmupCommonCjkGlyphs,
     getFontSource,
     getFontStatus,
+    _resetLegacyCjkIndexForTest,
+    _getLegacyCjkIndexState,
 };

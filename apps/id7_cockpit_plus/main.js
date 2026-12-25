@@ -1318,17 +1318,21 @@ mgu.run({
             const isTw = lc === 'zh-TW' || lc === 'zh-Hant';
             const isCn = lc === 'zh-CN' || lc === 'zh-Hans' || (typeof lc === 'string' && lc.indexOf('zh') === 0 && !isTw);
             const supTitle = isCn ? '支持项目 · 自愿捐赠' : (isTw ? '支持專案 · 自願捐贈' : (tr('Support the project') + ' · ' + tr('Voluntary donation')));
-            const supDesc = isCn ? '捐赠不影响软件功能的使用。' : (isTw ? '捐贈不影響軟體功能的使用。' : tr('Donations do not affect access to software features.'));
+            const supDesc = isCn
+                ? '本项目完全免费开源，自愿捐赠不影响功能；第三方收费与售后由其自行处理，作者不提供额外商业售后承诺。'
+                : (isTw
+                    ? '本專案完全免費開源，自願捐贈不影響功能；第三方收費與售後由其自行處理，作者不提供額外商業售後承諾。'
+                    : '100% free & open source; voluntary donations never restrict features. 3rd-party fees/support are handled by the seller; author offers no commercial warranty.');
             const authorLine = isCn
                 ? ('ID7 Cockpit+ ' + ver + ' · 版权所有 (C) 2026 Hyperionism / 国境线')
                 : (isTw
                     ? ('ID7 Cockpit+ ' + ver + ' · 版權所有 (C) 2026 Hyperionism / 國境線')
                     : ('ID7 Cockpit+ ' + ver + ' · Copyright (C) 2026 Hyperionism'));
             const legalLine = isCn
-                ? '任何再分发、商业安装或修改版本，均须保留作者署名（Hyperionism / 国境线）、LICENSE / NOTICE 文件及车机内「支持项目与关于」页面的法定声明，明确标注修改内容，并按 GPL-3.0 Section 6 提供或承诺提供完整对应源码。'
+                ? 'GPL-3.0-only · 按现状无担保（Sec. 15-16）· 再分发或修改版本须保留作者署名、LICENSE / NOTICE 及车机内法定声明（Sec. 5/7），显著标注改动并按 GPL-3.0 Section 6 提供对应源码。'
                 : (isTw
-                    ? '任何再分發、商業安裝或修改版本，均須保留作者署名（Hyperionism / 國境線）、LICENSE / NOTICE 檔案及車機內「支持專案與關於」頁面的法定聲明，明確標註修改內容，並按 GPL-3.0 Section 6 提供或承諾提供完整對應原始碼。'
-                    : 'GPL-3.0-only · NO WARRANTY · Any redistribution, commercial installation, or modified version must keep attribution (Hyperionism), LICENSE / NOTICE & legal notice, mark changes, and offer complete source per Sec. 6.');
+                    ? 'GPL-3.0-only · 按現狀無擔保（Sec. 15-16）· 再分發或修改版本須保留作者署名、LICENSE / NOTICE 及車機內法定聲明（Sec. 5/7），顯著標註改動並按 GPL-3.0 Section 6 提供對應原始碼。'
+                    : 'GPL-3.0-only · AS IS, no warranty (Sec. 15-16) · Redistributions or edits must keep author credit, LICENSE / NOTICE & in-car legal notice (Sec. 5/7), mark changes, and offer source per GPL-3.0 Section 6.');
             setTwoRow('SUPPORT_INFO', supTitle, supDesc + ' | ' + DONATE_URL);
             setTwoRow('SUPPORT_NOTICE', authorLine, legalLine + ' | github.com/Hyperionism/idrive7-cockpit-plus');
             if (!cachedDonateQrPng) {
@@ -1573,6 +1577,7 @@ mgu.run({
                 if (shown) tick(Date.now(), true);
             } else if (name === 'SUPPORT') {
                 if (shown) syncSupportScreen();
+                else cachedDonateQrPng = null;
             } else if (name === 'ALERTS') {
                 alertsVisible = shown;
                 if (shown) syncAlertPreviewStatus(computeModel(Date.now()));
@@ -1609,6 +1614,7 @@ mgu.run({
         tick(Date.now(), true);
 
         ctx.stop = () => {
+            cachedDonateQrPng = null;
             studio.visible(false);
             driverProfiles.stop();
             runtime.cleanup();

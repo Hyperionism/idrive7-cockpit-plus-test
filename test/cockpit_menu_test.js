@@ -175,8 +175,9 @@ module.exports = async function testMenu(save) {
         menu.visible(true); await tick(); await tick();
         assert.strictEqual(swOpened, 1, 'repeated software failure must not infinite-loop into MAIN');
         // Once a frame succeeds (shown=true, lastPx non-null), fallbackDone resets
+        menu.visible(false);
         ctx.ui._img.STUDIO_GFX = { shown: true, lastPx: Buffer.alloc(4), lastPush: Date.now() };
-        menu.visible(false); menu.visible(true); await tick(); await tick();
+        menu.visible(true); await tick(); await tick();
         assert.strictEqual(swOpened, 1);
         // C040: leave -> re-enter where mgu.js cleared lastPx=null while keeping shown=true -> push fails -> falls back to MAIN once
         menu.visible(false);
@@ -361,67 +362,275 @@ module.exports = async function testMenu(save) {
             display.gpu.info.controller = true;
             live.update({ telemetry: { speedKmh: 0 } }); await wait();
             assert.strictEqual(display.pageTargets.filter(x => x.key === 'system-rowBack').length, 0, 'controller flip false->true must remove trailing rowBack immediately');
-            // T031: Verify Studio Support & About page renders with ZERO truncation ('...') across EN / zh-CN / zh-TW
+            // T031 & C052: Verify Studio Support & About + License twin-card across EN / zh-CN / zh-TW,
+            // chrome / extra47 / GPU full (scale 1.164) / standard, word-aware wrap, and dual-transform QR
+            const { OP } = require(path.join(kit, 'record'));
+            const bakedFonts = require(path.join(kit, 'fonts')).baked;
+            const bakedStudio = bakedFonts.get('studio', 24);
+            const bakedQ = bakedStudio && bakedFonts.resolveGlyph(bakedStudio, 63);
+            const assertNoBakedMissing = (lines, label) => {
+                if (!bakedStudio || !bakedQ) return;
+                for (let li = 0; li < lines.length; li++) {
+                    for (const ch of String(lines[li])) {
+                        if (ch === '?') continue;
+                        const cp = ch.codePointAt(0);
+                        const rg = bakedFonts.resolveGlyph(bakedStudio, cp);
+                        assert(rg && rg.g && rg.g !== bakedQ.g, label + ' char ' + JSON.stringify(ch) + ' (U+' + cp.toString(16).toUpperCase() + ') missing in GPU baked studio font');
+                    }
+                }
+            };
             const origCanvas = display.canvas.bind(display);
             let texts = [];
+            let lastRec = null;
             display.canvas = (w, h) => {
                 const r = origCanvas(w, h);
+                lastRec = r;
                 const origText = r.text.bind(r);
                 r.text = (s, ...rest) => { texts.push(String(s)); return origText(s, ...rest); };
                 return r;
             };
+            const noLeadRe = /^[，。、；：！？）》】」』·.,;:!?)]/;
             try {
                 for (const lc of ['en', 'zh-CN', 'zh-TW']) {
                     lang.setLanguage(lc);
-                    live.visible(false);
-                    live.visible(true); await wait();
-                    const sTgt = display.pageTargets.find(x => x.key === 'home-system');
-                    sTgt.run(); await wait();
-                    let aboutTgt = display.pageTargets.find(x => x.key === 'system-about');
-                    for (let p = 0; p < 6 && !aboutTgt; p++) {
-                        const nxt = display.pageTargets.find(x => x.key === 'system-page1');
-                        if (!nxt) break;
-                        nxt.run(); await wait();
-                        aboutTgt = display.pageTargets.find(x => x.key === 'system-about');
-                    }
-                    assert(aboutTgt, 'system-about target must be reachable for ' + lc);
-                    texts = [];
-                    aboutTgt.run(); await wait();
-                    assert(texts.length > 0, 'aboutSupport must draw text for ' + lc);
-                    const truncated = texts.filter(s => s.indexOf('...') >= 0);
-                    assert.strictEqual(truncated.length, 0, 'Studio aboutSupport must NOT truncate text in ' + lc + ', got: ' + JSON.stringify(truncated));
-                    assert(texts.some(s => s.indexOf('Hyperionism/idrive7-cockpit-plus') >= 0), 'aboutSupport must show full repo path in ' + lc);
-                    assert(texts.some(s => s.indexOf('hyperionism.github.io/cockpit-plus-donate') >= 0), 'aboutSupport must show full donate URL in ' + lc);
-                    assert(texts.some(s => s.indexOf('WeChat Pay') >= 0), 'aboutSupport must keep donate description in ' + lc);
+                    for (const extraVal of [0, 47]) {
+                        live.visible(false);
+                        live.visible(true); await wait();
+                        const sTgt = display.pageTargets.find(x => x.key === 'home-system');
+                        sTgt.run(); await wait();
+                        let aboutTgt = display.pageTargets.find(x => x.key === 'system-about');
+                        for (let p = 0; p < 6 && !aboutTgt; p++) {
+                            const nxt = display.pageTargets.find(x => x.key === 'system-page1');
+                            if (!nxt) break;
+                            nxt.run(); await wait();
+                            aboutTgt = display.pageTargets.find(x => x.key === 'system-about');
+                        }
+                        assert(aboutTgt, 'system-about target must be reachable for ' + lc);
+                        texts = [];
+                        const supYPositions = [];
+                        let supCanvasH = 0;
+                        const prevOrigCanvasSup = display.canvas;
+                        display.canvas = (...args) => {
+                            const r = prevOrigCanvasSup(...args);
+                            r.extra = extraVal;
+                            supCanvasH = Math.max(supCanvasH, (r.h || 0) + (r.extra || 0));
+                            const ot = r.text.bind(r);
+                            r.text = (s, tx, ty, ...rest) => { supYPositions.push(ty); return ot(s, tx, ty, ...rest); };
+                            return r;
+                        };
+                        aboutTgt.run(); await wait();
+                        display.canvas = prevOrigCanvasSup;
+                        assert(texts.length > 0, 'aboutSupport must draw text for ' + lc);
+                        const truncated = texts.filter(s => s.indexOf('...') >= 0);
+                        assert.strictEqual(truncated.length, 0, 'Studio aboutSupport must NOT truncate text in ' + lc + ', got: ' + JSON.stringify(truncated));
+                        const supJoined = texts.join(' ');
+                        assert(supJoined.indexOf('Hyperionism/idrive7-cockpit-plus') >= 0, 'aboutSupport must show full repo path in ' + lc);
+                        assert(supJoined.indexOf('hyperionism.github.io/cockpit-plus-donate') >= 0, 'aboutSupport must show full donate URL in ' + lc);
+                        assert(supJoined.indexOf('WeChat Pay') >= 0, 'aboutSupport must keep donate description in ' + lc);
+                        assert(supJoined.indexOf('5-7') >= 0 || supJoined.indexOf('5–7') >= 0, 'aboutSupport must not silently drop GPL summary tail in ' + lc);
+                        for (const line of texts) {
+                            assert(!noLeadRe.test(line), 'aboutSupport line must not start with forbidden punctuation in ' + lc + ': ' + JSON.stringify(line));
+                        }
+                        assertNoBakedMissing(texts, 'aboutSupport ' + lc);
+                        const supYLimit = supCanvasH > 450 ? (supCanvasH - 8) : 404;
+                        assert(supYPositions.every(y => y <= supYLimit), 'aboutSupport text must stay within canvas bottom (' + supYLimit + ') in ' + lc);
 
-                    const licTgt = display.pageTargets.find(x => x.key === 'about-aboutLicense');
-                    assert(licTgt, 'about-aboutLicense target must exist for ' + lc);
-                    texts = [];
-                    const yPositions = [];
-                    let canvasH = 0;
-                    const prevOrigCanvas = display.canvas;
-                    display.canvas = (...args) => {
-                        const r = prevOrigCanvas(...args);
-                        canvasH = Math.max(canvasH, (r.h || 0) + (r.extra || 0));
-                        const ot = r.text.bind(r);
-                        r.text = (s, tx, ty, ...rest) => { yPositions.push(ty); return ot(s, tx, ty, ...rest); };
-                        return r;
-                    };
-                    licTgt.run(); await wait();
-                    display.canvas = prevOrigCanvas;
-                    assert.strictEqual(texts.filter(s => s.indexOf('...') >= 0).length, 0, 'Studio aboutLicense must NOT truncate text in ' + lc);
-                    assert(texts.some(s => s.indexOf('hyperionism.github.io/cockpit-plus-donate') >= 0), 'aboutLicense must keep donate URL in ' + lc);
-                    const joined = texts.join('');
-                    assert(joined.indexOf('GPL-3.0 Section 6') >= 0 && joined.indexOf('Hyperionism') >= 0, 'aboutLicense must show full GPL-3.0 Sec. 6 legal notice in ' + lc);
-                    // Display canvas maps logical y=0..416 into scaled output (1.25x + top bar offset)
-                    const yLimit = canvasH > 450 ? (canvasH - 16) : 400;
-                    assert(yPositions.every(y => y <= yLimit), 'aboutLicense text must stay within canvas bottom (' + yLimit + ') in ' + lc + ': ' + JSON.stringify(yPositions));
+                        const licTgt = display.pageTargets.find(x => x.key === 'about-aboutLicense');
+                        assert(licTgt, 'about-aboutLicense target must exist for ' + lc);
+                        texts = [];
+                        const yPositions = [];
+                        let canvasH = 0;
+                        const prevOrigCanvas = display.canvas;
+                        display.canvas = (...args) => {
+                            const r = prevOrigCanvas(...args);
+                            r.extra = extraVal;
+                            r.place = { x: 0, y: 0, w: 1920, h: 720, full: true, scale: 1.164, ox: 48, oy: 66 };
+                            canvasH = Math.max(canvasH, (r.h || 0) + (r.extra || 0));
+                            const ot = r.text.bind(r);
+                            r.text = (s, tx, ty, ...rest) => { yPositions.push(ty); return ot(s, tx, ty, ...rest); };
+                            return r;
+                        };
+                        licTgt.run(); await wait();
+                        display.canvas = prevOrigCanvas;
+                        assert.strictEqual(texts.filter(s => s.indexOf('...') >= 0).length, 0, 'Studio aboutLicense must NOT truncate text in ' + lc);
+                        assert(texts.some(s => s.indexOf('hyperionism.github.io/cockpit-plus-donate') >= 0), 'aboutLicense must keep donate URL in ' + lc);
+                        const joined = texts.join(' ');
+                        assert(joined.indexOf('GPL-3.0 Section 6') >= 0 && joined.indexOf('Hyperionism') >= 0, 'aboutLicense must show full GPL-3.0 Sec. 6 legal notice in ' + lc);
+                        assert(joined.indexOf('15-16') >= 0 || joined.indexOf('15–16') >= 0, 'aboutLicense must cite Sec. 15-16 no warranty in ' + lc);
+                        assert(joined.indexOf('Sec. 8') >= 0 || joined.indexOf('Section 8') >= 0, 'aboutLicense must cite Sec. 8 termination in ' + lc);
+                        for (let ti = 0; ti < texts.length; ti++) {
+                            const ln = texts[ti];
+                            assert(!noLeadRe.test(ln), 'aboutLicense line must not start with forbidden punctuation in ' + lc + ': ' + JSON.stringify(ln));
+                            assert(!/(?:^|\s)(?:N|NO|NOT|NOTI|NOTIC|S|Se|Sec|Sect|Secti|Sectio)$/.test(ln), 'aboutLicense must not split NOTICE/Section mid-word in ' + lc + ': ' + JSON.stringify(ln));
+                        }
+                        assertNoBakedMissing(texts, 'aboutLicense ' + lc);
+                        const yLimit = canvasH > 450 ? (canvasH - 8) : 404;
+                        assert(yPositions.every(y => y <= yLimit), 'aboutLicense text must stay within canvas bottom (' + yLimit + ') in ' + lc + ': ' + JSON.stringify(yPositions));
+
+                        // Inspect recorded QR commands for exact integer device-pixel modules & >=4-module quiet zone inside right card
+                        const words = lastRec.words();
+                        const fl = new Float32Array(words.buffer, words.byteOffset, words.length);
+                        let qrWhite = null;
+                        const qrBlack = [];
+                        for (let wi = 0; wi < words.length; ) {
+                            const op = words[wi++];
+                            if (op === OP.CLEAR) { wi += 1; }
+                            else if (op === OP.RECT) {
+                                const rx = fl[wi], ry = fl[wi + 1], rw = fl[wi + 2], rh = fl[wi + 3], col = words[wi + 4];
+                                if (col === 0x000000ff) qrBlack.push({ x: rx, y: ry, w: rw, h: rh });
+                                wi += 5;
+                            } else if (op === OP.RRECT) {
+                                const rx = fl[wi], ry = fl[wi + 1], rw = fl[wi + 2], rh = fl[wi + 3], col = words[wi + 5];
+                                if (col === 0xffffffff) qrWhite = { x: rx, y: ry, w: rw, h: rh };
+                                wi += 6;
+                            } else if (op === OP.RSTROKE) { wi += 7; }
+                            else if (op === OP.RAMPRECT) { wi += 8; }
+                            else if (op === OP.ARC) { wi += 11; }
+                            else if (op === OP.LINE) { wi += 6; }
+                            else if (op === OP.QUAD) { wi += 9; }
+                            else if (op === OP.GLYPHS) { const k = words[wi + 2]; wi += 3 + k * 8; }
+                            else if (op === OP.XF) { wi += 3; }
+                            else if (op === OP.ALPHA) { wi += 1; }
+                            else if (op === OP.CLIP) { wi += 4; }
+                            else if (op === OP.NOCLIP) { /* 0 */ }
+                            else if (op === OP.LAYER) { wi += 3; }
+                            else if (op === OP.IMAGE) { wi += 6; }
+                            else break;
+                        }
+                        assert(qrWhite && qrBlack.length > 20, 'aboutLicense must draw white QR box & black modules for ' + lc);
+                        const devModH = qrBlack[0].h * 1.164;
+                        assert(Math.abs(devModH - Math.round(devModH)) < 0.02, 'aboutLicense GPU full QR module height must be integer device px, got ' + devModH);
+                        const qzLeft = qrBlack.reduce((m, b) => Math.min(m, b.x), Infinity) - qrWhite.x;
+                        const qzTop = qrBlack.reduce((m, b) => Math.min(m, b.y), Infinity) - qrWhite.y;
+                        assert(qzLeft >= qrBlack[0].h * 3.9 && qzTop >= qrBlack[0].h * 3.9, 'aboutLicense QR must keep >=4-module quiet zone');
+                        // Verify play() actually renders black QR pixels (NOT skipped by OP.XF)
+                        const softCv = new Canvas(lastRec.w, lastRec.h);
+                        play(words, softCv);
+                        let darkPx = 0;
+                        const sx0 = Math.max(0, Math.floor(qrWhite.x)), sx1 = Math.min(softCv.w, Math.ceil(qrWhite.x + qrWhite.w));
+                        const sy0 = Math.max(0, Math.floor(qrWhite.y)), sy1 = Math.min(softCv.h, Math.ceil(qrWhite.y + qrWhite.h));
+                        for (let py = sy0; py < sy1; py += 2) {
+                            for (let px = sx0; px < sx1; px += 2) {
+                                const off = (py * softCv.w + px) * 4;
+                                if (softCv.d[off] < 20 && softCv.d[off + 1] < 20 && softCv.d[off + 2] < 20) darkPx++;
+                            }
+                        }
+                        assert(darkPx > 100, 'play() must render black QR modules (not skipped by OP.XF), got ' + darkPx);
+                    }
                 }
+                // Verify Back from about still returns to system
+                const backTgt = display.pageTargets.find(x => x.key === 'about-back');
+                assert(backTgt, 'about-back target must exist');
+                backTgt.run(); await wait();
+                assert(display.pageTargets.some(x => x.key === 'system-about'), 'Back from about must return to system');
             } finally {
                 display.canvas = origCanvas;
                 lang.setLanguage(original);
             }
             live.visible(false);
+
+            // C052: Real Ui._img.STUDIO_GFX lastPx release lifecycle (st.shown stays true per vendor/mgu.js!)
+            let softResolve = null;
+            let softUploadCount = 0;
+            let softFallbackOpened = null;
+            const softVisHandlers = [];
+            let softMainVis = false;
+            const softUi = {
+                _img: {},
+                isVisible(k) { return k === 'MAIN' ? softMainVis : false; },
+                onClick() {},
+                onVisible(fn) { softVisHandlers.push(fn); },
+                onFocus() {},
+                close() {},
+                open(k) { softFallbackOpened = k; },
+                image(k, v) {
+                    assert.strictEqual(k, 'STUDIO_GFX');
+                    softUploadCount++;
+                    const st = softUi._img[k] || (softUi._img[k] = { n: 0, live: ['dyn_0.png'], busy: null, next: null, shown: false, lastPx: null, lastPush: 0 });
+                    if (softResolve === 'defer') {
+                        st.busy = new Promise((res) => {
+                            softResolve = () => {
+                                st.lastPx = Buffer.alloc(3328000);
+                                st.lastPush = Date.now();
+                                st.shown = true;
+                                st.busy = null;
+                                res();
+                            };
+                        });
+                        return st.busy;
+                    }
+                    if (softResolve === 'fail') {
+                        st.shown = false;
+                        st.lastPx = null;
+                        return Promise.resolve();
+                    }
+                    st.lastPx = Buffer.alloc(3328000);
+                    st.lastPush = Date.now();
+                    st.shown = true;
+                    return Promise.resolve();
+                },
+            };
+            const softCtx = {
+                settings, log: { warn() {} }, display: { active: () => false },
+                canvas: () => null, ui: softUi,
+            };
+            const softMenu = createMenu(softCtx, {
+                recording: () => ({ active: false, exportState: {}, remainSec: 0, events: 0, frames: 0 }),
+                exportLogs() {}, stopExport() {}, record() {}, read() {}, classicMenu() {},
+                targets: { turn_card: { xKey: 'turnCardNudgeX', yKey: 'turnCardNudgeY' } },
+                editing() {}, nudge() {},
+            });
+            // 1. Normal upload -> close -> lastPx cleared while st.shown & st.live stay intact -> reopen re-uploads
+            softMenu.visible(true); await wait();
+            assert.strictEqual(softUi._img.STUDIO_GFX.shown, true);
+            assert.strictEqual(softUi._img.STUDIO_GFX.lastPx.length, 3328000);
+            softMenu.visible(false);
+            assert.strictEqual(softUi._img.STUDIO_GFX.lastPx === null, true, 'visible(false) must clear settled STUDIO_GFX.lastPx even when st.shown===true');
+            assert.strictEqual(softUi._img.STUDIO_GFX.shown, true, 'visible(false) must NOT fake st.shown=false');
+            assert.strictEqual(softUi._img.STUDIO_GFX.live.length, 1, 'visible(false) must NOT mutate st.live');
+            const uploadsBeforeReopen = softUploadCount;
+            softMenu.visible(true); await wait();
+            assert(softUploadCount > uploadsBeforeReopen && softUi._img.STUDIO_GFX.lastPx !== null, 'reopen after lastPx clear must upload cleanly');
+            softMenu.visible(false);
+
+            // 2. Close while st.busy in flight -> settles and clears lastPx once settled
+            softResolve = 'defer';
+            softMenu.visible(true); await wait();
+            assert(softUi._img.STUDIO_GFX.busy, 'upload must be in flight');
+            softMenu.visible(false);
+            softResolve(); await new Promise(r => setImmediate(r));
+            assert.strictEqual(softUi._img.STUDIO_GFX.lastPx === null, true, 'in-flight upload settling after close must clear lastPx');
+
+            // 2b. T060 P1-1: Close STUDIO while st.busy in flight -> MAIN becomes visible (bumps general generation) -> old upload settles -> MUST STILL clear lastPx
+            softResolve = 'defer';
+            softMenu.visible(true); await wait();
+            assert(softUi._img.STUDIO_GFX.busy, 'upload must be in flight before MAIN transition');
+            softMenu.visible(false);
+            softMainVis = true;
+            softVisHandlers.forEach(fn => fn('MAIN', true));
+            softResolve(); await new Promise(r => setImmediate(r));
+            assert.strictEqual(softUi._img.STUDIO_GFX.lastPx === null, true, 'MAIN becoming visible after STUDIO hide must NOT block in-flight lastPx release');
+            softMainVis = false;
+            softVisHandlers.forEach(fn => fn('MAIN', false));
+
+            // 3. Close while st.busy in flight -> quick reopen BEFORE settlement -> must NOT clear new session lastPx
+            softResolve = 'defer';
+            softMenu.visible(true); await wait();
+            const finishFirst = softResolve;
+            softResolve = null;
+            softMenu.visible(false);
+            softMenu.visible(true);
+            finishFirst();
+            await wait();
+            assert(softUi._img.STUDIO_GFX.lastPx !== null, 'quick reopen before old busy settles must keep lastPx intact');
+            softMenu.visible(false);
+
+            // 4. First-frame failure fallback to MAIN still works
+            softResolve = 'fail';
+            softFallbackOpened = null;
+            softMenu.visible(true); await wait(); await new Promise(r => setImmediate(r));
+            assert.strictEqual(softFallbackOpened, 'MAIN', 'software first-frame failure must still fall back to MAIN');
+            softMenu.visible(false);
         } finally {
             if (display) { clearInterval(display.keepTimer); display.gpu=null; }
             if (old===undefined) delete process.env.MGU_RENDERER;

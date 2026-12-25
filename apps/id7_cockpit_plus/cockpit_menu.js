@@ -79,18 +79,46 @@ const names = {
     aboutAuthor: ['Copyright (C) 2026 Hyperionism', '版权所有 (C) 2026 Hyperionism / 国境线', '版權所有 (C) 2026 Hyperionism / 國境線'],
     aboutGpl1: ['GPL-3.0-only · NO WARRANTY', 'GPL-3.0 协议 · 按现状提供无担保', 'GPL-3.0 協議 · 按現狀提供無擔保'],
     aboutGpl2: [
-        'Redistribution, commercial installs & edits must keep attribution, LICENSE/NOTICE & source.',
-        '再分发、商业安装或修改版本须保留署名、LICENSE / NOTICE 及对应源码。',
-        '再分發、商業安裝或修改版本須保留署名、LICENSE / NOTICE 及對應原始碼。',
+        'Redistributions & edits must keep attribution, LICENSE / NOTICE & source (Sec. 5-7).',
+        '再分发或修改版本须保留署名、LICENSE / NOTICE 及对应源码（Sec. 5-7）。',
+        '再分發或修改版本須保留署名、LICENSE / NOTICE 及對應原始碼（Sec. 5-7）。',
     ],
-    aboutFullTerms: [
-        'Any redistribution, commercial installation, or modified version must keep author attribution (Hyperionism), LICENSE / NOTICE files, and the legal notice in "Support & About", clearly mark changes, and provide or offer complete corresponding source code under GPL-3.0 Section 6.',
-        '任何再分发、商业安装或修改版本，均须保留作者署名（Hyperionism / 国境线）、LICENSE / NOTICE 文件及车机内「支持项目与关于」页面的法定声明，明确标注修改内容，并按 GPL-3.0 Section 6 提供或承诺提供完整对应源码。',
-        '任何再分發、商業安裝或修改版本，均須保留作者署名（Hyperionism / 國境線）、LICENSE / NOTICE 檔案及車機內「支持專案與關於」頁面的法定聲明，明確標註修改內容，並按 GPL-3.0 Section 6 提供或承諾提供完整對應原始碼。',
+    aboutFreeNote: [
+        '100% free & open source; voluntary donations never restrict features.',
+        '本项目完全免费开源，捐赠自愿且不影响任何功能。',
+        '本專案完全免費開源，捐贈自願且不影響任何功能。',
     ],
+    aboutAfterSales: [
+        '3rd-party fees/support are handled by the seller; author offers no commercial warranty.',
+        '第三方收费与售后由其自行处理；自愿捐赠不构成商业服务，作者不提供额外售后承诺。',
+        '第三方收費與售後由其自行處理；自願捐贈不構成商業服務，作者不提供額外售後承諾。',
+    ],
+    aboutLicIntro: [
+        'Open source under GPL-3.0, provided AS IS with no warranty (Sec. 15-16); 3rd-party fees/support are unrelated.',
+        '本项目为 GPL-3.0 开源软件，按现状提供且无担保（Sec. 15-16）；第三方收费或售后与原作者无关。',
+        '本專案為 GPL-3.0 開源軟體，按現狀提供且無擔保（Sec. 15-16）；第三方收費或售後與原作者無關。',
+    ],
+    aboutLicB1: [
+        'Redistributions or edits must keep author credit, LICENSE / NOTICE & this in-car legal notice (Sec. 5/7).',
+        '再分发或修改版本须保留作者署名、LICENSE / NOTICE 及车机内「支持项目与关于」法定声明（Sec. 5/7）。',
+        '再分發或修改版本須保留作者署名、LICENSE / NOTICE 及車機內「支持專案與關於」法定聲明（Sec. 5/7）。',
+    ],
+    aboutLicB2: [
+        'Modified builds must mark changes, avoid official impersonation, and provide source per GPL-3.0 Section 6.',
+        '修改版本须显著标注改动且不得冒充官方；对外分发须按 GPL-3.0 Section 6 提供或承诺提供完整对应源码。',
+        '修改版本須顯著標註改動且不得冒充官方；對外分發須按 GPL-3.0 Section 6 提供或承諾提供完整對應原始碼。',
+    ],
+    aboutLicB3: [
+        'No brand/author endorsement or white-label rebranding; license violations terminate rights per Sec. 8.',
+        '不得以「ID7 Cockpit+」或作者名义作商业背书或白牌重塑；违反协议将依 GPL-3.0 Section 8 终止许可。',
+        '不得以「ID7 Cockpit+」或作者名義作商業背書或白牌重塑；違反協議將依 GPL-3.0 Section 8 終止許可。',
+    ],
+    aboutLicRepo: ['Repo: Hyperionism/idrive7-cockpit-plus', '官方仓库：Hyperionism/idrive7-cockpit-plus', '官方倉庫：Hyperionism/idrive7-cockpit-plus'],
+    aboutLicRepoSub: ['Full LICENSE, NOTICE & upstream credits on GitHub', '完整 LICENSE / NOTICE 及上游开源致谢详见仓库', '完整 LICENSE / NOTICE 及上游開源致謝詳見倉庫'],
+    aboutQrTitle: ['Support · Voluntary', '支持项目 · 自愿捐赠', '支持專案 · 自願捐贈'],
+    aboutQrNoRestrict: ['Never restricts features', '捐赠不影响任何功能', '捐贈不影響任何功能'],
+    aboutQrScan: ['Scan while parked', '请停车后扫码支持', '請停車後掃碼支持'],
     aboutLicHint: ['Select License & Attribution for full terms', '选择「开源协议与署名声明」查看全文', '選擇「開源協議與署名聲明」查看全文'],
-    aboutLicNext: ['Press OK for next page', '按下查看下一页', '按下查看下一頁'],
-    aboutFullLic: ['Full LICENSE & NOTICE on GitHub:', '完整 LICENSE 与 NOTICE 见仓库：', '完整 LICENSE 與 NOTICE 見倉庫：'],
     on: ['On', '开启', '開啟'], off: ['Off', '关闭', '關閉'],
     version: ['Version', '版本', '版本'],
     valid: ['Valid for', '有效期', '有效期'],
@@ -144,6 +172,7 @@ function fitPage(cv) {
     const oy = topY + Math.max(0, (effH - H * scale) / 2);
     function points(list) { return list.map(p => [ox + p[0] * scale, oy + p[1] * scale]); }
     return {
+        ox, oy, scale,
         clear: c => cv.clear(c),
         text: (str, x, y, size, c, o) => cv.text(str, Math.round(ox + x * scale), Math.round(oy + y * scale), Math.round(size * scale), c, o),
         textWidth: (str, size, o) => cv.textWidth(str, Math.round(size * scale), o) / scale,
@@ -173,8 +202,8 @@ function createMenu(ctx, actions) {
         : (ctx.display && typeof ctx.display.hideButton === 'function' ? (id) => ctx.display.hideButton(id) : null);
     if (hideBarBtn) ['ST_PREV', 'ST_NEXT', 'ST_OK', 'ST_BACK'].forEach(hideBarBtn);
     let shown = false, focus = true, covered = false, asleep = false, stopped = false, editing = false, diagOn = false;
-    let page = 'home', index = 0, scene = 0, surface = null, dirty = true, pending = false;
-    let language, generation = 0, nextSample = 0, telemetry, reading = false, licPage = 0, licPageCount = 1;
+    let page = 'home', index = 0, scene = 0, surface = null, dirty = true, pending = false, visEpoch = 0;
+    let language, generation = 0, nextSample = 0, telemetry, reading = false;
     let lastSnapshot = '', choice = null, axis = '', qr = null, bridge = null;
     let bridgeDropTimer = null, knobTimer = null, knobDelta = 0, fallbackDone = false;
     let renderdPrev, inputSource = '';
@@ -367,8 +396,6 @@ function createMenu(ctx, actions) {
         } else if (view === 'about') {
             data.version = (ctx.spec && ctx.spec.version) ? ('v' + ctx.spec.version) : '';
             data.url = DONATE_URL;
-            data.licPage = licPage;
-            data.onLicPages = (n) => { licPageCount = Math.max(1, n); };
         }
         return data;
     }
@@ -441,8 +468,28 @@ function createMenu(ctx, actions) {
         }
     }
 
+    function releaseStudioLastPx(expectedVisEpoch) {
+        if (shown) return;
+        if (expectedVisEpoch !== undefined && visEpoch !== expectedVisEpoch) return;
+        const st = ui && ui._img && ui._img.STUDIO_GFX;
+        if (!st) return;
+        if (st.busy) {
+            const closeVisEpoch = visEpoch;
+            Promise.resolve(st.busy).then(() => {
+                if (shown || visEpoch !== closeVisEpoch) return;
+                const cur = ui && ui._img && ui._img.STUDIO_GFX;
+                if (!cur) return;
+                if (cur.busy) { releaseStudioLastPx(closeVisEpoch); return; }
+                if (cur.lastPx) cur.lastPx = null;
+            }, () => {});
+            return;
+        }
+        if (st.lastPx) st.lastPx = null;
+    }
+
     function visible(on) {
         shown = on;
+        visEpoch++;
         lastSnapshot = ''; nextSample = 0; telemetry = null;
         focus = true;
         covered = on ? isCovered() : false;
@@ -452,6 +499,7 @@ function createMenu(ctx, actions) {
             surface = null; choice = null; axis = ''; qr = null;
             page = 'home'; index = 0;
             studioAssets.releaseAssets();
+            releaseStudioLastPx(visEpoch);
         }
         sync(!on); refresh();
     }
@@ -524,9 +572,6 @@ function createMenu(ctx, actions) {
             page = key;
             // Land directly on the 1st actionable item (no redundant Back row)
             index = 0;
-            if (key === 'about') licPage = 0;
-        } else if (page === 'about' && key === 'aboutLicense') {
-            if (licPageCount > 1) licPage = (licPage + 1) % licPageCount;
         } else if (key === 'classicMenu') {
             if (actions.classicMenu) actions.classicMenu();
         } else if (page === 'hudCalib') {
@@ -673,7 +718,13 @@ function createMenu(ctx, actions) {
         draw(cv, settings.values, data, page, view, rows, index, list.length, scene, stopped, target(), focusedKey, getPixmapAsset, hit, go, move, jumpPage, targetKey());
         if ((page === 'diagnostics' || page === 'hudCalib' || page === 'about') && data.url) {
             if (!qr || qr.url !== data.url) qr = { url: data.url, m: require('./qr_gen').makeMatrix(data.url) };
-            if (qr.m) drawCode(output, qr.m, (output && typeof output.extra === 'number' && output.extra > 0) ? output.extra : 0);
+            if (qr.m) {
+                if (page === 'about' && focusedKey === 'aboutLicense') {
+                    drawCodeInBox(output, qr.m, cv, 996, 90, 240, 198);
+                } else {
+                    drawCode(output, qr.m, (output && typeof output.extra === 'number' && output.extra > 0) ? output.extra : 0);
+                }
+            }
         } else qr = null;
         const isSoftwareFrame = !frame;
         const prevImg = ui && ui._img && ui._img.STUDIO_GFX;
@@ -735,6 +786,41 @@ function drawCode(out, m, extra) {
     }
 }
 
+function drawCodeInBox(out, m, cv, boxX, boxY, boxW, boxH) {
+    const cx = cv.ox + boxX * cv.scale;
+    const cy = cv.oy + boxY * cv.scale;
+    const cw = boxW * cv.scale;
+    const ch = boxH * cv.scale;
+    const pl = (out && out.place && out.place.full && out.place.scale > 0) ? out.place : null;
+    const ps = pl ? pl.scale : 1;
+    const pox = pl ? pl.ox : 0;
+    const poy = pl ? pl.oy : 0;
+    const sx = cx * ps + pox;
+    const sy = cy * ps + poy;
+    const sw = cw * ps;
+    const sh = ch * ps;
+    const totalMod = m.size + 8;
+    const dp = Math.max(1, Math.floor(Math.min(sw, sh) / totalMod));
+    const dw = dp * totalMod;
+    const qx = Math.round(sx + (sw - dw) / 2);
+    const qy = Math.round(sy + (sh - dw) / 2);
+    const rx = (qx - pox) / ps;
+    const ry = (qy - poy) / ps;
+    const rw = dw / ps;
+    const mp = dp / ps;
+    const rad = Math.min(Math.round(10 * cv.scale * ps) / ps, mp * 1.8);
+    out.roundRect(rx, ry, rw, rw, rad, '#ffffff');
+    for (let r = 0; r < m.size; r++) {
+        let c = 0;
+        while (c < m.size) {
+            if (!m.modules[r * m.size + c]) { c++; continue; }
+            const a = c++;
+            while (c < m.size && m.modules[r * m.size + c]) c++;
+            out.fillRect((qx + (a + 4) * dp - pox) / ps, (qy + (r + 4) * dp - poy) / ps, ((c - a) * dp) / ps, dp / ps, '#000000');
+        }
+    }
+}
+
 const ink = '#f5f9ff', muted = '#9eb5ce', aqua = '#66e5fa', red = '#ff5545', green = '#38d996', amber = '#ffeeb8';
 
 function formatDur(sec) {
@@ -761,54 +847,104 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
         const opt = { literal: true, font: 'studio' };
         const raw = String(str || '');
         if (!raw) return [];
-        const hasSpaces = raw.indexOf(' ') >= 0 && !/[\u4e00-\u9fff]/.test(raw);
+        const chars = Array.from(raw);
         const noLead = '，。、；：！？）》】」』·.,;:!?)';
-        const lines = [];
-        let cur = '';
-        if (hasSpaces) {
-            const words = raw.split(/\s+/);
-            for (let i = 0; i < words.length; i++) {
-                const w = words[i];
-                const cand = cur ? (cur + ' ' + w) : w;
-                if (cv.textWidth(cand, size, opt) <= maxW) {
-                    cur = cand;
+        const rtrim = s => s.replace(/\s+$/, '');
+        const isAsciiWord = ch => /^[A-Za-z0-9_.\/\-\u2013]$/.test(ch);
+        const tokens = [];
+        for (let i = 0; i < chars.length; ) {
+            const ch = chars[i];
+            if (/\s/.test(ch)) {
+                while (i < chars.length && /\s/.test(chars[i])) i++;
+                tokens.push(' ');
+            } else if (isAsciiWord(ch)) {
+                let w = ch;
+                i++;
+                while (i < chars.length && isAsciiWord(chars[i])) { w += chars[i]; i++; }
+                tokens.push(w);
+            } else {
+                tokens.push(ch);
+                i++;
+            }
+        }
+        const splitOversized = (tok) => {
+            const parts = [];
+            const cps = Array.from(tok);
+            let chunk = '';
+            for (let i = 0; i < cps.length; i++) {
+                const nc = chunk + cps[i];
+                if (chunk && cv.textWidth(nc, size, opt) > maxW) {
+                    parts.push(chunk);
+                    chunk = cps[i];
                 } else {
-                    if (cur) lines.push(cur);
-                    if (cv.textWidth(w, size, opt) <= maxW) {
-                        cur = w;
+                    chunk = nc;
+                }
+            }
+            if (chunk) parts.push(chunk);
+            return parts;
+        };
+        const lines = [];
+        let curTokens = [];
+        const flush = () => {
+            const line = rtrim(curTokens.join(''));
+            if (line) lines.push(line);
+            curTokens = [];
+        };
+        const hangLimit = Math.min(size * 0.45, 8);
+        for (let k = 0; k < tokens.length; k++) {
+            const tok = tokens[k];
+            if (curTokens.length === 0 && tok === ' ') continue;
+            if (curTokens.length === 0) {
+                if (cv.textWidth(tok, size, opt) > maxW) {
+                    const pieces = splitOversized(tok);
+                    for (let p = 0; p < pieces.length - 1; p++) lines.push(pieces[p]);
+                    curTokens = [pieces[pieces.length - 1]];
+                } else {
+                    curTokens.push(tok);
+                }
+                continue;
+            }
+            const cur = curTokens.join('');
+            const cand = cur + tok;
+            if (cv.textWidth(cand, size, opt) <= maxW) {
+                curTokens.push(tok);
+            } else if (noLead.indexOf(tok) >= 0) {
+                // Include any consecutive trailing punctuation (e.g. ")." or "）。") in the hang check
+                let runEnd = k + 1;
+                let punctRun = tok;
+                while (runEnd < tokens.length && noLead.indexOf(tokens[runEnd]) >= 0) {
+                    punctRun += tokens[runEnd++];
+                }
+                if (cv.textWidth(cur + punctRun, size, opt) <= maxW + hangLimit) {
+                    curTokens.push(tok);
+                } else {
+                    while (curTokens.length > 1 && curTokens[curTokens.length - 1] === ' ') curTokens.pop();
+                    let pullIdx = curTokens.length - 1;
+                    while (pullIdx > 0 && noLead.indexOf(curTokens[pullIdx]) >= 0) pullIdx--;
+                    const pulled = curTokens.slice(pullIdx);
+                    if (pullIdx > 0 && cv.textWidth(pulled.join('') + punctRun, size, opt) <= maxW) {
+                        curTokens = curTokens.slice(0, pullIdx);
+                        flush();
+                        curTokens = pulled.concat([tok]);
                     } else {
-                        let chunk = '';
-                        for (let c = 0; c < w.length; c++) {
-                            const nc = chunk + w[c];
-                            if (chunk && cv.textWidth(nc, size, opt) > maxW) {
-                                lines.push(chunk);
-                                chunk = w[c];
-                            } else chunk = nc;
-                        }
-                        cur = chunk;
+                        flush();
+                        curTokens = [tok];
+                    }
+                }
+            } else {
+                flush();
+                if (tok !== ' ') {
+                    if (cv.textWidth(tok, size, opt) > maxW) {
+                        const pieces = splitOversized(tok);
+                        for (let p = 0; p < pieces.length - 1; p++) lines.push(pieces[p]);
+                        curTokens = [pieces[pieces.length - 1]];
+                    } else {
+                        curTokens = [tok];
                     }
                 }
             }
-            if (cur) lines.push(cur);
-            return lines;
         }
-        for (let i = 0; i < raw.length; i++) {
-            const ch = raw[i];
-            const cand = cur + ch;
-            if (cur && cv.textWidth(cand, size, opt) > maxW) {
-                if (noLead.indexOf(ch) >= 0 && cur.length > 1) {
-                    const lastCh = cur[cur.length - 1];
-                    lines.push(cur.slice(0, -1));
-                    cur = lastCh + ch;
-                } else {
-                    lines.push(cur);
-                    cur = ch;
-                }
-            } else {
-                cur = cand;
-            }
-        }
-        if (cur) lines.push(cur);
+        flush();
         return lines;
     }
     function chevron(x, y, d, color) {
@@ -931,50 +1067,130 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
     if (view === 'about') {
         const rawOpt = { literal: true, align: 'left', font: 'studio' };
         const rawText = (str, x, y, size, color, opt) => cv.text(str, x, y, size, color, opt || rawOpt);
+        const fitFontText = (str, x, y, maxSz, minSz, maxW, color, align) => {
+            const opt = { literal: true, align: align || 'left', font: 'studio' };
+            let sz = maxSz;
+            while (sz > minSz && cv.textWidth(str, sz, opt) > maxW) sz--;
+            cv.text(str, x, y, sz, color, opt);
+            return sz;
+        };
         if (focusedKey === 'aboutLicense') {
-            const allLines = wrapLines(word('aboutFullTerms'), 364, 17);
-            const perPage = 8;
-            const totalPages = Math.max(1, Math.ceil(allLines.length / perPage));
-            const curPage = Math.max(0, Math.min(totalPages - 1, data.licPage || 0));
-            if (typeof data.onLicPages === 'function') data.onLicPages(totalPages);
-            const slice = allLines.slice(curPage * perPage, (curPage + 1) * perPage);
             rawText(word('aboutLicense'), 570, 36, 22, ink);
-            if (totalPages > 1) {
-                rawText((curPage + 1) + '/' + totalPages, 960, 36, 17, aqua, { literal: true, align: 'right', font: 'studio' });
+            cv.roundRect(846, 14, 122, 26, 13, '#0d2236');
+            cv.strokeRoundRect(846, 14, 122, 26, 13, 1.2, '#2b6b8f');
+            rawText('GPL-3.0-only', 907, 32, 14, aqua, { literal: true, align: 'center', font: 'studio' });
+
+            // Left Full-Height Legal Card (x=570, y=52, w=398, h=348 -> bottom 400)
+            cv.roundRect(570, 52, 398, 348, 10, '#0c1828');
+            cv.strokeRoundRect(570, 52, 398, 348, 10, 1.5, '#2b6b8f');
+            fitFontText(word('aboutAuthor'), 586, 75, 15, 13, 366, aqua, 'left');
+
+            let introSz = 14;
+            let introLines = wrapLines(word('aboutLicIntro'), 366, introSz);
+            if (introLines.length > 2) {
+                introSz = 13;
+                introLines = wrapLines(word('aboutLicIntro'), 366, introSz);
             }
-            cv.roundRect(570, 50, 392, 212, 10, '#0c1828');
-            cv.strokeRoundRect(570, 50, 392, 212, 10, 1.5, '#2b6b8f');
-            for (let li = 0; li < slice.length; li++) {
-                rawText(slice[li], 584, 78 + li * 21, 17, ink);
+            const introLH = introSz + 4;
+            for (let i = 0; i < introLines.length; i++) {
+                rawText(introLines[i], 586, 97 + i * introLH, introSz, '#dce8f5');
             }
-            if (totalPages > 1) {
-                rawText(word('aboutLicNext'), 584, 250, 15, amber);
+            const div1Y = 97 + introLines.length * introLH - 4;
+            cv.fillRect(586, div1Y, 366, 1, '#1e3650');
+
+            // 3 structured GPL-3.0 attribution & source bullets (zero line dropping)
+            const footerDivY = 338;
+            const availH = footerDivY - (div1Y + 14);
+            let bSz = 14;
+            let bullets = [
+                wrapLines(word('aboutLicB1'), 352, bSz),
+                wrapLines(word('aboutLicB2'), 352, bSz),
+                wrapLines(word('aboutLicB3'), 352, bSz),
+            ];
+            let totalLines = bullets[0].length + bullets[1].length + bullets[2].length;
+            while (bSz > 11 && totalLines * (bSz + 4) + 12 > availH) {
+                bSz--;
+                bullets = [
+                    wrapLines(word('aboutLicB1'), 352, bSz),
+                    wrapLines(word('aboutLicB2'), 352, bSz),
+                    wrapLines(word('aboutLicB3'), 352, bSz),
+                ];
+                totalLines = bullets[0].length + bullets[1].length + bullets[2].length;
             }
-            cv.roundRect(570, 276, 392, 122, 10, '#0d1e2d');
-            cv.strokeRoundRect(570, 276, 392, 122, 10, 1.2, '#25536e');
-            rawText(word('aboutSupport') + ' · ' + word('aboutVoluntary'), 584, 302, 18, ink);
-            rawText(word('aboutNoRestrict'), 584, 326, 17, green);
-            rawText(word('aboutScanHint'), 584, 350, 17, amber);
-            rawText('hyperionism.github.io/cockpit-plus-donate', 584, 372, 17, aqua);
-            rawText('WeChat Pay · Alipay · PayPal', 584, 392, 15, muted);
+            const lineH = Math.min(bSz + 6, Math.floor((availH - 10) / Math.max(1, totalLines)));
+            const gap = Math.max(4, Math.min(10, Math.floor((availH - totalLines * lineH) / 3)));
+            let yCur = div1Y + 20;
+            for (let bi = 0; bi < bullets.length; bi++) {
+                const bl = bullets[bi];
+                cv.circle(591, yCur - 5, 3, aqua);
+                for (let j = 0; j < bl.length; j++) {
+                    rawText(bl[j], 602, yCur + j * lineH, bSz, ink);
+                }
+                yCur += bl.length * lineH + gap;
+            }
+
+            cv.fillRect(586, footerDivY, 366, 1, '#1e3650');
+            fitFontText(word('aboutLicRepo'), 586, 361, 14, 12, 366, aqua, 'left');
+            fitFontText(word('aboutLicRepoSub'), 586, 383, 13, 11, 366, muted, 'left');
+
+            // Right Twin QR Support Card (x=986, y=52, w=260, h=348 -> exact same y=52..400)
+            cv.roundRect(986, 52, 260, 348, 10, '#0b1624');
+            cv.strokeRoundRect(986, 52, 260, 348, 10, 1.2, '#20425c');
+            fitFontText(word('aboutQrTitle'), 1116, 78, 16, 13, 240, ink, 'center');
+            fitFontText(word('aboutQrNoRestrict'), 1116, 308, 14, 12, 240, green, 'center');
+            fitFontText(word('aboutQrScan'), 1116, 331, 14, 12, 240, amber, 'center');
+            fitFontText('WeChat Pay · Alipay · PayPal', 1116, 354, 13, 11, 240, muted, 'center');
+            fitFontText('hyperionism.github.io/cockpit-plus-donate', 1116, 378, 12, 10, 244, aqua, 'center');
             return;
         }
-        rawText('ID7 Cockpit+ ' + (data.version || ''), 570, 36, 23, ink);
-        rawText(word('aboutAuthor'), 570, 68, 17, aqua);
-        const sumLines = wrapLines(word('aboutGpl1') + ' · ' + word('aboutGpl2'), 388, 17);
-        for (let si = 0; si < Math.min(3, sumLines.length); si++) {
-            rawText(sumLines[si], 570, 96 + si * 21, 17, muted);
+        rawText('ID7 Cockpit+ ' + (data.version || ''), 570, 30, 22, ink);
+        fitFontText(word('aboutAuthor'), 570, 56, 16, 14, 392, aqua, 'left');
+        const sumText = word('aboutGpl1') + ' · ' + word('aboutGpl2');
+        let sumSz = 15;
+        let sumLines = wrapLines(sumText, 392, sumSz);
+        if (sumLines.length > 3) {
+            sumSz = 14;
+            sumLines = wrapLines(sumText, 392, sumSz);
         }
-        const repoY = Math.min(182, 96 + Math.min(3, sumLines.length) * 21 + 6);
-        rawText('Hyperionism/idrive7-cockpit-plus', 570, repoY, 17, aqua);
-        cv.roundRect(570, 206, 392, 192, 10, '#0d1e2d');
-        cv.strokeRoundRect(570, 206, 392, 192, 10, 1.5, '#2b6b8f');
-        rawText(word('aboutSupport') + ' · ' + word('aboutVoluntary'), 584, 236, 19, ink);
-        rawText(word('aboutNoRestrict'), 584, 266, 17, green);
-        rawText('hyperionism.github.io/cockpit-plus-donate', 584, 296, 17, aqua);
-        rawText(word('aboutScanHint'), 584, 330, 17, amber);
-        rawText('WeChat Pay · Alipay · PayPal', 584, 356, 16, muted);
-        rawText(word('aboutLicHint'), 584, 384, 15, muted);
+        const sumLH = sumSz + 4;
+        for (let si = 0; si < sumLines.length; si++) {
+            rawText(sumLines[si], 570, 78 + si * sumLH, sumSz, muted);
+        }
+        const repoY = 78 + sumLines.length * sumLH + 3;
+        fitFontText('Hyperionism/idrive7-cockpit-plus', 570, repoY, 15, 13, 392, aqua, 'left');
+
+        const cardY = Math.max(152, repoY + 11);
+        const cardH = Math.max(210, 404 - cardY);
+        cv.roundRect(570, cardY, 392, cardH, 10, '#0d1e2d');
+        cv.strokeRoundRect(570, cardY, 392, cardH, 10, 1.5, '#2b6b8f');
+        fitFontText(word('aboutSupport') + ' · ' + word('aboutVoluntary'), 584, cardY + 26, 17, 15, 364, ink, 'left');
+
+        let noteSz = 14;
+        let freeLines = wrapLines(word('aboutFreeNote'), 364, noteSz);
+        let warnLines = wrapLines(word('aboutAfterSales'), 364, noteSz);
+        if (freeLines.length + warnLines.length > 3) {
+            noteSz = 13;
+            freeLines = wrapLines(word('aboutFreeNote'), 364, noteSz);
+            warnLines = wrapLines(word('aboutAfterSales'), 364, noteSz);
+        }
+        const noteLH = noteSz + 4;
+        let yNote = cardY + 49;
+        for (let fi = 0; fi < freeLines.length; fi++) {
+            rawText(freeLines[fi], 584, yNote, noteSz, green);
+            yNote += noteLH;
+        }
+        for (let wi = 0; wi < warnLines.length; wi++) {
+            rawText(warnLines[wi], 584, yNote, noteSz, amber);
+            yNote += noteLH;
+        }
+        const divY = Math.min(cardY + cardH - 102, yNote - 4);
+        cv.fillRect(584, divY, 364, 1, '#1e3650');
+        const footGap = Math.max(19, Math.min(23, Math.floor((cardY + cardH - 12 - (divY + 20)) / 3)));
+        const yUrl = divY + 21;
+        fitFontText('hyperionism.github.io/cockpit-plus-donate', 584, yUrl, 15, 12, 364, aqua, 'left');
+        fitFontText(word('aboutScanHint'), 584, yUrl + footGap, 14, 12, 364, ink, 'left');
+        fitFontText('WeChat Pay · Alipay · PayPal', 584, yUrl + footGap * 2, 13, 12, 364, muted, 'left');
+        fitFontText(word('aboutLicHint'), 584, Math.min(cardY + cardH - 10, yUrl + footGap * 3), 13, 11, 364, muted, 'left');
         return;
     }
 

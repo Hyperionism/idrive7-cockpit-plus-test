@@ -217,6 +217,9 @@ function Invoke-CoreChecks {
         }
         if ($complete) { Write-Utf8Lf $cache '{}' }
         if (!$SkipBuild) {
+            Write-Host '==> Checking legacy CJK index pack ...'
+            node scripts/build_cjk_legacy_index.js --check
+            if ($LASTEXITCODE) { throw 'Legacy CJK index check failed.' }
             Write-Host "==> Building stub ($runtime) ..."
             & $env:PYTHON vendor/cauliflowermossgrape-idrive7-apps/kit/tools/build.py --app-root . --stub-sdk id7_cockpit_plus
             if ($LASTEXITCODE) { throw 'Stub build failed.' }
