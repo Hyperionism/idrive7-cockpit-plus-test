@@ -140,6 +140,7 @@ Status below reflects **`v0.10.6`** (with `cockpit-fullview 1.2.24`), clearly se
 | **Amap OEM 3D lane injection** | `Experimental` | CarPlay sends periodic ~1 Hz empty lane clears. Rate-limited re-assertion and fallback are active, but flicker may still occur. Keep the default **Redrawn lanes** mode for daily driving. |
 | **Daytime light CarPlay split-screen Amap lanes** | `Pending road test` | Fixed light split-screen card polarity and dual-light boundary fallback with original-frame replay; awaiting real-car checks across dark-Amap + light-Dashboard, dual-light, night, and RHD transitions. |
 | **Amap two-line junction & U-turn edge cases** | `Known observation (deferred)` | Occasional two-line junction cards may slightly clip redrawn lane arrows, or a leftmost U-turn lane may classify as straight+U-turn on HUD; real-car samples are logged and vision core remains frozen for release stability. |
+| **M-cluster / coded M-skin / bracket layout** | `Known limitation (planned next release)` | M-cluster bottom status strip (`y >= 646`) is stricter against overlay pixels, and Road vs. Sport/bracket modes have different safe zones. Use the temporary workaround in **FAQ #3** on `v0.10.6`; a dedicated M-cluster mode is planned for the next release. |
 | **BC media GPU marquee & OAP memory stability** | `Single-car initial pass / ongoing` | A 12.8 min `v0.10.5` road test observed 5/5 C++ cover decodes (`jsFallback=0`), zero marquee CPU fallback, lower cover refetch churn, and working current-boot forensics; `v0.10.6` adds severe-spike escalation, an 8 KB legacy CJK index, and close-time dedupe buffer cleanup, while cross-boot tracing and anonymous RSS spike attribution remain ongoing. |
 | **v0.10.6 Support/License UI & lightweight memory polish** | `Local & Node 8 verified / pending road test` | Graphical Support/License trilingual layout, close-time `STUDIO_GFX.lastPx` cleanup, severe RSS spike escalation, and the 8 KB legacy CJK index passed local & official Node 8.16.2 gates; real-car 10.25"/12.3" QR scan and road-test feedback welcome. |
 | **Amap cruise-mode HUD flicker** | `Pending road test` | Fixed empty poll clearing of active intersections and abnormal distance placeholders in local simulation; awaiting real-vehicle confirmation. |
@@ -175,8 +176,11 @@ This affected earlier test releases (`v0.9.37–v0.9.38`) due to dynamic linker 
 <summary><b>3. Black box or ghost text/images appear at the bottom of the cluster</b></summary>
 
 1. Confirm no other cluster/HUD map overlay or card enhancement plugins are installed; remove conflicting plugins and reboot.
-2. If you enabled optional gear digits, turn that option off (it is off by default) to check for hardware window overlap.
-3. Temporarily switch to Center Small Map or Pure Stock mode and export diagnostic logs if the issue persists.
+2. **Temporary workaround for M-cluster / coded M-skin / bracket-module cars (`v0.10.6`)**:
+   - Open **Cockpit+ → Cluster**: keep **Gear display** set to **Off**, and temporarily turn **Off** the bottom-strip items: **Cabin temperature**, **Bottom-left temperatures**, and **Bottom-right indicator** (keeping clear of the KOMBI4 `y >= 646` bottom safety band).
+   - Open **Cockpit+ → Map & Navigation**: temporarily turn **Off** **Bottom arrival ETA capsule** (or nudge it upward in **Position editor**), and enable **Pause cluster map in Sport** so M Sport / bracket gauges remain unobstructed while HUD navigation keeps running.
+   - **Clearing an already-latched black box**: Once KOMBI4 latches a safety black box, toggling settings alone will not clear it immediately—after changing the options above, **park, switch off ignition, and open a door** (or let the cluster redraw) to clear it.
+3. Temporarily switch to Center Small Map or Pure Stock and export full diagnostic logs (with cluster photos) if the issue persists; a dedicated M-cluster mode is planned for the next release.
 </details>
 
 <details>
