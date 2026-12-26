@@ -718,6 +718,18 @@ class MediaTracker {
         }
     }
 
+    shedInactiveCaches() {
+        const pinned = this._activeSlotCoverKeys();
+        let evicted = 0;
+        for (let i = this.coverCache.length - 1; i >= 0; i--) {
+            if (!pinned[this.coverCache[i].key]) {
+                this.coverCache.splice(i, 1);
+                evicted++;
+            }
+        }
+        return evicted;
+    }
+
     _notifyDoneCbs(cbs, ok, reason) {
         if (!Array.isArray(cbs) || !cbs.length) return;
         for (let i = 0; i < cbs.length; i++) {
@@ -3166,7 +3178,7 @@ class MediaTracker {
     }
 }
 
-function resolveRightWidgetPage(settingsObj, media, isCharging, bcBase) {
+function resolveRightWidgetPage(settingsObj, media, isCharging, bcBase, initPage) {
     const s = settingsObj || {};
     if (!isCharging && s.rightWidgetMode && s.widgetMedia === undefined && s.widgetTrip === undefined && s.widgetTpms === undefined) {
         const legacyMode = s.rightWidgetMode;
@@ -3189,11 +3201,20 @@ function resolveRightWidgetPage(settingsObj, media, isCharging, bcBase) {
         ? enabled.filter((p) => p !== 'media')
         : enabled;
     const cycle = activeEnabled.concat(['off']);
+    let startOffset = 0;
+    if (!isCharging) {
+        const pref = s.bcDefaultPage || 'last';
+        const wantPage = initPage !== undefined ? initPage : (pref === 'last' ? s.bcLastPage : pref);
+        if (wantPage === 'media' || wantPage === 'trip' || wantPage === 'tpms') {
+            const wi = cycle.indexOf(wantPage);
+            if (wi >= 0) startOffset = wi;
+        }
+    }
     const stepRaw = (media && typeof media.bcStep === 'number') ? media.bcStep
         : (media && typeof media.bcClicks === 'number' ? media.bcClicks
             : (media && media.page ? Math.max(0, PAGES.indexOf(media.page)) : 0));
     const base = (typeof bcBase === 'number' && isFinite(bcBase)) ? bcBase : 0;
-    const relStep = stepRaw - base;
+    const relStep = stepRaw - base + startOffset;
     const idx = ((relStep % cycle.length) + cycle.length) % cycle.length;
     return cycle[idx];
 }

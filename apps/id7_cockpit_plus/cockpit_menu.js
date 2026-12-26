@@ -134,6 +134,63 @@ const names = {
     sensorChassis: ['Chassis & TPMS', '底盘与胎压', '底盤與胎壓'],
     sensorAux: ['12V, UDS & memory', '12V、UDS 与内存', '12V、UDS 與記憶體'],
     sensorNav: ['Navigation & vision', '导航与视觉状态', '導航與視覺狀態'],
+    hudHintOwn: [
+        'Cockpit+ draws turns, shields, dynamic lanes & 3D junctions on HUD. Stable & low-overhead.',
+        '显示 Cockpit+ 增强转向、高速出口牌、动态车道线与 3D 路口放大图，稳定低耗。',
+        '顯示 Cockpit+ 增強轉向、高速出口牌、動態車道線與 3D 路口放大圖，穩定低耗。',
+    ],
+    hudHintMap: [
+        'Projects live 3D nav map onto windshield with floating top turn/ETA bar; clears OEM speed & ACC.',
+        '将导航 3D 地图直接投屏至前挡风玻璃，顶部悬浮转向/路名/到达时间，自动避让原车车速与 ACC。',
+        '將導航 3D 地圖直接投屏至前擋風玻璃，頂部懸浮轉向/路名/到達時間，自動避讓原車車速與 ACC。',
+    ],
+    hudHintOemVis: [
+        'Keeps BMW original turn arrows while Cockpit+ adds Amap lane bar & 3D junction view.',
+        '保留宝马原厂转向提示，仅由 Cockpit+ 补全高德车道线与 3D 路口放大图。',
+        '保留寶馬原廠轉向提示，僅由 Cockpit+ 補全高德車道線與 3D 路口放大圖。',
+    ],
+    hudHintYield: [
+        'Hides Cockpit+ guidance during navigation so BMW native HUD takes full control.',
+        '导航时隐藏 Cockpit+ 导航界面，完全交由宝马原车 HUD 显示。',
+        '導航時隱藏 Cockpit+ 導航介面，完全交由寶馬原廠 HUD 顯示。',
+    ],
+    hudHintTiming: [
+        'Choose always-on (cruise 3D lanes + nav) or project the HUD map only during active routes.',
+        '选择未设目的地巡航时是否也投屏 3D 车道，或仅在发起导航路线时显示。',
+        '選擇未設目的地巡航時是否也投屏 3D 車道，或僅在發起導航路線時顯示。',
+    ],
+    hudHintSzStd: [
+        'Standard (36%): strictly clear of left OEM speed/SLI/ACC even with pure background OFF.',
+        '标准（36%）：完全位于左侧原车限速/车速/ACC 之外，不开纯净背景也绝不遮挡原车信息。',
+        '標準（36%）：完全位於左側原車限速/車速/ACC 之外，不開純淨背景也絕不遮擋原車資訊。',
+    ],
+    hudHintSzLarge: [
+        'Large (41%): wider 3D view clear of OEM speed & ACC; recommended with Pure Black Background.',
+        '偏大（41%）：3D 视野更宽敞且避开原车车速与 ACC，推荐配合「纯净去背景」使用。',
+        '偏大（41%）：3D 視野更寬敞且避開原車車速與 ACC，推薦搭配「純淨去背景」使用。',
+    ],
+    hudHintSzWide: [
+        'Wide (48%): immersive road view; use with Pure Black Background to keep left edge transparent.',
+        '宽幅（48%）：视野更广，建议开启「纯净去背景」让左侧边缘透明融入前挡风玻璃。',
+        '寬幅（48%）：視野更廣，建議開啟「純淨去背景」讓左側邊緣透明融入前擋風玻璃。',
+    ],
+    hudHintSzXl: [
+        'Extra large (56%): near full-height AR-style view. Enable Pure Black Background to clear OEM ACC.',
+        '超大沉浸（56%）：接近满高 AR 视角，请务必开启「纯净去背景」，纯黑透明底不遮挡原车车速/ACC。',
+        '超大沉浸（56%）：接近滿高 AR 視角，請務必開啟「純淨去背景」，純黑透明底不遮擋原車車速/ACC。',
+    ],
+    hudHintPure: [
+        'Removes day/night map backgrounds to true black (Y=0) with soft top edge, keeping lanes & lights.',
+        '自动去除白天/夜间地图杂色背景为真黑透明并柔化顶边，保留车道线、路线、限速与红绿灯。',
+        '自動去除白天/夜間地圖雜色背景為真黑透明並柔化頂邊，保留車道線、路線、限速與紅綠燈。',
+    ],
+    hudHintBar: [
+        'Shows floating turn arrow, distance, road & ETA above the HUD map (auto-yields to calls/popups).',
+        '在投屏地图上方悬浮显示转向箭头、距离、路名与预计到达时间（来电/弹窗自动退让）。',
+        '在投屏地圖上方懸浮顯示轉向箭頭、距離、路名與預計到達時間（來電/彈窗自動退讓）。',
+    ],
+    hudOemTag: ['BMW Native HUD', '宝马原厂 HUD', '寶馬原廠 HUD'],
+    hudOemTurnTag: ['BMW Native Turn', '宝马原厂转向区', '寶馬原廠轉向區'],
 };
 
 const pages = {
@@ -143,13 +200,13 @@ const pages = {
     diagnostics: 'record exportLogs stopExport read details alerts',
     sensors: 'sensorPower sensorTemps sensorChassis sensorAux sensorNav read',
     cluster: 'clusterSpeedOverlay speedFontStyle speedScale speedPlate speedDisplayOffset ' +
-        'widgetMedia mediaBackdrop mediaShowAlbum widgetTrip tripArcTheme widgetTpms ' +
+        'widgetMedia mediaBackdrop mediaShowAlbum widgetTrip tripArcTheme widgetTpms bcDefaultPage ' +
         'gearDisplay brakeIndicator cabinTempDisplay hvSocGauge iceChargeBar cornerLeftDisplay cornerRightDisplay ' +
         'belowSpeedLine1 belowSpeedLine2 belowSpeedPlate',
-    nav: 'mapHostMode nativeMapZoom mapBezelFeather mapBezelFeatherCustomPx clusterPauseInSport ' +
+    nav: 'mapHostMode mClusterMode mClusterYieldSM nativeMapZoom mapBezelFeather mapBezelFeatherCustomPx clusterPauseInSport ' +
         'clusterTurnCard turnCardTriggerM turnCardAlign turnCardScale turnCardPlate ' +
         'clusterEtaPill etaPillScale etaPillPlate cidJunctionCluster amapLaneOutput clusterCidLaneScale callsHudOnly',
-    hud: 'scene hudNavMode hudLayoutProfile hudCalib hudShowRoad hudShowTurn hudJunctionMode hudJunctionTriggerM ' +
+    hud: 'scene hudNavMode hudMapMode hudMapSize hudMapPureFilter hudMapNavOverlay hudLayoutProfile hudCalib hudShowRoad hudShowTurn hudJunctionMode hudJunctionTriggerM ' +
         'hudShowLanes hudHeadway hudShowVitals hudLine1 hudLine2 hudLine3 hudPauseInSport',
     hudCalib: 'calibBox calibDemo calibPhoneQr',
     layout: 'posTarget posStep xAxis yAxis reset',
@@ -421,9 +478,14 @@ function createMenu(ctx, actions) {
                 const ex = actions.recording().exportState;
                 return ex && (ex.active || ex.busy);
             }
-            if (page === 'hud' && settings.get('hudNavMode') === 'oem_nav_vision' && (k === 'hudShowTurn' || k === 'hudShowRoad')) return false;
-            if (page === 'hud' && settings.get('hudNavMode') === 'yield_route')
-                return !/^(scene|hudShowLanes|hudShowRoad|hudShowTurn|hudJunctionMode|hudJunctionTriggerM)$/.test(k);
+            if (page === 'nav' && k === 'mClusterYieldSM' && !settings.get('mClusterMode')) return false;
+            if (page === 'hud') {
+                const hMode = settings.get('hudNavMode') || 'own_nav_minimap';
+                if (hMode !== 'map_projection' && /^(hudMapMode|hudMapSize|hudMapPureFilter|hudMapNavOverlay)$/.test(k)) return false;
+                if (hMode === 'map_projection' && /^(hudLayoutProfile|hudJunctionMode|hudJunctionTriggerM|hudShowLanes)$/.test(k)) return false;
+                if (hMode === 'oem_nav_vision' && (k === 'hudShowTurn' || k === 'hudShowRoad')) return false;
+                if (hMode === 'yield_route' && /^(scene|hudLayoutProfile|hudShowLanes|hudShowRoad|hudShowTurn|hudJunctionMode|hudJunctionTriggerM)$/.test(k)) return false;
+            }
             return true;
         });
         if (needsBackRow()) list.push('rowBack');
@@ -715,7 +777,10 @@ function createMenu(ctx, actions) {
                 selected: sel,
             };
         });
-        draw(cv, settings.values, data, page, view, rows, index, list.length, scene, stopped, target(), focusedKey, getPixmapAsset, hit, go, move, jumpPage, targetKey());
+        const previewValues = (choice && choice.options && choice.options[index])
+            ? Object.assign({}, settings.values, { [choice.key]: choice.options[index][0] })
+            : settings.values;
+        draw(cv, previewValues, data, page, view, rows, index, list.length, scene, stopped, target(), focusedKey, getPixmapAsset, hit, go, move, jumpPage, targetKey());
         if ((page === 'diagnostics' || page === 'hudCalib' || page === 'about') && data.url) {
             if (!qr || qr.url !== data.url) qr = { url: data.url, m: require('./qr_gen').makeMatrix(data.url) };
             if (qr.m) {
@@ -1296,7 +1361,7 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
     }
 
     if (hud) {
-        const vx = 574, vy = 66, vw = 674, vh = 286;
+        const vx = 574, vy = 66, vw = 674, vh = layout ? 286 : 278;
         const hudBg = getPixmapAsset('hud');
         if (hudBg) {
             cv.image(hudBg, vx, vy, vw, vh);
@@ -1309,27 +1374,83 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
         const oy = vy + 18 + (s.hudNudgeY || 0) * 0.5;
         const compact = s.hudLayoutProfile !== 'standard';
         const junction = view === 'hud' && scene === 1 && s.hudJunctionMode !== 'off';
-        // Fixed bottom lane anchor across ALL modes (mirrors physical y=332..384 zero-jump layout)
-        const laneY = vy + 244;
+        const laneY = vy + (layout ? 244 : 238);
+        const hMode = s.hudNavMode || 'own_nav_minimap';
+        const hudMapOn = hMode === 'map_projection';
 
         if (s.hudShowVitals || layout) {
-            text('92° / 90°', vx + 178, vy + 116, 17, '#7ee0ff', 'center');
-            cv.circle(vx + 106, vy + 204, 18, '#ffffff');
-            cv.arc(vx + 106, vy + 204, 13, 18, 0, 360, '#e32727');
-            text('40', vx + 106, vy + 211, 16, '#111111', 'center');
-            cv.fillRect(vx + 138, vy + 180, 86, 2, '#dde8f5');
-            text(scene === 2 ? '110' : '68', vx + 182, vy + 220, 44, ink, 'center');
-            text('km/h', vx + 224, vy + 208, 16, muted, 'left');
+            text('92° / 90°', vx + 178, vy + 110, 17, '#7ee0ff', 'center');
         }
-        if (s.hudNavMode !== 'yield_route' || layout) {
+        if (s.hudShowVitals || hudMapOn || layout) {
+            cv.circle(vx + 96, vy + 204, 17, '#ffffff');
+            cv.arc(vx + 96, vy + 204, 12, 17, 0, 360, '#e32727');
+            text('40', vx + 96, vy + 210, 15, '#111111', 'center');
+            cv.fillRect(vx + 126, vy + 180, 82, 2, '#dde8f5');
+            text(scene === 2 ? '110' : '68', vx + 168, vy + 218, 42, ink, 'center');
+            text('km/h', vx + 208, vy + 206, 15, muted, 'left');
+            if (hudMapOn) {
+                cv.roundRect(vx + 136, vy + 132, 64, 30, 6, '#103220d0');
+                cv.strokeRoundRect(vx + 136, vy + 132, 64, 30, 6, 1.4, '#4ce08a');
+                text('ACC 68', vx + 168, vy + 153, 13, '#72f5a8', 'center');
+            }
+        }
+        if (hudMapOn && !layout) {
+            // Schematic preview of 4-tier HUD 3D map projection relative to OEM Speed/SLI/ACC
+            const szKey = s.hudMapSize || 'standard';
+            const mapW = szKey === 'xlarge' ? 320 : (szKey === 'wide' ? 276 : (szKey === 'large' ? 236 : 204));
+            const mapH = Math.round(mapW * 0.44);
+            const mapX = Math.max(vx + 220, vx + vw - 20 - mapW);
+            const mapY = Math.max(vy + 102, vy + vh - 16 - mapH);
+            const pure = s.hudMapPureFilter === true;
+            if (!pure) {
+                const bgFill = szKey === 'xlarge' ? '#2c1816d8' : '#0c1b2de0';
+                const bdCol = szKey === 'xlarge' ? '#e88b5a' : '#2d4b69';
+                cv.roundRect(mapX, mapY, mapW, mapH, 8, bgFill);
+                cv.strokeRoundRect(mapX, mapY, mapW, mapH, 8, 1.2, bdCol);
+            } else {
+                cv.strokeRoundRect(mapX, mapY, mapW, mapH, 8, 1, '#1f3a52');
+            }
+            const mx = mapX + Math.round(mapW * 0.54);
+            const myBot = mapY + mapH - 6;
+            const myTop = mapY + 14;
+            const spread = Math.round(mapW * 0.22);
+            cv.polyline([[mx - spread, myBot], [mx - Math.round(spread * 0.24), myTop]], 2, '#d8e4f0');
+            cv.polyline([[mx + spread, myBot], [mx + Math.round(spread * 0.24), myTop]], 2, '#d8e4f0');
+            cv.polyline([[mx - Math.round(spread * 0.34), myBot], [mx - 3, myTop + 4]], 2, '#f2c94c');
+            cv.polyline([[mx + Math.round(spread * 0.34), myBot], [mx + 3, myTop + 4]], 5, '#38e6a2');
+            if (s.hudMapNavOverlay !== false) {
+                const barX = s.hudShowVitals ? (vx + 324) : (vx + 256);
+                const barW = (vx + vw - 22) - barX;
+                if (s.hudShowTurn !== false) {
+                    turn(barX + 18, vy + 54, 0.72, ink);
+                    text(scene === 2 ? '1.2 km' : '350 m', barX + 46, vy + 50, 21, ink, 'left');
+                }
+                if (s.hudShowRoad !== false) {
+                    text(word('road'), barX + 46, vy + 74, 16, '#d8e4f0', 'left', Math.max(80, barW - 120));
+                }
+                if (barW >= 260) {
+                    text('18:38', vx + vw - 24, vy + 50, 18, aqua, 'right');
+                    text('6m · 3.2km', vx + vw - 24, vy + 72, 13, muted, 'right');
+                }
+            }
+        } else if (hMode === 'yield_route' && !layout) {
+            cv.roundRect(vx + 340, vy + 94, 286, 86, 10, '#0a1624b0');
+            cv.strokeRoundRect(vx + 340, vy + 94, 286, 86, 10, 1.2, '#274059');
+            text(word('hudOemTag'), vx + 483, vy + 145, 22, muted, 'center');
+        } else if (hMode !== 'yield_route' || layout) {
+            if (hMode === 'oem_nav_vision' && !layout) {
+                cv.roundRect(ox - 84, oy + 22, 198, 66, 8, '#0b182699');
+                cv.strokeRoundRect(ox - 84, oy + 22, 198, 66, 8, 1.2, '#305070');
+                text(word('hudOemTurnTag'), ox + 15, oy + 62, 18, muted, 'center');
+            }
             if (junction) {
-                if (s.hudShowTurn !== false || layout) {
+                if ((s.hudShowTurn !== false && hMode !== 'oem_nav_vision') || layout) {
                     turn(ox - 84, oy + 32, 0.85, amber);
                     text('350 m', ox - 56, oy + 36, 26, amber, 'left');
                     cv.roundRect(ox + 28, oy + 14, 42, 22, 5, '#12734b');
                     text(word('exit'), ox + 49, oy + 31, 15, ink, 'center');
                 }
-                if (s.hudShowRoad !== false || layout) {
+                if ((s.hudShowRoad !== false && hMode !== 'oem_nav_vision') || layout) {
                     text(word('road'), ox - 56, oy + 62, 20, ink, 'left');
                 }
                 const jImg = getPixmapAsset('junc');
@@ -1338,11 +1459,11 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
                     cv.roundRect(ox - 84, oy + 76, 198, 99, 8, '#142a42');
                     cv.polyline([[ox - 12, oy + 168], [ox - 4, oy + 126], [ox + 64, oy + 104]], 8, '#38e6a2');
                 }
-            } else {
-                if ((s.hudShowRoad && s.hudNavMode !== 'oem_nav_vision') || layout) {
+            } else if (hMode !== 'oem_nav_vision' || layout) {
+                if ((s.hudShowRoad && hMode !== 'oem_nav_vision') || layout) {
                     text(word('road'), ox + 6, oy + (compact ? 94 : 66), compact ? 22 : 24, ink, 'center');
                 }
-                if ((s.hudShowTurn && s.hudNavMode !== 'oem_nav_vision') || layout) {
+                if ((s.hudShowTurn && hMode !== 'oem_nav_vision') || layout) {
                     const ty = oy + (compact ? 148 : 122);
                     turn(ox - 54, ty, compact ? 0.92 : 1.08, amber);
                     text(scene === 2 ? '1.2 km' : '350 m', ox - 20, ty + 11, compact ? 30 : 34, amber, 'left');
@@ -1351,6 +1472,34 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
             if (s.hudShowLanes !== false || layout) {
                 lanes(ox + 8, laneY, scene === 3 ? 5 : 2, 0.96);
             }
+        }
+
+        // Contextual 1-2 line description card below HUD preview (non-layout view)
+        if (!layout) {
+            const szHintMap = {
+                standard: 'hudHintSzStd',
+                large: 'hudHintSzLarge',
+                wide: 'hudHintSzWide',
+                xlarge: 'hudHintSzXl',
+            };
+            const modeHintMap = {
+                own_nav_minimap: 'hudHintOwn',
+                map_projection: 'hudHintMap',
+                oem_nav_vision: 'hudHintOemVis',
+                yield_route: 'hudHintYield',
+            };
+            let hintKey = modeHintMap[hMode] || 'hudHintOwn';
+            if (focusedKey === 'hudMapMode') hintKey = 'hudHintTiming';
+            else if (focusedKey === 'hudMapSize') hintKey = szHintMap[s.hudMapSize || 'standard'] || 'hudHintSzStd';
+            else if (focusedKey === 'hudMapPureFilter') hintKey = 'hudHintPure';
+            else if (focusedKey === 'hudMapNavOverlay') hintKey = 'hudHintBar';
+            const hintText = word(hintKey);
+            const cardY = 352, cardH = 58;
+            cv.roundRect(vx, cardY, vw, cardH, 10, '#0c1828');
+            cv.strokeRoundRect(vx, cardY, vw, cardH, 10, 1.1, '#223a54');
+            const hLines = wrapLines(hintText, 16, vw - 28).slice(0, 2);
+            const hBase = hLines.length > 1 ? (cardY + 24) : (cardY + 35);
+            hLines.forEach((ln, i) => text(ln, vx + 14, hBase + i * 22, 16, '#d6e3f2', 'left', vw - 28));
         }
     } else {
         // KOMBI4 cluster preview (8:3 aspect ratio: 676 x 254 at x=572, y=76)

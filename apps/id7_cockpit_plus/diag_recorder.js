@@ -926,29 +926,44 @@ class DiagRecorder {
         this._updateBreadcrumb('mem_spike', '', now, true);
         this._smapsInFlight = true;
         perfSampler.readSmapsRollupAsync((rollup) => {
-            if (smapsGen === this._smapsGen) this._smapsInFlight = false;
-            if (!this.active || this.session !== sid || smapsGen !== this._smapsGen) return;
-            let heapSpaces = null;
-            if (typeof v8.getHeapSpaceStatistics === 'function') {
-                try {
-                    const raw = v8.getHeapSpaceStatistics();
-                    heapSpaces = [];
-                    for (let i = 0; i < raw.length; i++) {
-                        const s = raw[i];
-                        heapSpaces.push({
-                            space: s.space_name,
-                            usedMB: Math.round((s.space_used_size || 0) / 1048576),
-                            sizeMB: Math.round((s.space_size || 0) / 1048576),
-                        });
-                    }
-                } catch (e) { heapSpaces = null; }
+            const emitDetail = (topVmas) => {
+                if (smapsGen === this._smapsGen) this._smapsInFlight = false;
+                if (!this.active || this.session !== sid || smapsGen !== this._smapsGen) return;
+                let heapSpaces = null;
+                if (typeof v8.getHeapSpaceStatistics === 'function') {
+                    try {
+                        const raw = v8.getHeapSpaceStatistics();
+                        heapSpaces = [];
+                        for (let i = 0; i < raw.length; i++) {
+                            const s = raw[i];
+                            heapSpaces.push({
+                                space: s.space_name,
+                                usedMB: Math.round((s.space_used_size || 0) / 1048576),
+                                sizeMB: Math.round((s.space_size || 0) / 1048576),
+                            });
+                        }
+                    } catch (e) { heapSpaces = null; }
+                }
+                const payload = {
+                    id: spikeId,
+                    smapsRollup: rollup,
+                    heapSpaces: heapSpaces || 'unavailable',
+                };
+                if (topVmas && topVmas.status === 'ok' && Array.isArray(topVmas.top) && topVmas.top.length) {
+                    payload.topVmas = topVmas.top;
+                }
+                this.recordEvent('mem_spike_detail', payload, Date.now());
+                this.flush(Date.now());
+            };
+            if (!this.active || this.session !== sid || smapsGen !== this._smapsGen) {
+                if (smapsGen === this._smapsGen) this._smapsInFlight = false;
+                return;
             }
-            this.recordEvent('mem_spike_detail', {
-                id: spikeId,
-                smapsRollup: rollup,
-                heapSpaces: heapSpaces || 'unavailable',
-            }, Date.now());
-            this.flush(Date.now());
+            if (typeof perfSampler.readTopVmasAsync === 'function') {
+                perfSampler.readTopVmasAsync((vmas) => emitDetail(vmas), this.procRoot);
+            } else {
+                emitDetail(null);
+            }
         }, this.procRoot);
     }
 
@@ -1712,11 +1727,12 @@ class DiagRecorder {
         }
     }
 
-    recordShutdownSnapshot(summary, mediaTracker, nowMs) {
+    recordShutdownSnapshot(summary, mediaTracker, nowMs, reason) {
         if (!this.active) return false;
         const now = typeof nowMs === 'number' ? nowMs : Date.now();
         const mem = process.memoryUsage();
         const sum = summary || {};
+        const safeReason = (typeof reason === 'string' && /^[A-Za-z0-9_.:-]{1,48}$/.test(reason)) ? reason : undefined;
         const coverCacheBytes = (mediaTracker && Array.isArray(mediaTracker.coverCache))
             ? mediaTracker.coverCache.reduce((n, c) => n + (c && c.cover && c.cover.d ? c.cover.d.byteLength : 0), 0)
             : 0;
@@ -1724,6 +1740,7 @@ class DiagRecorder {
             ? mediaTracker._mpRawCoverBytes()
             : 0;
         this.recordEvent('shutdown', {
+            reason: safeReason,
             rssMB: Math.round(mem.rss / 1048576),
             heapMB: Math.round(mem.heapUsed / 1048576),
             heapTotalMB: Math.round(mem.heapTotal / 1048576),

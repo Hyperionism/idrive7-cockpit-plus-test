@@ -1025,10 +1025,13 @@ function inBox(x, y, box) {
             hu.ui.comp('TAB_HUD').emit('action', {});
             await wait(20);
             assert(hu.stack.includes('HUD'), 'TAB_HUD must open HUD page');
-            hu.ui.comp('SET_HUDNAVMODE').emit('action', { row: 1 }); // 'oem_nav_vision'
+            hu.ui.comp('SET_HUDNAVMODE').emit('action', { row: 1 }); // 'map_projection'
+            await wait(15);
+            assert.strictEqual(hu.settings.get('hudNavMode'), 'map_projection');
+            hu.ui.comp('SET_HUDNAVMODE').emit('action', { row: 2 }); // 'oem_nav_vision'
             await wait(15);
             assert.strictEqual(hu.settings.get('hudNavMode'), 'oem_nav_vision');
-            hu.ui.comp('SET_HUDNAVMODE').emit('action', { row: 2 }); // 'yield_route'
+            hu.ui.comp('SET_HUDNAVMODE').emit('action', { row: 3 }); // 'yield_route'
             await wait(15);
             assert.strictEqual(hu.settings.get('hudNavMode'), 'yield_route');
             hu.ui.comp('SET_HUDNAVMODE').emit('action', { row: 0 }); // 'own_nav_minimap'
@@ -5856,10 +5859,13 @@ function inBox(x, y, box) {
         vcCp.updateControl(ctrl);
         let pollTime = Date.now() + 1200;
         function observeEpoch(epoch) {
-            fs.writeFileSync(path.join(tmpCp, 'state.json'), JSON.stringify({
+            const stPath = path.join(tmpCp, 'state.json');
+            fs.writeFileSync(stPath, JSON.stringify({
                 rev: epoch, laneEpoch: epoch, ts: Date.now(), grabberAlive: true,
                 lane: { active: true, w: 64, h: 32, hash: 'same', lanes: [] },
             }));
+            const future = new Date(Date.now() + 50);
+            fs.utimesSync(stPath, future, future);
             pollTime += 300;
             return vcCp.pollState(pollTime);
         }
@@ -6078,11 +6084,11 @@ function inBox(x, y, box) {
         try {
             const d = new Diag(fakeSignals, fakeLog);
             await d.init();
-            powerCb('POWERDOWN_MODE_USER_OFF');
+            powerCb('COMMUNICATION_MODE_USER_OFF');
             now += 65000;
             handlers.VehicleCondition({ statusConditionVehicle: 12 });
             handlers.vehicleConditionNoCrc({ statusConditionVehicle: 12 });
-            assert.strictEqual(d.parked(), false, 'Ignition state 12 keeps diagnostics awake');
+            assert.strictEqual(d.parked(), false, 'Ignition state 12 keeps diagnostics awake during plain screen-off (50)');
             handlers.VehicleCondition({ statusConditionVehicle: 15 });
             now += 5000;
             assert.strictEqual(d.parked(), false, 'Other copy still reporting 12 keeps diagnostics awake');
@@ -8678,12 +8684,12 @@ function inBox(x, y, box) {
         assert.strictEqual(mg.visible, true, 'offline-changed GPU marquee must reveal once drained');
         rReal.close();
 
-        // 8. app.json must keep default 192 MB budget (no memoryKB override), brakeIndicator default 'off', and synced 0.10.6 / 1.2.24 / 2.9.15 versions
+        // 8. app.json must keep default 192 MB budget (no memoryKB override), brakeIndicator default 'off', and synced 0.10.7 / 1.2.24 / 2.9.16 versions
         const appSpec2 = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'app.json'), 'utf8'));
         assert.strictEqual(appSpec2.memoryKB, undefined, 'app.json must NOT set memoryKB override');
-        assert.strictEqual(appSpec2.version, '0.10.6', 'app.json version must be 0.10.6');
+        assert.strictEqual(appSpec2.version, '0.10.7', 'app.json version must be 0.10.7');
         assert.strictEqual(appSpec2.requires['cockpit-fullview'], '1.2.24', 'app.json must require cockpit-fullview 1.2.24');
-        assert.strictEqual(appSpec2.requires['waze-on-cluster'], '2.9.15', 'app.json must require waze-on-cluster 2.9.15');
+        assert.strictEqual(appSpec2.requires['waze-on-cluster'], '2.9.16', 'app.json must require waze-on-cluster 2.9.16');
         const brakeItem = appSpec2.settings.find((it) => it && it.key === 'brakeIndicator');
         assert.strictEqual(brakeItem && brakeItem.default, 'off', 'brakeIndicator default in app.json must be off');
         r.close();
@@ -10351,6 +10357,1076 @@ function inBox(x, y, box) {
             assert.ok(gitAttr.indexOf('vendor/cauliflowermossgrape-idrive7-apps/kit/runtime/fonts/cjk.json text eol=lf') >= 0, '.gitattributes must pin cjk.json to LF');
         } finally {
             fs.rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+
+    await test('C053-Batch1-A: #348 sleep guard, parked getter compat, _scanIpc sleep skip & Top-3 VMA sanitization', async () => {
+        const cond = require(path.join(VENDOR, 'kit', 'runtime', 'condition'));
+        const { Diag } = require(path.join(VENDOR, 'kit', 'runtime', 'diag'));
+        const { SignalHub } = require(path.join(APP_DIR, 'signals'));
+        const perfSampler = require(path.join(APP_DIR, 'perf_sampler'));
+
+        // 1. T062 trace: state 7 + power 50 > 61s -> parked=false; power 0 (preserving offSince) -> parked=true; power 99 -> parked=false
+        let fakeNow = 1000000;
+        const origNow = Date.now;
+        Date.now = () => fakeNow;
+        try {
+            const watched = {};
+            let sendCalls = 0;
+            const fakeSignals = {
+                watch: (iface, inst, handlers) => { watched[iface] = handlers; return Promise.resolve({}); },
+                proxy: () => Promise.resolve({}),
+                on: () => Promise.resolve(),
+                onAvailable: () => Promise.resolve(),
+                call: () => {
+                    sendCalls++;
+                    if (sendCalls === 1) return Promise.resolve({ TasuErrorEnum: 'APP_REQUEST_TEMPORARILY_NOT_ACCEPTED' });
+                    return Promise.resolve({ TasuErrorEnum: 'NO_ERROR' });
+                },
+            };
+            const quietLog = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} };
+            const d = new Diag(fakeSignals, quietLog);
+            d.busyMs = 5;
+            await d.init();
+            assert.strictEqual(cond.powerSleeping(50), false, 'power 50 is plain screen-off, not explicit sleep');
+            assert.strictEqual(cond.powerSleeping(0), true, 'power 0 is explicit sleep');
+            assert.strictEqual(cond.powerSleeping(9), true, 'power 9 is explicit sleep');
+
+            watched[cond.IFACE].VehicleCondition({ statusConditionVehicle: 7 });
+            watched['de.bmw.infotainment.lifecycle.lifecycle.Lifecycle'].powerStateDetailed(50);
+            fakeNow += 61000;
+            assert.strictEqual(d.parked(), false, 'state 7 + screen-off 50 > 61s must NOT be parked');
+
+            watched['de.bmw.infotainment.lifecycle.lifecycle.Lifecycle'].powerStateDetailed(0);
+            assert.strictEqual(d.parked(), true, 'explicit sleep 0 preserving offSince > 60s must immediately be parked');
+
+            watched['de.bmw.infotainment.lifecycle.lifecycle.Lifecycle'].powerStateDetailed(99);
+            assert.strictEqual(d.parked(), false, 'wake power 99 must clear parked');
+
+            // BUSY wait interrupted by explicit sleep 9 across grace: calls 2 -> 1
+            sendCalls = 0;
+            const pReq = d.physical(0x12, 0x22, [0xF4, 0x42], 200, null, { retryBaseMs: 20 });
+            await new Promise((r) => setTimeout(r, 5));
+            watched['de.bmw.infotainment.lifecycle.lifecycle.Lifecycle'].powerStateDetailed(9);
+            fakeNow += 61000;
+            const res = await pReq;
+            assert.strictEqual(res, null, 'physical() held after BUSY sleep transition must return null');
+            assert.strictEqual(sendCalls, 1, 'BUSY retry must NOT send a 2nd request once parked');
+        } finally {
+            Date.now = origNow;
+        }
+
+        // 2. ReadOnlyDiag boolean getter parked=true must make SignalHub.isSleeping() === true & skip _scanIpc
+        const hub = new SignalHub({ settings: { get: () => true }, log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } }, { noDiag: true });
+        hub.diag = { get parked() { return true; } };
+        assert.strictEqual(hub.isSleeping(), true, 'isSleeping() must support boolean getter diag.parked');
+        let dirScanned = false;
+        const origReaddir = fs.readdirSync;
+        fs.readdirSync = () => { dirScanned = true; return []; };
+        try {
+            hub._scanIpc();
+            assert.strictEqual(dirScanned, false, '_scanIpc() must return early when sleeping');
+        } finally {
+            fs.readdirSync = origReaddir;
+        }
+
+        // 3. Top-3 VMA parser & sanitizer (rank by private/anon without summing, strip paths/addresses/app names)
+        const fakeSmaps = [
+            '7f0000000000-7f0004000000 rw-p 00000000 00:00 0',
+            'Rss:              65536 kB',
+            'Private_Dirty:    61440 kB',
+            'Private_Clean:        0 kB',
+            'Anonymous:        61440 kB',
+            '7f0010000000-7f0012000000 r-xp 00000000 fd:01 123 /usr/lib/libvsomeip.so.3',
+            'Rss:              20480 kB',
+            'Private_Dirty:    16384 kB',
+            'Private_Clean:     2048 kB',
+            'Anonymous:            0 kB',
+            '7f0020000000-7f0021000000 rw-p 00000000 fd:01 456 /var/opt/secret_user_app/my_private_name.dat',
+            'Rss:              10240 kB',
+            'Private_Dirty:     8192 kB',
+            'Private_Clean:        0 kB',
+            'Anonymous:         8192 kB',
+            '7f0030000000-7f0030100000 rw-p 00000000 00:00 0 [heap]',
+            'Rss:               4096 kB',
+            'Private_Dirty:     4096 kB',
+            'Private_Clean:        0 kB',
+            'Anonymous:         4096 kB',
+        ].join('\n');
+        const vmaRes = perfSampler.parseTopVmas(fakeSmaps);
+        assert.strictEqual(vmaRes.status, 'ok');
+        assert.strictEqual(vmaRes.top.length, 3);
+        assert.strictEqual(vmaRes.top[0].label, '[anon]');
+        assert.strictEqual(vmaRes.top[0].privMB, 60, 'privMB must NOT sum priv+anon');
+        assert.strictEqual(vmaRes.top[1].label, 'libvsomeip.so.3');
+        assert.strictEqual(vmaRes.top[2].label, '[file]', 'arbitrary app paths must be sanitized to [file]');
+        assert.strictEqual(JSON.stringify(vmaRes).indexOf('secret_user_app'), -1, 'no raw path leakage');
+        assert.strictEqual(JSON.stringify(vmaRes).indexOf('7f00'), -1, 'no raw VMA address leakage');
+    });
+
+    await test('C053-Batch1-C: M-cluster linked lower group lift (y+h<=644, >=10px gap), panel-only yield & migration', async () => {
+        const { OverlayRenderer } = require(path.join(APP_DIR, 'overlay_renderer'));
+        const { migrateLaneSettings } = require(path.join(APP_DIR, 'driver_profile'));
+
+        // Legacy m_compat migration
+        const mig = { clusterProfile: 'm_compat' };
+        assert.strictEqual(migrateLaneSettings(mig), true);
+        assert.strictEqual(mig.mClusterMode, true);
+        const noMig = { clusterProfile: 'standard' };
+        migrateLaneSettings(noMig);
+        assert.strictEqual(noMig.mClusterMode, undefined);
+
+        // User's +20 center_panel config: eta_pill + cluster_cid_lane must NOT overlap and all panel layers <= 644
+        const r = new OverlayRenderer({ log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } });
+        r.isBench = true;
+        const laneRgba = Buffer.alloc(64 * 24 * 4, 255);
+        const mkModel = (driveMode, mdriveActive) => ({
+            units: { system: 'metric', tempUnit: 'C', speedUnit: 'kmh', distUnit: 'km', fuelEffUnit: 'l_100km', evEffUnit: 'kwh_100km', pressUnit: 'bar' },
+            profile: { vehicleType: 'ice', isEv: false, mode: 'gas_warm', isCold: false },
+            efficiency: { fuelLPer100km: 8.5, isDfco: false },
+            telemetry: {
+                speedKmh: 60, rpm: 2000, stage: 'D', gear: 4, driveMode: driveMode || 'comfort',
+                mdriveActive: Boolean(mdriveActive), oilTempC: 90, coolantTempC: 88, cabinTempC: 22, soc12: 85,
+                navRouteActive: true,
+                hudNav: { routeActive: true, hasLanes: false, eta: { text: '12:34', remainSec: 600, remainMeters: 5000 } },
+            },
+            cidVision: { app: 'amap', lane: { active: true, rgba: laneRgba, w: 64, h: 24, hash: 'h1' } },
+        });
+        const baseSettings = {
+            enabled: true, displayTarget: 'both', mapHostMode: 'center_panel',
+            mClusterMode: true, mClusterYieldSM: false, clusterPauseInSport: false,
+            clusterEtaPill: true, etaPillNudgeY: 20, clusterCidLaneNudgeY: 20,
+            amapLaneOutput: 'cutout', cabinTempDisplay: true,
+            cornerLeftDisplay: 'oil_cool', cornerRightDisplay: 'soc12',
+        };
+        r.render(mkModel('comfort', false), baseSettings, 10000);
+        assert.strictEqual(r.lastSummary.panelAllowed, true);
+        const ep = r.layers.eta_pill.rect;
+        const cl = r.layers.cluster_cid_lane.rect;
+        assert.ok(ep.y + ep.h <= 644, 'eta_pill bottom must be <= 644, got ' + (ep.y + ep.h));
+        assert.ok(cl.y + cl.h <= 644, 'cluster_cid_lane bottom must be <= 644, got ' + (cl.y + cl.h));
+        assert.ok(ep.y - (cl.y + cl.h) >= 10, 'gap between lane and eta must be >= 10px, got ' + (ep.y - (cl.y + cl.h)));
+        Object.keys(r.layers).forEach((k) => {
+            const ly = r.layers[k];
+            if (ly.target === 'panel' && ly.visible) {
+                assert.ok(ly.rect.y + ly.rect.h <= 644, 'panel layer ' + k + ' bottom must be <= 644, got ' + (ly.rect.y + ly.rect.h));
+            }
+        });
+
+        // M Sport bracket yield releases panel ONLY (no sportPaused / no -sport lease), HUD stays independent
+        r.render(mkModel('sport', false), baseSettings, 11000);
+        assert.strictEqual(r.lastSummary.mPanelYield, true);
+        assert.strictEqual(r.lastSummary.sportPaused, false, 'mPanelYield must NOT trigger legacy sportPaused');
+        assert.strictEqual(r.lastSummary.panelAllowed, false);
+        assert.strictEqual(r.lastSummary.showHud, true, 'HUD must stay independent on M panel yield');
+
+        // Non-M regular Sport mode does NOT trigger mPanelYield when mClusterMode is OFF
+        r.render(mkModel('sport', false), Object.assign({}, baseSettings, { mClusterMode: false }), 12000);
+        assert.strictEqual(r.lastSummary.mPanelYield, false);
+        assert.strictEqual(r.lastSummary.panelAllowed, true);
+    });
+
+    await test('C053-Batch1-D: BEV 6-unit decode, raw=1000 preserved, regen 0.0/99+, parked --- & early BEV detect', async () => {
+        const unitsMod = require(path.join(APP_DIR, 'units'));
+        const { bcEvToKmPerKwh } = require(path.join(APP_DIR, 'signals'));
+        const { EfficiencyTracker } = require(path.join(APP_DIR, 'efficiency'));
+        const { VehicleProfile } = require(path.join(APP_DIR, 'vehicle_profile'));
+
+        // All 6 vehicle EV unit enums decoded cleanly
+        assert.strictEqual(unitsMod.decodeCarUnits({ unitOfMeasurementConsumptionElectric: 1 }).evEffUnit, 'kwh_100km');
+        assert.strictEqual(unitsMod.decodeCarUnits({ unitOfMeasurementConsumptionElectric: 2 }).evEffUnit, 'mi_kwh');
+        assert.strictEqual(unitsMod.decodeCarUnits({ unitOfMeasurementConsumptionElectric: 3 }).evEffUnit, 'km_kwh');
+        assert.strictEqual(unitsMod.decodeCarUnits({ unitOfMeasurementConsumptionElectric: 4 }).evEffUnit, 'wh_km');
+        assert.strictEqual(unitsMod.decodeCarUnits({ unitOfMeasurementConsumptionElectric: 5 }).evEffUnit, 'wh_mi');
+        assert.strictEqual(unitsMod.decodeCarUnits({ unitOfMeasurementConsumptionElectric: 6 }).evEffUnit, 'kwh_100mi');
+        assert.strictEqual(unitsMod.decodeCarUnits({ unitOfMeasurementConsumptionElectric: 'KWH_PER_100ML' }).evEffUnit, 'kwh_100mi');
+
+        // Never blanket-discard raw=1000; respect commaPos & KombiIF 4095 sentinel
+        assert.strictEqual(bcEvToKmPerKwh(4095, 1, 1, false), null, '4095 is invalid sentinel');
+        assert.strictEqual(bcEvToKmPerKwh(1000, 1, 1, false), 1, '1000 with commaPos=1 -> 100.0 kWh/100km -> 1 km/kWh');
+        assert.strictEqual(bcEvToKmPerKwh(1000, 1, 2, false), 10, '1000 with commaPos=2 -> 10.00 kWh/100km -> 10 km/kWh');
+        assert.strictEqual(bcEvToKmPerKwh(1000, 4, 0, false), 1, '1000 Wh/km -> 1 km/kWh');
+
+        // T062 reproduction: 50 km/h engine-off with -5 / 0 / 50 / missing kW
+        const et = new EfficiencyTracker();
+        const uKwh = { evEffUnit: 'kwh_100km' };
+        const uMi = { evEffUnit: 'mi_kwh' };
+        const rNeg = et.update({ speedKmh: 50, engineOn: false, hvKw: -5 }, 1000);
+        assert.strictEqual(rNeg.evIsRegen, true);
+        assert.strictEqual(unitsMod.formatEvEff(rNeg.evKmPerKwh, uKwh, { isRegen: rNeg.evIsRegen }).value, '0.0', 'regen must show 0.0 kWh/100km');
+        assert.strictEqual(unitsMod.formatEvEff(rNeg.evKmPerKwh, uMi, { isRegen: rNeg.evIsRegen }).value, '99+', 'reciprocal regen must show 99+ without div-by-zero');
+
+        const rZero = et.update({ speedKmh: 50, engineOn: false, hvKw: 0 }, 2000);
+        assert.strictEqual(unitsMod.formatEvEff(rZero.evKmPerKwh, uKwh, { isRegen: rZero.evIsRegen }).value, '0.0');
+
+        const rHigh = et.update({ speedKmh: 50, engineOn: false, hvKw: 50 }, 3000);
+        assert.strictEqual(rHigh.evIsRegen, false);
+        assert.strictEqual(unitsMod.formatEvEff(rHigh.evKmPerKwh, uKwh, { isRegen: rHigh.evIsRegen }).value, '99.9');
+
+        const rPark = et.update({ speedKmh: 0, engineOn: false, hvKw: -5 }, 4000);
+        assert.strictEqual(rPark.evIsRegen, false, 'parked must NOT fake regen');
+        assert.strictEqual(unitsMod.formatEvEff(rPark.evKmPerKwh, uKwh, { isRegen: rPark.evIsRegen }).value, '---');
+
+        const rMiss = et.update({ speedKmh: 50, engineOn: false, hvKw: null }, 5000);
+        assert.strictEqual(rMiss.evIsRegen, false);
+        assert.strictEqual(unitsMod.formatEvEff(rMiss.evKmPerKwh, uKwh, { isRegen: rMiss.evIsRegen }).value, '---');
+
+        // Early startup BEV detection without 3s delay
+        const vp = new VehicleProfile();
+        const evProf = vp.evaluate({ soc: 80, erangeKm: 320, rpm: 0 }, { vehicle: 'auto' }, uKwh, 1000);
+        assert.strictEqual(evProf.vehicleType, 'bev', 'BEV with erange & no ICE signals must be detected immediately');
+    });
+
+    await test('C053-Batch1-E: Pure FullView 4x4 anchor, BC page persistence, 6x6 equalizer & odometer', async () => {
+        const { OverlayRenderer } = require(path.join(APP_DIR, 'overlay_renderer'));
+        const { resolveRightWidgetPage } = require(path.join(APP_DIR, 'media_tracker'));
+        const { formatOdometer } = require(path.join(APP_DIR, 'units'));
+
+        // 1. Odometer formatting (0, positive km/mi, invalid)
+        assert.strictEqual(formatOdometer(0, { distUnit: 'km' }).text, '0 km');
+        assert.strictEqual(formatOdometer(12345, { distUnit: 'km' }).text, '12345 km');
+        assert.strictEqual(formatOdometer(100, { distUnit: 'mi' }).text, '62 mi');
+        assert.strictEqual(formatOdometer(null, { distUnit: 'km' }).text, '-- km');
+        assert.strictEqual(formatOdometer(16777215, { distUnit: 'km' }).text, '-- km');
+
+        // 2. BC page persistence & startup default (skips temporary alert/charging/junction3d/off)
+        const bcSet = { widgetMedia: true, widgetTrip: true, widgetTpms: true, bcDefaultPage: 'last', bcLastPage: 'tpms' };
+        assert.strictEqual(resolveRightWidgetPage(bcSet, { active: true, bcStep: 0 }, false, 0), 'tpms');
+        assert.strictEqual(resolveRightWidgetPage(Object.assign({}, bcSet, { bcDefaultPage: 'trip' }), { active: true, bcStep: 0 }, false, 0), 'trip');
+
+        // 3. Pure FullView 4x4 transparent panel anchor inside _fullviewHostRect (144,76,1632,540)
+        const r = new OverlayRenderer({ log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } });
+        r.isBench = true;
+        const persisted = [];
+        r.onStableBcPage = (p) => persisted.push(p);
+        const pureModel = {
+            units: { system: 'metric', tempUnit: 'C', speedUnit: 'kmh', distUnit: 'km', fuelEffUnit: 'l_100km', evEffUnit: 'kwh_100km', pressUnit: 'bar' },
+            profile: { vehicleType: 'ice', isEv: false, mode: 'gas_warm', isCold: false },
+            efficiency: {},
+            telemetry: { speedKmh: 0, rpm: 0, stage: 'P', odoKm: 24680, media: { active: true, title: 'Song', bcStep: 0 } },
+        };
+        const pureSettings = {
+            enabled: true, displayTarget: 'both', mapHostMode: 'fullview_dials',
+            widgetMedia: false, widgetTrip: false, widgetTpms: false,
+            belowSpeedLine1: 'off', belowSpeedLine2: 'off', gearDisplay: 'off',
+            cabinTempDisplay: false, brakeIndicator: 'off', cornerLeftDisplay: 'off', cornerRightDisplay: 'off',
+            hvSocGauge: false, clusterSpeedOverlay: 'off', clusterTurnCard: false, clusterEtaPill: false,
+        };
+        r.render(pureModel, pureSettings, 10000);
+        assert.strictEqual(r.lastSummary.fullviewAnchorActive, true, 'pure FullView must activate 4x4 anchor');
+        const anc = r.layers.fullview_anchor;
+        assert.ok(anc && anc.visible && anc.rect.w === 4 && anc.rect.h === 4, 'anchor must be 4x4 visible');
+        assert.ok(anc.rect.x >= 144 && anc.rect.x + 4 <= 144 + 1632 && anc.rect.y >= 76 && anc.rect.y + 4 <= 76 + 540, 'anchor must intersect _fullviewHostRect');
+        assert.ok(anc.cv.d.every((b) => b === 0), 'anchor RGBA must be all-zero transparent');
+
+        // Enabling any panel widget immediately hides 4x4 anchor; stepping BC persists stable page only
+        r.render(pureModel, Object.assign({}, pureSettings, { widgetMedia: true, widgetTrip: true }), 11000);
+        assert.strictEqual(r.lastSummary.fullviewAnchorActive, false);
+        assert.strictEqual(r.layers.fullview_anchor.visible, false);
+
+        // Step BC to 'trip' -> persists 'trip', and next tick with updated bcLastPage must NOT double-jump!
+        const bcDynSet = Object.assign({}, pureSettings, { widgetMedia: true, widgetTrip: true, widgetTpms: true, bcDefaultPage: 'last', bcLastPage: 'media' });
+        r.onStableBcPage = (p) => { persisted.push(p); bcDynSet.bcLastPage = p; };
+        pureModel.telemetry.media.bcStep = 1;
+        r.render(pureModel, bcDynSet, 12000);
+        assert.strictEqual(r.lastSummary.rightWidgetPage, 'trip');
+        assert.strictEqual(persisted[persisted.length - 1], 'trip');
+        r.render(pureModel, bcDynSet, 12500);
+        assert.strictEqual(r.lastSummary.rightWidgetPage, 'trip', 'persisting bcLastPage must NOT cause next-tick double-jump');
+        // Temporary alert override must NOT persist 'tpms'
+        pureModel.previewAlert = { id: 'tpms', severity: 'amber', seq: 1, title: 'LOW' };
+        pureModel.telemetry.media.bcStep = 1;
+        r.render(pureModel, bcDynSet, 13000);
+        assert.strictEqual(persisted.length, 1, 'temporary alert must NOT overwrite persisted bcLastPage');
+    });
+
+    await test('C053-Batch2-B: multi-rect dirty diffing, pixels=false prevBuf guard, GPU shader fallbacks & preload revocation', async () => {
+        const EventEmitter = require('events');
+        const { OverlayRenderer, diffDirtyRects } = require(path.join(APP_DIR, 'overlay_renderer'));
+
+        // 1. diffDirtyRects: sparse 2-corner update -> 2 rects; >16 rects -> <=16; dense -> null; pixel parity
+        const w = 120, h = 80;
+        const a = Buffer.alloc(w * h * 4, 0);
+        const b = Buffer.from(a);
+        b[0] = 255; b[3] = 255; // top-left pixel
+        b[((h - 1) * w + (w - 1)) * 4] = 200; b[((h - 1) * w + (w - 1)) * 4 + 3] = 255; // bottom-right pixel
+        const r2 = diffDirtyRects(a, b, w, h, 16);
+        assert.ok(Array.isArray(r2) && r2.length === 2, '2-corner diff must emit 2 dirty rects, got ' + (r2 && r2.length));
+
+        // >16 small scattered pixels -> merged down to <= 16
+        const c = Buffer.from(a);
+        for (let i = 0; i < 20; i++) {
+            const x = (i % 5) * 24;
+            const y = Math.floor(i / 5) * 20;
+            c[(y * w + x) * 4] = 123;
+            c[(y * w + x) * 4 + 3] = 255;
+        }
+        const rCap = diffDirtyRects(a, c, w, h, 16);
+        assert.ok(Array.isArray(rCap) && rCap.length <= 16 && rCap.length >= 1, 'scattered >16 must merge to <= 16');
+
+        // Dense diff (>78%) -> null (whole frame)
+        const d = Buffer.alloc(w * h * 4, 99);
+        assert.strictEqual(diffDirtyRects(a, d, w, h, 16), null, 'dense diff must fall back to whole frame');
+
+        // 2. pixels() === false must NOT advance prevBuf; accepted call advances prevBuf
+        const fakeCr = new EventEmitter();
+        let nextRef = 1;
+        let acceptPixels = false;
+        const pixelCalls = [];
+        const effectCalls = [];
+        const uniformCalls = [];
+        const animateCalls = [];
+        const setCalls = [];
+        const dropCalls = [];
+        fakeCr.ready = true;
+        fakeCr.hostLayers = true;
+        fakeCr.hostMask = true;
+        fakeCr.renderState = true;
+        fakeCr.texts = false;
+        fakeCr.preload = true;
+        fakeCr.layers = new Map();
+        fakeCr.connect = () => {};
+        fakeCr.close = () => {};
+        fakeCr.host = () => {};
+        fakeCr.unhost = () => {};
+        fakeCr.image = (opts) => { const ref = nextRef++; fakeCr.layers.set(ref, { opts, have: false }); return ref; };
+        fakeCr.effect = (opts) => { const ref = nextRef++; effectCalls.push({ ref, opts }); fakeCr.layers.set(ref, { opts }); return ref; };
+        fakeCr.uniform = (ref, name, v) => { uniformCalls.push({ ref, name, v }); };
+        fakeCr.animate = (ref, opts) => { animateCalls.push({ ref, opts }); return 1; };
+        fakeCr.set = (ref, opts) => { setCalls.push({ ref, opts }); };
+        fakeCr.drop = (ref) => { dropCalls.push(ref); fakeCr.layers.delete(ref); };
+        fakeCr.pixels = (ref, rects, px) => {
+            pixelCalls.push({ ref, rects, len: px.length, ok: acceptPixels });
+            return acceptPixels;
+        };
+
+        const r = new OverlayRenderer({ log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } });
+        r.isBench = true;
+        r.cr = fakeCr;
+        r.ready = true;
+        r.connected = true;
+        r.crHostLayers = true;
+        r.crHostMask = true;
+        r.crRenderState = true;
+        // Wire layer error handler as connect() does
+        fakeCr.on('layer', (ref, state) => {
+            if (state === 'error' && r._mediaProgGpu && ref === r._mediaProgGpu.ref) {
+                r._mediaProgGpuFailed = true; r.effectStats.progFallbacks++; r._dropMediaProgGpu(); r.lastRightWidgetKey = ''; r._lastMediaStaticKey = '';
+            }
+            if (state === 'error' && r._brakeGpu && ref === r._brakeGpu.ref) {
+                r._brakeGpuFailed = true; r.effectStats.brakeFallbacks++; r._dropBrakeGpu();
+            }
+        });
+
+        const baseM = {
+            units: { system: 'metric', tempUnit: 'C', speedUnit: 'kmh', distUnit: 'km', fuelEffUnit: 'l_100km', evEffUnit: 'kwh_100km', pressUnit: 'bar' },
+            profile: { vehicleType: 'ice', isEv: false, mode: 'gas_warm', isCold: false },
+            efficiency: {},
+            telemetry: {
+                speedKmh: 50, rpm: 1800, stage: 'D', gear: 3, brakeBar: 20,
+                media: { active: true, playing: true, title: 'Track A', artist: 'Artist', totalSec: 200, elapsedSec: 50, remainSec: 150, frac: 0.25, bcStep: 0 },
+            },
+        };
+        const baseS = { enabled: true, displayTarget: 'both', mapHostMode: 'fullview_dials', widgetMedia: true, widgetTrip: true, brakeIndicator: 'bar_only' };
+
+        // Rejected pixels -> prevBuf stays null
+        acceptPixels = false;
+        r.render(baseM, baseS, 10000);
+        assert.strictEqual(r.layers.right_widget.prevBuf, null, 'rejected cr.pixels() must NOT populate prevBuf');
+        assert.ok(effectCalls.length >= 2, 'GPU progress bar & brake rail effects must be created');
+        assert.ok(uniformCalls.some((u) => u.name === 'u_prog'), 'u_prog uniform must be sent');
+        assert.ok(uniformCalls.some((u) => u.name === 'u_brake'), 'u_brake uniform must be sent');
+
+        // Accepted pixels -> prevBuf populated
+        acceptPixels = true;
+        r.render(baseM, baseS, 10500);
+        assert.ok(r.layers.right_widget.prevBuf !== null, 'accepted cr.pixels() must populate prevBuf');
+
+        // BC page switch triggers short-lived BC pagination dots + animate
+        baseM.telemetry.media.bcStep = 1;
+        r.render(baseM, baseS, 11000);
+        assert.ok(uniformCalls.some((u) => u.name === 'u_dots'), 'BC page switch must trigger u_dots');
+        assert.ok(animateCalls.some((a) => a.opts && a.opts.property === 'opacity'), 'BC dots must animate opacity fade-out');
+
+        // Layer error on media progress shader falls back ONLY media progress to CPU, keeping brake shader alive
+        const progRef = r._mediaProgGpu.ref;
+        fakeCr.emit('layer', progRef, 'error', 'compile');
+        assert.strictEqual(r._mediaProgGpuFailed, true);
+        assert.strictEqual(r.effectStats.progFallbacks, 1);
+        assert.strictEqual(r._brakeGpuFailed, false, 'per-item fallback must NOT disable unrelated brake shader');
+
+        // Short-term preload on phoneCallYield activates preload:true and revokes immediately on sleep
+        baseM.telemetry.callActive = true;
+        r.render(baseM, baseS, 12000);
+        assert.strictEqual(r._panelPreloadActive, true, 'short phoneCallYield must activate preload');
+        assert.ok(setCalls.some((s) => s.opts && s.opts.preload === true), 'cr.set({preload:true}) must be sent');
+        baseM.telemetry.carLocked = true;
+        r.render(baseM, baseS, 12500);
+        assert.strictEqual(r._panelPreloadActive, false, 'sleep must immediately revoke preload');
+        assert.ok(setCalls.some((s) => s.opts && s.opts.preload === false), 'cr.set({preload:false}) must be sent on sleep');
+        r.close();
+    });
+
+    await test('C053-Batch2-F: HUD pure background ctl.sock send, restart replay, older WOC silent fallback & sleep guard', async () => {
+        const net = require('net');
+        const { OverlayRenderer } = require(path.join(APP_DIR, 'overlay_renderer'));
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-hudf-'));
+        const statusPath = path.join(tmp, 'status.json');
+        const ctlPath = process.platform === 'win32'
+            ? ('\\\\.\\pipe\\cockpit-hudf-' + process.pid + '-' + Date.now())
+            : path.join(tmp, 'ctl.sock');
+        const received = [];
+        const srv = net.createServer((c) => {
+            let buf = '';
+            c.on('data', (d) => { buf += d.toString('utf8'); });
+            c.on('end', () => { if (buf.trim()) received.push(buf.trim()); });
+        });
+        await new Promise((res) => srv.listen(ctlPath, res));
+        try {
+            const r = new OverlayRenderer({
+                log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
+                wazeStatusPath: statusPath,
+                wazeCtlPath: ctlPath,
+            });
+            r.isBench = true;
+            const mkM = (sleeping) => ({
+                units: { system: 'metric', tempUnit: 'C', speedUnit: 'kmh', distUnit: 'km', fuelEffUnit: 'l_100km', evEffUnit: 'kwh_100km', pressUnit: 'bar' },
+                profile: { vehicleType: 'ice', isEv: false, mode: 'gas_warm', isCold: false },
+                efficiency: {},
+                telemetry: { speedKmh: 0, rpm: 0, carLocked: Boolean(sleeping) },
+            });
+
+            const waitLen = async (n) => {
+                const deadline = Date.now() + 1000;
+                while (received.length < n && Date.now() < deadline) {
+                    await new Promise((res) => setTimeout(res, 15));
+                }
+            };
+
+            // 1. Older WOC without hud_filter field -> ZERO ctl commands sent
+            fs.writeFileSync(statusPath, JSON.stringify({ state: 'showing', target: 'map', turn_card: 'off' }));
+            r.render(mkM(false), { enabled: true, hudNavMode: 'map_projection', hudMapPureFilter: true }, 1000);
+            await new Promise((res) => setTimeout(res, 50));
+            assert.strictEqual(received.length, 0, 'older WOC omitting hud_filter must not receive commands');
+
+            // 2. Supported WOC 2.9.16 reporting hud_filter:"off" -> sends mode:"pure"
+            fs.writeFileSync(statusPath, JSON.stringify({ state: 'showing', target: 'map', turn_card: 'off', hud_filter: 'off' }));
+            r.render(mkM(false), { enabled: true, hudNavMode: 'map_projection', hudMapPureFilter: true }, 2000);
+            await waitLen(1);
+            assert.strictEqual(received.length, 1);
+            assert.strictEqual(JSON.parse(received[0]).cmd, 'hud_filter');
+            assert.strictEqual(JSON.parse(received[0]).mode, 'pure');
+
+            // 3. Sleeping must NOT send commands even on mismatch
+            r.render(mkM(true), { enabled: true, hudNavMode: 'map_projection', hudMapPureFilter: false }, 6000);
+            await new Promise((res) => setTimeout(res, 50));
+            assert.strictEqual(received.length, 1, 'sleeping must NOT send ctl.sock commands');
+
+            // 4. Wake + user disables -> sends mode:"off"
+            fs.writeFileSync(statusPath, JSON.stringify({ state: 'showing', target: 'map', turn_card: 'off', hud_filter: 'pure' }));
+            r.render(mkM(false), { enabled: true, hudNavMode: 'map_projection', hudMapPureFilter: false }, 7000);
+            await waitLen(2);
+            assert.strictEqual(received.length, 2);
+            assert.strictEqual(JSON.parse(received[1]).mode, 'off');
+            r.close();
+        } finally {
+            await new Promise((res) => srv.close(() => res()));
+            fs.rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+
+    await test('C053-PlanA: WOC HUD ctl.sock takeover, OEM-safe presets, anti-loop & HUD coexist zero-overlap layout', async () => {
+        const net = require('net');
+        const { OverlayRenderer, resolveWocHudPreset } = require(path.join(APP_DIR, 'overlay_renderer'));
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-huda-'));
+        const statusPath = path.join(tmp, 'status.json');
+        const ctlPath = process.platform === 'win32'
+            ? ('\\\\.\\pipe\\cockpit-huda-' + process.pid + '-' + Date.now())
+            : path.join(tmp, 'ctl.sock');
+        const received = [];
+        const srv = net.createServer((c) => {
+            let buf = '';
+            c.on('data', (d) => { buf += d.toString('utf8'); });
+            c.on('end', () => { if (buf.trim()) received.push(buf.trim()); });
+        });
+        await new Promise((res) => srv.listen(ctlPath, res));
+        try {
+            // Verify 4-tier OEM keep-out preset geometry on 800x480 HUD
+            const pStd = resolveWocHudPreset('standard', 0, 0);
+            const pLarge = resolveWocHudPreset('large', 0, 0);
+            const pWide = resolveWocHudPreset('wide', 0, 0);
+            const pXl = resolveWocHudPreset('xlarge', 0, 0);
+            assert.strictEqual(pStd.pct, 36);
+            assert.strictEqual(pStd.x, 408);
+            assert.strictEqual(pStd.y, 204);
+            assert.strictEqual(pStd.dx, 152);
+            assert.strictEqual(pStd.dy, 27);
+            assert(pStd.x > 404 && pStd.x + pStd.w <= 704 && pStd.y >= 180 && pStd.y + pStd.h <= 388, 'standard preset strictly clears OEM keep-out (x>404)');
+            assert(pLarge.pct === 41 && pLarge.x === 376 && pLarge.y >= 180 && pLarge.x + pLarge.w <= 704);
+            assert(pWide.pct === 48 && pWide.x === 320 && pWide.y >= 180 && pWide.x + pWide.w <= 704);
+            assert(pXl.pct === 56 && pXl.x === 256 && pXl.y === 180 && pXl.x + pXl.w === 704 && pXl.y + pXl.h <= 388);
+
+            const r = new OverlayRenderer({
+                log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
+                wazeStatusPath: statusPath,
+                wazeCtlPath: ctlPath,
+            });
+            r.isBench = true;
+            const mkModel = (opts) => {
+                const o = opts || {};
+                return {
+                    units: { system: 'metric', tempUnit: 'C', speedUnit: 'kmh', distUnit: 'km', fuelEffUnit: 'l_100km', evEffUnit: 'kwh_100km', pressUnit: 'bar' },
+                    profile: { vehicleType: 'ice', isEv: false, mode: 'gas_warm', isCold: false },
+                    efficiency: {},
+                    telemetry: {
+                        speedKmh: 45,
+                        rpm: 1600,
+                        carLocked: Boolean(o.sleeping),
+                        driveMode: o.sport ? 'sport' : 'comfort',
+                        callRinging: Boolean(o.callRinging),
+                        hudNav: {
+                            routeActive: Boolean(o.routeActive),
+                            guide: o.routeActive ? 'CarPlay' : null,
+                            wocHudShowing: Boolean(o.wocHudShowing),
+                            popupSlot: o.popupSlot || '',
+                            show: o.routeActive ? {
+                                dir: 'RIGHT',
+                                dist: '350',
+                                unit: 'm',
+                                road: '芙蓉西路',
+                                exitBadge: '14B',
+                                lanes: { lanes: [{ dirs: ['STRAIGHT_ON'], active: false }, { dirs: ['RIGHT'], active: true }] },
+                            } : null,
+                            eta: o.routeActive ? { text: '18:38', remainSec: 360, remainMeters: 3200 } : null,
+                        },
+                    },
+                    cidVision: {
+                        app: 'amap',
+                        junction: { active: true, hash: 'j1', w: 120, h: 90, rgba: Buffer.alloc(120 * 90 * 4, 200) },
+                        lane: { active: true, hash: 'l1', w: 160, h: 40, rgba: Buffer.alloc(160 * 40 * 4, 200) },
+                    },
+                };
+            };
+            const waitLen = async (n) => {
+                const deadline = Date.now() + 1000;
+                while (received.length < n && Date.now() < deadline) {
+                    await new Promise((res) => setTimeout(res, 15));
+                }
+            };
+
+            // 1. Old WOC without `hud` field -> silent no-op
+            fs.writeFileSync(statusPath, JSON.stringify({ state: 'showing', target: 'map' }));
+            r.render(mkModel({ routeActive: true }), { enabled: true, displayTarget: 'both', hudNavMode: 'map_projection', hudMapMode: 'always' }, 1000);
+            await new Promise((res) => setTimeout(res, 40));
+            assert.strictEqual(received.length, 0, 'older WOC omitting hud field must not receive hud ctl commands');
+
+            // 2. hudNavMode='map_projection' -> sends exact OEM-safe standard preset & hud_keep_shown='0'
+            fs.writeFileSync(statusPath, JSON.stringify({ state: 'showing', target: 'map', hud: 0, hud_state: 'off', hud_width_pct: 0, hud_x: 0, hud_y: 0, hud_keep_shown: 0 }));
+            r.render(mkModel({ routeActive: false }), { enabled: true, displayTarget: 'both', hudNavMode: 'map_projection', hudMapMode: 'always', hudMapSize: 'standard' }, 2000);
+            await waitLen(1);
+            const c1 = JSON.parse(received[0]);
+            assert.strictEqual(c1.cmd, 'hud');
+            assert.strictEqual(c1.on, '1');
+            assert.strictEqual(c1.hud_width_pct, '36');
+            assert.strictEqual(c1.hud_x, '152');
+            assert.strictEqual(c1.hud_y, '27');
+            assert.strictEqual(c1.hud_keep_shown, '0', 'hud_keep_shown must stay 0 so OEM popups take priority');
+
+            // 3. Anti-loop guard: if WOC reports clamped coords with hud=1, max 2 sends then silent
+            fs.writeFileSync(statusPath, JSON.stringify({ state: 'showing', target: 'map', hud: 1, hud_state: 'showing', hud_width_pct: 36, hud_x: 100, hud_y: 20, hud_keep_shown: 0 }));
+            r.render(mkModel({ routeActive: false, wocHudShowing: true }), { enabled: true, displayTarget: 'both', hudNavMode: 'map_projection', hudMapMode: 'always', hudMapSize: 'standard' }, 5500);
+            await waitLen(2);
+            assert.strictEqual(received.length, 2, '2nd attempt allowed on mismatch');
+            r.render(mkModel({ routeActive: false, wocHudShowing: true }), { enabled: true, displayTarget: 'both', hudNavMode: 'map_projection', hudMapMode: 'always', hudMapSize: 'standard' }, 9000);
+            await new Promise((res) => setTimeout(res, 40));
+            assert.strictEqual(received.length, 2, 'anti-loop must stop after 2 retries on hardware-clamped coords');
+
+            // 4. nav_only without route -> turns WOC HUD off; Sleep -> silent
+            r.render(mkModel({ routeActive: false, wocHudShowing: true }), { enabled: true, displayTarget: 'both', hudNavMode: 'map_projection', hudMapMode: 'nav_only' }, 12500);
+            await waitLen(3);
+            assert.strictEqual(JSON.parse(received[2]).on, '0');
+            r.render(mkModel({ routeActive: true, sleeping: true }), { enabled: true, displayTarget: 'both', hudNavMode: 'map_projection', hudMapMode: 'always' }, 16000);
+            await new Promise((res) => setTimeout(res, 40));
+            assert.strictEqual(received.length, 3, 'sleeping must send zero ctl commands');
+
+            // 5. Coexist layout with left telemetry ON -> hud_nav at x>=406, w=272, y+h<=174; zero overlap with OEM ACC & WOC map
+            fs.writeFileSync(statusPath, JSON.stringify({ state: 'showing', target: 'map', hud: 1, hud_state: 'showing', hud_width_pct: 36, hud_x: 152, hud_y: 27, hud_keep_shown: 0 }));
+            r.render(mkModel({ routeActive: true, wocHudShowing: true }), {
+                enabled: true, displayTarget: 'both', hudNavMode: 'map_projection',
+                hudMapMode: 'always', hudMapSize: 'standard', hudMapNavOverlay: true,
+                hudShowVitals: true, hudLine1: 'efficiency_gear', hudShowRoad: true, hudShowTurn: true,
+            }, 20000);
+            assert.strictEqual(r.lastSummary.wocHudCoexist, true);
+            assert.strictEqual(r.layers.hud_nav.visible, true, 'hud_nav must show in coexist top bar mode');
+            assert.strictEqual(r.layers.hud_nav.rect.w, 272);
+            assert(r.layers.hud_nav.rect.x >= 406, 'must clear left hud_main (x<=404)');
+            assert(r.layers.hud_nav.rect.y + r.layers.hud_nav.rect.h <= 174, 'must stay strictly above OEM ACC (202) and WOC map (180)');
+            assert(r.layers.hud_nav.rect.y + r.layers.hud_nav.rect.h < r.lastSummary.wocHudTargetRect.y, 'must not overlap WOC HUD map below');
+            assert.strictEqual(Boolean(r.layers.hud_road && r.layers.hud_road.visible), false, 'hud_road folded into top strip');
+            assert.strictEqual(Boolean(r.layers.hud_junction && r.layers.hud_junction.visible), false, 'CID junction suppressed over WOC HUD map');
+            assert.strictEqual(Boolean(r.layers.hud_cid_lane && r.layers.hud_cid_lane.visible), false, 'CID lane bar suppressed over WOC HUD map');
+
+            // 6. Coexist layout with left telemetry OFF + xlarge (56%) -> hud_nav expands to w=364 with ETA column, still y+h<=174 (< 180 map top!)
+            r.render(mkModel({ routeActive: true, wocHudShowing: true }), {
+                enabled: true, displayTarget: 'both', hudNavMode: 'map_projection',
+                hudMapMode: 'always', hudMapSize: 'xlarge', hudMapNavOverlay: true,
+                hudShowVitals: false, hudHeadway: 'off', hudShowRoad: true, hudShowTurn: true,
+            }, 24000);
+            assert.strictEqual(r.layers.hud_nav.visible, true);
+            assert.strictEqual(r.layers.hud_nav.rect.w, 364, 'expands to wide ETA bar when left telemetry is off');
+            assert(r.layers.hud_nav.rect.y + r.layers.hud_nav.rect.h <= 174, 'wide bar still >=28px above OEM ACC (202)');
+            assert(r.layers.hud_nav.rect.y + r.layers.hud_nav.rect.h < r.lastSummary.wocHudTargetRect.y, 'wide bar still strictly above xlarge 56% map top (180)');
+
+            // 7. hudMapNavOverlay=false hides hud_nav; popup yields HUD; switching back to own_nav_minimap turns WOC HUD off
+            r.render(mkModel({ routeActive: true, wocHudShowing: true }), {
+                enabled: true, displayTarget: 'both', hudNavMode: 'map_projection',
+                hudMapMode: 'always', hudMapNavOverlay: false,
+            }, 28000);
+            assert.strictEqual(r.layers.hud_nav.visible, false);
+            r.render(mkModel({ routeActive: true, wocHudShowing: true, popupSlot: '0x301' }), {
+                enabled: true, displayTarget: 'both', hudNavMode: 'map_projection',
+                hudMapMode: 'always', hudMapNavOverlay: true,
+            }, 32000);
+            assert.strictEqual(r.layers.hud_nav.visible, false, 'OEM HUD popup must yield hud_nav');
+            r.render(mkModel({ routeActive: true, wocHudShowing: true }), {
+                enabled: true, displayTarget: 'both', hudNavMode: 'own_nav_minimap',
+            }, 36000);
+            await waitLen(5);
+            assert.strictEqual(JSON.parse(received[received.length - 1]).on, '0', 'leaving map_projection must turn WOC HUD off');
+
+            r.close();
+        } finally {
+            await new Promise((res) => srv.close(() => res()));
+            fs.rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+
+    await test('C053-T063: P1-1..P1-5 & P2-1..P2-5 targeted behavior regressions', async () => {
+        const net = require('net');
+        const { Diag } = require(path.join(KIT_RT, 'diag'));
+        const { decodeCarUnits } = require(path.join(APP_DIR, 'units'));
+        const { SignalHub, driveModeOf } = require(path.join(APP_DIR, 'signals'));
+        const { OverlayRenderer, diffDirtyRects } = require(path.join(APP_DIR, 'overlay_renderer'));
+        const { DriverProfileStore } = require(path.join(APP_DIR, 'driver_profile'));
+
+        // P1-1: POWERDOWN (7) is explicit sleep in both Diag (preserving 50->7 offSince) and SignalHub
+        {
+            const h = {};
+            let powerCb = null;
+            let sentCalls = 0;
+            const fakeSig = {
+                watch(iface, inst, map) {
+                    if (iface.indexOf('VehicleCondition') >= 0) Object.assign(h, map);
+                    if (iface.indexOf('Lifecycle') >= 0) powerCb = map.powerStateDetailed;
+                    return Promise.resolve({ stop() {} });
+                },
+                proxy() { return Promise.resolve({}); },
+                call() { sentCalls++; return Promise.resolve({ errorCode: 'NO_ERROR' }); },
+                on() { return Promise.resolve(); },
+                onAvailable() { return Promise.resolve(); },
+            };
+            const realNow = Date.now;
+            let now = 2000000;
+            Date.now = () => now;
+            try {
+                const d = new Diag(fakeSig, { info() {}, warn() {}, error() {} });
+                await d.init();
+                h.VehicleCondition({ statusConditionVehicle: 7 });
+                powerCb(50);
+                now += 61000;
+                assert.strictEqual(await d.send(0x12, [0x22, 0x00, 0x01]), 'NO_ERROR', '50 with ignition 7 stays awake');
+                powerCb(7);
+                assert.strictEqual(await d.send(0x12, [0x22, 0x00, 0x01]), 'PARKED_HELD', '50->7 holds immediately (offSince preserved)');
+                powerCb('POWERDOWN_MODE_USER_OFF');
+                assert.strictEqual(await d.send(0x12, [0x22, 0x00, 0x01]), 'PARKED_HELD');
+                powerCb(9);
+                assert.strictEqual(await d.send(0x12, [0x22, 0x00, 0x01]), 'PARKED_HELD');
+                powerCb(99);
+                assert.strictEqual(await d.send(0x12, [0x22, 0x00, 0x01]), 'NO_ERROR', '99 recovers diagnostics');
+                assert.strictEqual(sentCalls, 2);
+            } finally { Date.now = realNow; }
+
+            const shHandlers = {};
+            const sh = new SignalHub({
+                signals: {
+                    watch(iface, inst, map) {
+                        if (iface.indexOf('Lifecycle') >= 0) shHandlers.power = map.powerStateDetailed;
+                        if (iface.indexOf('FES') >= 0) shHandlers.fes = map.statusFESVehicleDynamicSwitchHMI;
+                        if (iface.indexOf('KombiIF') >= 0) {
+                            shHandlers.bcA = map.statusBordcomputerElectricData;
+                            shHandlers.bcB = map.statusConsumptionAverageElectricVehicle;
+                        }
+                        return Promise.resolve({ stop() {} });
+                    },
+                },
+                log: { info() {}, warn() {}, error() {} },
+            });
+            sh.live.carLocked = false;
+            sh.live.speedKmh = 12;
+            sh.start();
+            const seq = [];
+            [99, 50, 7, 'POWERDOWN_MODE_USER_OFF', 99, 9].forEach((v) => {
+                shHandlers.power(v);
+                seq.push(sh.isSleeping());
+            });
+            assert.deepStrictEqual(seq, [false, false, true, true, false, true], 'SignalHub 7 and POWERDOWN_MODE_USER_OFF must both sleep');
+
+            // P1-2: Exact BMW 12218 FES 4->11->15->17->20->4->23 mapping & revocation
+            const modes = [];
+            const brackets = [];
+            [4, 11, 15, 17, 20, 4, 23].forEach((code) => {
+                shHandlers.fes({ actualValueModeDrivingExperience: code });
+                modes.push(sh.live.driveMode);
+                brackets.push(sh.live.mSportBracketActive);
+            });
+            assert.deepStrictEqual(modes, ['comfort', 'offroad', 'sport', 'comfort', 'comfort', 'comfort', 'sport']);
+            assert.deepStrictEqual(brackets, [false, false, false, false, false, false, true]);
+            assert.strictEqual(driveModeOf('OFFROAD_ICE'), 'offroad');
+            shHandlers.fes({ actualValueModeDrivingExperience: 'OFFROAD_ICE' });
+            assert.strictEqual(sh.live.driveMode, 'offroad');
+            assert.strictEqual(sh.live.mSportBracketActive, false);
+
+            // P2-2: BMW 12218 double-underscore EV units + independent A/B KombiIF EV average channels
+            assert.strictEqual(decodeCarUnits({ unitOfMeasurementConsumptionElectric: 'KWH__S__100KM' }).evEffUnit, 'kwh_100km');
+            assert.strictEqual(decodeCarUnits({ unitOfMeasurementConsumptionElectric: 'MI__S__KWH' }).evEffUnit, 'mi_kwh');
+            assert.strictEqual(decodeCarUnits({ unitOfMeasurementConsumptionElectric: 'KM__S__KWH' }).evEffUnit, 'km_kwh');
+            assert.strictEqual(decodeCarUnits({ unitOfMeasurementConsumptionElectric: 'WH__S__KM' }).evEffUnit, 'wh_km');
+            assert.strictEqual(decodeCarUnits({ unitOfMeasurementConsumptionElectric: 'WH__S__MI' }).evEffUnit, 'wh_mi');
+            assert.strictEqual(decodeCarUnits({ unitOfMeasurementConsumptionElectric: 'KWH_PER_100MI' }).evEffUnit, 'kwh_100mi');
+            shHandlers.bcA({ consumptionAverageElectricBC1: 200, statusUnitOfMeasurementConsumptionElectricBC: 1, commaPositionValueBC: 1 });
+            assert(Math.abs(sh.live.bcEvKmPerKwh - 5) < 0.01);
+            shHandlers.bcB({ consumptionAverageElectricVehicleBC1: 4095, unitOfMeasurementConsumptionElectricVehicleBC: 1 });
+            assert(Math.abs(sh.live.bcEvKmPerKwh - 5) < 0.01, 'invalid B must NOT wipe valid A');
+            shHandlers.bcA({ consumptionAverageElectricBC1: 0, statusUnitOfMeasurementConsumptionElectricBC: 1, commaPositionValueBC: 1 });
+            assert.strictEqual(sh.live.bcEvKmPerKwh, undefined, 'A=0 clears A when B is also invalid');
+            shHandlers.bcB({ consumptionAverageElectricVehicleBC1: 250, unitOfMeasurementConsumptionElectricVehicleBC: 1 });
+            assert(Math.abs(sh.live.bcEvKmPerKwh - 4) < 0.01);
+            shHandlers.bcA({ consumptionAverageElectricBC1: 4095, statusUnitOfMeasurementConsumptionElectricBC: 1, commaPositionValueBC: 1 });
+            assert(Math.abs(sh.live.bcEvKmPerKwh - 4) < 0.01, 'invalid A must NOT wipe valid B');
+            sh.stop();
+        }
+
+        // P1-4, P1-5, P2-1, P2-4
+        {
+            const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-t063-woc-'));
+            const statusPath = path.join(tmp, 'status.json');
+            const ctlPath = process.platform === 'win32'
+                ? ('\\\\.\\pipe\\cockpit-t063-' + process.pid + '-' + Date.now())
+                : path.join(tmp, 'ctl.sock');
+            const conns = [];
+            const srv = net.createServer((c) => {
+                let buf = '';
+                c.on('data', (d) => { buf += d.toString('utf8'); });
+                c.on('end', () => { if (buf.trim()) conns.push(buf.trim().split('\n').map((l) => JSON.parse(l))); });
+            });
+            await new Promise((res) => srv.listen(ctlPath, res));
+            try {
+                const r = new OverlayRenderer({ log: { info() {}, warn() {}, error() {}, debug() {} }, wazeStatusPath: statusPath, wazeCtlPath: ctlPath });
+                r.isBench = true;
+                const mkM = () => ({
+                    units: { system: 'metric', tempUnit: 'C', speedUnit: 'kmh', distUnit: 'km', fuelEffUnit: 'l_100km', evEffUnit: 'kwh_100km', pressUnit: 'bar' },
+                    profile: { vehicleType: 'ice', isEv: false, mode: 'gas_warm', isCold: false },
+                    efficiency: {},
+                    telemetry: { speedKmh: 30, rpm: 1500, hudNav: { routeActive: true, wocHudShowing: true, show: { kind: 'turn', dir: 'RIGHT', dist: '350', unit: 'm', road: 'Test Rd' }, eta: { text: '18:38', remainSec: 360, remainMeters: 3200 } } },
+                });
+                fs.writeFileSync(statusPath, JSON.stringify({ state: 'showing', target: 'map', hud: 1, hud_state: 'showing', hud_width_pct: 40, hud_x: 0, hud_y: 0, hud_keep_shown: 0, hud_filter: 'off' }));
+                r.render(mkM(), { enabled: false }, 1000);
+                r.render(mkM(), { enabled: true, displayTarget: 'cluster' }, 5000);
+                r.render(mkM(), { enabled: true, displayTarget: 'both', hudNavMode: 'own_nav_minimap' }, 9000);
+                await new Promise((res) => setTimeout(res, 50));
+                assert.strictEqual(conns.length, 0, 'unmanaged cold start must NEVER turn off external WOC HUD');
+
+                fs.writeFileSync(statusPath, JSON.stringify({ state: 'showing', target: 'map', hud: 0, hud_state: 'off', hud_width_pct: 0, hud_x: 0, hud_y: 0, hud_keep_shown: 0, hud_filter: 'off' }));
+                for (let k = 0; k < 5; k++) {
+                    r.render(mkM(), { enabled: true, displayTarget: 'both', hudNavMode: 'map_projection', hudMapMode: 'always', hudMapSize: 'standard', hudMapPureFilter: true }, 13000 + k * 3500);
+                    await new Promise((res) => setTimeout(res, 25));
+                }
+                assert.strictEqual(conns.length, 2, 'unconfirmed ON+filter must stop after 2 bounded attempts');
+                assert.strictEqual(conns[0].length, 2, 'hud + hud_filter must share ONE ctl.sock connection');
+                assert.strictEqual(conns[0][0].cmd, 'hud');
+                assert.strictEqual(conns[0][1].cmd, 'hud_filter');
+
+                const mEta = mkM();
+                const cfgEta = { enabled: true, displayTarget: 'both', hudNavMode: 'map_projection', hudMapMode: 'always', hudMapNavOverlay: true, hudShowVitals: false, hudHeadway: 'off', hudShowRoad: true, hudShowTurn: true };
+                r.render(mEta, cfgEta, 40000);
+                const snap1 = Buffer.from(r.layers.hud_nav.cv.d);
+                r.renderHudNavFast(mEta.telemetry.hudNav, cfgEta);
+                const snap2 = Buffer.from(r.layers.hud_nav.cv.d);
+                assert.strictEqual(snap1.equals(snap2), true, 'renderHudNavFast must NOT erase top ETA');
+
+                const bA = Buffer.alloc(536 * 520 * 4);
+                const bB = Buffer.alloc(536 * 520 * 4);
+                for (let i = 0; i < 512; i++) {
+                    const yy = (i >> 4) * 5;
+                    const xx = (i & 15) * 20;
+                    bB[(yy * 536 + xx) * 4] = 255;
+                }
+                const t0 = Date.now();
+                assert.strictEqual(diffDirtyRects(bA, bB, 536, 520, 16), null, 'fragmented >64 rects must early-out to whole frame');
+                assert(Date.now() - t0 < 50, 'early-out must be fast (<50ms)');
+
+                r.cr = { preload: true, set() {}, pixels() { return false; }, drop() {} };
+                r.ready = true;
+                r.layers.right_widget = { ref: 99, visible: true, rect: { x: 0, y: 0, w: 4, h: 4 }, cv: { d: new Uint8Array(64) }, prevBuf: null };
+                r._uploadRect('right_widget', { x: 0, y: 0, w: 4, h: 4 });
+                assert.strictEqual(r.layers.right_widget.prevBuf, null, '_uploadRect must NOT latch prevBuf when first pixels() returns false');
+                r._syncPanelPreload(true, 1000);
+                assert.strictEqual(r._panelPreloadActive, true);
+                r._syncPanelPreload(true, 16001);
+                assert.strictEqual(r._panelPreloadActive, false, 'preload expires after 15s');
+                r._syncPanelPreload(true, 16251);
+                assert.strictEqual(r._panelPreloadActive, false, 'continuous yield must NOT re-enable preload after expiry');
+                r._syncPanelPreload(false, 17000);
+                r._syncPanelPreload(true, 18000);
+                assert.strictEqual(r._panelPreloadActive, true, 'new yield after ending re-enables preload');
+
+                r.cr = null;
+                r.hostModeActive = 'fullview_dials';
+                r.render(Object.assign(mkM(), {
+                    telemetry: { speedKmh: 20, rpm: 1200, cabinTempC: 22, hvacMode: 'ac' },
+                }), {
+                    enabled: true, displayTarget: 'cluster', mapHostMode: 'fullview_dials',
+                    clusterSpeedOverlay: 'off', widgetMedia: false, widgetTrip: false, widgetTpms: false,
+                    cornerLeftDisplay: 'off', cornerRightDisplay: 'off', hvSocGauge: false,
+                    cabinTempDisplay: true, clusterTurnCard: false, clusterEtaPill: false, amapLaneOutput: 'off',
+                }, 45000);
+                assert.strictEqual(r.lastSummary.fullviewAnchorActive, true, 'cabin_temp outside host rect must keep fullview_anchor active');
+                r.close();
+            } finally {
+                await new Promise((res) => srv.close(() => res()));
+                fs.rmSync(tmp, { recursive: true, force: true });
+            }
+        }
+
+        // P2-3: DriverProfileStore restores/clears bcLastPage + resetBcProfileAnchor re-anchors bcBase
+        {
+            const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-t063-prof-'));
+            try {
+                const appSpec = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'app.json'), 'utf8'));
+                const settingsObj = { schema: appSpec.settings, values: { bcDefaultPage: 'last', bcLastPage: 'trip', widgetMedia: true, widgetTrip: true, widgetTpms: true } };
+                const store = new DriverProfileStore({ settings: settingsObj, dataDir: tmp, log: { info() {}, warn() {}, error() {} } });
+                store._applyValuesToSettings({ bcDefaultPage: 'last', bcLastPage: 'tpms', widgetMedia: true, widgetTrip: true, widgetTpms: true }, true);
+                assert.strictEqual(settingsObj.values.bcLastPage, 'tpms', 'saved bcLastPage must restore on profile switch');
+                store._applyValuesToSettings({ bcDefaultPage: 'last', widgetMedia: true, widgetTrip: true, widgetTpms: true }, true);
+                assert.strictEqual(settingsObj.values.bcLastPage, undefined, 'old profile without bcLastPage must NOT inherit previous driver page');
+
+                const rBc = new OverlayRenderer({ allowPanel: true, log: { info() {}, warn() {}, error() {} } });
+                rBc.resetBcProfileAnchor();
+                rBc.render({
+                    units: { system: 'metric', tempUnit: 'C', speedUnit: 'kmh', distUnit: 'km', fuelEffUnit: 'l_100km', evEffUnit: 'kwh_100km', pressUnit: 'bar' },
+                    profile: { vehicleType: 'ice', isEv: false, mode: 'gas_warm', isCold: false },
+                    efficiency: {},
+                    telemetry: { speedKmh: 20, rpm: 1200, media: { bcStep: 5 } },
+                }, { enabled: true, displayTarget: 'cluster', bcDefaultPage: 'last', bcLastPage: 'tpms', widgetMedia: true, widgetTrip: true, widgetTpms: true }, 1000);
+                assert.strictEqual(rBc.lastSummary.rightWidgetPage, 'tpms', 're-anchored bcStep=5 must land directly on switched driver tpms page');
+                rBc.close();
+            } finally {
+                fs.rmSync(tmp, { recursive: true, force: true });
+            }
+        }
+    });
+
+    await test('C053-T064: WOC saved-mode cold start, partial-confirm teardown & OAP memory sub ID cleanup', async () => {
+        const vm = require('vm');
+        const net = require('net');
+        const { OverlayRenderer } = require(path.join(APP_DIR, 'overlay_renderer'));
+
+        // 1. WOC HUD saved map_projection cold start + partial-confirm teardown + old WOC compat + sleep guard
+        {
+            const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-t064-woc-'));
+            const statusPath = path.join(tmp, 'status.json');
+            const ctlPath = process.platform === 'win32'
+                ? ('\\\\.\\pipe\\cockpit-t064-' + process.pid + '-' + Date.now())
+                : path.join(tmp, 'ctl.sock');
+            const conns = [];
+            const waitConns = async (want, timeoutMs) => {
+                const deadline = Date.now() + (timeoutMs || 500);
+                while (conns.length < want && Date.now() < deadline) {
+                    await new Promise((res) => setTimeout(res, 10));
+                }
+            };
+            const srv = net.createServer((c) => {
+                let buf = '';
+                c.on('data', (d) => { buf += d.toString('utf8'); });
+                c.on('end', () => { if (buf.trim()) conns.push(buf.trim().split('\n').map((l) => JSON.parse(l))); });
+            });
+            await new Promise((res) => srv.listen(ctlPath, res));
+            try {
+                const mkM = (extra) => ({
+                    units: { system: 'metric', tempUnit: 'C', speedUnit: 'kmh', distUnit: 'km', fuelEffUnit: 'l_100km', evEffUnit: 'kwh_100km', pressUnit: 'bar' },
+                    profile: { vehicleType: 'ice', isEv: false, mode: 'gas_warm', isCold: false },
+                    efficiency: {},
+                    telemetry: Object.assign({ speedKmh: 30, rpm: 1500 }, extra || {}),
+                });
+                const r = new OverlayRenderer({ log: { info() {}, warn() {}, error() {}, debug() {} }, wazeStatusPath: statusPath, wazeCtlPath: ctlPath });
+                r.isBench = true;
+
+                // Cold start with saved map_projection while disabled or cluster-only must NOT touch external WOC HUD/filter
+                fs.writeFileSync(statusPath, JSON.stringify({ state: 'showing', target: 'map', hud: 1, hud_state: 'showing', hud_width_pct: 40, hud_x: 0, hud_y: 0, hud_keep_shown: 0, hud_filter: 'pure' }));
+                r.render(mkM(), { enabled: false, hudNavMode: 'map_projection', hudMapMode: 'always', hudMapPureFilter: true }, 1000);
+                r.render(mkM(), { enabled: true, displayTarget: 'cluster', hudNavMode: 'map_projection', hudMapMode: 'always', hudMapPureFilter: true }, 5000);
+                await new Promise((res) => setTimeout(res, 60));
+                assert.strictEqual(conns.length, 0, 'saved map_projection with enabled=false or cluster-only must send 0 commands on cold start');
+                assert.strictEqual(r._wocHudOwned, false);
+
+                // Own session: enable ON + pure -> confirmed -> exit -> partial confirm (hud=0, filter still pure) -> retries filter off -> caps at 2
+                fs.writeFileSync(statusPath, JSON.stringify({ state: 'showing', target: 'map', hud: 0, hud_state: 'off', hud_width_pct: 0, hud_x: 0, hud_y: 0, hud_keep_shown: 0, hud_filter: 'off' }));
+                r.render(mkM(), { enabled: true, displayTarget: 'both', hudNavMode: 'map_projection', hudMapMode: 'always', hudMapSize: 'standard', hudMapPureFilter: true }, 10000);
+                await waitConns(1);
+                assert.strictEqual(conns.length, 1);
+                assert.strictEqual(conns[0].length, 2, 'ON + pure share 1 connection');
+                assert.strictEqual(r._wocHudOwned, true);
+
+                // Confirm ON + pure at t=11000
+                fs.writeFileSync(statusPath, JSON.stringify({ state: 'showing', target: 'map', hud: 1, hud_state: 'showing', hud_width_pct: 36, hud_x: 19, hud_y: 23, hud_keep_shown: 0, hud_filter: 'pure' }));
+                r.render(mkM(), { enabled: true, displayTarget: 'both', hudNavMode: 'map_projection', hudMapMode: 'always', hudMapSize: 'standard', hudMapPureFilter: true }, 11000);
+
+                // Exit at t=14000 -> sends hud=0 + hud_filter=off
+                r.render(mkM(), { enabled: true, displayTarget: 'both', hudNavMode: 'own_nav_minimap', hudMapMode: 'always', hudMapPureFilter: true }, 14000);
+                await waitConns(2);
+                assert.strictEqual(conns.length, 2);
+                assert.deepStrictEqual(conns[1].map((c) => c.cmd), ['hud', 'hud_filter']);
+                assert.strictEqual(conns[1][0].on, '0');
+                assert.strictEqual(conns[1][1].mode, 'off');
+
+                // Partial confirm at t=14500: hud=0 confirmed, hud_filter still pure -> must KEEP ownership during 3s throttle
+                fs.writeFileSync(statusPath, JSON.stringify({ state: 'showing', target: 'map', hud: 0, hud_state: 'off', hud_width_pct: 36, hud_x: 19, hud_y: 23, hud_keep_shown: 0, hud_filter: 'pure' }));
+                r.render(mkM(), { enabled: true, displayTarget: 'both', hudNavMode: 'own_nav_minimap' }, 14500);
+                await new Promise((res) => setTimeout(res, 60));
+                assert.strictEqual(conns.length, 2, 'throttled within 3s');
+                assert.strictEqual(r._wocHudOwned, true, 'must keep ownership until filter off confirms or exhausts');
+
+                // At t=17500: must resend ONLY hud_filter=off (2nd attempt), NOT hud=0
+                r.render(mkM(), { enabled: true, displayTarget: 'both', hudNavMode: 'own_nav_minimap' }, 17500);
+                await waitConns(3);
+                assert.strictEqual(conns.length, 3, 'must retry hud_filter=off after 3s');
+                assert.deepStrictEqual(conns[2], [{ cmd: 'hud_filter', mode: 'off' }]);
+
+                // At t=20500: still pure -> exhausted 2 attempts -> 0 further sends & release ownership
+                r.render(mkM(), { enabled: true, displayTarget: 'both', hudNavMode: 'own_nav_minimap' }, 20500);
+                await new Promise((res) => setTimeout(res, 60));
+                assert.strictEqual(conns.length, 3, 'must stop retrying filter off after 2 attempts');
+                assert.strictEqual(r._wocHudOwned, false, 'ownership released once hud confirmed and filter exhausted');
+
+                // Older WOC without hud_filter field: releases ownership as soon as hud=0 confirms, and sleep sends 0
+                fs.writeFileSync(statusPath, JSON.stringify({ state: 'showing', target: 'map', hud: 0, hud_state: 'off', hud_width_pct: 0, hud_x: 0, hud_y: 0, hud_keep_shown: 0 }));
+                r.render(mkM(), { enabled: true, displayTarget: 'both', hudNavMode: 'map_projection', hudMapMode: 'always', hudMapSize: 'standard', hudMapPureFilter: true }, 24000);
+                await waitConns(4);
+                assert.strictEqual(conns.length, 4);
+                assert.strictEqual(r._wocHudOwned, true);
+                r.render(mkM({ carLocked: true }), { enabled: true, displayTarget: 'both', hudNavMode: 'own_nav_minimap' }, 28000);
+                await new Promise((res) => setTimeout(res, 60));
+                assert.strictEqual(conns.length, 4, 'sleeping must send 0 commands');
+                r.render(mkM(), { enabled: true, displayTarget: 'both', hudNavMode: 'own_nav_minimap' }, 32000);
+                await new Promise((res) => setTimeout(res, 60));
+                assert.strictEqual(r._wocHudOwned, false, 'older WOC without hud_filter releases immediately when hud=0');
+                r.close();
+            } finally {
+                await new Promise((res) => srv.close(() => res()));
+                fs.rmSync(tmp, { recursive: true, force: true });
+            }
+        }
+
+        // 2. Real main.js normalizeMemoryLevel + bindMemoryLevelListener: ID 17, ID 0, late ID 23, async reject, late event, object sub
+        {
+            const mainSrc = fs.readFileSync(path.join(APP_DIR, 'main.js'), 'utf8');
+            const startIdx = mainSrc.indexOf('function normalizeMemoryLevel(');
+            const endIdx = mainSrc.indexOf('function buildPreviewTpms(');
+            assert(startIdx > 0 && endIdx > startIdx, 'main.js must contain top-level bindMemoryLevelListener');
+            const sandbox = { process, Date, Promise, Math, String, isFinite };
+            vm.runInNewContext(mainSrc.slice(startIdx, endIdx), sandbox);
+            assert.strictEqual(typeof sandbox.bindMemoryLevelListener, 'function');
+
+            const unhandled = [];
+            const onUnhandled = (err) => unhandled.push(err);
+            process.on('unhandledRejection', onUnhandled);
+            try {
+                // Case A: numeric ID 17, LOW + OUT within 10s, cleanup passes 17 (not fn), late OUT ignored
+                let cbA = null;
+                const unsubA = [];
+                let shedsA = 0, flushesA = 0, logsA = 0;
+                const evA = {
+                    subscribe(cb) { cbA = cb; return Promise.resolve(17); },
+                    unsubscribe(id) {
+                        unsubA.push(id);
+                        if (typeof id !== 'number') return Promise.reject(new Error('expected id'));
+                        return Promise.resolve();
+                    },
+                };
+                const lA = sandbox.bindMemoryLevelListener(
+                    { app: { oapControllerListener: { oapControllerSomeipProxy: { memoryLevelChanged: evA } } } },
+                    {
+                        log: { warn() { logsA++; } },
+                        renderer: { shedInactiveCaches() { shedsA++; return 1; } },
+                        hub: { mediaTracker: { shedInactiveCaches() { return 0; } } },
+                        diagRecorder: { active: true, recordEvent() {}, flush() { flushesA++; } },
+                    }
+                );
+                await new Promise((res) => setTimeout(res, 20));
+                cbA({ memory: 1 });
+                cbA({ memory: { name: 'MEMORY_OUT' } });
+                assert.strictEqual(shedsA, 1, 'LOW + OUT within 10s sheds once');
+                assert.strictEqual(flushesA, 1, 'OUT flushes once');
+                assert.strictEqual(logsA, 2, 'LOW + OUT both logged');
+                lA.cleanup();
+                await new Promise((res) => setTimeout(res, 20));
+                assert.deepStrictEqual(unsubA, [17], 'cleanup must pass numeric subscriptionId 17');
+                cbA({ memory: 2 });
+                assert.strictEqual(flushesA, 1, 'late callback after cleanup must not flush');
+                assert.strictEqual(logsA, 2, 'late callback after cleanup must not log');
+
+                // Case B: falsy numeric ID 0
+                const unsubB = [];
+                const evB = {
+                    subscribe() { return Promise.resolve(0); },
+                    unsubscribe(id) { unsubB.push(id); return Promise.resolve(); },
+                };
+                const lB = sandbox.bindMemoryLevelListener(
+                    { app: { _oapControllerListener: { oapControllerSomeipProxy: { memoryLevelChanged: evB } } } },
+                    { log: { warn() {} } }
+                );
+                await new Promise((res) => setTimeout(res, 20));
+                lB.cleanup();
+                await new Promise((res) => setTimeout(res, 20));
+                assert.deepStrictEqual(unsubB, [0], 'cleanup must unsubscribe falsy numeric ID 0');
+
+                // Case C: late resolve with ID 23 after cleanup + async rejection from unsubscribe
+                let resolveC = null;
+                const unsubC = [];
+                const evC = {
+                    subscribe() { return new Promise((r) => { resolveC = r; }); },
+                    unsubscribe(id) { unsubC.push(id); return Promise.reject(new Error('rejected-unsub')); },
+                };
+                const lC = sandbox.bindMemoryLevelListener(
+                    { app: { oapControllerListener: { oapControllerSomeipProxy: { memoryLevelChanged: evC } } } },
+                    { log: { warn() {} } }
+                );
+                lC.cleanup();
+                resolveC(23);
+                await new Promise((res) => setTimeout(res, 30));
+                assert.deepStrictEqual(unsubC, [23], 'late-resolving subscribe must unsubscribe ID 23 on captured eventObj');
+
+                // Case D: object subscription with shutdown() must NOT also call eventObj.unsubscribe
+                let shutdownCalls = 0;
+                const unsubD = [];
+                const evD = {
+                    subscribe() { return Promise.resolve({ shutdown() { shutdownCalls++; return Promise.reject(new Error('shut-err')); } }); },
+                    unsubscribe(x) { unsubD.push(x); },
+                };
+                const lD = sandbox.bindMemoryLevelListener(
+                    { app: { oapControllerListener: { oapControllerSomeipProxy: { memoryLevelChanged: evD } } } },
+                    { log: { warn() {} } }
+                );
+                await new Promise((res) => setTimeout(res, 20));
+                lD.cleanup();
+                await new Promise((res) => setTimeout(res, 30));
+                assert.strictEqual(shutdownCalls, 1, 'object subscription shutdown called once');
+                assert.strictEqual(unsubD.length, 0, 'object subscription must NOT also call eventObj.unsubscribe');
+
+                assert.strictEqual(unhandled.length, 0, 'unsubscribe rejections must never cause unhandledRejection');
+            } finally {
+                process.removeListener('unhandledRejection', onUnhandled);
+            }
         }
     });
 

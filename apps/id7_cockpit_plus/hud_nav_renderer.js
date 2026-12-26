@@ -673,6 +673,33 @@ function drawHudRoadBanner(cv, m) {
     return true;
 }
 
+function formatHudEtaSub(eta, distUnit) {
+    if (!eta) return '';
+    const parts = [];
+    if (isNum(eta.remainSec) && eta.remainSec >= 0) {
+        const mins = Math.max(1, Math.round(eta.remainSec / 60));
+        if (mins >= 60) {
+            const h = Math.floor(mins / 60);
+            const m = mins % 60;
+            parts.push(m > 0 ? (h + 'h' + m + 'm') : (h + 'h'));
+        } else {
+            parts.push(mins + 'm');
+        }
+    }
+    if (isNum(eta.remainMeters) && eta.remainMeters >= 0) {
+        if (distUnit === 'mi') {
+            const mi = eta.remainMeters / 1609.344;
+            parts.push((mi >= 10 ? Math.round(mi) : mi.toFixed(1)) + 'mi');
+        } else if (eta.remainMeters >= 1000) {
+            const km = eta.remainMeters / 1000;
+            parts.push((km >= 100 ? Math.round(km) : km.toFixed(1)) + 'km');
+        } else {
+            parts.push(Math.round(eta.remainMeters) + 'm');
+        }
+    }
+    return parts.join(' ');
+}
+
 function drawHudNav(cv, m, opts) {
     cv.clear([0, 0, 0, 0]);
     if (!m) return null;
@@ -693,8 +720,15 @@ function drawHudNav(cv, m, opts) {
 
     const strip = Boolean(o.strip);
     if (strip) {
-        // Complete compact HUD turn strip ([Arrow] + [Distance + Unit + ExitBadge] / [Road Name]) shown above HUD junction view
+        // Complete compact HUD turn strip ([Arrow] + [Distance + Unit + ExitBadge] / [Road Name]) shown above HUD junction view or WOC HUD map
         const hideRoadStrip = Boolean(o.hideRoad);
+        const wocMapBar = Boolean(o.wocMapBar);
+        const etaObj = (wocMapBar && o.eta && (o.eta.text || isNum(o.eta.remainSec) || isNum(o.eta.remainMeters))) ? o.eta : null;
+        const etaText = etaObj && etaObj.text ? foldAscii(String(etaObj.text)) : '';
+        const etaSub = etaObj ? formatHudEtaSub(etaObj, o.distUnit) : '';
+        const wideEtaCol = Boolean(etaObj && cv.w >= 336);
+        const etaColW = wideEtaCol ? 108 : 0;
+        const leftLimitX = wideEtaCol ? (cv.w - etaColW - 10) : (cv.w - 4);
         const badgeStrip = !hideRoadStrip && m.exitBadge ? cleanDisplayText(m.exitBadge) : '';
         const shieldsStrip = (!hideRoadStrip && Array.isArray(m.shields)) ? m.shields.filter((s) => s && s.num).slice(0, 1) : [];
         const roadStrip = !hideRoadStrip && m.road ? cleanDisplayText(m.road) : '';
@@ -707,11 +741,11 @@ function drawHudNav(cv, m, opts) {
         drawArrow(cv, m, arrowCx, midCy, arrowScale, col, dim);
 
         const rx = tallStrip ? 52 : 58;
-        const rMax = Math.max(40, cv.w - rx - 6);
+        const rMax = Math.max(40, leftLimitX - rx - 2);
         if (cv.h >= 56) {
             let distEndX = rx;
             if (rawDist) {
-                let dSz = tallStrip ? 30 : 24, uSz = tallStrip ? 16 : 14;
+                let dSz = tallStrip ? (wideEtaCol ? 28 : 30) : 24, uSz = tallStrip ? 16 : 14;
                 let uW = unit ? cv.textWidth(unit, uSz, UOPTS) : 0;
                 let dW = cv.textWidth(rawDist, dSz, DOPTS);
                 if (dW + (uW ? 4 + uW : 0) > rMax) {
@@ -733,9 +767,28 @@ function drawHudNav(cv, m, opts) {
             const badgeFs = tallStrip ? 15 : 14;
             if (badgeStrip) {
                 const bw = measureExitBadge(cv, badgeStrip, badgeFs);
-                if (distEndX + 8 + bw <= cv.w - 4) {
+                if (distEndX + 8 + bw <= leftLimitX) {
                     drawExitBadge(cv, badgeStrip, distEndX + 8, tallStrip ? 6 : 5, badgeH, badgeFs);
                     badgeOnRow1 = true;
+                }
+            }
+            if (wideEtaCol) {
+                const divX = cv.w - etaColW - 4;
+                cv.line(divX, 12, divX, cv.h - 12, 1.5, [120, 155, 195, 115]);
+                const etaRightX = cv.w - 4;
+                const etaOptsR = Object.assign({}, ROPTS, { align: 'right' });
+                if (etaText) {
+                    const eStr = fitAscii(cv, etaText, 22, etaColW - 4, DOPTS);
+                    textOutline(cv, eStr, etaRightX, 30, 22, [91, 200, 255, 255], Object.assign({}, DOPTS, { align: 'right' }));
+                }
+                if (etaSub) {
+                    const sStr = fitDisplayText(cv, etaSub, 15, etaColW - 4, ROPTS);
+                    textOutline(cv, sStr, etaRightX, 58, 15, [203, 210, 220, 255], etaOptsR);
+                }
+            } else if (etaText && !badgeOnRow1) {
+                const etaW = cv.textWidth(etaText, 18, DOPTS);
+                if (distEndX + 10 + etaW <= cv.w - 4) {
+                    textOutline(cv, etaText, cv.w - 4, tallStrip ? 28 : 25, 18, [91, 200, 255, 255], Object.assign({}, DOPTS, { align: 'right' }));
                 }
             }
             let curX = rx;
@@ -746,17 +799,17 @@ function drawHudNav(cv, m, opts) {
             }
             if (shieldsStrip.length) {
                 const sw = measureRoadShield(cv, shieldsStrip[0], 24);
-                if (curX + sw + 6 < cv.w - 30) {
+                if (curX + sw + 6 < leftLimitX - 26) {
                     drawRoadShield(cv, shieldsStrip[0], curX, tallStrip ? 38 : 33, 24);
                     curX += sw + 6;
                 }
             }
             if (roadStrip) {
-                const availRoadW = Math.max(36, cv.w - curX - 4);
-                let rSz = tallStrip ? 23 : 19;
-                if (cv.textWidth(roadStrip, rSz, ROPTS) > availRoadW) rSz = tallStrip ? 19 : 17;
+                const availRoadW = Math.max(36, leftLimitX - curX);
+                let rSz = tallStrip ? (wideEtaCol ? 21 : 23) : 19;
+                if (cv.textWidth(roadStrip, rSz, ROPTS) > availRoadW) rSz = tallStrip ? 18 : 17;
                 const rFit = fitDisplayText(cv, roadStrip, rSz, availRoadW, ROPTS);
-                textOutline(cv, rFit, curX, tallStrip ? 61 : 53, rSz, col, ROPTS);
+                textOutline(cv, rFit, curX, tallStrip ? 60 : 53, rSz, col, ROPTS);
             }
         } else if (rawDist) {
             let dSz = 28, uSz = 16;

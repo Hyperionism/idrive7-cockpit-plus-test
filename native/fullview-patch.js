@@ -17,7 +17,7 @@ const UPSTREAM_PINS = {
   idriveAppsRepo: 'robertnisipeanu/idrive-apps',
   idriveAppsCommit: '2cafdd61153b2b285aa34c2ba6c79347f2b53926',
   clusterRenderVersion: '2.9.12',
-  wazeOnClusterVersion: '2.9.15',
+  wazeOnClusterVersion: '2.9.16',
   robertnWazeAppVersion: '0.7.1'
 };
 
@@ -1744,6 +1744,708 @@ function patchDisableDltAutoFollow(wocDir) {
   }
 }
 
+const PURE_HUD_FILTER_CPP = [
+  '/* COCKPIT_HUD_PURE_FILTER: Experimental Day/Night YUV420 HUD Pure Background Filter (v4.5) */',
+  'namespace {',
+  'void pure_min_filter_2d(const uint8_t *src, uint8_t *tmp, uint8_t *dst, uint32_t w, uint32_t h, int rx, int ry) {',
+  '    for (uint32_t y = 0; y < h; y++) {',
+  '        const uint8_t *srow = src + (size_t)y * w;',
+  '        uint8_t *trow = tmp + (size_t)y * w;',
+  '        for (uint32_t x = 0; x < w; x++) {',
+  '            const int x0 = (int)x > rx ? (int)x - rx : 0;',
+  '            const int x1 = (int)x + rx < (int)w ? (int)x + rx : (int)w - 1;',
+  '            uint8_t m = 255;',
+  '            for (int k = x0; k <= x1; k++) { if (srow[k] < m) m = srow[k]; }',
+  '            trow[x] = m;',
+  '        }',
+  '    }',
+  '    for (uint32_t y = 0; y < h; y++) {',
+  '        const int y0 = (int)y > ry ? (int)y - ry : 0;',
+  '        const int y1 = (int)y + ry < (int)h ? (int)y + ry : (int)h - 1;',
+  '        uint8_t *drow = dst + (size_t)y * w;',
+  '        for (uint32_t x = 0; x < w; x++) {',
+  '            uint8_t m = 255;',
+  '            for (int k = y0; k <= y1; k++) { const uint8_t v = tmp[(size_t)k * w + x]; if (v < m) m = v; }',
+  '            drow[x] = m;',
+  '        }',
+  '    }',
+  '}',
+  'void pure_max_filter_2d(const uint8_t *src, uint8_t *tmp, uint8_t *dst, uint32_t w, uint32_t h, int rx, int ry) {',
+  '    for (uint32_t y = 0; y < h; y++) {',
+  '        const uint8_t *srow = src + (size_t)y * w;',
+  '        uint8_t *trow = tmp + (size_t)y * w;',
+  '        for (uint32_t x = 0; x < w; x++) {',
+  '            const int x0 = (int)x > rx ? (int)x - rx : 0;',
+  '            const int x1 = (int)x + rx < (int)w ? (int)x + rx : (int)w - 1;',
+  '            uint8_t m = 0;',
+  '            for (int k = x0; k <= x1; k++) { if (srow[k] > m) m = srow[k]; }',
+  '            trow[x] = m;',
+  '        }',
+  '    }',
+  '    for (uint32_t y = 0; y < h; y++) {',
+  '        const int y0 = (int)y > ry ? (int)y - ry : 0;',
+  '        const int y1 = (int)y + ry < (int)h ? (int)y + ry : (int)h - 1;',
+  '        uint8_t *drow = dst + (size_t)y * w;',
+  '        for (uint32_t x = 0; x < w; x++) {',
+  '            uint8_t m = 0;',
+  '            for (int k = y0; k <= y1; k++) { const uint8_t v = tmp[(size_t)k * w + x]; if (v > m) m = v; }',
+  '            drow[x] = m;',
+  '        }',
+  '    }',
+  '}',
+  'void pure_mark_large_cc(const uint8_t *grid, uint8_t *out, uint8_t *vis, std::vector<int32_t> &q, std::vector<int32_t> &comp, uint32_t gw, uint32_t gh, uint32_t min_cells) {',
+  '    const size_t n = (size_t)gw * gh;',
+  '    std::memset(out, 0, n);',
+  '    std::memset(vis, 0, n);',
+  '    for (size_t idx = 0; idx < n; idx++) {',
+  '        if (!grid[idx] || vis[idx]) continue;',
+  '        size_t qh = 0, qt = 0, cn = 0;',
+  '        vis[idx] = 1;',
+  '        q[qt++] = (int32_t)idx;',
+  '        while (qh < qt) {',
+  '            const int32_t cur = q[qh++];',
+  '            comp[cn++] = cur;',
+  '            const uint32_t gx = (uint32_t)cur % gw, gy = (uint32_t)cur / gw;',
+  '            if (gx > 0 && grid[cur - 1] && !vis[cur - 1]) { vis[cur - 1] = 1; q[qt++] = cur - 1; }',
+  '            if (gx + 1 < gw && grid[cur + 1] && !vis[cur + 1]) { vis[cur + 1] = 1; q[qt++] = cur + 1; }',
+  '            if (gy > 0 && grid[cur - gw] && !vis[cur - gw]) { vis[cur - gw] = 1; q[qt++] = cur - (int32_t)gw; }',
+  '            if (gy + 1 < gh && grid[cur + gw] && !vis[cur + gw]) { vis[cur + gw] = 1; q[qt++] = cur + (int32_t)gw; }',
+  '        }',
+  '        if (cn >= min_cells) { for (size_t i = 0; i < cn; i++) out[comp[i]] = 1; }',
+  '    }',
+  '}',
+  'void pure_dilate_asym(const uint8_t *src, uint8_t *dst, uint32_t gw, uint32_t gh, int rxL, int rxR, int ryU, int ryD) {',
+  '    std::memset(dst, 0, (size_t)gw * gh);',
+  '    for (uint32_t gy = 0; gy < gh; gy++) {',
+  '        for (uint32_t gx = 0; gx < gw; gx++) {',
+  '            if (!src[(size_t)gy * gw + gx]) continue;',
+  '            const int y0 = (int)gy > ryU ? (int)gy - ryU : 0;',
+  '            const int y1 = (int)gy + ryD < (int)gh ? (int)gy + ryD : (int)gh - 1;',
+  '            const int x0 = (int)gx > rxL ? (int)gx - rxL : 0;',
+  '            const int x1 = (int)gx + rxR < (int)gw ? (int)gx + rxR : (int)gw - 1;',
+  '            for (int ny = y0; ny <= y1; ny++) {',
+  '                for (int nx = x0; nx <= x1; nx++) dst[(size_t)ny * gw + (size_t)nx] = 1;',
+  '            }',
+  '        }',
+  '    }',
+  '}',
+  'void pure_enclosed_mask(const uint8_t *mask, uint8_t *out, uint8_t *ld, uint8_t *rd, uint8_t *ud, uint8_t *dd, uint32_t bw, uint32_t bh, uint8_t max_r, bool relaxed) {',
+  '    const size_t n = (size_t)bw * bh;',
+  '    std::memset(out, 0, n);',
+  '    const uint8_t kInf = 255;',
+  '    for (uint32_t y = 0; y < bh; y++) {',
+  '        const size_t row = (size_t)y * bw;',
+  '        uint8_t d = kInf;',
+  '        for (uint32_t x = 0; x < bw; x++) { d = mask[row + x] ? 0 : (d < kInf ? (uint8_t)(d + 1) : kInf); ld[row + x] = d; }',
+  '        d = kInf;',
+  '        for (int x = (int)bw - 1; x >= 0; x--) { d = mask[row + (size_t)x] ? 0 : (d < kInf ? (uint8_t)(d + 1) : kInf); rd[row + (size_t)x] = d; }',
+  '    }',
+  '    for (uint32_t x = 0; x < bw; x++) {',
+  '        uint8_t d = kInf;',
+  '        for (uint32_t y = 0; y < bh; y++) { const size_t i = (size_t)y * bw + x; d = mask[i] ? 0 : (d < kInf ? (uint8_t)(d + 1) : kInf); ud[i] = d; }',
+  '        d = kInf;',
+  '        for (int y = (int)bh - 1; y >= 0; y--) { const size_t i = (size_t)y * bw + x; d = mask[i] ? 0 : (d < kInf ? (uint8_t)(d + 1) : kInf); dd[i] = d; }',
+  '    }',
+  '    const int max_span = (int)max_r * 2;',
+  '    for (size_t i = 0; i < n; i++) {',
+  '        const bool lr = ld[i] <= max_r && rd[i] <= max_r && ((int)ld[i] + (int)rd[i]) <= max_span;',
+  '        const bool ud_ok = ud[i] <= max_r && dd[i] <= max_r && ((int)ud[i] + (int)dd[i]) <= max_span;',
+  '        if (relaxed) {',
+  '            if ((lr && ud_ok) || (lr && (ud[i] <= max_r || dd[i] <= max_r)) || (ud_ok && (ld[i] <= max_r || rd[i] <= max_r))) out[i] = 1;',
+  '        } else if (lr && ud_ok) {',
+  '            out[i] = 1;',
+  '        }',
+  '    }',
+  '}',
+  '}  // namespace',
+  '',
+  'bool AtlasScaler::pure_hud_filter(uint8_t *d, const uint8_t *rlut) {',
+  '    const uint32_t w = dw_, h = dh_;',
+  '    if (w < 16 || h < 16 || w > 800 || h > 480) return false;',
+  '    const uint32_t bw = w >> 1, bh = h >> 1;',
+  '    const uint32_t gw = (w + 7u) >> 3, gh = (h + 7u) >> 3;',
+  '    const size_t n = (size_t)w * h, bn = (size_t)bw * bh, gn = (size_t)gw * gh;',
+  '    if (pure_ws_.w != w || pure_ws_.h != h) {',
+  '        try {',
+  '            pure_ws_.w = w; pure_ws_.h = h;',
+  '            pure_ws_.blk_red.assign(bn, 0); pure_ws_.blk_red_sealed.assign(bn, 0);',
+  '            pure_ws_.blk_green.assign(bn, 0); pure_ws_.blk_green_sealed.assign(bn, 0);',
+  '            pure_ws_.blk_yellow.assign(bn, 0); pure_ws_.blk_sem.assign(bn, 0);',
+  '            pure_ws_.blk_cyan.assign(bn, 0); pure_ws_.blk_asphalt.assign(bn, 0);',
+  '            pure_ws_.blk_route_gain.assign(bn, 0); pure_ws_.light_anchor.assign(bn, 0);',
+  '            pure_ws_.enc_red.assign(bn, 0); pure_ws_.enc_green.assign(bn, 0); pure_ws_.enc_yellow.assign(bn, 0);',
+  '            pure_ws_.tight_red.assign(bn, 0); pure_ws_.near_cyan.assign(bn, 0); pure_ws_.in_light_pill.assign(bn, 0);',
+  '            pure_ws_.big_asphalt.assign(bn, 0); pure_ws_.road_dil.assign(bn, 0); pure_ws_.road_int_blk.assign(bn, 0);',
+  '            pure_ws_.b_tmp.assign(bn, 0); pure_ws_.b_vis.assign(bn, 0);',
+  '            pure_ws_.ld.assign(bn, 0); pure_ws_.rd.assign(bn, 0); pure_ws_.ud.assign(bn, 0); pure_ws_.dd.assign(bn, 0);',
+  '            pure_ws_.q.assign(bn > gn ? bn : gn, 0); pure_ws_.comp.assign(bn > gn ? bn : gn, 0);',
+  '            pure_ws_.cell_warm.assign(gn, 0); pure_ws_.cell_bright.assign(gn, 0);',
+  '            pure_ws_.warm_grid.assign(gn, 0); pure_ws_.bright_grid.assign(gn, 0);',
+  '            pure_ws_.raw_big_warm.assign(gn, 0); pure_ws_.big_warm.assign(gn, 0);',
+  '            pure_ws_.under_warm.assign(gn, 0); pure_ws_.big_bright.assign(gn, 0);',
+  '            pure_ws_.min_y3.assign(n, 0); pure_ws_.min_y4.assign(n, 0); pure_ws_.min_y6.assign(n, 0);',
+  '            pure_ws_.p_tmp.assign(n, 0); pure_ws_.road_int.assign(n, 0);',
+  '            pure_ws_.curb1.assign(n, 0); pure_ws_.curb2.assign(n, 0);',
+  '            pure_ws_.pix_gain.assign(n, 0); pure_ws_.final_gain.assign(n, 0);',
+  '            pure_ws_.pix_flags.assign(n, 0);',
+  '        } catch (...) { pure_ws_.w = pure_ws_.h = 0; return false; }',
+  '    }',
+  '    uint8_t *Y = d;',
+  '    uint8_t *Ubase = d + n;',
+  '    uint8_t *Vbase = Ubase + bw;',
+  '    const uint32_t sky_y = (uint32_t)((h * 27u + 50u) / 100u);',
+  '    uint32_t hist[256] = {0};',
+  '    for (uint32_t y = 0; y < h; y += 2) {',
+  '        const uint8_t *yr = Y + (size_t)y * w;',
+  '        for (uint32_t x = 0; x < w; x += 2) hist[yr[x]]++;',
+  '    }',
+  '    int mode = 0;',
+  '    for (int v = 1; v < 256; v++) { if (hist[v] > hist[mode]) mode = v; }',
+  '    /* 3-frame day/night temporal hysteresis (mode >= 125 x3 -> Day; mode <= 105 x3 -> Night) */',
+  '    if (pure_day_state_ < 0) {',
+  '        pure_day_state_ = mode > 115 ? 1 : 0;',
+  '        pure_day_streak_ = pure_night_streak_ = 0;',
+  '    } else if (pure_day_state_ == 0) {',
+  '        if (mode >= 125) { if (++pure_day_streak_ >= 3) { pure_day_state_ = 1; pure_day_streak_ = 0; } } else { pure_day_streak_ = 0; }',
+  '        pure_night_streak_ = 0;',
+  '    } else {',
+  '        if (mode <= 105) { if (++pure_night_streak_ >= 3) { pure_day_state_ = 0; pure_night_streak_ = 0; } } else { pure_night_streak_ = 0; }',
+  '        pure_day_streak_ = 0;',
+  '    }',
+  '    const bool is_day = (pure_day_state_ == 1);',
+  '    auto &ws = pure_ws_;',
+  '    std::memset(ws.blk_red.data(), 0, bn); std::memset(ws.blk_green.data(), 0, bn);',
+  '    std::memset(ws.blk_yellow.data(), 0, bn); std::memset(ws.blk_sem.data(), 0, bn);',
+  '    std::memset(ws.blk_cyan.data(), 0, bn); std::memset(ws.blk_asphalt.data(), 0, bn);',
+  '    std::memset(ws.blk_route_gain.data(), 0, bn * sizeof(uint16_t));',
+  '    std::memset(ws.cell_warm.data(), 0, gn); std::memset(ws.cell_bright.data(), 0, gn);',
+  '    for (uint32_t cy = 0; cy < bh; cy++) {',
+  '        const uint32_t y = cy << 1, gy = y >> 3;',
+  '        const uint8_t *ur = Ubase + (size_t)cy * w;',
+  '        const uint8_t *vr = Vbase + (size_t)cy * w;',
+  '        const uint8_t *y0 = Y + (size_t)y * w, *y1 = y0 + w;',
+  '        for (uint32_t cx = 0; cx < bw; cx++) {',
+  '            const uint32_t x = cx << 1, gx = x >> 3;',
+  '            const size_t bi = (size_t)cy * bw + cx, gi = (size_t)gy * gw + gx;',
+  '            const int a0 = y0[x], a1 = y0[x + 1], a2 = y1[x], a3 = y1[x + 1];',
+  '            const int ymax = std::max(std::max(a0, a1), std::max(a2, a3));',
+  '            const int ym = (a0 + a1 + a2 + a3) >> 2;',
+  '            const int uc = ur[cx], vc = vr[cx];',
+  '            const int chroma = std::abs(uc - 128) + std::abs(vc - 128);',
+  '            const bool is_red = vc >= 170 && (vc - uc) >= 50 && ymax >= 55;',
+  '            const bool is_yellow = y >= sky_y && uc <= 88 && vc >= 132 && vc <= 162 && ymax >= 120;',
+  '            const bool is_grass = ym >= 138 && vc >= 88 && uc >= 98 && uc <= 138;',
+  '            const bool is_emerald = vc <= 98 && chroma >= 30 && ymax >= 60 && !is_grass && !(y < sky_y && uc >= 136);',
+  '            const bool is_cyan = y >= sky_y && uc >= 146 && vc <= 116 && ymax >= 86;',
+  '            const bool is_blue = y >= sky_y && uc >= 156 && vc <= 134 && ymax >= 65;',
+  '            const bool is_purple = y >= sky_y && uc >= 146 && vc >= 138 && (uc + vc) >= 292 && ymax >= 60;',
+  '            int rg = 0;',
+  '            if (!is_grass && !(y < sky_y && uc >= 136) && vc <= 104 && chroma >= 26 && ymax >= 55) {',
+  '                const int eg = vc <= 94 ? 256 : (104 - vc) * 256 / 10; if (eg > rg) rg = eg;',
+  '            }',
+  '            if (y >= sky_y && uc <= 92 && vc >= 130 && vc <= 164 && ymax >= 110) {',
+  '                const int yg = uc <= 84 ? 256 : (92 - uc) * 256 / 8; if (yg > rg) rg = yg;',
+  '            }',
+  '            if (y >= sky_y && uc >= 140 && vc <= 116 && chroma >= 26 && ymax >= 80) {',
+  '                const int cg = uc >= 148 ? 256 : (uc - 140) * 256 / 8; if (cg > rg) rg = cg;',
+  '            }',
+  '            if (y >= sky_y && uc >= 148 && vc <= 134 && ymax >= 65) {',
+  '                const int bg = uc >= 156 ? 256 : (uc - 148) * 256 / 8; if (bg > rg) rg = bg;',
+  '            }',
+  '            if (is_purple) {',
+  '                const int pg = (uc + vc) >= 304 ? 256 : ((uc + vc) - 292) * 256 / 12; if (pg > rg) rg = pg;',
+  '            }',
+  '            ws.blk_route_gain[bi] = (uint16_t)rg;',
+  '            if (is_red) ws.blk_red[bi] = 1;',
+  '            if (is_emerald && uc <= 134 && ymax >= 85) ws.blk_green[bi] = 1;',
+  '            if (is_cyan) ws.blk_cyan[bi] = 1;',
+  '            if (is_red || is_yellow || is_emerald || is_cyan || is_blue || is_purple) ws.blk_sem[bi] = 1;',
+  '            if (y >= sky_y && ym <= 78 && uc >= 134 && vc <= 125) ws.blk_asphalt[bi] = 1;',
+  '            if (uc >= 89 && uc <= 122 && vc >= 134 && vc <= 168 && ym >= 70 && ym <= 228) ws.cell_warm[gi]++;',
+  '            if ((ym >= 145 && chroma <= 26) || is_grass) ws.cell_bright[gi]++;',
+  '        }',
+  '    }',
+  '    for (size_t i = 0; i < gn; i++) {',
+  '        ws.warm_grid[i] = ws.cell_warm[i] >= 3 ? 1 : 0;',
+  '        ws.bright_grid[i] = ws.cell_bright[i] >= 6 ? 1 : 0;',
+  '    }',
+  '    pure_mark_large_cc(ws.warm_grid.data(), ws.raw_big_warm.data(), ws.b_vis.data(), ws.q, ws.comp, gw, gh, 8);',
+  '    pure_dilate_asym(ws.raw_big_warm.data(), ws.big_warm.data(), gw, gh, 1, 1, 1, 1);',
+  '    pure_dilate_asym(ws.raw_big_warm.data(), ws.under_warm.data(), gw, gh, 1, 3, 1, 3);',
+  '    pure_mark_large_cc(ws.bright_grid.data(), ws.big_bright.data(), ws.b_vis.data(), ws.q, ws.comp, gw, gh, 10);',
+  '    for (uint32_t cy = 0; cy < bh; cy++) {',
+  '        const uint32_t y = cy << 1, gy = y >> 3;',
+  '        const uint8_t *ur = Ubase + (size_t)cy * w, *vr = Vbase + (size_t)cy * w;',
+  '        const uint8_t *y0 = Y + (size_t)y * w, *y1 = y0 + w;',
+  '        for (uint32_t cx = 0; cx < bw; cx++) {',
+  '            const size_t bi = (size_t)cy * bw + cx, gi = (size_t)gy * gw + (cx >> 2);',
+  '            const int uc = ur[cx], vc = vr[cx];',
+  '            const uint32_t x = cx << 1;',
+  '            const int ymax = std::max(std::max((int)y0[x], (int)y0[x + 1]), std::max((int)y1[x], (int)y1[x + 1]));',
+  '            if (!ws.big_warm[gi] && !ws.under_warm[gi]) {',
+  '                if (!ws.blk_red[bi] && vc >= 156 && (vc - uc) >= 38) { ws.blk_red[bi] = 1; ws.blk_sem[bi] = 1; }',
+  '                if (vc >= 150 && (vc - uc) >= 42 && ymax >= 40) {',
+  '                    const uint16_t drg = (uint16_t)(vc >= 162 ? 256 : (vc - 150) * 256 / 12);',
+  '                    if (drg > ws.blk_route_gain[bi]) ws.blk_route_gain[bi] = drg;',
+  '                    if (vc >= 158) ws.blk_sem[bi] = 1;',
+  '                }',
+  '            }',
+  '            if (!ws.big_warm[gi] && uc <= 96 && vc >= 132 && vc <= 168 && ymax >= 100) ws.blk_yellow[bi] = 1;',
+  '        }',
+  '    }',
+  '    std::memcpy(ws.blk_red_sealed.data(), ws.blk_red.data(), bn);',
+  '    std::memcpy(ws.blk_green_sealed.data(), ws.blk_green.data(), bn);',
+  '    for (uint32_t cy = 0; cy < bh; cy++) {',
+  '        const uint32_t gy = (cy << 1) >> 3;',
+  '        const uint8_t *ur = Ubase + (size_t)cy * w, *vr = Vbase + (size_t)cy * w;',
+  '        const size_t row = (size_t)cy * bw;',
+  '        for (uint32_t cx = 0; cx < bw; cx++) {',
+  '            const size_t bi = row + cx;',
+  '            const int uc = ur[cx], vc = vr[cx];',
+  '            if (!ws.blk_red[bi]) {',
+  '                const size_t gi = (size_t)gy * gw + (cx >> 2);',
+  '                if (!ws.big_warm[gi] && !ws.under_warm[gi] && vc >= 142 && (vc - uc) >= 24) {',
+  '                    if ((cx > 0 && ws.blk_red[bi - 1]) || (cx + 1 < bw && ws.blk_red[bi + 1]) ||',
+  '                        (cy > 0 && ws.blk_red[bi - bw]) || (cy + 1 < bh && ws.blk_red[bi + bw])) ws.blk_red_sealed[bi] = 1;',
+  '                }',
+  '            }',
+  '            if (!ws.blk_green[bi] && vc <= 114 && uc <= 136) {',
+  '                if ((cx > 0 && ws.blk_green[bi - 1]) || (cx + 1 < bw && ws.blk_green[bi + 1]) ||',
+  '                    (cy > 0 && ws.blk_green[bi - bw]) || (cy + 1 < bh && ws.blk_green[bi + bw])) ws.blk_green_sealed[bi] = 1;',
+  '            }',
+  '        }',
+  '    }',
+  '    pure_enclosed_mask(ws.blk_red_sealed.data(), ws.enc_red.data(), ws.ld.data(), ws.rd.data(), ws.ud.data(), ws.dd.data(), bw, bh, 7, true);',
+  '    pure_enclosed_mask(ws.blk_green_sealed.data(), ws.enc_green.data(), ws.ld.data(), ws.rd.data(), ws.ud.data(), ws.dd.data(), bw, bh, 5, false);',
+  '    pure_enclosed_mask(ws.blk_yellow.data(), ws.enc_yellow.data(), ws.ld.data(), ws.rd.data(), ws.ud.data(), ws.dd.data(), bw, bh, 5, false);',
+  '    pure_max_filter_2d(ws.blk_red_sealed.data(), ws.b_tmp.data(), ws.tight_red.data(), bw, bh, 1, 1);',
+  '    pure_max_filter_2d(ws.blk_cyan.data(), ws.b_tmp.data(), ws.near_cyan.data(), bw, bh, 2, 2);',
+  '    for (size_t i = 0; i < bn; i++) ws.light_anchor[i] = (ws.blk_green[i] || ws.blk_red_sealed[i]) ? 1 : 0;',
+  '    pure_max_filter_2d(ws.light_anchor.data(), ws.b_tmp.data(), ws.in_light_pill.data(), bw, bh, 14, 5);',
+  '    const uint32_t top_band_h = (uint32_t)((h * 15u + 50u) / 100u);',
+  '    uint32_t top_rt = 0, top_rt_tot = 0, top_ed = 0, top_ed_tot = 0;',
+  '    for (uint32_t cy = 0; cy < (top_band_h >> 1); cy++) {',
+  '        const size_t row = (size_t)cy * bw;',
+  '        for (uint32_t cx = 0; cx < bw; cx++) { top_rt_tot++; if (ws.blk_route_gain[row + cx] >= 180) top_rt++; }',
+  '    }',
+  '    for (uint32_t y = 4; y < top_band_h; y += 2) {',
+  '        const uint32_t cy = y >> 1, gy = y >> 3;',
+  '        const uint8_t *yr = Y + (size_t)y * w, *ur = Ubase + (size_t)cy * w, *vr = Vbase + (size_t)cy * w;',
+  '        for (uint32_t x = 2; x + 2 < w; x += 2) {',
+  '            const size_t gi = (size_t)gy * gw + (x >> 3);',
+  '            if (ws.big_warm[gi] || ws.under_warm[gi]) continue;',
+  '            const uint32_t cx = x >> 1;',
+  '            const int ch = std::abs((int)ur[cx] - 128) + std::abs((int)vr[cx] - 128);',
+  '            top_ed_tot++;',
+  '            if (ch <= 28 && std::abs((int)yr[x] - (int)yr[x + 2]) >= 22) top_ed++;',
+  '        }',
+  '    }',
+  '    const bool use_sky_fade = !((top_rt * 1000u >= std::max<uint32_t>(1u, top_rt_tot) * 15u) || (top_ed * 100u >= std::max<uint32_t>(1u, top_ed_tot) * 8u));',
+  '    pure_min_filter_2d(Y, ws.p_tmp.data(), ws.min_y3.data(), w, h, 3, 3);',
+  '    pure_min_filter_2d(ws.min_y3.data(), ws.p_tmp.data(), ws.min_y4.data(), w, h, 1, 1);',
+  '    pure_min_filter_2d(ws.min_y4.data(), ws.p_tmp.data(), ws.min_y6.data(), w, h, 2, 1);',
+  '    pure_mark_large_cc(ws.blk_asphalt.data(), ws.big_asphalt.data(), ws.b_vis.data(), ws.q, ws.comp, bw, bh, 18);',
+  '    pure_max_filter_2d(ws.big_asphalt.data(), ws.b_tmp.data(), ws.road_dil.data(), bw, bh, 3, 2);',
+  '    pure_min_filter_2d(ws.road_dil.data(), ws.b_tmp.data(), ws.road_int_blk.data(), bw, bh, 3, 2);',
+  '    std::memset(ws.road_int.data(), 0, n);',
+  '    for (uint32_t y = sky_y; y < h; y++) {',
+  '        const size_t row = (size_t)y * w, brow = (size_t)(y >> 1) * bw;',
+  '        for (uint32_t x = 0; x < w; x++) { if (ws.road_int_blk[brow + (x >> 1)]) ws.road_int[row + x] = 1; }',
+  '    }',
+  '    if (is_day) {',
+  '        pure_max_filter_2d(ws.road_int.data(), ws.p_tmp.data(), ws.curb1.data(), w, h, 1, 1);',
+  '        pure_max_filter_2d(ws.road_int.data(), ws.p_tmp.data(), ws.curb2.data(), w, h, 2, 1);',
+  '    }',
+  '    const int road_lo = is_day ? 92 : std::min(72, mode + 10);',
+  '    const int road_hi = is_day ? 148 : road_lo + 56;',
+  '    for (uint32_t y = 0; y < h; y++) {',
+  '        const uint32_t cy = y >> 1, gy = y >> 3;',
+  '        const size_t row = (size_t)y * w;',
+  '        const uint8_t *ur = Ubase + (size_t)cy * w, *vr = Vbase + (size_t)cy * w;',
+  '        const int sky_fade = !use_sky_fade ? 256 : (y < sky_y ? 0 : (y < sky_y + 10 ? (int)(y - sky_y) * 256 / 10 : 256));',
+  '        for (uint32_t x = 0; x < w; x++) {',
+  '            const uint32_t cx = x >> 1;',
+  '            const size_t bi = (size_t)cy * bw + cx, gi = (size_t)gy * gw + (x >> 3), pi = row + x;',
+  '            const int yv = Y[pi], uc = ur[cx], vc = vr[cx];',
+  '            const int chroma = std::abs(uc - 128) + std::abs(vc - 128);',
+  '            const bool is_red = ws.blk_red_sealed[bi] != 0;',
+  '            const bool is_enc = ws.enc_red[bi] || ws.enc_green[bi] || ws.enc_yellow[bi];',
+  '            const bool is_tred = ws.tight_red[bi] != 0;',
+  '            const bool in_warm = ws.big_warm[gi] != 0, in_uwarm = ws.under_warm[gi] != 0;',
+  '            const bool in_bright = ws.big_bright[gi] != 0, in_lpill = ws.in_light_pill[bi] != 0;',
+  '            const bool in_road = ws.road_int[pi] != 0;',
+  '            int route_g = ws.blk_route_gain[bi];',
+  '            if (route_g > 0 && !is_red) {',
+  '                const int yf = yv <= 46 ? 0 : (yv >= 74 ? 256 : (yv - 46) * 256 / 28);',
+  '                route_g = (route_g * yf) >> 8;',
+  '            }',
+  '            const bool in_tdark = ws.min_y3[pi] <= 66;',
+  '            const bool in_rdark = y >= sky_y && ws.min_y6[pi] <= 62;',
+  '            const bool is_lg_digit = in_tdark && in_lpill && vc <= 118 && uc <= 136 && yv >= 72 && (yv - (int)ws.min_y3[pi]) >= 18;',
+  '            const bool is_cam_txt = in_tdark && in_lpill && yv >= 105 && chroma <= 26;',
+  '            const bool is_road_w = in_tdark && yv > road_lo && chroma <= 26 && !in_bright && !in_uwarm;',
+  '            int g = 0; uint8_t fl = 0;',
+  '            if (is_red || is_enc) { g = 256; fl |= 8; }',
+  '            else if (is_lg_digit) { g = 256; fl |= 1 | 8; }',
+  '            else if (is_cam_txt) { g = yv >= 135 ? 256 : (yv - 105) * 256 / 30; if (g >= 180) fl |= 1; fl |= 8; }',
+  '            else if (in_warm || (in_uwarm && !is_tred && !in_lpill && !in_road)) { g = route_g; }',
+  '            else {',
+  '                g = route_g;',
+  '                if (in_road && chroma <= 28) {',
+  '                    const int dy = yv - (int)ws.min_y4[pi];',
+  '                    const int dlo = is_day ? 14 : 11, dhi = is_day ? 48 : 42;',
+  '                    if (dy > dlo) {',
+  '                        const int t = dy >= dhi ? 256 : (dy - dlo) * 256 / (dhi - dlo);',
+  '                        const int lg = (t + ((t * t) >> 8)) >> 1;',
+  '                        if (lg > g) g = lg;',
+  '                        if (lg >= 96 && yv < 185) fl |= 2;',
+  '                    }',
+  '                } else if (is_day && y >= sky_y && ws.curb2[pi] && !in_road) {',
+  '                    if (yv - (int)ws.min_y4[pi] >= 26) {',
+  '                        const int cg = ws.curb1[pi] ? 185 : 95;',
+  '                        if (cg > g) { g = cg; fl |= 4; }',
+  '                    }',
+  '                }',
+  '                if (is_road_w) {',
+  '                    int rg;',
+  '                    if (yv >= road_hi) rg = 256;',
+  '                    else { const int t = (yv - road_lo) * 256 / (road_hi - road_lo); rg = (t + ((t * t) >> 8)) >> 1; }',
+  '                    if (rg > g) g = rg;',
+  '                    if (in_lpill || y < sky_y + 35) { if (yv >= 135) fl |= 1; fl |= 8; }',
+  '                } else if (is_day) {',
+  '                    if (ws.near_cyan[bi] && !in_bright && yv >= 135 && chroma <= 26) g = 256;',
+  '                    else if (in_rdark && !in_bright && yv >= 140 && chroma <= 22) {',
+  '                        const int ag = yv >= 175 ? 256 : (yv - 140) * 256 / 35; if (ag > g) g = ag;',
+  '                    } else if (is_tred && yv >= 155 && chroma <= 24 && !in_bright) { if (180 > g) g = 180; fl |= 8; }',
+  '                } else {',
+  '                    if (in_bright && (in_uwarm || y < sky_y)) g = 0;',
+  '                    else if (in_rdark && yv > road_lo) {',
+  '                        const int t = yv >= road_hi ? 256 : (yv - road_lo) * 256 / (road_hi - road_lo);',
+  '                        const int ng = (t + ((t * t) >> 8)) >> 1; if (ng > g) g = ng;',
+  '                    } else if (y >= sky_y && yv >= 175 && chroma <= 20) {',
+  '                        const int pg = yv >= 198 ? 256 : (yv - 175) * 256 / 23; if (pg > g) g = pg; fl |= 8;',
+  '                    } else if (ws.near_cyan[bi] && yv >= 115) g = 256;',
+  '                }',
+  '            }',
+  '            if (sky_fade < 256 && !(is_red || is_enc || is_lg_digit || is_cam_txt || (ws.blk_sem[bi] && uc <= 132))) g = (g * sky_fade) >> 8;',
+  '            if (use_sky_fade && is_day && y >= sky_y && y < sky_y + 14 && g > 0 &&',
+  '                !(is_red || is_enc || is_lg_digit || is_cam_txt || in_road || in_lpill || ws.blk_sem[bi])) {',
+  '                g = g < 128 ? 0 : g * (int)(y - sky_y) / 14;',
+  '            }',
+  '            ws.pix_gain[pi] = (uint16_t)g;',
+  '            ws.pix_flags[pi] = fl;',
+  '        }',
+  '    }',
+  '    for (uint32_t y = 0; y < h; y++) {',
+  '        const size_t row = (size_t)y * w;',
+  '        for (uint32_t x = 0; x < w; x++) {',
+  '            const size_t pi = row + x;',
+  '            const uint16_t c = ws.pix_gain[pi];',
+  '            if ((ws.pix_flags[pi] & 8) || c >= 250) { ws.final_gain[pi] = c; }',
+  '            else {',
+  '                uint32_t sum = (uint32_t)c * 4u, wt = 4u;',
+  '                if (x > 0) { sum += ws.pix_gain[pi - 1]; wt++; }',
+  '                if (x + 1 < w) { sum += ws.pix_gain[pi + 1]; wt++; }',
+  '                if (y > 0) { sum += ws.pix_gain[pi - w]; wt++; }',
+  '                if (y + 1 < h) { sum += ws.pix_gain[pi + w]; wt++; }',
+  '                ws.final_gain[pi] = (uint16_t)(sum / wt);',
+  '            }',
+  '        }',
+  '    }',
+  '    const uint32_t top_f = std::max<uint32_t>(10u, std::min<uint32_t>(18u, (h * 9u + 50u) / 100u));',
+  '    const uint32_t side_f = w >= 64u ? 6u : 0u;',
+  '    for (uint32_t y = 0; y < h; y++) {',
+  '        const bool in_top = y < top_f;',
+  '        const size_t row = (size_t)y * w;',
+  '        for (uint32_t x = 0; x < w; x++) {',
+  '            const bool in_side = side_f > 0u && (x < side_f || x + side_f >= w);',
+  '            if (!in_top && !in_side) continue;',
+  '            const size_t pi = row + x;',
+  '            uint32_t g = ws.final_gain[pi];',
+  '            if (g == 0u) continue;',
+  '            if (in_top) {',
+  '                const uint32_t t = ((ws.pix_flags[pi] & 8) && y >= 4u) ? std::min<uint32_t>(256u, (y * 256u) / 6u) : ((y * 256u) / top_f);',
+  '                const uint32_t fg = (t * t * (768u - (t << 1))) >> 16;',
+  '                g = (g * fg) >> 8;',
+  '            }',
+  '            if (in_side && g > 0u) {',
+  '                const uint32_t dx = x < side_f ? x : (w - 1u - x);',
+  '                const uint32_t t = (dx * 256u) / side_f;',
+  '                const uint32_t fg = (t * t * (768u - (t << 1))) >> 16;',
+  '                g = (g * fg) >> 8;',
+  '            }',
+  '            ws.final_gain[pi] = (uint16_t)g;',
+  '        }',
+  '    }',
+  '    for (size_t pi = 0; pi < n; pi++) {',
+  '        const uint16_t kv = ws.final_gain[pi];',
+  '        if (kv == 0) { Y[pi] = 0; }',
+  '        else {',
+  '            int ny = kv >= 256 ? (int)Y[pi] : (((int)Y[pi] * (int)kv) >> 8);',
+  '            const uint8_t fl = ws.pix_flags[pi];',
+  '            if ((fl & 1) && ny >= 90 && ny < 220) ny = std::min(232, ny + ((225 - ny) >> 2));',
+  '            else if ((fl & 2) && ny >= 42 && ny < 205) ny = std::min(215, ny + ((205 - ny) * (is_day ? 25 : 35)) / 100);',
+  '            Y[pi] = rlut ? rlut[(uint8_t)ny] : (uint8_t)ny;',
+  '        }',
+  '    }',
+  '    for (uint32_t cy = 0; cy < bh; cy++) {',
+  '        const size_t y0 = (size_t)(cy << 1) * w, y1 = y0 + w;',
+  '        uint8_t *ur = Ubase + (size_t)cy * w, *vr = Vbase + (size_t)cy * w;',
+  '        for (uint32_t cx = 0; cx < bw; cx++) {',
+  '            const uint32_t x = cx << 1;',
+  '            const size_t p0 = y0 + x, p1 = p0 + 1, p2 = y1 + x, p3 = p2 + 1;',
+  '            const uint16_t g0 = ws.final_gain[p0], g1 = ws.final_gain[p1], g2 = ws.final_gain[p2], g3 = ws.final_gain[p3];',
+  '            const uint16_t km = std::max(std::max(g0, g1), std::max(g2, g3));',
+  '            if (km == 0) {',
+  '                ur[cx] = rlut ? rlut[128] : 128; vr[cx] = rlut ? rlut[128] : 128;',
+  '            } else {',
+  '                const bool any_d = (g0 && (ws.pix_flags[p0] & 4)) || (g1 && (ws.pix_flags[p1] & 4)) || (g2 && (ws.pix_flags[p2] & 4)) || (g3 && (ws.pix_flags[p3] & 4));',
+  '                const bool any_c = (g0 && !(ws.pix_flags[p0] & 4)) || (g1 && !(ws.pix_flags[p1] & 4)) || (g2 && !(ws.pix_flags[p2] & 4)) || (g3 && !(ws.pix_flags[p3] & 4));',
+  '                if (any_d && !any_c) {',
+  '                    ur[cx] = rlut ? rlut[128] : 128; vr[cx] = rlut ? rlut[128] : 128;',
+  '                } else if (km < 256) {',
+  '                    const uint8_t nu = (uint8_t)(128 + ((((int)ur[cx] - 128) * (int)km) >> 8));',
+  '                    const uint8_t nv = (uint8_t)(128 + ((((int)vr[cx] - 128) * (int)km) >> 8));',
+  '                    ur[cx] = rlut ? rlut[nu] : nu; vr[cx] = rlut ? rlut[nv] : nv;',
+  '                } else if (rlut) {',
+  '                    ur[cx] = rlut[ur[cx]]; vr[cx] = rlut[vr[cx]];',
+  '                }',
+  '            }',
+  '        }',
+  '    }',
+  '    return true;',
+  '}'
+].join('\n');
+
+function patchHudPureFilter(wocDir) {
+  // 1. atlas_scale.h: PureHudWorkspace, set_hud_filter, ScaleShape fields & operator==
+  const ashPath = path.join(wocDir, 'src', 'atlas_scale.h');
+  if (fs.existsSync(ashPath)) {
+    let ash = fs.readFileSync(ashPath, 'utf8');
+    if (ash.indexOf('COCKPIT_HUD_PURE_FILTER') === -1) {
+      ash = replaceExactOrThrow(
+        ash,
+        '    void set_black_background(bool on) { black_bg_ = on; bg_ = -1; }',
+        [
+          '    void set_black_background(bool on) { black_bg_ = on; bg_ = -1; }',
+          '    /* COCKPIT_HUD_PURE_FILTER */',
+          '    void set_hud_filter(uint8_t mode) { if (hud_filter_ != mode) { hud_filter_ = mode; pure_day_state_ = -1; pure_day_streak_ = 0; pure_night_streak_ = 0; } }',
+          '    int pure_day_state() const { return pure_day_state_; }'
+        ].join('\n'),
+        'waze-on-cluster/src/atlas_scale.h setter'
+      );
+      ash = replaceExactOrThrow(
+        ash,
+        '    bool key_background(uint8_t *d, const uint8_t *rlut);',
+        [
+          '    bool key_background(uint8_t *d, const uint8_t *rlut);',
+          '    struct PureHudWorkspace {',
+          '        uint32_t w = 0, h = 0;',
+          '        std::vector<uint8_t> blk_red, blk_red_sealed, blk_green, blk_green_sealed, blk_yellow, blk_sem, blk_cyan, blk_asphalt;',
+          '        std::vector<uint16_t> blk_route_gain;',
+          '        std::vector<uint8_t> light_anchor, enc_red, enc_green, enc_yellow, tight_red, near_cyan, in_light_pill;',
+          '        std::vector<uint8_t> big_asphalt, road_dil, road_int_blk, b_tmp, b_vis, ld, rd, ud, dd;',
+          '        std::vector<int32_t> q, comp;',
+          '        std::vector<uint8_t> cell_warm, cell_bright, warm_grid, bright_grid, raw_big_warm, big_warm, under_warm, big_bright;',
+          '        std::vector<uint8_t> min_y3, min_y4, min_y6, p_tmp, road_int, curb1, curb2, pix_flags;',
+          '        std::vector<uint16_t> pix_gain, final_gain;',
+          '    };',
+          '    uint8_t hud_filter_ = 0;',
+          '    int pure_day_state_ = -1;',
+          '    int pure_day_streak_ = 0;',
+          '    int pure_night_streak_ = 0;',
+          '    PureHudWorkspace pure_ws_;',
+          '    bool pure_hud_filter(uint8_t *d, const uint8_t *rlut);'
+        ].join('\n'),
+        'waze-on-cluster/src/atlas_scale.h members'
+      );
+      ash = replaceExactOrThrow(
+        ash,
+        '    bool black = false;\n    bool operator==(const ScaleShape &o) const\n    {\n        return w == o.w && h == o.h && dw == o.dw && dh == o.dh && crop_x == o.crop_x && crop_y == o.crop_y &&\n               crop_w == o.crop_w && crop_h == o.crop_h && level_bits == o.level_bits && radius == o.radius &&\n               black == o.black;\n    }',
+        [
+          '    bool black = false;',
+          '    uint8_t hud_filter = 0;',
+          '    bool hud_junc_bypass = false;',
+          '    bool operator==(const ScaleShape &o) const',
+          '    {',
+          '        return w == o.w && h == o.h && dw == o.dw && dh == o.dh && crop_x == o.crop_x && crop_y == o.crop_y &&',
+          '               crop_w == o.crop_w && crop_h == o.crop_h && level_bits == o.level_bits && radius == o.radius &&',
+          '               black == o.black && hud_filter == o.hud_filter && hud_junc_bypass == o.hud_junc_bypass;',
+          '    }'
+        ].join('\n'),
+        'waze-on-cluster/src/atlas_scale.h ScaleShape'
+      );
+      fs.writeFileSync(ashPath, ash, 'utf8');
+    }
+  }
+
+  // 2. atlas_scale.cpp: include <algorithm>/<cstdlib>, reset hysteresis on configure, route in scale() & ScaleWorker::run()
+  const ascPath = path.join(wocDir, 'src', 'atlas_scale.cpp');
+  if (fs.existsSync(ascPath)) {
+    let asc = fs.readFileSync(ascPath, 'utf8');
+    if (asc.indexOf('COCKPIT_HUD_PURE_FILTER') === -1) {
+      asc = replaceExactOrThrow(
+        asc,
+        '#include <cstring>\n',
+        '#include <algorithm>\n#include <cstdlib>\n#include <cstring>\n',
+        'waze-on-cluster/src/atlas_scale.cpp includes'
+      );
+      asc = replaceExactOrThrow(
+        asc,
+        '    rows_.resize(y_rows > c_rows ? y_rows : c_rows);\n    acc_.resize(dw_);\n    return true;',
+        '    rows_.resize(y_rows > c_rows ? y_rows : c_rows);\n    acc_.resize(dw_);\n    pure_day_state_ = -1;\n    pure_day_streak_ = 0;\n    pure_night_streak_ = 0;\n    return true;',
+        'waze-on-cluster/src/atlas_scale.cpp configure reset'
+      );
+      asc = replaceExactOrThrow(
+        asc,
+        '    const bool rounded = black_bg_ && key_background(d, round_lut);',
+        '    const bool rounded = (hud_filter_ == 1) ? pure_hud_filter(d, round_lut) : (black_bg_ && key_background(d, round_lut));',
+        'waze-on-cluster/src/atlas_scale.cpp scale route'
+      );
+      asc = replaceExactOrThrow(
+        asc,
+        '                scaler_.set_black_background(shape_.black);',
+        '                scaler_.set_black_background(shape_.black);\n                scaler_.set_hud_filter(shape_.hud_junc_bypass ? 0 : shape_.hud_filter);',
+        'waze-on-cluster/src/atlas_scale.cpp worker shape'
+      );
+      asc = replaceExactOrThrow(
+        asc,
+        'ScaleWorker::~ScaleWorker()',
+        PURE_HUD_FILTER_CPP + '\n\nScaleWorker::~ScaleWorker()',
+        'waze-on-cluster/src/atlas_scale.cpp pure_hud_filter impl'
+      );
+      fs.writeFileSync(ascPath, asc, 'utf8');
+    }
+  }
+
+  // 3. map_feed.h & map_feed.cpp: FeedConfig/FeedStatus hud_filter, set_hud_filter, junction bypass
+  const mfhPath = path.join(wocDir, 'src', 'map_feed.h');
+  if (fs.existsSync(mfhPath)) {
+    let mfh = fs.readFileSync(mfhPath, 'utf8');
+    if (mfh.indexOf('COCKPIT_HUD_PURE_FILTER') === -1) {
+      mfh = replaceExactOrThrow(
+        mfh,
+        '    bool hud_black_background = true;',
+        '    bool hud_black_background = true;\n    /* COCKPIT_HUD_PURE_FILTER */\n    uint8_t hud_filter = 0;',
+        'waze-on-cluster/src/map_feed.h FeedConfig'
+      );
+      mfh = replaceExactOrThrow(
+        mfh,
+        '    bool hud_keep_shown = false;   /* the HUD map kept shown over the stock HMI\'s pop-ups */',
+        '    bool hud_keep_shown = false;   /* the HUD map kept shown over the stock HMI\'s pop-ups */\n    uint8_t hud_filter = 0;',
+        'waze-on-cluster/src/map_feed.h FeedStatus'
+      );
+      mfh = replaceExactOrThrow(
+        mfh,
+        '    void set_hud_keep_shown(bool keep);',
+        '    void set_hud_keep_shown(bool keep);\n    void set_hud_filter(uint8_t mode);',
+        'waze-on-cluster/src/map_feed.h set_hud_filter'
+      );
+      fs.writeFileSync(mfhPath, mfh, 'utf8');
+    }
+  }
+  const mfPath = path.join(wocDir, 'src', 'map_feed.cpp');
+  if (fs.existsSync(mfPath)) {
+    let mf = fs.readFileSync(mfPath, 'utf8');
+    if (mf.indexOf('COCKPIT_HUD_PURE_FILTER') === -1) {
+      mf = replaceExactOrThrow(
+        mf,
+        '        shape_.radius = jh / 14 > 6 ? jh / 14 : 6;\n        shape_.black = true;',
+        '        shape_.radius = jh / 14 > 6 ? jh / 14 : 6;\n        shape_.black = true;\n        /* COCKPIT_HUD_PURE_FILTER */\n        shape_.hud_filter = 0;\n        shape_.hud_junc_bypass = true;',
+        'waze-on-cluster/src/map_feed.cpp junction bypass'
+      );
+      mf = replaceExactOrThrow(
+        mf,
+        '        shape_.radius = cfg_.hud_round_corners ? (sh / 12 > 6 ? sh / 12 : 6) : 0;\n        shape_.black = cfg_.hud_black_background;',
+        '        shape_.radius = cfg_.hud_round_corners ? (sh / 12 > 6 ? sh / 12 : 6) : 0;\n        shape_.black = cfg_.hud_black_background;\n        shape_.hud_filter = cfg_.hud_filter;\n        shape_.hud_junc_bypass = false;',
+        'waze-on-cluster/src/map_feed.cpp hud shape'
+      );
+      mf = replaceExactOrThrow(
+        mf,
+        'void MapFeed::set_hud_width(unsigned pct)',
+        [
+          'void MapFeed::set_hud_filter(uint8_t mode)',
+          '{',
+          '    if (mode == cfg_.hud_filter)',
+          '        return;',
+          '    cfg_.hud_filter = mode;',
+          '    if (cfg_.target != "hud" || !layer_ || hosted() || !client_.connected())',
+          '        return;',
+          '    remake_layer();',
+          '}',
+          '',
+          'void MapFeed::set_hud_width(unsigned pct)'
+        ].join('\n'),
+        'waze-on-cluster/src/map_feed.cpp set_hud_filter'
+      );
+      fs.writeFileSync(mfPath, mf, 'utf8');
+    }
+  }
+
+  // 4. map_feeds.h & map_feeds.cpp: set_hud_filter & status propagation
+  const mfshPath = path.join(wocDir, 'src', 'map_feeds.h');
+  if (fs.existsSync(mfshPath)) {
+    let mfsh = fs.readFileSync(mfshPath, 'utf8');
+    if (mfsh.indexOf('set_hud_filter') === -1) {
+      mfsh = replaceExactOrThrow(
+        mfsh,
+        '    void set_hud_keep_shown(bool keep);',
+        '    void set_hud_keep_shown(bool keep);\n    void set_hud_filter(uint8_t mode);',
+        'waze-on-cluster/src/map_feeds.h'
+      );
+      fs.writeFileSync(mfshPath, mfsh, 'utf8');
+    }
+  }
+  const mfscPath = path.join(wocDir, 'src', 'map_feeds.cpp');
+  if (fs.existsSync(mfscPath)) {
+    let mfsc = fs.readFileSync(mfscPath, 'utf8');
+    if (mfsc.indexOf('set_hud_filter') === -1) {
+      mfsc = replaceExactOrThrow(
+        mfsc,
+        'void MapFeeds::set_hud_keep_shown(bool keep)\n{\n    base_.hud_keep_shown = keep;\n    if (hud_)\n        hud_->set_hud_keep_shown(keep);\n}',
+        'void MapFeeds::set_hud_keep_shown(bool keep)\n{\n    base_.hud_keep_shown = keep;\n    if (hud_)\n        hud_->set_hud_keep_shown(keep);\n}\n\nvoid MapFeeds::set_hud_filter(uint8_t mode)\n{\n    base_.hud_filter = mode;\n    if (hud_)\n        hud_->set_hud_filter(mode);\n}',
+        'waze-on-cluster/src/map_feeds.cpp setter'
+      );
+      mfsc = replaceExactOrThrow(
+        mfsc,
+        '    s.hud_keep_shown = base_.hud_keep_shown;',
+        '    s.hud_keep_shown = base_.hud_keep_shown;\n    s.hud_filter = base_.hud_filter;',
+        'waze-on-cluster/src/map_feeds.cpp status'
+      );
+      fs.writeFileSync(mfscPath, mfsc, 'utf8');
+    }
+  }
+
+  // 5. main.cpp: status_line hud_filter & ctl.sock {"cmd":"hud_filter","mode":"off"|"pure"}
+  const mainPath = path.join(wocDir, 'src', 'main.cpp');
+  if (fs.existsSync(mainPath)) {
+    let mc = fs.readFileSync(mainPath, 'utf8');
+    if (mc.indexOf('"hud_filter"') === -1) {
+      mc = replaceExactOrThrow(
+        mc,
+        '           ",\\"hud_keep_shown\\":" + (s.hud_keep_shown ? "1" : "0") +',
+        '           ",\\"hud_keep_shown\\":" + (s.hud_keep_shown ? "1" : "0") +\n           ",\\"hud_filter\\":" + json_escape(s.hud_filter == 1 ? "pure" : "off") +',
+        'waze-on-cluster/src/main.cpp status_line'
+      );
+      mc = replaceExactOrThrow(
+        mc,
+        '        } else if (cmd == "turn_card" && msg.count("mode") && card_->set(msg.at("mode"))) {',
+        [
+          '        } else if (cmd == "hud_filter" && msg.count("mode")) {',
+          '            const std::string &m = msg.at("mode");',
+          '            if (m == "off" || m == "pure") {',
+          '                log_info("hud_filter: %s", m.c_str());',
+          '                feeds_->set_hud_filter(m == "pure" ? 1 : 0);',
+          '            }',
+          '        } else if (cmd == "turn_card" && msg.count("mode") && card_->set(msg.at("mode"))) {'
+        ].join('\n'),
+        'waze-on-cluster/src/main.cpp ctl command'
+      );
+      fs.writeFileSync(mainPath, mc, 'utf8');
+    }
+  }
+}
+
 function patchIdriveApps(rootDir) {
   const crDir = path.join(rootDir, 'native', 'cluster-render');
   const wocDir = path.join(rootDir, 'native', 'waze-on-cluster');
@@ -1791,6 +2493,8 @@ function patchIdriveApps(rootDir) {
   patchNativeMapZoom(wocDir);
   // 3b2. Zero-extra-decode dynamic HUD junction crop overlay via /dev/shm/cockpit-hud-junction
   patchHudJunctionOverlay(wocDir);
+  // 3b3. Experimental Day/Night YUV420 HUD Pure Background Filter (default OFF, ctl.sock controlled)
+  patchHudPureFilter(wocDir);
   // 3c. Scale CarPlay physical mm proportionally with --res so 1632x720 stays at ~200 PPI (@2x, never @3x)
   patchCarplayPhysicalSize(wocDir);
 
@@ -1941,6 +2645,7 @@ module.exports = {
   patchHostVideoMask,
   patchNativeMapZoom,
   patchHudJunctionOverlay,
+  patchHudPureFilter,
   patchDisableDltAutoFollow,
   patchIdriveApps
 };

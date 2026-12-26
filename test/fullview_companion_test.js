@@ -508,9 +508,14 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
     path.join(wocDir, 'src', 'map_feed.h'),
     [
       'struct FeedConfig {',
+      '    bool hud_black_background = true;',
+      '};',
+      'struct FeedStatus {',
+      '    bool hud_keep_shown = false;   /* the HUD map kept shown over the stock HMI\'s pop-ups */',
       '};',
       'class MapFeed {',
       '    void set_hud_width(unsigned pct);',
+      '    void set_hud_keep_shown(bool keep);',
       '    const char *unpacked_why_ = nullptr;   /* why always_packed did not apply, as last logged */',
       '};'
     ].join('\n') + '\n',
@@ -547,7 +552,7 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
   );
   fs.writeFileSync(
     path.join(wocDir, 'src', 'map_feeds.h'),
-    'class MapFeeds {\n    bool cluster_on_, hud_on_;\n};\n',
+    'class MapFeeds {\n    void set_hud_keep_shown(bool keep);\n    bool cluster_on_, hud_on_;\n};\n',
     'utf8'
   );
   fs.writeFileSync(
@@ -575,6 +580,12 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
       '    hud_on_ = on;',
       '    follow();',
       '}',
+      'void MapFeeds::set_hud_keep_shown(bool keep)',
+      '{',
+      '    base_.hud_keep_shown = keep;',
+      '    if (hud_)',
+      '        hud_->set_hud_keep_shown(keep);',
+      '}',
       'void MapFeeds::poll(int64_t now_ms)',
       '{',
       '    if (cluster_)',
@@ -592,6 +603,7 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
       '    if (!hud_) {',
       '        s.hud_state = "off";',
       '    }',
+      '    s.hud_keep_shown = base_.hud_keep_shown;',
       '    return s;',
       '}'
     ].join('\n'),

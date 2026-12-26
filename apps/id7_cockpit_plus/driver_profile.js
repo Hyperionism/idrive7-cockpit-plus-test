@@ -32,17 +32,24 @@ function extractProfileId(v) {
 // Driver profiles are applied after boot and can still contain v0.9.49 keys.
 function migrateLaneSettings(values) {
     if (!values) return false;
+    let changed = false;
     const mode=values.cidLaneMode;
     const legacy=mode!==undefined || values.hudNativeLaneStyle!==undefined;
     if (mode==='hud' || mode==='off') values.amapLaneOutput='off';
     if (mode!==undefined) values.hudShowLanes=mode!=='off';
     delete values.cidLaneMode;
     delete values.hudNativeLaneStyle;
+    if (legacy) changed = true;
+    // Migrate explicit legacy clusterProfile='m_compat' to explicit mClusterMode toggle (never infer from BEV).
+    if (values.clusterProfile === 'm_compat' && values.mClusterMode === undefined) {
+        values.mClusterMode = true;
+        changed = true;
+    }
     if (values.hudNavMode==='yield_lanes') {
         values.hudNavMode='yield_route';
-        return true;
+        changed = true;
     }
-    return legacy;
+    return changed;
 }
 
 function clonePlainSettings(values) {
@@ -171,6 +178,12 @@ class DriverProfileStore {
                 if (Object.prototype.hasOwnProperty.call(vals, k)) {
                     this.settings.values[k] = vals[k];
                 }
+            }
+            // Internal per-driver persisted BC last page (not in app.json schema): restore if saved, else clear so old profile never inherits previous driver's page
+            if (Object.prototype.hasOwnProperty.call(vals, 'bcLastPage') && typeof vals.bcLastPage === 'string') {
+                this.settings.values.bcLastPage = vals.bcLastPage;
+            } else {
+                delete this.settings.values.bcLastPage;
             }
             this.settings.values.driverProfileOwn = Boolean(ownFlag);
             if (this.settings.file) {

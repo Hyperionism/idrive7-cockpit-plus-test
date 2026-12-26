@@ -36,6 +36,140 @@ function fmtTempAscii(tempC, units) {
     return asciiOnly(formatTemp(tempC, units).text);
 }
 
+function normalizeMemoryLevel(raw) {
+    if (raw === undefined || raw === null) return 'normal';
+    let val = raw;
+    if (val && typeof val === 'object') {
+        val = val.memory !== undefined ? val.memory
+            : (val.memoryLevel !== undefined ? val.memoryLevel
+                : (val.level !== undefined ? val.level : val.value));
+    }
+    if (val && typeof val === 'object') {
+        val = val.name !== undefined ? val.name : val.value;
+    }
+    if (typeof val === 'number' && isFinite(val)) {
+        if (val >= 2) return 'out';
+        if (val === 1) return 'low';
+        return 'normal';
+    }
+    const s = String(val || '').trim().toUpperCase();
+    if (/MEMORY_OUT|CRITICAL|OOM|^OUT$/.test(s)) return 'out';
+    if (/MEMORY_LOW|WARNING|^LOW$/.test(s)) return 'low';
+    return 'normal';
+}
+
+function bindMemoryLevelListener(bg, deps) {
+    const log = (deps && deps.log) || { warn() {} };
+    const renderer = deps && deps.renderer;
+    const hub = deps && deps.hub;
+    const diagRecorder = deps && deps.diagRecorder;
+    let lastMemLowAt = 0;
+    let lastMemOutAt = 0;
+    let lastMemShedAt = 0;
+    let memCleanedUp = false;
+    let memSub = undefined;
+    let memEventObj = null;
+    let memProxyBound = null;
+
+    const releaseMemSub = (evObj, sub) => {
+        if (sub === undefined || sub === null) return;
+        if (typeof sub === 'object') {
+            const fn = typeof sub.unsubscribe === 'function' ? 'unsubscribe'
+                : typeof sub.shutdown === 'function' ? 'shutdown'
+                : typeof sub.stop === 'function' ? 'stop'
+                : typeof sub.close === 'function' ? 'close'
+                : null;
+            if (!fn) return;
+            try { Promise.resolve(sub[fn]()).catch(() => {}); } catch (e) { /* non-fatal */ }
+            return;
+        }
+        if (evObj && typeof evObj.unsubscribe === 'function') {
+            try { Promise.resolve(evObj.unsubscribe(sub)).catch(() => {}); } catch (e) { /* non-fatal */ }
+        }
+    };
+
+    const onMemoryLevelChanged = (rawLevel) => {
+        if (memCleanedUp) return;
+        const lvl = normalizeMemoryLevel(rawLevel);
+        if (lvl === 'normal') return;
+        const now = Date.now();
+        if (lvl === 'low') {
+            if (lastMemLowAt > 0 && now >= lastMemLowAt && now - lastMemLowAt < 10000) return;
+            lastMemLowAt = now;
+        } else {
+            if (lastMemOutAt > 0 && now >= lastMemOutAt && now - lastMemOutAt < 10000) return;
+            lastMemOutAt = now;
+        }
+        try {
+            let clearedLayers = 0;
+            let evictedCovers = 0;
+            if (!(lastMemShedAt > 0 && now >= lastMemShedAt && now - lastMemShedAt < 10000)) {
+                lastMemShedAt = now;
+                clearedLayers = (renderer && typeof renderer.shedInactiveCaches === 'function') ? renderer.shedInactiveCaches() : 0;
+                evictedCovers = (hub && hub.mediaTracker && typeof hub.mediaTracker.shedInactiveCaches === 'function')
+                    ? hub.mediaTracker.shedInactiveCaches() : 0;
+            }
+            const mem = process.memoryUsage();
+            const rssMB = Math.round(mem.rss / 1048576);
+            const heapMB = Math.round(mem.heapUsed / 1048576);
+            const extMB = Math.round((mem.external || 0) / 1048576);
+            log.warn('memoryLevelChanged=' + lvl + ' rss=' + rssMB + 'MB heap=' + heapMB + 'MB ext=' + extMB +
+                'MB shedLayers=' + clearedLayers + ' shedCovers=' + evictedCovers);
+            if (diagRecorder && diagRecorder.active) {
+                diagRecorder.recordEvent('mem_pressure', {
+                    level: lvl,
+                    rssMB,
+                    heapMB,
+                    externalMB: extMB,
+                    shedLayers: clearedLayers,
+                    shedCovers: evictedCovers,
+                }, now);
+                if (lvl === 'out') diagRecorder.flush(now);
+            }
+        } catch (e) { /* non-fatal */ }
+    };
+
+    const ocl = bg && bg.app && (bg.app._oapControllerListener || bg.app.oapControllerListener);
+    const memProxy = (ocl && ocl.oapControllerSomeipProxy) ||
+        (bg && bg.app && (bg.app.oapControllerSomeipProxy || bg.app._oapControllerSomeipProxy));
+    if (memProxy && memProxy.memoryLevelChanged && typeof memProxy.memoryLevelChanged.subscribe === 'function') {
+        const boundEventObj = memProxy.memoryLevelChanged;
+        memEventObj = boundEventObj;
+        try {
+            Promise.resolve(boundEventObj.subscribe(onMemoryLevelChanged)).then((sub) => {
+                if (memCleanedUp) {
+                    releaseMemSub(boundEventObj, sub);
+                } else {
+                    memSub = sub;
+                }
+            }).catch((e) => { log.warn('memoryLevelChanged subscribe: ' + (e && e.message || e)); });
+        } catch (e) { log.warn('memoryLevelChanged subscribe: ' + (e && e.message || e)); }
+    } else if (memProxy && typeof memProxy.on === 'function') {
+        memProxyBound = memProxy;
+        memProxy.on('memoryLevelChanged', onMemoryLevelChanged);
+    } else if (bg && bg.app && typeof bg.app.on === 'function') {
+        memProxyBound = bg.app;
+        bg.app.on('memoryLevelChanged', onMemoryLevelChanged);
+    }
+
+    return {
+        cleanup() {
+            memCleanedUp = true;
+            const subToRelease = memSub;
+            const evToRelease = memEventObj;
+            memSub = undefined;
+            memEventObj = null;
+            if (subToRelease !== undefined && subToRelease !== null) {
+                releaseMemSub(evToRelease, subToRelease);
+            }
+            if (memProxyBound && typeof memProxyBound.removeListener === 'function') {
+                memProxyBound.removeListener('memoryLevelChanged', onMemoryLevelChanged);
+                memProxyBound = null;
+            }
+        },
+    };
+}
+
 function buildPreviewTpms(liveTpms, overrideCorner, overrideVal) {
     const base = {
         FL: { pressureBar: 2.41, targetBar: 2.41, tempC: 24 },
@@ -186,6 +320,16 @@ function createBackgroundRuntime(bg) {
     const effTracker = new EfficiencyTracker();
     const profileEval = new VehicleProfile();
     const renderer = new OverlayRenderer({ log, dataDir });
+    renderer.onStableBcPage = (page) => {
+        if (page === 'media' || page === 'trip' || page === 'tpms') {
+            if (settings.get('bcLastPage') !== page) {
+                settings.set('bcLastPage', page);
+                if (driverProfiles && typeof driverProfiles.onSettingChanged === 'function') {
+                    driverProfiles.onSettingChanged('bcLastPage', page);
+                }
+            }
+        }
+    };
     const visionClient = new CidVisionClient();
     const visiblePages = Object.create(null);
     if (hub && hub.navTracker) {
@@ -212,12 +356,20 @@ function createBackgroundRuntime(bg) {
             });
         },
     });
+    const sanitizeShutdownReason = (raw) => {
+        if (raw === undefined || raw === null) return '';
+        const val = (typeof raw === 'object' && raw.reason !== undefined) ? raw.reason : raw;
+        const s = String(val).trim();
+        return /^[A-Za-z0-9_.:-]{1,48}$/.test(s) ? s : 'unknown';
+    };
+    const memListener = bindMemoryLevelListener(bg, { log, renderer, hub, diagRecorder });
     let shutdownFlushed = false;
-    const flushOnShutdown = () => {
+    const flushOnShutdown = (reason) => {
         if (shutdownFlushed) return;
         shutdownFlushed = true;
         try {
-            diagRecorder.recordShutdownSnapshot(renderer.lastSummary, hub && hub.mediaTracker, Date.now());
+            const safeReason = sanitizeShutdownReason(reason);
+            diagRecorder.recordShutdownSnapshot(renderer.lastSummary, hub && hub.mediaTracker, Date.now(), safeReason || undefined);
         } catch (e) { /* non-fatal */ }
     };
     if (bg && bg.app && typeof bg.app.on === 'function') {
@@ -242,6 +394,8 @@ function createBackgroundRuntime(bg) {
         onApplied: (st) => {
             ensureValidPosTarget();
             setLanguage(settings.get('uiLanguage') || 'auto');
+            if (typeof renderer.resetBcProfileAnchor === 'function') renderer.resetBcProfileAnchor();
+            else renderer._bcInitPage = undefined;
             state.syncDiagDemand();
             state.tick(Date.now(), true);
             if (typeof onProfileApplied === 'function') onProfileApplied(st);
@@ -342,7 +496,8 @@ function isStationaryForDemo(tel) {
             const appOn = settings.get('enabled') !== false;
             const jMode = settings.get('hudJunctionMode') || 'auto';
             const cluster = settings.get('displayTarget') !== 'hud';
-            const customHud = settings.get('displayTarget') !== 'cluster' && settings.get('hudNavMode') !== 'yield_route';
+            const hudModeNow = settings.get('hudNavMode') || 'own_nav_minimap';
+            const customHud = settings.get('displayTarget') !== 'cluster' && hudModeNow !== 'yield_route' && hudModeNow !== 'map_projection';
             const clusterLane = cluster && settings.get('amapLaneOutput') !== 'off';
             const laneOutputMode = clusterLane && settings.get('amapLaneOutput') === 'oem' ? 'oem' : 'cutout';
             const wantCidJunc = (customHud && (jMode === 'auto' || jMode === 'cid_only')) ||
@@ -451,7 +606,11 @@ function isStationaryForDemo(tel) {
             state._huPowerOffSent = false;
             renderer.render(model, settings.values, now);
             try { diagRecorder.tick(model, renderer.lastSummary, now); } catch (e) { /* non-fatal */ }
-            const animating = Boolean(model.telemetry && model.telemetry.hudNav && model.telemetry.hudNav.laneAnimating);
+            const animating = Boolean(
+                model.telemetry && model.telemetry.hudNav && model.telemetry.hudNav.laneAnimating &&
+                !(renderer.lastSummary && renderer.lastSummary.wocHudCoexist) &&
+                settings.get('hudNavMode') !== 'map_projection'
+            );
             syncLaneAnimTimer(animating);
             syncMediaMarqueeTimer(Boolean(renderer.mediaMarqueeActive), Boolean(renderer.mediaMarqueeGpuActive));
             if (typeof state.onUiTick === 'function') {
@@ -472,10 +631,11 @@ function isStationaryForDemo(tel) {
             }
             syncLaneAnimTimer(false);
             syncMediaMarqueeTimer(false, false);
-            flushOnShutdown();
+            flushOnShutdown('cleanup');
             if (bg && bg.app && typeof bg.app.removeListener === 'function') {
                 bg.app.removeListener('shutdown', flushOnShutdown);
             }
+            memListener.cleanup();
             diagRecorder.shutdown();
             visionClient.shutdown();
             hub.stop();
@@ -695,11 +855,18 @@ mgu.run({
         };
         function syncHudControls() {
             if (!ui.visible) return;
-            const mode=settings.get('hudNavMode');
-            const custom=mode!=='yield_route';
-            ['hudShowLanes','hudJunctionMode','hudJunctionTriggerM','hudShowTurn','hudShowRoad'].forEach(k=>{
-                const overlayOnly=mode==='oem_nav_vision' && (k==='hudShowTurn' || k==='hudShowRoad');
-                ui.visible('SET_'+k.toUpperCase(),custom && !overlayOnly);
+            const mode = settings.get('hudNavMode') || 'own_nav_minimap';
+            const isMap = mode === 'map_projection';
+            const isYield = mode === 'yield_route';
+            const isOemVis = mode === 'oem_nav_vision';
+            ['hudMapMode', 'hudMapSize', 'hudMapPureFilter', 'hudMapNavOverlay'].forEach((k) => {
+                ui.visible('SET_' + k.toUpperCase(), isMap);
+            });
+            ['hudLayoutProfile', 'hudShowLanes', 'hudJunctionMode', 'hudJunctionTriggerM'].forEach((k) => {
+                ui.visible('SET_' + k.toUpperCase(), !isYield && !isMap);
+            });
+            ['hudShowTurn', 'hudShowRoad'].forEach((k) => {
+                ui.visible('SET_' + k.toUpperCase(), !isYield && !isOemVis);
             });
         }
         syncUiLanguage(true);
