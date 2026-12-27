@@ -135,6 +135,45 @@ function sanitizeCgroup(cg) {
     return out;
 }
 
+function sanitizeRwDiag(rw) {
+    if (!rw || typeof rw !== 'object') return null;
+    const allowPage = { media: 1, trip: 1, tpms: 1, charging: 1, junction3d: 1, off: 1, '': 1 };
+    const allowAct = { switch: 1, hide: 1, coalesced_blocked: 1, delivered_after_block: 1, '': 1 };
+    const tStr = String(rw.target || 'off');
+    const dStr = String(rw.delivered || 'off');
+    const rawH = Array.isArray(rw.history) ? rw.history.slice(-8) : [];
+    const history = [];
+    for (let i = 0; i < rawH.length; i++) {
+        const h = rawH[i];
+        if (!h || typeof h !== 'object') continue;
+        const ht = String(h.target || 'off');
+        const hd = String(h.delivered || 'off');
+        const ha = String(h.action || '');
+        history.push({
+            ts: safeInt(h.ts),
+            seq: safeInt(h.seq),
+            target: allowPage[ht] ? ht : 'off',
+            delivered: allowPage[hd] ? hd : 'off',
+            blocked: Boolean(h.blocked),
+            action: allowAct[ha] ? ha : '',
+            drawMs: safeInt(h.drawMs),
+            diffMs: safeInt(h.diffMs),
+            uploadB: safeInt(h.uploadB),
+            curBufB: safeInt(h.curBufB),
+            pendingImgB: safeInt(h.pendingImgB),
+        });
+    }
+    return {
+        seq: safeInt(rw.seq),
+        target: allowPage[tStr] ? tStr : 'off',
+        delivered: allowPage[dStr] ? dStr : 'off',
+        blockedPending: Boolean(rw.blockedPending),
+        lastDrawMs: safeInt(rw.lastDrawMs),
+        lastDiffMs: safeInt(rw.lastDiffMs),
+        history,
+    };
+}
+
 function sanitizeBreadcrumbSlot(slot) {
     if (!slot || typeof slot !== 'object') return null;
     const rawEv = Array.isArray(slot.events) ? slot.events.slice(-BREADCRUMB_MAX_EVENTS) : [];
@@ -187,6 +226,7 @@ function sanitizeBreadcrumbSlot(slot) {
         spikeMaxRssMB: safeInt(slot.spikeMaxRssMB),
         spikeMaxHwmMB: safeInt(slot.spikeMaxHwmMB),
         cgroup: sanitizeCgroup(slot.cgroup),
+        rwDiag: sanitizeRwDiag(slot.rwDiag),
         events,
     };
 }
@@ -303,6 +343,7 @@ class DiagRecorder {
         this.procRoot = o.procRoot || '';
         this.getIpcDiag = typeof o.getIpcDiag === 'function' ? o.getIpcDiag : null;
         this.getMediaDiag = typeof o.getMediaDiag === 'function' ? o.getMediaDiag : null;
+        this.getRwDiag = typeof o.getRwDiag === 'function' ? o.getRwDiag : null;
         this.maxRecordMs = typeof o.maxRecordMs === 'number' ? o.maxRecordMs : MAX_RECORD_MS;
         this.active = false;
         this.startedAt = 0;
@@ -761,6 +802,9 @@ class DiagRecorder {
         }
         if (evType === 'hb' || evType === 'mem_spike' || evType === 'stop' || evType === 'sleep' || evType === 'shutdown') {
             cur.cgroup = this._refreshCgroupSnapshot();
+            if (this.getRwDiag) {
+                try { cur.rwDiag = sanitizeRwDiag(this.getRwDiag()); } catch (e) { /* ignore */ }
+            }
         }
         cur.events.push(this._buildBreadcrumbEvent(evType, stopReason, now));
         while (cur.events.length > BREADCRUMB_MAX_EVENTS) cur.events.shift();
@@ -1749,6 +1793,7 @@ class DiagRecorder {
             layerKB: sum.layerKB || undefined,
             marquee: sum.marqueeStats || undefined,
             packets: sum.imageStats || undefined,
+            rwDiag: sum.rwDiag || undefined,
             coverCacheKB: Math.round(coverCacheBytes / 1024),
             coverPeakKB: this._coverPeakKB || 0,
             mpRawCoverKB: Math.round(mpRawCoverBytes / 1024),

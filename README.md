@@ -6,7 +6,7 @@
 
 **将 CarPlay / Android Auto 导航地图、实景路口与常用车况信息整合到原车全液晶仪表与抬头显示**
 
-[![Version](https://img.shields.io/badge/version-v0.10.7-2b7fff?style=flat-square)](docs/releases/v0.10.7.md)
+[![Version](https://img.shields.io/badge/version-v0.10.8-2b7fff?style=flat-square)](docs/releases/v0.10.8.md)
 [![Platform](https://img.shields.io/badge/BMW%20iDrive%207-MGU%20%7C%20KOMBI4%20%7C%20HUD-1e293b?style=flat-square)](#适用范围与前提)
 [![Steering](https://img.shields.io/badge/车型-左舵%20%2F%20右舵通用-1e293b?style=flat-square)](#适用范围与前提)
 [![License](https://img.shields.io/badge/license-GPL--3.0-475569?style=flat-square)](LICENSE)
@@ -124,8 +124,8 @@
 
 - **切勿卸载 `mgu-store` 和 `mgu-deploy`**：这是车机应用商店与安装器的基础组件，卸载后将失去商店入口，需要通过电脑 SSH 或 USB 重新恢复。
 - **避免与同类增强插件同时使用**：请勿同时安装其他仪表或 HUD 地图覆盖、卡片增强类插件。多个工具共用同一显示槽位时，可能引起画面残影、闪烁或显示冲突。
-- **不要混装跨版本组件**：更新应用时请同步更新配套组件。当前 `v0.10.7` 对应的版本为 `cockpit-fullview 1.2.24`、`waze-on-cluster 2.9.16`、`cluster-render 2.9.12`。
-- **旧版（`v0.9.x`）升级提示**：请确认车机已安装 **`mgu-deploy >= 0.7.0`**，仅保留单一包含同名组件的软件源，停车状态下同步更新四件套（`cluster-render 2.9.12`、`waze-on-cluster 2.9.16`、`cockpit-fullview 1.2.24`、`id7_cockpit_plus 0.10.6`），完成后长按中控音量旋钮约 **30 秒**重启主机；档位数字显示（`gearDisplay`）与刹车提示（`brakeIndicator`）默认保持关闭。
+- **不要混装跨版本组件**：更新应用时请同步更新配套组件。当前 `v0.10.7` 对应的版本为 `cockpit-fullview 1.2.24`、`waze-on-cluster 2.9.17`、`cluster-render 2.9.13`。
+- **旧版（`v0.9.x`）升级提示**：请确认车机已安装 **`mgu-deploy >= 0.7.0`**，仅保留单一包含同名组件的软件源，停车状态下同步更新四件套（`cluster-render 2.9.13`、`waze-on-cluster 2.9.17`、`cockpit-fullview 1.2.24`、`id7_cockpit_plus 0.10.6`），完成后长按中控音量旋钮约 **30 秒**重启主机；档位数字显示（`gearDisplay`）与刹车提示（`brakeIndicator`）默认保持关闭。
 - **行车安全**：涉及地图模式切换、组件位置微调、HUD 标定与日志导出等操作，请在停车状态下进行。
 - **更新前做好备份**：如自定义了大量坐标或阈值，建议在升级前记录或备份配置。
 - **开源免费与第三方交易提示**：本项目完全免费开源，自愿捐赠不影响任何功能；如通过第三方商家付费购买或安装，相关费用及售后由其自行处理，作者不提供额外商业售后承诺。
@@ -213,14 +213,14 @@
 <details>
 <summary><b>展开查看组件版本、技术结构与本地构建命令</b></summary>
 
-### 配套组件与版本（`v0.10.7`）
+### 配套组件与版本（`v0.10.8`）
 
 | 组件名 | 类型 | 版本 | 职责 |
 | :--- | :--- | :--- | :--- |
-| **`id7_cockpit_plus`** | 应用 | `0.10.7` | 主程序：仪表与 HUD 渲染、图形化菜单、媒体/导航/车况逻辑、中繁英三语与扫码入口 |
+| **`id7_cockpit_plus`** | 应用 | `0.10.8` | 主程序：仪表与 HUD 渲染、图形化菜单、媒体/导航/车况逻辑、中繁英三语与扫码入口 |
 | **`cockpit-fullview`** | 工具 | `1.2.24` | 槽位配置维护，内含按需 C++ 中控视觉服务（`cockpit-cid-vision`，含 `stb_image` 封面解码卸载）、高德原厂车道注入（`cockpit-lane-inject`）、手机标定页面与日志导出服务 |
-| **`waze-on-cluster`** | 工具 | `2.9.16` | FullView CarPlay / Android Auto 视频解码（`1632×720`、`0x100` 原生小地图适度放大裁切与 HUD 路口裁切） |
-| **`cluster-render`** | 工具 | `2.9.12` | RAMSES 19 + Dcsm2 仪表/HUD 合成器，支持 `host_layers`、原生 GPU 文本层与透明度羽化遮罩 |
+| **`waze-on-cluster`** | 工具 | `2.9.17` | FullView CarPlay / Android Auto 视频解码（`1632×720`、`0x100` 原生小地图适度放大裁切、HUD v2 居中裁切与视觉纯净度 v5.0） |
+| **`cluster-render`** | 工具 | `2.9.13` | RAMSES 19 + Dcsm2 仪表/HUD 合成器，支持 `host_layers`、原生 GPU 文本层与透明度羽化遮罩 |
 | **`robertn_waze_cluster`** | 应用 | `0.7.1` | 地图仪表盘显示（*Maps on cluster*）车机控制界面（识别 `1632×720` 全屏补丁状态） |
 
 ### 运行约束

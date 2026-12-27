@@ -58,14 +58,85 @@ function normalizeMemoryLevel(raw) {
     return 'normal';
 }
 
+function parseProcVmRssKB(statusText) {
+    if (typeof statusText !== 'string' || !statusText) return 0;
+    const m = /^VmRSS:\s*(\d+)\s*kB/mi.exec(statusText);
+    return m ? Number(m[1]) || 0 : 0;
+}
+
+// UW-001: bounded, non-blocking, privacy-sanitized OAP Node pool RSS summary on MEMORY_LOW/OUT.
+function sampleOapPoolStats(procRoot, cb) {
+    const root = procRoot || '/proc';
+    const done = typeof cb === 'function' ? cb : function () {};
+    let fsMod;
+    let pathMod;
+    try {
+        fsMod = require('fs');
+        pathMod = require('path');
+    } catch (e) {
+        done(null);
+        return;
+    }
+    fsMod.readdir(root, (err, entries) => {
+        if (err || !Array.isArray(entries)) {
+            done(null);
+            return;
+        }
+        const pids = [];
+        for (let i = 0; i < entries.length && pids.length < 512; i++) {
+            if (/^\d+$/.test(entries[i])) pids.push(entries[i]);
+        }
+        let idx = 0;
+        let oapNodeCount = 0;
+        let totalRssKB = 0;
+        let topRssKB = 0;
+        const step = () => {
+            if (idx >= pids.length) {
+                done({
+                    oapNodeCount,
+                    oapPoolRssMB: Math.round(totalRssKB / 1024),
+                    oapTopRssMB: Math.round(topRssKB / 1024),
+                });
+                return;
+            }
+            const pid = pids[idx++];
+            fsMod.readFile(pathMod.join(root, pid, 'cmdline'), 'utf8', (e1, cmdRaw) => {
+                if (e1 || !cmdRaw) {
+                    setImmediate(step);
+                    return;
+                }
+                const cmdLow = cmdRaw.replace(/\0+/g, ' ').toLowerCase();
+                if (!/(?:^|\/|\s)(?:node|oap[_-]?)/.test(cmdLow)) {
+                    setImmediate(step);
+                    return;
+                }
+                fsMod.readFile(pathMod.join(root, pid, 'status'), 'utf8', (e2, stRaw) => {
+                    if (!e2 && stRaw) {
+                        const kb = parseProcVmRssKB(stRaw);
+                        if (kb > 0) {
+                            oapNodeCount++;
+                            totalRssKB += kb;
+                            if (kb > topRssKB) topRssKB = kb;
+                        }
+                    }
+                    setImmediate(step);
+                });
+            });
+        };
+        step();
+    });
+}
+
 function bindMemoryLevelListener(bg, deps) {
     const log = (deps && deps.log) || { warn() {} };
     const renderer = deps && deps.renderer;
     const hub = deps && deps.hub;
     const diagRecorder = deps && deps.diagRecorder;
+    const procRoot = deps && deps.procRoot;
     let lastMemLowAt = 0;
     let lastMemOutAt = 0;
     let lastMemShedAt = 0;
+    let lastPoolScanAt = 0;
     let memCleanedUp = false;
     let memSub = undefined;
     let memEventObj = null;
@@ -125,6 +196,26 @@ function bindMemoryLevelListener(bg, deps) {
                     shedCovers: evictedCovers,
                 }, now);
                 if (lvl === 'out') diagRecorder.flush(now);
+            }
+            // UW-001: after synchronous shedding, run throttled non-blocking OAP pool RSS summary
+            if ((procRoot || process.platform === 'linux') &&
+                !(lastPoolScanAt > 0 && now >= lastPoolScanAt && now - lastPoolScanAt < 30000)) {
+                lastPoolScanAt = now;
+                sampleOapPoolStats(procRoot || '/proc', (pool) => {
+                    if (memCleanedUp || !pool || pool.oapNodeCount <= 0) return;
+                    try {
+                        log.warn('oapPoolSummary level=' + lvl + ' nodes=' + pool.oapNodeCount +
+                            ' poolRss=' + pool.oapPoolRssMB + 'MB topRss=' + pool.oapTopRssMB + 'MB');
+                        if (diagRecorder && diagRecorder.active) {
+                            diagRecorder.recordEvent('mem_pressure_pool', {
+                                level: lvl,
+                                oapNodeCount: pool.oapNodeCount,
+                                oapPoolRssMB: pool.oapPoolRssMB,
+                                oapTopRssMB: pool.oapTopRssMB,
+                            }, Date.now());
+                        }
+                    } catch (e) { /* non-fatal */ }
+                });
             }
         } catch (e) { /* non-fatal */ }
     };
@@ -347,6 +438,7 @@ function createBackgroundRuntime(bg) {
         dataDir,
         appVersion: (bg && bg.spec && bg.spec.version) || '',
         getIpcDiag: () => renderer.getIpcDiag(),
+        getRwDiag: () => (renderer.lastSummary && renderer.lastSummary.rwDiag) ? renderer.lastSummary.rwDiag : null,
         getMediaDiag: () => {
             const mt = hub && hub.mediaTracker;
             if (!mt) return null;
@@ -497,17 +589,19 @@ function isStationaryForDemo(tel) {
             const jMode = settings.get('hudJunctionMode') || 'auto';
             const cluster = settings.get('displayTarget') !== 'hud';
             const hudModeNow = settings.get('hudNavMode') || 'own_nav_minimap';
-            const customHud = settings.get('displayTarget') !== 'cluster' && hudModeNow !== 'yield_route' && hudModeNow !== 'map_projection';
+            const hudNeedsJunc = settings.get('displayTarget') !== 'cluster' && hudModeNow !== 'yield_route' && hudModeNow !== 'map_projection';
+            const hudNeedsLane = settings.get('displayTarget') !== 'cluster' && hudModeNow !== 'yield_route' &&
+                (hudModeNow !== 'map_projection' || settings.get('hudMapNavOverlay') !== false);
             const clusterLane = cluster && settings.get('amapLaneOutput') !== 'off';
             const laneOutputMode = clusterLane && settings.get('amapLaneOutput') === 'oem' ? 'oem' : 'cutout';
-            const wantCidJunc = (customHud && (jMode === 'auto' || jMode === 'cid_only')) ||
+            const wantCidJunc = (hudNeedsJunc && (jMode === 'auto' || jMode === 'cid_only')) ||
                 (cluster && settings.get('cidJunctionCluster') !== false);
             // In OEM lane mode keep wantCidLane active so our own injected lanes don't feedback-disable capture.
             // Recheck the visible app after returning from a menu. The native
             // detector only accepts Amap, and live native lanes still win.
             const nativeLaneLocked = Boolean(hn && hn.routeEverHadNativeLanes && hn.hasLanes &&
                 !(hub.navTracker && hub.navTracker.isSelfInjectingLanes()));
-            const wantCidLane = (clusterLane || (customHud && settings.get('hudShowLanes') !== false)) && !nativeLaneLocked && (!(hn && hn.hasLanes) || laneOutputMode === 'oem');
+            const wantCidLane = (clusterLane || (hudNeedsLane && settings.get('hudShowLanes') !== false)) && !nativeLaneLocked && (!(hn && hn.hasLanes) || laneOutputMode === 'oem');
             const sleeping = Boolean(telemetry && (telemetry.carLocked || telemetry.huPowerOff));
             const cockpitMenuForeground = Object.keys(visiblePages).some((k) => k !== 'HUD_CALIB' && visiblePages[k]);
             if (sleeping) {
@@ -862,9 +956,10 @@ mgu.run({
             ['hudMapMode', 'hudMapSize', 'hudMapPureFilter', 'hudMapNavOverlay'].forEach((k) => {
                 ui.visible('SET_' + k.toUpperCase(), isMap);
             });
-            ['hudLayoutProfile', 'hudShowLanes', 'hudJunctionMode', 'hudJunctionTriggerM'].forEach((k) => {
+            ['hudLayoutProfile', 'hudJunctionMode', 'hudJunctionTriggerM'].forEach((k) => {
                 ui.visible('SET_' + k.toUpperCase(), !isYield && !isMap);
             });
+            ui.visible('SET_HUDSHOWLANES', !isYield);
             ['hudShowTurn', 'hudShowRoad'].forEach((k) => {
                 ui.visible('SET_' + k.toUpperCase(), !isYield && !isOemVis);
             });

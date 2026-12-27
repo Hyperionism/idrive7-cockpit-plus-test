@@ -427,6 +427,78 @@ function drawLanes(cv, L, x, cy, w, col, dim, accent) {
     });
 }
 
+/**
+ * Compact single-row lane renderer for HUD v2 WOC map coexist cards (248x36 or 168x38).
+ * Supports up to 8 lanes with zero empty side margins, dynamic cell widths, combo arrows,
+ * bright recommended branch, and a short 2 px accent underline strictly inside [y, y + h].
+ */
+function drawCompactWocLaneRow(cv, L, x, y, w, h, col, dim, accent) {
+    if (!L || !Array.isArray(L.lanes) || !L.lanes.length || w < 16 || h < 16) return 0;
+    const src = L.lanes;
+    const maxLanes = 8;
+    let start = 0;
+    if (src.length > maxLanes) {
+        let lo = src.length, hi = -1;
+        for (let i = 0; i < src.length; i++) {
+            const it = src[i];
+            if (it && (it.hi || it.active)) { if (i < lo) lo = i; if (i > hi) hi = i; }
+        }
+        const mid = hi >= 0 ? Math.floor((lo + hi) / 2) : Math.floor(src.length / 2);
+        start = Math.max(0, Math.min(src.length - maxLanes, mid - Math.floor(maxLanes / 2)));
+    }
+    const lanes = src.slice(start, start + maxLanes);
+    const n = lanes.length;
+    const cellW = w / n;
+    const arrowH = Math.max(16, h - 5);
+    const y0 = y;
+    const cy = y0 + arrowH / 2;
+    const lineW = 1.4;
+    const cDimCombo = liftComboDim(dim);
+    const cAcc = accent || col;
+    const markers = Array.isArray(L.markers) ? L.markers.slice(start, start + n + 1) : null;
+
+    for (let i = 0; i <= n; i++) {
+        const mk = markers && markers[i];
+        const lx = x + i * cellW;
+        if (mk === 'SOLID') {
+            cv.line(lx, y0, lx, y0 + arrowH, lineW, dim);
+        } else {
+            const segs = 2;
+            for (let j = 0; j < segs; j++) {
+                const segTop = y0 + (j * arrowH) / segs + 1.5;
+                const segBot = Math.min(y0 + arrowH, segTop + arrowH / (segs * 2));
+                cv.line(lx, segTop, lx, segBot, lineW, dim);
+            }
+        }
+    }
+
+    const hovS = Math.min(arrowH / 78, cellW / 60);
+    for (let i = 0; i < n; i++) {
+        const raw = lanes[i] || {};
+        const ln = (!raw.follows && !raw.others && Array.isArray(raw.dirs))
+            ? { follows: raw.active ? raw.dirs : [], others: raw.active ? [] : raw.dirs, hi: Boolean(raw.active), info: raw.info }
+            : raw;
+        const lcx = x + (i + 0.5) * cellW;
+        const hasArrows = Boolean((ln.follows && ln.follows.length) || (ln.others && ln.others.length));
+        if (!hasArrows && L.cid) {
+            if (validGlyph(ln, L.cid)) drawCidGlyph(cv, L.cid, ln, lcx, cy, cellW, arrowH);
+            continue;
+        }
+        if (ln.info === 'HOV' && !hasArrows) {
+            drawHovDiamond(cv, lcx, cy, hovS, ln.hi ? col : dim);
+        } else {
+            drawBoldLaneArrows(cv, ln, lcx, cy, cellW, arrowH, col, dim, cDimCombo);
+        }
+        if (ln.hi && ln.info !== 'BLOCKED') {
+            const ulW = Math.max(4, Math.min(Math.round(cellW * 0.56), Math.round(cellW - 4)));
+            const ulX = Math.round(lcx - ulW / 2);
+            const ulY = Math.round(y + h - 2);
+            cv.fillRect(ulX, ulY, ulW, 2, cAcc);
+        }
+    }
+    return n;
+}
+
 const DOPTS = { font: 'bold', literal: true };
 const UOPTS = { font: 'bold', literal: true };
 const ROPTS = { font: 'bold', literal: true };
@@ -726,12 +798,134 @@ function drawHudNav(cv, m, opts) {
         const etaObj = (wocMapBar && o.eta && (o.eta.text || isNum(o.eta.remainSec) || isNum(o.eta.remainMeters))) ? o.eta : null;
         const etaText = etaObj && etaObj.text ? foldAscii(String(etaObj.text)) : '';
         const etaSub = etaObj ? formatHudEtaSub(etaObj, o.distUnit) : '';
-        const wideEtaCol = Boolean(etaObj && cv.w >= 336);
-        const etaColW = wideEtaCol ? 108 : 0;
-        const leftLimitX = wideEtaCol ? (cv.w - etaColW - 10) : (cv.w - 4);
+        const wocLanes = (wocMapBar && o.wocLanes && Array.isArray(o.wocLanes.lanes) && o.wocLanes.lanes.length > 0) ? o.wocLanes : null;
+        const showTurnStrip = o.showTurn !== false;
         const badgeStrip = !hideRoadStrip && m.exitBadge ? cleanDisplayText(m.exitBadge) : '';
         const shieldsStrip = (!hideRoadStrip && Array.isArray(m.shields)) ? m.shields.filter((s) => s && s.num).slice(0, 1) : [];
         const roadStrip = !hideRoadStrip && m.road ? cleanDisplayText(m.road) : '';
+
+        if (wocMapBar && cv.h >= 92) {
+            // HUD v2 Standard side-by-side card (268x100): top 0..60 turn+dist+exit+road, bottom 64..100 compact lanes (or ETA)
+            const topLimitX = cv.w - 4;
+            if (showTurnStrip) {
+                drawArrow(cv, m, 24, 30, 0.66, col, dim);
+                const rx = 48;
+                const rMax = Math.max(40, topLimitX - rx - 2);
+                let distEndX = rx;
+                if (rawDist) {
+                    let dSz = 26, uSz = 15;
+                    let uW = unit ? cv.textWidth(unit, uSz, UOPTS) : 0;
+                    let dW = cv.textWidth(rawDist, dSz, DOPTS);
+                    if (dW + (uW ? 4 + uW : 0) > rMax) {
+                        dSz = 22; uSz = 13;
+                        uW = unit ? cv.textWidth(unit, uSz, UOPTS) : 0;
+                    }
+                    const dStr = fitAscii(cv, rawDist, dSz, Math.max(24, rMax - (uW ? 4 + uW : 0)), DOPTS);
+                    const drawnW = textOutline(cv, dStr, rx, 26, dSz, col, DOPTS);
+                    distEndX = rx + drawnW;
+                    if (unit) {
+                        const uwDrawn = textOutline(cv, unit, distEndX + 4, 25, uSz, unitCol, UOPTS);
+                        distEndX += 4 + uwDrawn;
+                    }
+                }
+                let badgeOnRow1 = false;
+                if (badgeStrip) {
+                    const bw = measureExitBadge(cv, badgeStrip, 14);
+                    if (distEndX + 6 + bw <= topLimitX) {
+                        drawExitBadge(cv, badgeStrip, distEndX + 6, 4, 22, 14);
+                        badgeOnRow1 = true;
+                    }
+                }
+                let curX = rx;
+                if (badgeStrip && !badgeOnRow1) {
+                    const bw = measureExitBadge(cv, badgeStrip, 13);
+                    drawExitBadge(cv, badgeStrip, curX, 34, 20, 13);
+                    curX += bw + 5;
+                }
+                if (shieldsStrip.length) {
+                    const sw = measureRoadShield(cv, shieldsStrip[0], 20);
+                    if (curX + sw + 5 < topLimitX - 24) {
+                        drawRoadShield(cv, shieldsStrip[0], curX, 34, 20);
+                        curX += sw + 5;
+                    }
+                }
+                if (roadStrip) {
+                    const availRoadW = Math.max(36, topLimitX - curX);
+                    let rSz = 19;
+                    if (cv.textWidth(roadStrip, rSz, ROPTS) > availRoadW) rSz = 17;
+                    const rFit = fitDisplayText(cv, roadStrip, rSz, availRoadW, ROPTS);
+                    textOutline(cv, rFit, curX, 53, rSz, col, ROPTS);
+                }
+            }
+            if (wocLanes) {
+                drawCompactWocLaneRow(cv, wocLanes, 10, 64, cv.w - 20, cv.h - 64, col, dim, ACCENT_BLUE);
+            } else if (etaText || etaSub) {
+                const etaLineY = 86;
+                let ex = 10;
+                if (etaText) {
+                    const eStr = fitAscii(cv, etaText, 19, Math.max(40, cv.w - 20), DOPTS);
+                    ex += textOutline(cv, eStr, ex, etaLineY, 19, [91, 200, 255, 255], DOPTS) + 8;
+                }
+                if (etaSub && ex < cv.w - 24) {
+                    const sStr = fitDisplayText(cv, etaSub, 15, cv.w - 6 - ex, ROPTS);
+                    textOutline(cv, sStr, ex, etaLineY - 1, 15, [203, 210, 220, 255], ROPTS);
+                }
+            }
+            return true;
+        }
+
+        if (wocMapBar && cv.h <= 50) {
+            // HUD v2 Compat top bar (288x44 or 240x44): left 0..118 turn+dist, right 120..w compact lanes (or road/exit/ETA)
+            const midCyC = Math.round(cv.h / 2);
+            const splitX = Math.min(118, Math.round(cv.w * 0.42));
+            if (showTurnStrip) {
+                drawArrow(cv, m, 18, midCyC, 0.50, col, dim);
+                const rx = 36;
+                const rMax = Math.max(24, splitX - rx - 2);
+                if (rawDist) {
+                    let dSz = 22, uSz = 13;
+                    let uW = unit ? cv.textWidth(unit, uSz, UOPTS) : 0;
+                    let dW = cv.textWidth(rawDist, dSz, DOPTS);
+                    if (dW + (uW ? 3 + uW : 0) > rMax) {
+                        dSz = 18; uSz = 12;
+                        uW = unit ? cv.textWidth(unit, uSz, UOPTS) : 0;
+                    }
+                    const dStr = fitAscii(cv, rawDist, dSz, Math.max(20, rMax - (uW ? 3 + uW : 0)), DOPTS);
+                    const dy = midCyC + Math.round(dSz * 0.36);
+                    const drawnW = textOutline(cv, dStr, rx, dy, dSz, col, DOPTS);
+                    if (unit && rx + drawnW + 3 + uW <= splitX) {
+                        textOutline(cv, unit, rx + drawnW + 3, dy - 1, uSz, unitCol, UOPTS);
+                    }
+                }
+            }
+            const rightX = splitX + 2;
+            const rightW = Math.max(40, cv.w - rightX - 2);
+            if (wocLanes) {
+                drawCompactWocLaneRow(cv, wocLanes, rightX, 3, rightW, cv.h - 6, col, dim, ACCENT_BLUE);
+            } else {
+                let cxR = rightX + 2;
+                const rightLim = cv.w - 4;
+                if (badgeStrip) {
+                    const bw = measureExitBadge(cv, badgeStrip, 13);
+                    if (cxR + bw <= rightLim) {
+                        drawExitBadge(cv, badgeStrip, cxR, Math.max(2, midCyC - 10), 20, 13);
+                        cxR += bw + 5;
+                    }
+                }
+                if (roadStrip && cxR < rightLim - 24) {
+                    const rFit = fitDisplayText(cv, roadStrip, 16, rightLim - cxR, ROPTS);
+                    textOutline(cv, rFit, cxR, midCyC + 6, 16, col, ROPTS);
+                } else if (etaText) {
+                    const eStr = fitAscii(cv, etaText, 17, Math.max(30, rightLim - cxR), DOPTS);
+                    textOutline(cv, eStr, rightLim, midCyC + 6, 17, [91, 200, 255, 255], Object.assign({}, DOPTS, { align: 'right' }));
+                }
+            }
+            return true;
+        }
+
+        const wideEtaCol = Boolean(etaObj && cv.w >= 336);
+        const etaColW = wideEtaCol ? 108 : 0;
+        const leftLimitX = wideEtaCol ? (cv.w - etaColW - 10) : (cv.w - 4);
         // A hidden street leaves its row clear without moving the distance.
 
         const midCy = Math.round(cv.h / 2);
@@ -1046,10 +1240,11 @@ function drawCidGlyph(cv, src, lane, cx, cy, w, h) {
     }
 }
 
-function canDrawCidRow(lanes, src) {
+function canDrawCidRow(lanes, src, maxLanes) {
     if (!Array.isArray(lanes) || !lanes.length || lanes.length > 8) return false;
+    const cap = (typeof maxLanes === 'number' && maxLanes > 0) ? Math.min(8, maxLanes) : LANES_MAX;
     const mixed = lanes.some(l => l && validGlyph(l, src));
-    return (mixed || lanes.length <= LANES_MAX) && lanes.some(l => l && ((l.follows || []).length || (l.others || []).length)) &&
+    return (mixed || lanes.length <= cap) && lanes.some(l => l && ((l.follows || []).length || (l.others || []).length)) &&
         lanes.every(l => l && Array.isArray(l.follows) && Array.isArray(l.others) &&
             l.hi === (l.follows.length > 0) && (l.follows.length + l.others.length > 0 ||
                 (mixed && (l.glyphW === undefined || validGlyph(l, src)))) &&
@@ -1173,7 +1368,7 @@ module.exports = {
     measureRoadShield,
     drawHudNav,
     drawArrow,
-    drawLaneRow, drawHudLaneLayer, canDrawCidRow,
+    drawLaneRow, drawCompactWocLaneRow, drawHudLaneLayer, canDrawCidRow,
     laneWindow,
     hudRoadKey,
     hudNavKey,

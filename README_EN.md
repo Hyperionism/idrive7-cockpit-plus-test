@@ -6,7 +6,7 @@
 
 **Bring CarPlay / Android Auto maps, junction views, and key vehicle telemetry to the stock KOMBI4 cluster and HUD**
 
-[![Version](https://img.shields.io/badge/version-v0.10.6-2b7fff?style=flat-square)](docs/releases/v0.10.6.md)
+[![Version](https://img.shields.io/badge/version-v0.10.8-2b7fff?style=flat-square)](docs/releases/v0.10.8.md)
 [![Platform](https://img.shields.io/badge/BMW%20iDrive%207-MGU%20%7C%20KOMBI4%20%7C%20HUD-1e293b?style=flat-square)](#compatibility)
 [![Steering](https://img.shields.io/badge/Vehicles-LHD%20%26%20RHD-1e293b?style=flat-square)](#compatibility)
 [![License](https://img.shields.io/badge/license-GPL--3.0-475569?style=flat-square)](LICENSE)
@@ -212,14 +212,14 @@ Not necessarily. On some MGU firmware builds, installed OAP apps share an ~**1 G
 <details>
 <summary><b>Expand component versions, runtime notes, and local build commands</b></summary>
 
-### Components (`v0.10.6`)
+### Components (`v0.10.8`)
 
 | Component | Kind | Version | Purpose |
 | :--- | :--- | :--- | :--- |
-| **`id7_cockpit_plus`** | App | `0.10.6` | Main app: cluster & HUD rendering, graphical menu, media/nav/vitals trackers, `zh-CN`/`zh-TW`/`en`, QR UI |
+| **`id7_cockpit_plus`** | App | `0.10.8` | Main app: cluster & HUD rendering, graphical menu, media/nav/vitals trackers, `zh-CN`/`zh-TW`/`en`, QR UI |
 | **`cockpit-fullview`** | Tool | `1.2.24` | Slot configuration maintenance plus on-demand C++ CID vision daemon (`cockpit-cid-vision` with `stb_image` cover-decode offload), Amap OEM lane injector, calibration web UI, and log export service |
-| **`waze-on-cluster`** | Tool | `2.9.15` | FullView CarPlay / Android Auto decoder (`1632×720`, centered `0x100` zoom crop, HUD junction crop) |
-| **`cluster-render`** | Tool | `2.9.12` | RAMSES 19 + Dcsm2 compositor with `host_layers`, native GPU text layers, and transparency-feathered bezel mask |
+| **`waze-on-cluster`** | Tool | `2.9.17` | FullView CarPlay / Android Auto decoder (`1632×720`, centered `0x100` zoom crop, HUD v2 crop & Visual Purity v5.0) |
+| **`cluster-render`** | Tool | `2.9.13` | RAMSES 19 + Dcsm2 compositor with `host_layers`, native GPU text layers, and transparency-feathered bezel mask |
 | **`robertn_waze_cluster`** | App | `0.7.1` | *Maps on cluster* UI recognizing `1632×720` FullView patching |
 
 ### Runtime Constraints

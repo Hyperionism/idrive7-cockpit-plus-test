@@ -16,8 +16,8 @@ const path = require('path');
 const UPSTREAM_PINS = {
   idriveAppsRepo: 'robertnisipeanu/idrive-apps',
   idriveAppsCommit: '2cafdd61153b2b285aa34c2ba6c79347f2b53926',
-  clusterRenderVersion: '2.9.12',
-  wazeOnClusterVersion: '2.9.16',
+  clusterRenderVersion: '2.9.13',
+  wazeOnClusterVersion: '2.9.17',
   robertnWazeAppVersion: '0.7.1'
 };
 
@@ -1857,6 +1857,8 @@ const PURE_HUD_FILTER_CPP = [
   '        }',
   '    }',
   '}',
+  'static inline float pure_clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }',
+  'static inline float pure_smoothstep(float t) { const float x = pure_clampf(t, 0.0f, 1.0f); return x * x * (3.0f - 2.0f * x); }',
   '}  // namespace',
   '',
   'bool AtlasScaler::pure_hud_filter(uint8_t *d, const uint8_t *rlut) {',
@@ -1872,7 +1874,8 @@ const PURE_HUD_FILTER_CPP = [
   '            pure_ws_.blk_green.assign(bn, 0); pure_ws_.blk_green_sealed.assign(bn, 0);',
   '            pure_ws_.blk_yellow.assign(bn, 0); pure_ws_.blk_sem.assign(bn, 0);',
   '            pure_ws_.blk_cyan.assign(bn, 0); pure_ws_.blk_asphalt.assign(bn, 0);',
-  '            pure_ws_.blk_route_gain.assign(bn, 0); pure_ws_.light_anchor.assign(bn, 0);',
+  '            pure_ws_.blk_route_gain.assign(bn, 0); pure_ws_.route_tmp.assign(bn, 0); pure_ws_.route_sm.assign(bn, 0);',
+  '            pure_ws_.light_anchor.assign(bn, 0);',
   '            pure_ws_.enc_red.assign(bn, 0); pure_ws_.enc_green.assign(bn, 0); pure_ws_.enc_yellow.assign(bn, 0);',
   '            pure_ws_.tight_red.assign(bn, 0); pure_ws_.near_cyan.assign(bn, 0); pure_ws_.in_light_pill.assign(bn, 0);',
   '            pure_ws_.big_asphalt.assign(bn, 0); pure_ws_.road_dil.assign(bn, 0); pure_ws_.road_int_blk.assign(bn, 0);',
@@ -1884,10 +1887,11 @@ const PURE_HUD_FILTER_CPP = [
   '            pure_ws_.raw_big_warm.assign(gn, 0); pure_ws_.big_warm.assign(gn, 0);',
   '            pure_ws_.under_warm.assign(gn, 0); pure_ws_.big_bright.assign(gn, 0);',
   '            pure_ws_.min_y3.assign(n, 0); pure_ws_.min_y4.assign(n, 0); pure_ws_.min_y6.assign(n, 0);',
-  '            pure_ws_.p_tmp.assign(n, 0); pure_ws_.road_int.assign(n, 0);',
-  '            pure_ws_.curb1.assign(n, 0); pure_ws_.curb2.assign(n, 0);',
-  '            pure_ws_.pix_gain.assign(n, 0); pure_ws_.final_gain.assign(n, 0);',
+  '            pure_ws_.p_tmp.assign(n, 0); pure_ws_.road_int.assign(n, 0); pure_ws_.road_core.assign(n, 0);',
+  '            pure_ws_.dark_only.assign(n, 0); pure_ws_.dark_bound.assign(n, 0); pure_ws_.dark_enc.assign(n, 0);',
+  '            pure_ws_.pix_gain.assign(n, 0); pure_ws_.clean_gain.assign(n, 0); pure_ws_.final_gain.assign(n, 0);',
   '            pure_ws_.pix_flags.assign(n, 0);',
+  '            pure_ws_.soft_gain.assign(n, 0.0f); pure_ws_.sky_mask.assign(n, 0.0f);',
   '        } catch (...) { pure_ws_.w = pure_ws_.h = 0; return false; }',
   '    }',
   '    uint8_t *Y = d;',
@@ -1914,6 +1918,95 @@ const PURE_HUD_FILTER_CPP = [
   '    }',
   '    const bool is_day = (pure_day_state_ == 1);',
   '    auto &ws = pure_ws_;',
+  '    /* HUD Visual Purity v5.0 Auto (mode 1) Daytime: Continuous Day Soft + 3D Blue Sky Suppression + Pastel Grass Softening */',
+  '    if (hud_filter_ == 1 && is_day) {',
+  '        const uint32_t top_h = std::max<uint32_t>(8u, (h * 14u + 50u) / 100u);',
+  '        uint32_t top_sky = 0, top_rt = 0, top_tot = 0;',
+  '        for (uint32_t y = 0; y < top_h; y += 2) {',
+  '            const uint32_t cy = y >> 1;',
+  '            const uint8_t *yr = Y + (size_t)y * w, *ur = Ubase + (size_t)cy * w, *vr = Vbase + (size_t)cy * w;',
+  '            for (uint32_t x = 0; x < w; x += 2) {',
+  '                const uint32_t cx = x >> 1;',
+  '                const int yv = yr[x], uc = ur[cx], vc = vr[cx];',
+  '                const int ch = std::abs(uc - 128) + std::abs(vc - 128);',
+  '                top_tot++;',
+  '                if ((uc >= 144 && vc <= 116 && yv >= 110) || (uc >= 136 && vc <= 136 && yv >= 175 && ch <= 34)) top_sky++;',
+  '                if ((vc >= 160 && (vc - uc) >= 42) || (uc <= 134 && vc <= 104 && ch >= 30) || (uc <= 92 && vc >= 132)) top_rt++;',
+  '            }',
+  '        }',
+  '        const bool has_3d_sky = (top_sky * 100u >= std::max<uint32_t>(1u, top_tot) * 45u) && (top_rt * 100u < std::max<uint32_t>(1u, top_tot) * 2u);',
+  '        const uint32_t top_f = std::max<uint32_t>(18u, (h * 12u + 50u) / 100u);',
+  '        const uint32_t bot_f = std::max<uint32_t>(14u, (h * 8u + 50u) / 100u);',
+  '        const uint32_t side_f = std::max<uint32_t>(18u, (w * 8u + 50u) / 100u);',
+  '        pure_min_filter_2d(Y, ws.p_tmp.data(), ws.min_y4.data(), w, h, 4, 4);',
+  '        const float sky_full = (float)h * 0.27f;',
+  '        const float sky_end = (float)h * 0.35f;',
+  '        for (uint32_t y = 0; y < h; y++) {',
+  '            const uint32_t cy = y >> 1;',
+  '            const size_t row = (size_t)y * w;',
+  '            const uint8_t *ur = Ubase + (size_t)cy * w, *vr = Vbase + (size_t)cy * w;',
+  '            float vy = 1.0f;',
+  '            if (y < top_f) vy *= pure_smoothstep((float)y / (float)top_f);',
+  '            if (h - 1u - y < bot_f) vy *= pure_smoothstep((float)(h - 1u - y) / (float)bot_f);',
+  '            const float sky_env = (has_3d_sky && (float)y < sky_end)',
+  '                ? ((float)y <= sky_full ? 1.0f : (1.0f - pure_smoothstep(((float)y - sky_full) / (sky_end - sky_full))))',
+  '                : 0.0f;',
+  '            for (uint32_t x = 0; x < w; x++) {',
+  '                const uint32_t cx = x >> 1;',
+  '                const size_t pi = row + x;',
+  '                const uint32_t dx = x < (w - 1u - x) ? x : (w - 1u - x);',
+  '                const float vx = dx < side_f ? pure_smoothstep((float)dx / (float)side_f) : 1.0f;',
+  '                const float vig = vx * vy;',
+  '                const int yv = Y[pi], uc = ur[cx], vc = vr[cx];',
+  '                const int ch = std::abs(uc - 128) + std::abs(vc - 128);',
+  '                const float vivid = pure_smoothstep(((float)ch - 26.0f) / 24.0f);',
+  '                float sm = 0.0f;',
+  '                if (sky_env > 0.0f) {',
+  '                    const float blue_m = pure_smoothstep(((float)uc - 134.0f) / 14.0f) * pure_smoothstep((124.0f - (float)vc) / 14.0f);',
+  '                    const float pale_m = (1.0f - pure_smoothstep(((float)ch - 26.0f) / 12.0f)) * pure_smoothstep(((float)yv - 145.0f) / 30.0f);',
+  '                    const float not_pill = pure_smoothstep(((float)ws.min_y4[pi] - 84.0f) / 24.0f);',
+  '                    sm = sky_env * (blue_m > pale_m ? blue_m : pale_m) * not_pill;',
+  '                }',
+  '                const float grass_m = pure_smoothstep(((float)yv - 142.0f) / 24.0f) * pure_smoothstep(((float)vc - 92.0f) / 14.0f) *',
+  '                    pure_smoothstep((138.0f - (float)uc) / 12.0f) * pure_smoothstep(((float)uc - 96.0f) / 12.0f);',
+  '                const float eff_vivid = vivid * (1.0f - sm) * (1.0f - grass_m * 0.75f);',
+  '                const float on_dark = 1.0f - pure_smoothstep(((float)ws.min_y4[pi] - 62.0f) / 36.0f);',
+  '                const float road_fg = on_dark * pure_smoothstep(((float)yv - 80.0f) / 50.0f);',
+  '                const float keep_fg = eff_vivid > road_fg ? eff_vivid : road_fg;',
+  '                const float bright_bg = pure_smoothstep(((float)yv - 105.0f) / 65.0f);',
+  '                const float bg_fac = 1.0f - (1.0f - keep_fg) * bright_bg * 0.92f;',
+  '                const float sky_mul = 1.0f - sm * 0.97f;',
+  '                const float g = bg_fac * sky_mul * vig;',
+  '                ws.sky_mask[pi] = sm;',
+  '                ws.soft_gain[pi] = g;',
+  '                int ny = (int)(yv * g + 0.5f);',
+  '                if (ny < 0) ny = 0; else if (ny > 255) ny = 255;',
+  '                Y[pi] = rlut ? rlut[(uint8_t)ny] : (uint8_t)ny;',
+  '            }',
+  '        }',
+  '        for (uint32_t cy = 0; cy < bh; cy++) {',
+  '            const size_t y0 = (size_t)(cy << 1) * w, y1 = y0 + w;',
+  '            uint8_t *ur = Ubase + (size_t)cy * w, *vr = Vbase + (size_t)cy * w;',
+  '            for (uint32_t cx = 0; cx < bw; cx++) {',
+  '                const uint32_t x = cx << 1;',
+  '                const size_t p0 = y0 + x, p1 = p0 + 1, p2 = y1 + x, p3 = p2 + 1;',
+  '                const float gm = std::max(std::max(ws.soft_gain[p0], ws.soft_gain[p1]), std::max(ws.soft_gain[p2], ws.soft_gain[p3]));',
+  '                const float sm = std::max(std::max(ws.sky_mask[p0], ws.sky_mask[p1]), std::max(ws.sky_mask[p2], ws.sky_mask[p3]));',
+  '                const int uc = (int)ur[cx] - 128, vc = (int)vr[cx] - 128;',
+  '                const int ch = std::abs(uc) + std::abs(vc);',
+  '                const float boost = (ch >= 28 && sm < 0.25f) ? 1.18f : 1.0f;',
+  '                const float mul = gm * boost;',
+  '                int nu = (int)(128.0f + (float)uc * mul + 0.5f);',
+  '                int nv = (int)(128.0f + (float)vc * mul + 0.5f);',
+  '                if (nu < 0) nu = 0; else if (nu > 255) nu = 255;',
+  '                if (nv < 0) nv = 0; else if (nv > 255) nv = 255;',
+  '                ur[cx] = rlut ? rlut[(uint8_t)nu] : (uint8_t)nu;',
+  '                vr[cx] = rlut ? rlut[(uint8_t)nv] : (uint8_t)nv;',
+  '            }',
+  '        }',
+  '        return true;',
+  '    }',
+  '    /* HUD Visual Purity v5.0 Pure (Night for Auto+Pure, Day for Pure mode 2) */',
   '    std::memset(ws.blk_red.data(), 0, bn); std::memset(ws.blk_green.data(), 0, bn);',
   '    std::memset(ws.blk_yellow.data(), 0, bn); std::memset(ws.blk_sem.data(), 0, bn);',
   '    std::memset(ws.blk_cyan.data(), 0, bn); std::memset(ws.blk_asphalt.data(), 0, bn);',
@@ -2015,6 +2108,27 @@ const PURE_HUD_FILTER_CPP = [
   '            }',
   '        }',
   '    }',
+  '    const uint16_t *route_grid = ws.blk_route_gain.data();',
+  '    if (is_day) {',
+  '        for (uint32_t cy = 0; cy < bh; cy++) {',
+  '            const size_t r = (size_t)cy * bw;',
+  '            for (uint32_t cx = 0; cx < bw; cx++) {',
+  '                const uint16_t c = ws.blk_route_gain[r + cx];',
+  '                const uint16_t l = cx > 0 ? ws.blk_route_gain[r + cx - 1] : c;',
+  '                const uint16_t rr = cx + 1 < bw ? ws.blk_route_gain[r + cx + 1] : c;',
+  '                ws.route_tmp[r + cx] = (uint16_t)((l + c * 2u + rr) >> 2);',
+  '            }',
+  '        }',
+  '        for (uint32_t cy = 0; cy < bh; cy++) {',
+  '            const size_t r = (size_t)cy * bw, ru = cy > 0 ? r - bw : r, rd = cy + 1 < bh ? r + bw : r;',
+  '            for (uint32_t cx = 0; cx < bw; cx++) {',
+  '                const uint16_t orig = ws.blk_route_gain[r + cx];',
+  '                const uint16_t s = (uint16_t)((ws.route_tmp[ru + cx] + ws.route_tmp[r + cx] * 2u + ws.route_tmp[rd + cx]) >> 2);',
+  '                ws.route_sm[r + cx] = orig >= 220u ? orig : s;',
+  '            }',
+  '        }',
+  '        route_grid = ws.route_sm.data();',
+  '    }',
   '    pure_enclosed_mask(ws.blk_red_sealed.data(), ws.enc_red.data(), ws.ld.data(), ws.rd.data(), ws.ud.data(), ws.dd.data(), bw, bh, 7, true);',
   '    pure_enclosed_mask(ws.blk_green_sealed.data(), ws.enc_green.data(), ws.ld.data(), ws.rd.data(), ws.ud.data(), ws.dd.data(), bw, bh, 5, false);',
   '    pure_enclosed_mask(ws.blk_yellow.data(), ws.enc_yellow.data(), ws.ld.data(), ws.rd.data(), ws.ud.data(), ws.dd.data(), bw, bh, 5, false);',
@@ -2052,9 +2166,35 @@ const PURE_HUD_FILTER_CPP = [
   '        const size_t row = (size_t)y * w, brow = (size_t)(y >> 1) * bw;',
   '        for (uint32_t x = 0; x < w; x++) { if (ws.road_int_blk[brow + (x >> 1)]) ws.road_int[row + x] = 1; }',
   '    }',
+  '    const uint8_t *road_core = ws.road_int.data();',
   '    if (is_day) {',
-  '        pure_max_filter_2d(ws.road_int.data(), ws.p_tmp.data(), ws.curb1.data(), w, h, 1, 1);',
-  '        pure_max_filter_2d(ws.road_int.data(), ws.p_tmp.data(), ws.curb2.data(), w, h, 2, 1);',
+  '        pure_min_filter_2d(ws.road_int.data(), ws.p_tmp.data(), ws.road_core.data(), w, h, 1, 1);',
+  '        road_core = ws.road_core.data();',
+  '        std::memset(ws.dark_only.data(), 0, n);',
+  '        std::memset(ws.dark_bound.data(), 0, n);',
+  '        std::memset(ws.dark_enc.data(), 0, n);',
+  '        for (uint32_t y = 0; y < h; y++) {',
+  '            const size_t row = (size_t)y * w, brow = (size_t)(y >> 1) * bw;',
+  '            for (uint32_t x = 0; x < w; x++) {',
+  '                const size_t pi = row + x, bi = brow + (x >> 1);',
+  '                if (Y[pi] <= 76) ws.dark_only[pi] = 1;',
+  '                if (Y[pi] <= 76 || ws.blk_red_sealed[bi] || ws.blk_green_sealed[bi]) ws.dark_bound[pi] = 1;',
+  '            }',
+  '        }',
+  '        for (uint32_t y = 0; y < h; y++) {',
+  '            const size_t row = (size_t)y * w;',
+  '            for (uint32_t x = 0; x < w; x++) {',
+  '                const size_t pi = row + x;',
+  '                if (ws.dark_only[pi] || ws.min_y3[pi] > 80) continue;',
+  '                bool dL = false, dR = false, dU = false, dD = false;',
+  '                for (uint32_t k = 1; k <= 7 && x >= k; k++) { if (ws.dark_bound[pi - k]) { dL = true; break; } }',
+  '                for (uint32_t k = 1; k <= 7 && x + k < w; k++) { if (ws.dark_bound[pi + k]) { dR = true; break; } }',
+  '                if (dL && dR) { ws.dark_enc[pi] = 1; continue; }',
+  '                for (uint32_t k = 1; k <= 6 && y >= k; k++) { if (ws.dark_bound[pi - (size_t)k * w]) { dU = true; break; } }',
+  '                for (uint32_t k = 1; k <= 6 && y + k < h; k++) { if (ws.dark_bound[pi + (size_t)k * w]) { dD = true; break; } }',
+  '                if (dU && dD) ws.dark_enc[pi] = 1;',
+  '            }',
+  '        }',
   '    }',
   '    const int road_lo = is_day ? 92 : std::min(72, mode + 10);',
   '    const int road_hi = is_day ? 148 : road_lo + 56;',
@@ -2062,7 +2202,7 @@ const PURE_HUD_FILTER_CPP = [
   '        const uint32_t cy = y >> 1, gy = y >> 3;',
   '        const size_t row = (size_t)y * w;',
   '        const uint8_t *ur = Ubase + (size_t)cy * w, *vr = Vbase + (size_t)cy * w;',
-  '        const int sky_fade = !use_sky_fade ? 256 : (y < sky_y ? 0 : (y < sky_y + 10 ? (int)(y - sky_y) * 256 / 10 : 256));',
+  '        const int sky_fade = !use_sky_fade ? 256 : (y < sky_y ? 0 : (y < sky_y + 12 ? (int)(y - sky_y) * 256 / 12 : 256));',
   '        for (uint32_t x = 0; x < w; x++) {',
   '            const uint32_t cx = x >> 1;',
   '            const size_t bi = (size_t)cy * bw + cx, gi = (size_t)gy * gw + (x >> 3), pi = row + x;',
@@ -2073,37 +2213,34 @@ const PURE_HUD_FILTER_CPP = [
   '            const bool is_tred = ws.tight_red[bi] != 0;',
   '            const bool in_warm = ws.big_warm[gi] != 0, in_uwarm = ws.under_warm[gi] != 0;',
   '            const bool in_bright = ws.big_bright[gi] != 0, in_lpill = ws.in_light_pill[bi] != 0;',
-  '            const bool in_road = ws.road_int[pi] != 0;',
-  '            int route_g = ws.blk_route_gain[bi];',
+  '            const bool in_road = road_core[pi] != 0;',
+  '            int route_g = route_grid[bi];',
   '            if (route_g > 0 && !is_red) {',
   '                const int yf = yv <= 46 ? 0 : (yv >= 74 ? 256 : (yv - 46) * 256 / 28);',
   '                route_g = (route_g * yf) >> 8;',
   '            }',
   '            const bool in_tdark = ws.min_y3[pi] <= 66;',
   '            const bool in_rdark = y >= sky_y && ws.min_y6[pi] <= 62;',
-  '            const bool is_lg_digit = in_tdark && in_lpill && vc <= 118 && uc <= 136 && yv >= 72 && (yv - (int)ws.min_y3[pi]) >= 18;',
-  '            const bool is_cam_txt = in_tdark && in_lpill && yv >= 105 && chroma <= 26;',
-  '            const bool is_road_w = in_tdark && yv > road_lo && chroma <= 26 && !in_bright && !in_uwarm;',
+  '            const bool pill_gate = is_day ? (ws.dark_enc[pi] != 0) : in_tdark;',
+  '            const bool is_lg_digit = pill_gate && in_lpill && vc <= 118 && uc <= 136 && yv >= 72 && (yv - (int)ws.min_y3[pi]) >= 18;',
+  '            const bool is_red_digit = is_day && pill_gate && in_lpill && vc >= 132 && yv >= 72 && (yv - (int)ws.min_y3[pi]) >= 18;',
+  '            const bool is_cam_txt = pill_gate && in_lpill && yv >= 105 && chroma <= 26;',
+  '            const bool is_road_w = !is_day && in_tdark && yv > road_lo && chroma <= 26 && !in_bright && !in_uwarm;',
   '            int g = 0; uint8_t fl = 0;',
   '            if (is_red || is_enc) { g = 256; fl |= 8; }',
-  '            else if (is_lg_digit) { g = 256; fl |= 1 | 8; }',
+  '            else if (is_lg_digit || is_red_digit) { g = 256; fl |= 1 | 8; }',
   '            else if (is_cam_txt) { g = yv >= 135 ? 256 : (yv - 105) * 256 / 30; if (g >= 180) fl |= 1; fl |= 8; }',
   '            else if (in_warm || (in_uwarm && !is_tred && !in_lpill && !in_road)) { g = route_g; }',
   '            else {',
   '                g = route_g;',
   '                if (in_road && chroma <= 28) {',
   '                    const int dy = yv - (int)ws.min_y4[pi];',
-  '                    const int dlo = is_day ? 14 : 11, dhi = is_day ? 48 : 42;',
+  '                    const int dlo = is_day ? 22 : 11, dhi = is_day ? 64 : 42;',
   '                    if (dy > dlo) {',
   '                        const int t = dy >= dhi ? 256 : (dy - dlo) * 256 / (dhi - dlo);',
-  '                        const int lg = (t + ((t * t) >> 8)) >> 1;',
+  '                        const int lg = is_day ? (int)(pure_smoothstep((float)t / 256.0f) * 256.0f + 0.5f) : ((t + ((t * t) >> 8)) >> 1);',
   '                        if (lg > g) g = lg;',
   '                        if (lg >= 96 && yv < 185) fl |= 2;',
-  '                    }',
-  '                } else if (is_day && y >= sky_y && ws.curb2[pi] && !in_road) {',
-  '                    if (yv - (int)ws.min_y4[pi] >= 26) {',
-  '                        const int cg = ws.curb1[pi] ? 185 : 95;',
-  '                        if (cg > g) { g = cg; fl |= 4; }',
   '                    }',
   '                }',
   '                if (is_road_w) {',
@@ -2113,10 +2250,10 @@ const PURE_HUD_FILTER_CPP = [
   '                    if (rg > g) g = rg;',
   '                    if (in_lpill || y < sky_y + 35) { if (yv >= 135) fl |= 1; fl |= 8; }',
   '                } else if (is_day) {',
-  '                    if (ws.near_cyan[bi] && !in_bright && yv >= 135 && chroma <= 26) g = 256;',
-  '                    else if (in_rdark && !in_bright && yv >= 140 && chroma <= 22) {',
-  '                        const int ag = yv >= 175 ? 256 : (yv - 140) * 256 / 35; if (ag > g) g = ag;',
-  '                    } else if (is_tred && yv >= 155 && chroma <= 24 && !in_bright) { if (180 > g) g = 180; fl |= 8; }',
+  '                    if (ws.near_cyan[bi] && !in_bright && yv >= 135 && chroma <= 26) { g = 256; fl |= 8; }',
+  '                    else if (in_road && ws.dark_enc[pi] && yv >= 120 && chroma <= 24) {',
+  '                        const int ag = yv >= 165 ? 256 : (yv - 120) * 256 / 45; if (ag > g) g = ag;',
+  '                    }',
   '                } else {',
   '                    if (in_bright && (in_uwarm || y < sky_y)) g = 0;',
   '                    else if (in_rdark && yv > road_lo) {',
@@ -2127,44 +2264,66 @@ const PURE_HUD_FILTER_CPP = [
   '                    } else if (ws.near_cyan[bi] && yv >= 115) g = 256;',
   '                }',
   '            }',
-  '            if (sky_fade < 256 && !(is_red || is_enc || is_lg_digit || is_cam_txt || (ws.blk_sem[bi] && uc <= 132))) g = (g * sky_fade) >> 8;',
-  '            if (use_sky_fade && is_day && y >= sky_y && y < sky_y + 14 && g > 0 &&',
-  '                !(is_red || is_enc || is_lg_digit || is_cam_txt || in_road || in_lpill || ws.blk_sem[bi])) {',
-  '                g = g < 128 ? 0 : g * (int)(y - sky_y) / 14;',
+  '            if (sky_fade < 256 && !(is_red || is_enc || is_lg_digit || is_red_digit || is_cam_txt || (ws.blk_sem[bi] && uc <= 132))) g = (g * sky_fade) >> 8;',
+  '            if (use_sky_fade && is_day && y >= sky_y && y < sky_y + 20 && g > 0 &&',
+  '                !(is_red || is_enc || is_lg_digit || is_red_digit || is_cam_txt || in_road || in_lpill || ws.blk_sem[bi])) {',
+  '                g = g < 160 ? 0 : g * (int)(y - sky_y) / 20;',
   '            }',
   '            ws.pix_gain[pi] = (uint16_t)g;',
   '            ws.pix_flags[pi] = fl;',
   '        }',
   '    }',
+  '    std::memcpy(ws.clean_gain.data(), ws.pix_gain.data(), n * sizeof(uint16_t));',
+  '    for (uint32_t y = 1; y + 1 < h; y++) {',
+  '        const size_t row = (size_t)y * w;',
+  '        for (uint32_t x = 1; x + 1 < w; x++) {',
+  '            const size_t pi = row + x;',
+  '            if (ws.pix_gain[pi] == 0 || (ws.pix_flags[pi] & 8)) continue;',
+  '            if (route_grid[(size_t)(y >> 1) * bw + (x >> 1)] > 40u) continue;',
+  '            int cnt = 0;',
+  '            cnt += (ws.pix_gain[pi - w - 1] >= 48) + (ws.pix_gain[pi - w] >= 48) + (ws.pix_gain[pi - w + 1] >= 48);',
+  '            cnt += (ws.pix_gain[pi - 1] >= 48) + (ws.pix_gain[pi + 1] >= 48);',
+  '            cnt += (ws.pix_gain[pi + w - 1] >= 48) + (ws.pix_gain[pi + w] >= 48) + (ws.pix_gain[pi + w + 1] >= 48);',
+  '            if (cnt < 3) ws.clean_gain[pi] = 0;',
+  '        }',
+  '    }',
   '    for (uint32_t y = 0; y < h; y++) {',
   '        const size_t row = (size_t)y * w;',
   '        for (uint32_t x = 0; x < w; x++) {',
   '            const size_t pi = row + x;',
-  '            const uint16_t c = ws.pix_gain[pi];',
+  '            const uint16_t c = ws.clean_gain[pi];',
   '            if ((ws.pix_flags[pi] & 8) || c >= 250) { ws.final_gain[pi] = c; }',
   '            else {',
   '                uint32_t sum = (uint32_t)c * 4u, wt = 4u;',
-  '                if (x > 0) { sum += ws.pix_gain[pi - 1]; wt++; }',
-  '                if (x + 1 < w) { sum += ws.pix_gain[pi + 1]; wt++; }',
-  '                if (y > 0) { sum += ws.pix_gain[pi - w]; wt++; }',
-  '                if (y + 1 < h) { sum += ws.pix_gain[pi + w]; wt++; }',
+  '                if (x > 0) { sum += ws.clean_gain[pi - 1]; wt++; }',
+  '                if (x + 1 < w) { sum += ws.clean_gain[pi + 1]; wt++; }',
+  '                if (y > 0) { sum += ws.clean_gain[pi - w]; wt++; }',
+  '                if (y + 1 < h) { sum += ws.clean_gain[pi + w]; wt++; }',
   '                ws.final_gain[pi] = (uint16_t)(sum / wt);',
   '            }',
   '        }',
   '    }',
   '    const uint32_t top_f = std::max<uint32_t>(10u, std::min<uint32_t>(18u, (h * 9u + 50u) / 100u));',
-  '    const uint32_t side_f = w >= 64u ? 6u : 0u;',
+  '    const uint32_t side_f = w >= 64u ? 10u : 0u;',
+  '    const uint32_t bot_f = h >= 64u ? (is_day ? 10u : 8u) : 0u;',
   '    for (uint32_t y = 0; y < h; y++) {',
   '        const bool in_top = y < top_f;',
+  '        const bool in_bot = bot_f > 0u && (y + bot_f >= h);',
   '        const size_t row = (size_t)y * w;',
   '        for (uint32_t x = 0; x < w; x++) {',
   '            const bool in_side = side_f > 0u && (x < side_f || x + side_f >= w);',
-  '            if (!in_top && !in_side) continue;',
+  '            if (!in_top && !in_bot && !in_side) continue;',
   '            const size_t pi = row + x;',
   '            uint32_t g = ws.final_gain[pi];',
   '            if (g == 0u) continue;',
   '            if (in_top) {',
   '                const uint32_t t = ((ws.pix_flags[pi] & 8) && y >= 4u) ? std::min<uint32_t>(256u, (y * 256u) / 6u) : ((y * 256u) / top_f);',
+  '                const uint32_t fg = (t * t * (768u - (t << 1))) >> 16;',
+  '                g = (g * fg) >> 8;',
+  '            }',
+  '            if (in_bot && g > 0u) {',
+  '                const uint32_t dy = h - 1u - y;',
+  '                const uint32_t t = (dy * 256u) / bot_f;',
   '                const uint32_t fg = (t * t * (768u - (t << 1))) >> 16;',
   '                g = (g * fg) >> 8;',
   '            }',
@@ -2242,13 +2401,14 @@ function patchHudPureFilter(wocDir) {
           '    struct PureHudWorkspace {',
           '        uint32_t w = 0, h = 0;',
           '        std::vector<uint8_t> blk_red, blk_red_sealed, blk_green, blk_green_sealed, blk_yellow, blk_sem, blk_cyan, blk_asphalt;',
-          '        std::vector<uint16_t> blk_route_gain;',
+          '        std::vector<uint16_t> blk_route_gain, route_tmp, route_sm;',
           '        std::vector<uint8_t> light_anchor, enc_red, enc_green, enc_yellow, tight_red, near_cyan, in_light_pill;',
           '        std::vector<uint8_t> big_asphalt, road_dil, road_int_blk, b_tmp, b_vis, ld, rd, ud, dd;',
           '        std::vector<int32_t> q, comp;',
           '        std::vector<uint8_t> cell_warm, cell_bright, warm_grid, bright_grid, raw_big_warm, big_warm, under_warm, big_bright;',
-          '        std::vector<uint8_t> min_y3, min_y4, min_y6, p_tmp, road_int, curb1, curb2, pix_flags;',
-          '        std::vector<uint16_t> pix_gain, final_gain;',
+          '        std::vector<uint8_t> min_y3, min_y4, min_y6, p_tmp, road_int, road_core, dark_only, dark_bound, dark_enc, pix_flags;',
+          '        std::vector<uint16_t> pix_gain, clean_gain, final_gain;',
+          '        std::vector<float> soft_gain, sky_mask;',
           '    };',
           '    uint8_t hud_filter_ = 0;',
           '    int pure_day_state_ = -1;',
@@ -2299,7 +2459,7 @@ function patchHudPureFilter(wocDir) {
       asc = replaceExactOrThrow(
         asc,
         '    const bool rounded = black_bg_ && key_background(d, round_lut);',
-        '    const bool rounded = (hud_filter_ == 1) ? pure_hud_filter(d, round_lut) : (black_bg_ && key_background(d, round_lut));',
+        '    const bool rounded = (hud_filter_ == 1 || hud_filter_ == 2) ? pure_hud_filter(d, round_lut) : (black_bg_ && key_background(d, round_lut));',
         'waze-on-cluster/src/atlas_scale.cpp scale route'
       );
       asc = replaceExactOrThrow(
@@ -2424,7 +2584,7 @@ function patchHudPureFilter(wocDir) {
       mc = replaceExactOrThrow(
         mc,
         '           ",\\"hud_keep_shown\\":" + (s.hud_keep_shown ? "1" : "0") +',
-        '           ",\\"hud_keep_shown\\":" + (s.hud_keep_shown ? "1" : "0") +\n           ",\\"hud_filter\\":" + json_escape(s.hud_filter == 1 ? "pure" : "off") +',
+        '           ",\\"hud_keep_shown\\":" + (s.hud_keep_shown ? "1" : "0") +\n           ",\\"hud_filter\\":" + json_escape(s.hud_filter == 1 ? "auto" : (s.hud_filter == 2 ? "pure" : "off")) +',
         'waze-on-cluster/src/main.cpp status_line'
       );
       mc = replaceExactOrThrow(
@@ -2433,15 +2593,1308 @@ function patchHudPureFilter(wocDir) {
         [
           '        } else if (cmd == "hud_filter" && msg.count("mode")) {',
           '            const std::string &m = msg.at("mode");',
-          '            if (m == "off" || m == "pure") {',
-          '                log_info("hud_filter: %s", m.c_str());',
-          '                feeds_->set_hud_filter(m == "pure" ? 1 : 0);',
+          '            if (m == "off" || m == "auto" || m == "soft" || m == "pure") {',
+          '                const uint8_t fm = (m == "pure") ? 2 : ((m == "auto" || m == "soft") ? 1 : 0);',
+          '                log_info("hud_filter: %s", fm == 2 ? "pure" : (fm == 1 ? "auto" : "off"));',
+          '                feeds_->set_hud_filter(fm);',
           '            }',
           '        } else if (cmd == "turn_card" && msg.count("mode") && card_->set(msg.at("mode"))) {'
         ].join('\n'),
         'waze-on-cluster/src/main.cpp ctl command'
       );
       fs.writeFileSync(mainPath, mc, 'utf8');
+    }
+  }
+}
+
+// HUD v2 independent target rect & full-height source crop (waze-on-cluster 2.9.17)
+function patchHudV2CropGeometry(wocDir) {
+  // 1. map_feed.h
+  const mfhPath = path.join(wocDir, 'src', 'map_feed.h');
+  if (fs.existsSync(mfhPath)) {
+    let mfh = fs.readFileSync(mfhPath, 'utf8');
+    if (mfh.indexOf('COCKPIT_HUD_V2_CROP') === -1) {
+      mfh = replaceExactOrThrow(
+        mfh,
+        '    uint8_t hud_filter = 0;',
+        '    uint8_t hud_filter = 0;\n    /* COCKPIT_HUD_V2_CROP */\n    uint32_t hud_w = 0, hud_h = 0;\n    uint8_t hud_crop = 0;',
+        'map_feed.h FeedConfig+FeedStatus hud_w/h/crop'
+      );
+      mfh = replaceExactOrThrow(
+        mfh,
+        '    void set_hud_filter(uint8_t mode);',
+        '    void set_hud_filter(uint8_t mode);\n    void set_hud_geometry(unsigned pct, uint32_t w, uint32_t h, uint8_t crop, int dx, int dy, bool has_pct, bool has_size, bool has_offset);',
+        'map_feed.h set_hud_geometry'
+      );
+      fs.writeFileSync(mfhPath, mfh, 'utf8');
+    }
+  }
+
+  // 2. map_feed.cpp
+  const mfPath = path.join(wocDir, 'src', 'map_feed.cpp');
+  if (fs.existsSync(mfPath)) {
+    let mf = fs.readFileSync(mfPath, 'utf8');
+    if (mf.indexOf('COCKPIT_HUD_V2_CROP') === -1) {
+      mf = replaceExactOrThrow(
+        mf,
+        '    } else if (cfg_.target == "hud" && cfg_.scale_down && (sw < cfg_.video.w || sh < cfg_.video.h) && sw >= 64 &&',
+        [
+          '    /* COCKPIT_HUD_V2_CROP: full-height centered source crop for 288x288 / 288x240 HUD v2 */',
+          '    } else if (cfg_.target == "hud" && !hosted() && !hud_junc_.on && cfg_.scale_down &&',
+          '               cfg_.hud_crop == 1 && cfg_.hud_w >= 64u && cfg_.hud_h >= 32u &&',
+          '               cfg_.video.w >= 64u && cfg_.video.h >= 32u) {',
+          '        const uint32_t vw = cfg_.video.w & ~1u, vh = cfg_.video.h & ~1u;',
+          '        const uint32_t eff_h = (q.h > vh ? vh : q.h) & ~3u;',
+          '        const uint32_t eff_w = (q.h > vh && q.h > 0)',
+          '            ? (std::min<uint32_t>(q.w, (uint32_t)(((uint64_t)q.w * eff_h + q.h / 2) / q.h)) & ~3u)',
+          '            : (q.w & ~3u);',
+          '        const uint32_t ideal_cw = eff_h > 0 ? ((uint32_t)(((uint64_t)vh * eff_w + eff_h / 2) / eff_h) & ~3u) : 0u;',
+          '        uint32_t cw = 0, ch = vh, cx = 0, dw = eff_w, dh = eff_h;',
+          '        if (ideal_cw <= vw && ideal_cw >= eff_w) {',
+          '            cw = std::min<uint32_t>(vw & ~3u, ideal_cw) & ~3u;',
+          '            cx = ((vw - cw) / 2u) & ~1u;',
+          '        } else {',
+          '            cw = vw & ~3u;',
+          '            cx = 0;',
+          '            dw = std::min<uint32_t>(eff_w, std::min<uint32_t>(cw, (uint32_t)(((uint64_t)dh * cw + ch / 2) / ch))) & ~3u;',
+          '        }',
+          '        if (dw >= 64u && dh >= 32u && dw <= cw && dh <= ch) {',
+          '            q.x += (q.w - dw) / 2u;',
+          '            q.y += (q.h - dh) / 2u;',
+          '            q.w = dw;',
+          '            q.h = dh;',
+          '            vo.w = dw;',
+          '            vo.h = dh;',
+          '            scaling_ = true;',
+          '            shape_ = ScaleShape();',
+          '            shape_.w = cfg_.video.w;',
+          '            shape_.h = cfg_.video.h;',
+          '            shape_.dw = dw;',
+          '            shape_.dh = dh;',
+          '            shape_.crop_x = cx;',
+          '            shape_.crop_y = 0;',
+          '            shape_.crop_w = cw;',
+          '            shape_.crop_h = ch;',
+          '            shape_.level_bits = cfg_.scaled_level_bits;',
+          '            shape_.radius = cfg_.hud_round_corners ? (dh / 12u > 6u ? dh / 12u : 6u) : 0u;',
+          '            shape_.black = cfg_.hud_black_background;',
+          '            shape_.hud_filter = cfg_.hud_filter;',
+          '            shape_.hud_junc_bypass = false;',
+          '        }',
+          '    } else if (cfg_.target == "hud" && cfg_.scale_down && (sw < cfg_.video.w || sh < cfg_.video.h) && sw >= 64 &&'
+        ].join('\n'),
+        'map_feed.cpp make_layer HUD v2 crop'
+      );
+      mf = replaceExactOrThrow(
+        mf,
+        [
+          '    crk::QuadRect q;',
+          '    const bool f_series = tw == kFSeriesHudWidth && th == kFSeriesHudHeight;',
+          '    const unsigned pct = !cfg_.hud_width_pct && f_series ? kHudStandardPct : cfg_.hud_width_pct;',
+          '    if (!pct) {',
+          '        q = crk::map_quad(tw, th, cfg_.video.w, cfg_.video.h);',
+          '    } else {',
+          '        uint64_t w = (uint64_t)tw * (pct > kHudMaxPct ? kHudMaxPct : pct) / 100;',
+          '        uint64_t h = (w * cfg_.video.h + cfg_.video.w / 2) / cfg_.video.w;',
+          '        if (h > th) {',
+          '            h = th;',
+          '            w = (h * cfg_.video.w + cfg_.video.h / 2) / cfg_.video.h;',
+          '        }',
+          '        q = crk::QuadRect{(uint32_t)((tw - w) / 2), (uint32_t)((th - h) / 2), (uint32_t)w, (uint32_t)h};',
+          '    }',
+        ].join('\n'),
+        [
+          '    crk::QuadRect q;',
+          '    if (!hosted() && !hud_junc_.on && cfg_.scale_down && cfg_.hud_crop == 1 && cfg_.hud_w >= 64u && cfg_.hud_h >= 32u) {',
+          '        const uint32_t bw = (cfg_.hud_w > tw ? tw : cfg_.hud_w) & ~3u;',
+          '        const uint32_t bh = (cfg_.hud_h > th ? th : cfg_.hud_h) & ~3u;',
+          '        q = crk::QuadRect{(tw - bw) / 2u, (th - bh) / 2u, bw, bh};',
+          '    } else {',
+          '        const bool f_series = tw == kFSeriesHudWidth && th == kFSeriesHudHeight;',
+          '        const unsigned pct = !cfg_.hud_width_pct && f_series ? kHudStandardPct : cfg_.hud_width_pct;',
+          '        if (!pct) {',
+          '            q = crk::map_quad(tw, th, cfg_.video.w, cfg_.video.h);',
+          '        } else {',
+          '            uint64_t w = (uint64_t)tw * (pct > kHudMaxPct ? kHudMaxPct : pct) / 100;',
+          '            uint64_t h = (w * cfg_.video.h + cfg_.video.w / 2) / cfg_.video.w;',
+          '            if (h > th) {',
+          '                h = th;',
+          '                w = (h * cfg_.video.w + cfg_.video.h / 2) / cfg_.video.h;',
+          '            }',
+          '            q = crk::QuadRect{(uint32_t)((tw - w) / 2), (uint32_t)((th - h) / 2), (uint32_t)w, (uint32_t)h};',
+          '        }',
+          '    }',
+        ].join('\n'),
+        'map_feed.cpp quad HUD v2 rect'
+      );
+      mf = replaceExactOrThrow(
+        mf,
+        'void MapFeed::set_hud_filter(uint8_t mode)',
+        [
+          'void MapFeed::set_hud_geometry(unsigned pct, uint32_t w, uint32_t h, uint8_t crop, int dx, int dy,',
+          '                               bool has_pct, bool has_size, bool has_offset)',
+          '{',
+          '    bool size_changed = false;',
+          '    bool off_changed = false;',
+          '    if (has_pct && pct != cfg_.hud_width_pct) { cfg_.hud_width_pct = pct; size_changed = true; }',
+          '    if (has_size && (w != cfg_.hud_w || h != cfg_.hud_h || crop != cfg_.hud_crop)) {',
+          '        cfg_.hud_w = w; cfg_.hud_h = h; cfg_.hud_crop = crop; size_changed = true;',
+          '    }',
+          '    if (has_offset && (dx != cfg_.hud_offset_x || dy != cfg_.hud_offset_y)) {',
+          '        cfg_.hud_offset_x = placed_x_ = dx; cfg_.hud_offset_y = placed_y_ = dy; off_changed = true;',
+          '    }',
+          '    if (!size_changed && !off_changed) return;',
+          '    uint32_t tw, th;',
+          '    if (cfg_.target != "hud" || !layer_ || hosted() || !target_size(client_.targets, "hud", &tw, &th))',
+          '        return;',
+          '    if (size_changed) {',
+          '        remake_layer();',
+          '    } else {',
+          '        const crk::QuadRect q = quad(tw, th);',
+          '        lo_.x = (int)q.x; lo_.y = (int)q.y;',
+          '        client_.set(layer_, lo_);',
+          '    }',
+          '}',
+          '',
+          'void MapFeed::set_hud_filter(uint8_t mode)'
+        ].join('\n'),
+        'map_feed.cpp set_hud_geometry'
+      );
+      fs.writeFileSync(mfPath, mf, 'utf8');
+    }
+  }
+
+  // 3. map_feeds.h & map_feeds.cpp
+  const mfshPath = path.join(wocDir, 'src', 'map_feeds.h');
+  if (fs.existsSync(mfshPath)) {
+    let mfsh = fs.readFileSync(mfshPath, 'utf8');
+    if (mfsh.indexOf('set_hud_geometry') === -1) {
+      mfsh = replaceExactOrThrow(
+        mfsh,
+        '    void set_hud_filter(uint8_t mode);',
+        '    void set_hud_filter(uint8_t mode);\n    void set_hud_geometry(unsigned pct, uint32_t w, uint32_t h, uint8_t crop, int dx, int dy, bool has_pct, bool has_size, bool has_offset);\n    uint32_t hud_w() const { return base_.hud_w; }\n    uint32_t hud_h() const { return base_.hud_h; }\n    uint8_t hud_crop() const { return base_.hud_crop; }',
+        'map_feeds.h set_hud_geometry'
+      );
+      fs.writeFileSync(mfshPath, mfsh, 'utf8');
+    }
+  }
+  const mfscPath = path.join(wocDir, 'src', 'map_feeds.cpp');
+  if (fs.existsSync(mfscPath)) {
+    let mfsc = fs.readFileSync(mfscPath, 'utf8');
+    if (mfsc.indexOf('set_hud_geometry') === -1) {
+      mfsc = replaceExactOrThrow(
+        mfsc,
+        'void MapFeeds::set_hud_filter(uint8_t mode)\n{\n    base_.hud_filter = mode;\n    if (hud_)\n        hud_->set_hud_filter(mode);\n}',
+        [
+          'void MapFeeds::set_hud_filter(uint8_t mode)',
+          '{',
+          '    base_.hud_filter = mode;',
+          '    if (hud_)',
+          '        hud_->set_hud_filter(mode);',
+          '}',
+          '',
+          'void MapFeeds::set_hud_geometry(unsigned pct, uint32_t w, uint32_t h, uint8_t crop, int dx, int dy,',
+          '                                bool has_pct, bool has_size, bool has_offset)',
+          '{',
+          '    if (has_pct) {',
+          '        if (pct > kHudMaxPct) pct = kHudMaxPct;',
+          '        base_.hud_width_pct = pct;',
+          '    }',
+          '    if (has_size) { base_.hud_w = w; base_.hud_h = h; base_.hud_crop = crop; }',
+          '    if (has_offset) { base_.hud_offset_x = dx; base_.hud_offset_y = dy; }',
+          '    if (hud_)',
+          '        hud_->set_hud_geometry(base_.hud_width_pct, base_.hud_w, base_.hud_h, base_.hud_crop,',
+          '                               base_.hud_offset_x, base_.hud_offset_y, has_pct, has_size, has_offset);',
+          '}'
+        ].join('\n'),
+        'map_feeds.cpp set_hud_geometry'
+      );
+      mfsc = replaceExactOrThrow(
+        mfsc,
+        '    s.hud_filter = base_.hud_filter;',
+        '    s.hud_filter = base_.hud_filter;\n    s.hud_w = base_.hud_w;\n    s.hud_h = base_.hud_h;\n    s.hud_crop = base_.hud_crop;',
+        'map_feeds.cpp status hud_w/h/crop'
+      );
+      fs.writeFileSync(mfscPath, mfsc, 'utf8');
+    }
+  }
+
+  // 4. main.cpp: status_line & atomic ctl.sock hud command
+  const mainPath = path.join(wocDir, 'src', 'main.cpp');
+  if (fs.existsSync(mainPath)) {
+    let mc = fs.readFileSync(mainPath, 'utf8');
+    if (mc.indexOf('"hud_crop"') === -1) {
+      mc = replaceExactOrThrow(
+        mc,
+        '           ",\\"hud_x\\":" + std::to_string(s.hud_offset_x) + ",\\"hud_y\\":" + std::to_string(s.hud_offset_y) +',
+        '           ",\\"hud_x\\":" + std::to_string(s.hud_offset_x) + ",\\"hud_y\\":" + std::to_string(s.hud_offset_y) +\n           ",\\"hud_w\\":" + std::to_string(s.hud_w) + ",\\"hud_h\\":" + std::to_string(s.hud_h) + ",\\"hud_crop\\":" + std::to_string(s.hud_crop) +',
+        'main.cpp status_line hud_w/h/crop'
+      );
+      mc = replaceExactOrThrow(
+        mc,
+        [
+          '        } else if (cmd == "hud" && (on != msg.end() || pct != msg.end() || hx != msg.end() || hy != msg.end() ||',
+          '                                    keep != msg.end())) {',
+          '            if (on != msg.end()) {',
+          '                if (on->second == "0" || on->second == "1")',
+          '                    feeds_->set_hud(on->second == "1");',
+          '                else',
+          '                    log_warn("hud: on must be 0 or 1, not %s", on->second.c_str());',
+          '            }',
+          '            if (pct != msg.end()) {',
+          '                const long v = std::strtol(pct->second.c_str(), nullptr, 10);',
+          '                if (v == 0 || (v >= 20 && v <= 100)) {',
+          '                    log_info("hud: map %ld%% wide", v);',
+          '                    feeds_->set_hud_width((unsigned)v);',
+          '                } else {',
+          '                    log_warn("hud: width %s out of range (0, or 20-100)", pct->second.c_str());',
+          '                }',
+          '            }',
+          '            /* and where it is: moved from the centre, in HUD pixels (-800..800 each; held inside the HUD) */',
+          '            if (hx != msg.end() || hy != msg.end()) {',
+          '                const long x = hx != msg.end() ? std::strtol(hx->second.c_str(), nullptr, 10) : feeds_->hud_offset_x();',
+          '                const long y = hy != msg.end() ? std::strtol(hy->second.c_str(), nullptr, 10) : feeds_->hud_offset_y();',
+          '                if (x >= -800 && x <= 800 && y >= -800 && y <= 800) {',
+          '                    log_info("hud: map moved %+ld,%+ld from the centre", x, y);',
+          '                    feeds_->set_hud_offset((int)x, (int)y);',
+          '                } else {',
+          '                    log_warn("hud: offset %ld,%ld out of range (-800..800)", x, y);',
+          '                }',
+          '            }',
+        ].join('\n'),
+        [
+          '        } else if (cmd == "hud" && (on != msg.end() || pct != msg.end() || hx != msg.end() || hy != msg.end() ||',
+          '                                    keep != msg.end() || msg.count("hud_w") || msg.count("hud_h") || msg.count("hud_crop"))) {',
+          '            auto hw = msg.find("hud_w"), hh = msg.find("hud_h"), hc = msg.find("hud_crop");',
+          '            if (on != msg.end()) {',
+          '                if (on->second == "0" || on->second == "1")',
+          '                    feeds_->set_hud(on->second == "1");',
+          '                else',
+          '                    log_warn("hud: on must be 0 or 1, not %s", on->second.c_str());',
+          '            }',
+          '            bool has_pct = false, has_size = false, has_offset = false;',
+          '            unsigned npct = 0;',
+          '            uint32_t nw = feeds_->hud_w(), nh = feeds_->hud_h();',
+          '            uint8_t ncrop = feeds_->hud_crop();',
+          '            int ndx = feeds_->hud_offset_x(), ndy = feeds_->hud_offset_y();',
+          '            if (pct != msg.end()) {',
+          '                const long v = std::strtol(pct->second.c_str(), nullptr, 10);',
+          '                if (v == 0 || (v >= 20 && v <= 100)) { has_pct = true; npct = (unsigned)v; }',
+          '                else log_warn("hud: width %s out of range (0, or 20-100)", pct->second.c_str());',
+          '            }',
+          '            if (hw != msg.end() || hh != msg.end() || hc != msg.end()) {',
+          '                const long vw = hw != msg.end() ? std::strtol(hw->second.c_str(), nullptr, 10) : (long)nw;',
+          '                const long vh = hh != msg.end() ? std::strtol(hh->second.c_str(), nullptr, 10) : (long)nh;',
+          '                const long vc = hc != msg.end() ? std::strtol(hc->second.c_str(), nullptr, 10) : (long)ncrop;',
+          '                if ((vw == 0 || (vw >= 64 && vw <= 800)) && (vh == 0 || (vh >= 32 && vh <= 480)) && (vc == 0 || vc == 1)) {',
+          '                    has_size = true; nw = (uint32_t)vw; nh = (uint32_t)vh; ncrop = (uint8_t)vc;',
+          '                } else {',
+          '                    log_warn("hud: invalid hud_w/hud_h/hud_crop");',
+          '                }',
+          '            }',
+          '            if (hx != msg.end() || hy != msg.end()) {',
+          '                const long x = hx != msg.end() ? std::strtol(hx->second.c_str(), nullptr, 10) : ndx;',
+          '                const long y = hy != msg.end() ? std::strtol(hy->second.c_str(), nullptr, 10) : ndy;',
+          '                if (x >= -800 && x <= 800 && y >= -800 && y <= 800) { has_offset = true; ndx = (int)x; ndy = (int)y; }',
+          '                else log_warn("hud: offset %ld,%ld out of range (-800..800)", x, y);',
+          '            }',
+          '            if (has_pct || has_size || has_offset)',
+          '                feeds_->set_hud_geometry(npct, nw, nh, ncrop, ndx, ndy, has_pct, has_size, has_offset);',
+        ].join('\n'),
+        'main.cpp atomic hud command'
+      );
+      fs.writeFileSync(mainPath, mc, 'utf8');
+    }
+  }
+
+  // 5. test/atlas_scale_test.cpp: verify HUD v2 crop shapes & HUD v5.0 auto/pure filters
+  const astPath = path.join(wocDir, 'test', 'atlas_scale_test.cpp');
+  if (fs.existsSync(astPath)) {
+    let ast = fs.readFileSync(astPath, 'utf8');
+    if (ast.indexOf('HUD v5.0 auto day sky suppress') === -1) {
+      ast = replaceExactOrThrow(
+        ast,
+        '    std::printf(failures ? "%d FAILED\\n" : "all ok\\n", failures);',
+        [
+          '    {',
+          '        AtlasScaler s1, s2, s3, s4;',
+          '        ok("HUD v2 crop 1632x720 -> 288x288 (720x720+456+0)", s1.configure(1632, 720, 288, 288, 0, 456, 0, 720, 720));',
+          '        ok("HUD v2 crop 1632x720 -> 288x240 (864x720+384+0)", s2.configure(1632, 720, 288, 240, 0, 384, 0, 864, 720));',
+          '        ok("HUD v2 narrow 360x720 -> 144x288 (360x720+0+0)", s3.configure(360, 720, 144, 288, 0, 0, 0, 360, 720));',
+          '        ok("HUD v2 small 320x180 refuses dh>crop_h", !s4.configure(320, 180, 288, 240, 0, 0, 0, 320, 180));',
+          '        /* Synthetic 3D day frame: saturated blue sky top 25% (Y=150, U=168, V=92), neutral ground below */',
+          '        std::vector<uint8_t> dayf(288 * crk::atlas_height(288), 210);',
+          '        std::fill(dayf.begin() + 288 * 288, dayf.end(), 128);',
+          '        for (uint32_t y = 0; y < 72; y++) std::fill_n(dayf.data() + y * 288, 288, (uint8_t)150);',
+          '        for (uint32_t cy = 0; cy < 36; cy++) {',
+          '            std::fill_n(dayf.data() + 288 * 288 + cy * 288, 144, (uint8_t)168);',
+          '            std::fill_n(dayf.data() + 288 * 288 + cy * 288 + 144, 144, (uint8_t)92);',
+          '        }',
+          '        AtlasScaler fa, fp;',
+          '        fa.configure(288, 288, 288, 288, 0); fa.set_hud_filter(1);',
+          '        fp.configure(288, 288, 288, 288, 0); fp.set_hud_filter(2);',
+          '        std::vector<uint8_t> oa, op;',
+          '        fa.scale(dayf.data(), &oa);',
+          '        fp.scale(dayf.data(), &op);',
+          '        ok("HUD v5.0 auto day sky suppress (top blue sky Y<=8)", oa[20 * 288 + 144] <= 8);',
+          '        ok("HUD v5.0 pure day sky true black (Y==0)", op[20 * 288 + 144] == 0);',
+          '    }',
+          '    std::printf(failures ? "%d FAILED\\n" : "all ok\\n", failures);'
+        ].join('\n'),
+        'atlas_scale_test.cpp HUD v2 & v5.0 tests'
+      );
+      fs.writeFileSync(astPath, ast, 'utf8');
+    }
+  }
+}
+
+// Backport UW-013 (idrive-apps#451): block SIGINT/SIGTERM before service_config spawns log thread
+function patchIdrive7EarlySigmask(crDir) {
+  const unitPath = path.join(crDir, 'src', 'unit_idrive7.cpp');
+  if (!fs.existsSync(unitPath)) return;
+  let src = fs.readFileSync(unitPath, 'utf8');
+  if (src.indexOf('/* UW-013: block signals before service_config') !== -1) return;
+  src = replaceExactOrThrow(
+    src,
+    [
+      'int start(const cld::Config &cfg, char **)',
+      '{',
+      '    ServiceConfig sc;',
+      '    std::string err;',
+      '    if (!service_config(cfg, 7, &sc, &err)) {',
+      '        log_error("%s", err.c_str());',
+      '        return 1;',
+      '    }',
+      '',
+      '    sigset_t sigs;',
+      '    sigemptyset(&sigs);',
+      '    sigaddset(&sigs, SIGINT);',
+      '    sigaddset(&sigs, SIGTERM);',
+      '    pthread_sigmask(SIG_BLOCK, &sigs, nullptr);',
+      '    const int sig_fd = signalfd(-1, &sigs, SFD_CLOEXEC);',
+      '    if (sig_fd < 0) {',
+      '        log_error("signalfd: %s", strerror(errno));',
+      '        return 1;',
+      '    }',
+    ].join('\n'),
+    [
+      'int start(const cld::Config &cfg, char **)',
+      '{',
+      '    /* UW-013: block signals before service_config so log writer thread inherits mask */',
+      '    sigset_t sigs;',
+      '    sigemptyset(&sigs);',
+      '    sigaddset(&sigs, SIGINT);',
+      '    sigaddset(&sigs, SIGTERM);',
+      '    pthread_sigmask(SIG_BLOCK, &sigs, nullptr);',
+      '    const int sig_fd = signalfd(-1, &sigs, SFD_CLOEXEC);',
+      '    if (sig_fd < 0) {',
+      '        log_error("signalfd: %s", strerror(errno));',
+      '        return 1;',
+      '    }',
+      '',
+      '    ServiceConfig sc;',
+      '    std::string err;',
+      '    if (!service_config(cfg, 7, &sc, &err)) {',
+      '        close(sig_fd);',
+      '        log_error("%s", err.c_str());',
+      '        return 1;',
+      '    }',
+    ].join('\n'),
+    'cluster-render/src/unit_idrive7.cpp early sigmask'
+  );
+  fs.writeFileSync(unitPath, src, 'utf8');
+}
+
+// Backport UW-012 (idrive-apps#449): match Dcsm2 replies by (method, 16-bit SOME/IP session)
+function patchDcsm2SessionReplyMatch(crDir) {
+  // 1. dcsm/dcsm_client.h
+  const dcsmHPath = path.join(crDir, 'dcsm', 'dcsm_client.h');
+  if (fs.existsSync(dcsmHPath)) {
+    let h = fs.readFileSync(dcsmHPath, 'utf8');
+    if (h.indexOf('uint16_t session, bool ok') === -1) {
+      h = replaceExactOrThrow(
+        h,
+        '    std::function<void(vsomeip::method_t request, bool ok, uint32_t status)> onReply;',
+        '    std::function<void(vsomeip::method_t request, uint16_t session, bool ok, uint32_t status)> onReply;',
+        'dcsm_client.h onReply'
+      );
+      h = replaceExactOrThrow(
+        h,
+        [
+          '    void fetch(const ContentId2 &c);',
+          '    void map(const ContentId2 &c, uint32_t contentClass, uint64_t slotId);',
+          '    void unmap(const ContentId2 &c);',
+          '    // An unmap sent with another client\'s handle: the KOMBI unmaps that',
+          '    // client\'s content (DCSM.md "Taking over from the stock HMI").',
+          '    void unmapAs(uint64_t clientHandle, const ContentId2 &c);',
+          '    void unfetch(const ContentId2 &c);',
+        ].join('\n'),
+        [
+          '    uint16_t fetch(const ContentId2 &c);',
+          '    uint16_t map(const ContentId2 &c, uint32_t contentClass, uint64_t slotId);',
+          '    uint16_t unmap(const ContentId2 &c);',
+          '    // An unmap sent with another client\'s handle: the KOMBI unmaps that',
+          '    // client\'s content (DCSM.md "Taking over from the stock HMI").',
+          '    uint16_t unmapAs(uint64_t clientHandle, const ContentId2 &c);',
+          '    uint16_t unfetch(const ContentId2 &c);',
+        ].join('\n'),
+        'dcsm_client.h request methods'
+      );
+      h = replaceExactOrThrow(
+        h,
+        [
+          '    void send(vsomeip::method_t method, const uint8_t *data, size_t len, bool expectReply);',
+          '    void send(vsomeip::method_t method, const std::vector<uint8_t> &payload, bool expectReply);',
+        ].join('\n'),
+        [
+          '    uint16_t send(vsomeip::method_t method, const uint8_t *data, size_t len, bool expectReply);',
+          '    uint16_t send(vsomeip::method_t method, const std::vector<uint8_t> &payload, bool expectReply);',
+        ].join('\n'),
+        'dcsm_client.h send overloads'
+      );
+      fs.writeFileSync(dcsmHPath, h, 'utf8');
+    }
+  }
+
+  // 2. dcsm/dcsm_client.cpp
+  const dcsmCppPath = path.join(crDir, 'dcsm', 'dcsm_client.cpp');
+  if (fs.existsSync(dcsmCppPath)) {
+    let cpp = fs.readFileSync(dcsmCppPath, 'utf8');
+    if (cpp.indexOf('return m->get_session();') === -1) {
+      cpp = replaceExactOrThrow(
+        cpp,
+        [
+          'void Client::fetch(const ContentId2 &c) {',
+          '    send(kReqFetchContent, wire::content_request(clientHandle_, c), true);',
+          '}',
+          '',
+          'void Client::map(const ContentId2 &c, uint32_t contentClass, uint64_t slotId) {',
+          '    send(kReqMapContent, wire::map_request(clientHandle_, c, contentClass, slotId), true);',
+          '}',
+          '',
+          'void Client::unmap(const ContentId2 &c) {',
+          '    send(kReqUnmapContent, wire::content_request(clientHandle_, c), true);',
+          '}',
+          '',
+          'void Client::unmapAs(uint64_t clientHandle, const ContentId2 &c) {',
+          '    send(kReqUnmapContent, wire::content_request(clientHandle, c), true);',
+          '}',
+          '',
+          'void Client::unfetch(const ContentId2 &c) {',
+          '    send(kReqUnfetchContent, wire::content_request(clientHandle_, c), true);',
+          '}',
+          '',
+          'void Client::requestSlotStatus() { send(kReqSlotStatusUpdate, {}, false); }',
+          '',
+          'void Client::send(vsomeip::method_t method, const uint8_t *data, size_t len, bool expectReply) {',
+          '    auto rt = vsomeip::runtime::get();',
+          '    std::shared_ptr<vsomeip::message> m = rt->create_request(true);',
+          '    m->set_service(kService);',
+          '    m->set_instance(kInstance);',
+          '    m->set_method(method);',
+          '    m->set_interface_version(kMajor);',
+          '    if (!expectReply) m->set_message_type(vsomeip::message_type_e::MT_REQUEST_NO_RETURN);',
+          '    std::shared_ptr<vsomeip::payload> body = rt->create_payload();',
+          '    body->set_data(data, static_cast<vsomeip::length_t>(len));',
+          '    m->set_payload(body);',
+          '    app_->send(m);',
+          '}',
+          '',
+          'void Client::send(vsomeip::method_t method, const std::vector<uint8_t> &payload,',
+          '                  bool expectReply) {',
+          '    send(method, payload.data(), payload.size(), expectReply);',
+          '}',
+        ].join('\n'),
+        [
+          'uint16_t Client::fetch(const ContentId2 &c) {',
+          '    return send(kReqFetchContent, wire::content_request(clientHandle_, c), true);',
+          '}',
+          '',
+          'uint16_t Client::map(const ContentId2 &c, uint32_t contentClass, uint64_t slotId) {',
+          '    return send(kReqMapContent, wire::map_request(clientHandle_, c, contentClass, slotId), true);',
+          '}',
+          '',
+          'uint16_t Client::unmap(const ContentId2 &c) {',
+          '    return send(kReqUnmapContent, wire::content_request(clientHandle_, c), true);',
+          '}',
+          '',
+          'uint16_t Client::unmapAs(uint64_t clientHandle, const ContentId2 &c) {',
+          '    return send(kReqUnmapContent, wire::content_request(clientHandle, c), true);',
+          '}',
+          '',
+          'uint16_t Client::unfetch(const ContentId2 &c) {',
+          '    return send(kReqUnfetchContent, wire::content_request(clientHandle_, c), true);',
+          '}',
+          '',
+          'void Client::requestSlotStatus() { (void)send(kReqSlotStatusUpdate, {}, false); }',
+          '',
+          'uint16_t Client::send(vsomeip::method_t method, const uint8_t *data, size_t len, bool expectReply) {',
+          '    auto rt = vsomeip::runtime::get();',
+          '    std::shared_ptr<vsomeip::message> m = rt->create_request(true);',
+          '    m->set_service(kService);',
+          '    m->set_instance(kInstance);',
+          '    m->set_method(method);',
+          '    m->set_interface_version(kMajor);',
+          '    if (!expectReply) m->set_message_type(vsomeip::message_type_e::MT_REQUEST_NO_RETURN);',
+          '    std::shared_ptr<vsomeip::payload> body = rt->create_payload();',
+          '    body->set_data(data, static_cast<vsomeip::length_t>(len));',
+          '    m->set_payload(body);',
+          '    app_->send(m);',
+          '    return m->get_session();',
+          '}',
+          '',
+          'uint16_t Client::send(vsomeip::method_t method, const std::vector<uint8_t> &payload,',
+          '                      bool expectReply) {',
+          '    return send(method, payload.data(), payload.size(), expectReply);',
+          '}',
+        ].join('\n'),
+        'dcsm_client.cpp send/request returns'
+      );
+      cpp = replaceExactOrThrow(
+        cpp,
+        '        if (onReply) onReply(m->get_method(), ok, status);',
+        '        if (onReply) onReply(m->get_method(), m->get_session(), ok, status);',
+        'dcsm_client.cpp onMessage reply session'
+      );
+      fs.writeFileSync(dcsmCppPath, cpp, 'utf8');
+    }
+  }
+
+  // 3. src/dcsm2_link.h & src/dcsm2_link.cpp
+  const linkHPath = path.join(crDir, 'src', 'dcsm2_link.h');
+  if (fs.existsSync(linkHPath)) {
+    let lh = fs.readFileSync(linkHPath, 'utf8');
+    if (lh.indexOf('uint16_t session = 0;') === -1) {
+      lh = replaceExactOrThrow(
+        lh,
+        [
+          '    void fetch(uint64_t scene) override;',
+          '    void map(uint64_t scene, uint32_t content_class, uint64_t slot) override;',
+          '    void unmap(uint64_t scene) override;',
+          '    void unmap_as(uint64_t client_handle, uint64_t scene) override;',
+          '    void unfetch(uint64_t scene) override;',
+        ].join('\n'),
+        [
+          '    uint16_t fetch(uint64_t scene) override;',
+          '    uint16_t map(uint64_t scene, uint32_t content_class, uint64_t slot) override;',
+          '    uint16_t unmap(uint64_t scene) override;',
+          '    uint16_t unmap_as(uint64_t client_handle, uint64_t scene) override;',
+          '    uint16_t unfetch(uint64_t scene) override;',
+        ].join('\n'),
+        'dcsm2_link.h overrides'
+      );
+      lh = replaceExactOrThrow(
+        lh,
+        '        uint16_t method = 0;                /* Undecoded, Subscription: the event id */',
+        '        uint16_t method = 0;                /* Undecoded, Subscription: the event id */\n        uint16_t session = 0;               /* Reply: 16-bit SOME/IP session */',
+        'dcsm2_link.h Event session'
+      );
+      fs.writeFileSync(linkHPath, lh, 'utf8');
+    }
+  }
+
+  const linkCppPath = path.join(crDir, 'src', 'dcsm2_link.cpp');
+  if (fs.existsSync(linkCppPath)) {
+    let lc = fs.readFileSync(linkCppPath, 'utf8');
+    if (lc.indexOf('e.session = session;') === -1) {
+      lc = replaceExactOrThrow(
+        lc,
+        [
+          '    client_->onReply = [this](vsomeip::method_t method, bool ok, uint32_t status) {',
+          '        Event e(Event::Reply);',
+          '        e.method = method;',
+          '        e.ok = ok;',
+          '        e.status = status;',
+          '        e.text = dcsm::status_name(status);',
+          '        push(e);',
+          '    };',
+        ].join('\n'),
+        [
+          '    client_->onReply = [this](vsomeip::method_t method, uint16_t session, bool ok, uint32_t status) {',
+          '        Event e(Event::Reply);',
+          '        e.method = method;',
+          '        e.session = session;',
+          '        e.ok = ok;',
+          '        e.status = status;',
+          '        e.text = dcsm::status_name(status);',
+          '        push(e);',
+          '    };',
+        ].join('\n'),
+        'dcsm2_link.cpp onReply'
+      );
+      lc = replaceExactOrThrow(
+        lc,
+        '        case Event::Reply: port->on_reply(e.method, e.ok, e.status, e.text, now_ms); break;',
+        '        case Event::Reply: port->on_reply(e.method, e.session, e.ok, e.status, e.text, now_ms); break;',
+        'dcsm2_link.cpp drain Reply'
+      );
+      lc = replaceExactOrThrow(
+        lc,
+        [
+          'void Dcsm2Link::fetch(uint64_t scene) { client_->fetch({scene, 0}); }',
+          'void Dcsm2Link::map(uint64_t scene, uint32_t cls, uint64_t slot) { client_->map({scene, 0}, cls, slot); }',
+          'void Dcsm2Link::unmap(uint64_t scene) { client_->unmap({scene, 0}); }',
+          'void Dcsm2Link::unmap_as(uint64_t client_handle, uint64_t scene) { client_->unmapAs(client_handle, {scene, 0}); }',
+          'void Dcsm2Link::unfetch(uint64_t scene) { client_->unfetch({scene, 0}); }',
+        ].join('\n'),
+        [
+          'uint16_t Dcsm2Link::fetch(uint64_t scene) { return client_->fetch({scene, 0}); }',
+          'uint16_t Dcsm2Link::map(uint64_t scene, uint32_t cls, uint64_t slot) { return client_->map({scene, 0}, cls, slot); }',
+          'uint16_t Dcsm2Link::unmap(uint64_t scene) { return client_->unmap({scene, 0}); }',
+          'uint16_t Dcsm2Link::unmap_as(uint64_t client_handle, uint64_t scene) { return client_->unmapAs(client_handle, {scene, 0}); }',
+          'uint16_t Dcsm2Link::unfetch(uint64_t scene) { return client_->unfetch({scene, 0}); }',
+        ].join('\n'),
+        'dcsm2_link.cpp wire forwarders'
+      );
+      fs.writeFileSync(linkCppPath, lc, 'utf8');
+    }
+  }
+
+  // 4. src/dcsm2_port.h & src/dcsm2_port.cpp
+  const portHPath = path.join(crDir, 'src', 'dcsm2_port.h');
+  if (fs.existsSync(portHPath)) {
+    let ph = fs.readFileSync(portHPath, 'utf8');
+    if (ph.indexOf('inflight_;') === -1) {
+      ph = replaceExactOrThrow(
+        ph,
+        [
+          '    virtual void fetch(uint64_t scene) = 0;',
+          '    virtual void map(uint64_t scene, uint32_t content_class, uint64_t slot) = 0;',
+          '    virtual void unmap(uint64_t scene) = 0;',
+          '    /* An unmap sent with another client\'s handle. */',
+          '    virtual void unmap_as(uint64_t client_handle, uint64_t scene) = 0;',
+          '    virtual void unfetch(uint64_t scene) = 0;',
+        ].join('\n'),
+        [
+          '    virtual uint16_t fetch(uint64_t scene) = 0;',
+          '    virtual uint16_t map(uint64_t scene, uint32_t content_class, uint64_t slot) = 0;',
+          '    virtual uint16_t unmap(uint64_t scene) = 0;',
+          '    /* An unmap sent with another client\'s handle. */',
+          '    virtual uint16_t unmap_as(uint64_t client_handle, uint64_t scene) = 0;',
+          '    virtual uint16_t unfetch(uint64_t scene) = 0;',
+        ].join('\n'),
+        'dcsm2_port.h Dcsm2Wire'
+      );
+      ph = replaceExactOrThrow(
+        ph,
+        '    void on_reply(uint16_t method, bool ok, uint32_t status, const std::string &status_text, int64_t now_ms);',
+        '    void on_reply(uint16_t method, uint16_t session, bool ok, uint32_t status, const std::string &status_text, int64_t now_ms);',
+        'dcsm2_port.h on_reply'
+      );
+      ph = replaceExactOrThrow(
+        ph,
+        '    struct Content {\n        TargetSpec spec;',
+        '    struct Content {\n        uint64_t gen = 0;\n        TargetSpec spec;',
+        'dcsm2_port.h Content gen'
+      );
+      ph = replaceExactOrThrow(
+        ph,
+        [
+          '    uint64_t take(std::deque<uint64_t> *q);',
+          '    void refuse(uint64_t scene, Content &c, Refusal r, const std::string &why, int64_t now_ms);',
+          '',
+          '    Dcsm2Wire *wire_;',
+          '    SlotManager *manager_ = nullptr;',
+          '    uint64_t hmi_handle_ = 1;',
+          '    bool up_ = false;',
+          '    std::map<uint64_t, Content> contents_;   /* by scene id */',
+          '    /* Unfetches sent per scene id whose REMOVED may still come. The KOMBI',
+          '     * answers in order, so they come before the FETCHED of a later fetch',
+          '     * of the same id, which clears the count. */',
+          '    std::map<uint64_t, int> unfetched_;',
+          '    std::deque<uint64_t> fetches_, maps_;    /* awaiting a reply, oldest first */',
+          '    struct Unmap {',
+          '        uint64_t scene = 0, handle = 0;   /* handle 0: ours */',
+          '    };',
+          '    std::deque<Unmap> unmaps_;',
+          '    struct Unfetch {',
+          '        uint64_t scene = 0;',
+          '        bool removal = false;   /* the content was fetched: a REMOVED answers it */',
+          '    };',
+          '    std::deque<Unfetch> unfetches_;',
+          '    /* Releases not confirmed yet, by scene id: unfetch replies and REMOVEDs',
+          '     * still to come. */',
+          '    struct Pending {',
+          '        int replies = 0, removals = 0;',
+          '    };',
+        ].join('\n'),
+        [
+          '    struct InFlight {',
+          '        uint64_t scene = 0, handle = 0, gen = 0;',
+          '        bool removal = false;',
+          '    };',
+          '    void track_inflight(uint16_t method, uint16_t session, const InFlight &req);',
+          '    void purge_scene_inflight(uint64_t scene, uint64_t gen);',
+          '    void refuse(uint64_t scene, Content &c, Refusal r, const std::string &why, int64_t now_ms);',
+          '',
+          '    Dcsm2Wire *wire_;',
+          '    SlotManager *manager_ = nullptr;',
+          '    uint64_t hmi_handle_ = 1;',
+          '    bool up_ = false;',
+          '    uint64_t next_gen_ = 1;',
+          '    std::map<uint64_t, Content> contents_;   /* by scene id */',
+          '    /* Unfetches sent per scene id whose REMOVED may still come. The KOMBI',
+          '     * answers in order, so they come before the FETCHED of a later fetch',
+          '     * of the same id, which clears the count. */',
+          '    std::map<uint64_t, int> unfetched_;',
+          '    std::map<std::pair<uint16_t, uint16_t>, InFlight> inflight_;   /* (method, session) */',
+          '    /* Releases not confirmed yet, by scene id: unfetch replies and REMOVEDs',
+          '     * still to come. */',
+          '    struct Pending {',
+          '        uint64_t gen = 0;',
+          '        int replies = 0, removals = 0;',
+          '    };',
+        ].join('\n'),
+        'dcsm2_port.h inflight map'
+      );
+      fs.writeFileSync(portHPath, ph, 'utf8');
+    }
+  }
+
+  const portCppPath = path.join(crDir, 'src', 'dcsm2_port.cpp');
+  if (fs.existsSync(portCppPath)) {
+    let pc = fs.readFileSync(portCppPath, 'utf8');
+    if (pc.indexOf('void Dcsm2Port::track_inflight') === -1) {
+      pc = replaceExactOrThrow(
+        pc,
+        [
+          'void Dcsm2Port::request(const TargetSpec &t)',
+          '{',
+          '    Content &c = contents_[t.scene_id];',
+          '    c = Content();',
+          '    c.spec = t;',
+          '    pending_.erase(t.scene_id);   /* confirmed or not, no longer awaited */',
+          '    asked_[t.scene_id] = total_;',
+          '    if (up_)',
+          '        fetches_.push_back(t.scene_id);',
+          '    wire_->fetch(t.scene_id);',
+          '}',
+        ].join('\n'),
+        [
+          'void Dcsm2Port::request(const TargetSpec &t)',
+          '{',
+          '    auto prev = contents_.find(t.scene_id);',
+          '    if (prev != contents_.end())',
+          '        purge_scene_inflight(t.scene_id, prev->second.gen);',
+          '    Content &c = contents_[t.scene_id];',
+          '    c = Content();',
+          '    c.gen = next_gen_++;',
+          '    c.spec = t;',
+          '    pending_.erase(t.scene_id);   /* confirmed or not, no longer awaited */',
+          '    asked_[t.scene_id] = total_;',
+          '    const uint16_t sid = wire_->fetch(t.scene_id);',
+          '    if (up_)',
+          '        track_inflight(dcsm::kReqFetchContent, sid, InFlight{t.scene_id, 0, c.gen, false});',
+          '}',
+        ].join('\n'),
+        'dcsm2_port.cpp request'
+      );
+      pc = replaceExactOrThrow(
+        pc,
+        [
+          '    if (c.map_asked) {',
+          '        unmaps_.push_back(Unmap{t.scene_id, 0});',
+          '        wire_->unmap(t.scene_id);',
+          '    }',
+        ].join('\n'),
+        [
+          '    if (c.map_asked) {',
+          '        const uint16_t sid = wire_->unmap(t.scene_id);',
+          '        track_inflight(dcsm::kReqUnmapContent, sid, InFlight{t.scene_id, 0, c.gen, false});',
+          '    }',
+        ].join('\n'),
+        'dcsm2_port.cpp unmap'
+      );
+      pc = replaceExactOrThrow(
+        pc,
+        [
+          '    if (it->second.map_asked) {',
+          '        if (up_)',
+          '            unmaps_.push_back(Unmap{t.scene_id, 0});',
+          '        wire_->unmap(t.scene_id);',
+          '    }',
+          '    wire_->unfetch(t.scene_id);',
+          '    if (up_) {',
+          '        unfetched_[t.scene_id]++;',
+          '        unfetches_.push_back(Unfetch{t.scene_id, it->second.fetched});',
+          '        Pending &p = pending_[t.scene_id];',
+          '        p.replies++;',
+          '        p.removals += it->second.fetched;',
+          '    }',
+          '    contents_.erase(it);',
+        ].join('\n'),
+        [
+          '    const uint64_t rel_gen = it->second.gen;',
+          '    const bool was_fetched = it->second.fetched;',
+          '    purge_scene_inflight(t.scene_id, rel_gen);',
+          '    if (it->second.map_asked) {',
+          '        const uint16_t usid = wire_->unmap(t.scene_id);',
+          '        if (up_)',
+          '            track_inflight(dcsm::kReqUnmapContent, usid, InFlight{t.scene_id, 0, rel_gen, false});',
+          '    }',
+          '    const uint16_t fsid = wire_->unfetch(t.scene_id);',
+          '    if (up_) {',
+          '        unfetched_[t.scene_id]++;',
+          '        Pending &p = pending_[t.scene_id];',
+          '        if (p.gen == 0) p.gen = next_gen_++;',
+          '        p.replies++;',
+          '        p.removals += was_fetched;',
+          '        track_inflight(dcsm::kReqUnfetchContent, fsid, InFlight{t.scene_id, 0, p.gen, was_fetched});',
+          '    }',
+          '    contents_.erase(it);',
+        ].join('\n'),
+        'dcsm2_port.cpp release'
+      );
+      pc = replaceExactOrThrow(
+        pc,
+        [
+          '    asked_[t.scene_id] = total_;',
+          '    maps_.push_back(t.scene_id);',
+          '    wire_->map(t.scene_id, c.spec.content_class, c.spec.slot);',
+          '    return true;',
+          '}',
+          '',
+          'void Dcsm2Port::take_over(const TargetSpec &, uint64_t content)',
+          '{',
+          '    if (up_)',
+          '        unmaps_.push_back(Unmap{content, hmi_handle_});',
+          '    wire_->unmap_as(hmi_handle_, content);',
+          '}',
+          '',
+          'uint64_t Dcsm2Port::take(std::deque<uint64_t> *q)',
+          '{',
+          '    if (q->empty())',
+          '        return 0;',
+          '    uint64_t s = q->front();',
+          '    q->pop_front();',
+          '    return s;',
+          '}',
+        ].join('\n'),
+        [
+          '    asked_[t.scene_id] = total_;',
+          '    const uint16_t sid = wire_->map(t.scene_id, c.spec.content_class, c.spec.slot);',
+          '    track_inflight(dcsm::kReqMapContent, sid, InFlight{t.scene_id, 0, c.gen, false});',
+          '    return true;',
+          '}',
+          '',
+          'void Dcsm2Port::take_over(const TargetSpec &, uint64_t content)',
+          '{',
+          '    const uint16_t sid = wire_->unmap_as(hmi_handle_, content);',
+          '    if (up_)',
+          '        track_inflight(dcsm::kReqUnmapContent, sid, InFlight{content, hmi_handle_, 0, false});',
+          '}',
+          '',
+          'void Dcsm2Port::track_inflight(uint16_t method, uint16_t session, const InFlight &req)',
+          '{',
+          '    const std::pair<uint16_t, uint16_t> key{method, session};',
+          '    auto it = inflight_.find(key);',
+          '    if (it != inflight_.end()) {',
+          '        bool still_live = false;',
+          '        if (method == dcsm::kReqFetchContent || method == dcsm::kReqMapContent) {',
+          '            auto cit = contents_.find(it->second.scene);',
+          '            still_live = (cit != contents_.end() && cit->second.gen == it->second.gen);',
+          '        } else if (method == dcsm::kReqUnfetchContent) {',
+          '            auto pit = pending_.find(it->second.scene);',
+          '            still_live = (pit != pending_.end() && pit->second.gen == it->second.gen);',
+          '        }',
+          '        if (still_live) {',
+          '            log_warn("dcsm: session 0x%04x reused while request 0x%04x for 0x%llx is still in flight",',
+          '                     session, method, (unsigned long long)it->second.scene);',
+          '            return;',
+          '        }',
+          '    }',
+          '    inflight_[key] = req;',
+          '}',
+          '',
+          'void Dcsm2Port::purge_scene_inflight(uint64_t scene, uint64_t gen)',
+          '{',
+          '    for (auto it = inflight_.begin(); it != inflight_.end(); ) {',
+          '        const uint16_t m = it->first.first;',
+          '        if ((m == dcsm::kReqFetchContent || m == dcsm::kReqMapContent) &&',
+          '            it->second.scene == scene && it->second.gen == gen) {',
+          '            it = inflight_.erase(it);',
+          '        } else {',
+          '            ++it;',
+          '        }',
+          '    }',
+          '}',
+        ].join('\n'),
+        'dcsm2_port.cpp remap/take_over/track_inflight'
+      );
+      pc = replaceExactOrThrow(
+        pc,
+        [
+          '    fetches_.clear();',
+          '    maps_.clear();',
+          '    unmaps_.clear();',
+          '    unfetches_.clear();',
+          '    pending_.clear();',
+        ].join('\n'),
+        [
+          '    inflight_.clear();',
+          '    pending_.clear();',
+        ].join('\n'),
+        'dcsm2_port.cpp on_availability clear'
+      );
+      pc = replaceExactOrThrow(
+        pc,
+        [
+          'void Dcsm2Port::on_reply(uint16_t method, bool ok, uint32_t status, const std::string &status_text, int64_t now_ms)',
+          '{',
+          '    total_.replies++;',
+          '    status_gen_++;',
+          '    if (method == dcsm::kReqUnmapContent) {',
+          '        Unmap u;',
+          '        if (!unmaps_.empty()) {',
+          '            u = unmaps_.front();',
+          '            unmaps_.pop_front();',
+          '        }',
+          '        if (u.handle)',
+          '            log_info("dcsm: reply to the take-over unmap of 0x%llx as client 0x%llx: %s", (unsigned long long)u.scene,',
+          '                     (unsigned long long)u.handle, ok ? status_text.c_str() : "no valid reply");',
+          '        else',
+          '            log_info("dcsm: reply to request 0x%04x (content 0x%llx): %s", method, (unsigned long long)u.scene,',
+          '                     ok ? status_text.c_str() : "no valid reply");',
+          '        return;   /* nothing waits on an unmap */',
+          '    }',
+          '    if (method == dcsm::kReqUnfetchContent) {',
+          '        Unfetch u;',
+          '        if (!unfetches_.empty()) {',
+          '            u = unfetches_.front();',
+          '            unfetches_.pop_front();',
+          '        }',
+          '        log_info("dcsm: reply to request 0x%04x (content 0x%llx): %s", method, (unsigned long long)u.scene,',
+          '                 ok ? status_text.c_str() : "no valid reply");',
+          '        auto p = pending_.find(u.scene);',
+          '        if (p == pending_.end())',
+          '            return;',
+          '        p->second.replies--;',
+          '        if (u.removal && !(ok && status == dcsm::E_DCSM_OK))',
+          '            p->second.removals--;   /* not unfetched: no REMOVED comes */',
+          '        settle(u.scene, p->second);',
+          '        return;',
+          '    }',
+          '    const uint64_t scene = method == dcsm::kReqFetchContent ? take(&fetches_)',
+          '                           : method == dcsm::kReqMapContent ? take(&maps_) : 0;',
+          '    const std::string why = ok ? status_text : "no valid reply";',
+          '    log_info("dcsm: reply to request 0x%04x (content 0x%llx): %s", method, (unsigned long long)scene, why.c_str());',
+          '    auto it = contents_.find(scene);',
+          '    if (ok && status == dcsm::E_DCSM_OK) {',
+          '        if (method == dcsm::kReqMapContent && it != contents_.end() && it->second.phase == Phase::Mapping &&',
+          '            it->second.accepted_ms < 0)',
+          '            it->second.accepted_ms = now_ms;',
+          '        if (method == dcsm::kReqFetchContent && it != contents_.end() && it->second.phase == Phase::Fetching)',
+          '            it->second.fetch_accepted = true;',
+          '        return;   /* the status event follows */',
+          '    }',
+          '    if (it == contents_.end())',
+          '        return;   /* released since */',
+          '    Content &c = it->second;',
+          '    if (method == dcsm::kReqMapContent && c.phase == Phase::Mapping && c.accepted_ms >= 0) {',
+          '        /* A repeat refused: the first map stands, as accepted. */',
+          '        c.map_again = false;',
+          '        log_info("dcsm: content 0x%llx: the repeated map is not taken (%s); waiting on the first one",',
+          '                 (unsigned long long)scene, why.c_str());',
+          '        return;',
+          '    }',
+          '    if ((method == dcsm::kReqFetchContent && c.phase == Phase::Fetching) ||',
+          '        (method == dcsm::kReqMapContent && c.phase == Phase::Mapping))',
+          '        refuse(scene, c, classify(ok, status), (method == dcsm::kReqFetchContent ? "fetch " : "map ") + why, now_ms);',
+          '}',
+        ].join('\n'),
+        [
+          'void Dcsm2Port::on_reply(uint16_t method, uint16_t session, bool ok, uint32_t status, const std::string &status_text, int64_t now_ms)',
+          '{',
+          '    total_.replies++;',
+          '    status_gen_++;',
+          '    auto fit = inflight_.find({method, session});',
+          '    if (fit == inflight_.end()) {',
+          '        log_info("dcsm: unmatched/late reply to request 0x%04x session 0x%04x: %s", method, session,',
+          '                 ok ? status_text.c_str() : "no valid reply");',
+          '        return;',
+          '    }',
+          '    const InFlight req = fit->second;',
+          '    inflight_.erase(fit);',
+          '    if (method == dcsm::kReqUnmapContent) {',
+          '        if (req.handle)',
+          '            log_info("dcsm: reply to the take-over unmap of 0x%llx as client 0x%llx: %s", (unsigned long long)req.scene,',
+          '                     (unsigned long long)req.handle, ok ? status_text.c_str() : "no valid reply");',
+          '        else',
+          '            log_info("dcsm: reply to request 0x%04x (content 0x%llx): %s", method, (unsigned long long)req.scene,',
+          '                     ok ? status_text.c_str() : "no valid reply");',
+          '        return;   /* nothing waits on an unmap */',
+          '    }',
+          '    if (method == dcsm::kReqUnfetchContent) {',
+          '        log_info("dcsm: reply to request 0x%04x (content 0x%llx): %s", method, (unsigned long long)req.scene,',
+          '                 ok ? status_text.c_str() : "no valid reply");',
+          '        auto p = pending_.find(req.scene);',
+          '        if (p == pending_.end() || p->second.gen != req.gen)',
+          '            return;',
+          '        p->second.replies--;',
+          '        if (req.removal && !(ok && status == dcsm::E_DCSM_OK))',
+          '            p->second.removals--;   /* not unfetched: no REMOVED comes */',
+          '        settle(req.scene, p->second);',
+          '        return;',
+          '    }',
+          '    const uint64_t scene = req.scene;',
+          '    const std::string why = ok ? status_text : "no valid reply";',
+          '    log_info("dcsm: reply to request 0x%04x (content 0x%llx): %s", method, (unsigned long long)scene, why.c_str());',
+          '    auto it = contents_.find(scene);',
+          '    if (it == contents_.end() || it->second.gen != req.gen)',
+          '        return;   /* released or reused since */',
+          '    Content &c = it->second;',
+          '    if (ok && status == dcsm::E_DCSM_OK) {',
+          '        if (method == dcsm::kReqMapContent && c.phase == Phase::Mapping && c.accepted_ms < 0)',
+          '            c.accepted_ms = now_ms;',
+          '        if (method == dcsm::kReqFetchContent && c.phase == Phase::Fetching)',
+          '            c.fetch_accepted = true;',
+          '        return;   /* the status event follows */',
+          '    }',
+          '    if (method == dcsm::kReqMapContent && c.phase == Phase::Mapping && c.accepted_ms >= 0) {',
+          '        /* A repeat refused: the first map stands, as accepted. */',
+          '        c.map_again = false;',
+          '        log_info("dcsm: content 0x%llx: the repeated map is not taken (%s); waiting on the first one",',
+          '                 (unsigned long long)scene, why.c_str());',
+          '        return;',
+          '    }',
+          '    if ((method == dcsm::kReqFetchContent && c.phase == Phase::Fetching) ||',
+          '        (method == dcsm::kReqMapContent && c.phase == Phase::Mapping))',
+          '        refuse(scene, c, classify(ok, status), (method == dcsm::kReqFetchContent ? "fetch " : "map ") + why, now_ms);',
+          '}',
+        ].join('\n'),
+        'dcsm2_port.cpp on_reply'
+      );
+      pc = replaceExactOrThrow(
+        pc,
+        [
+          '        if (up_)',
+          '            maps_.push_back(scene);',
+          '        wire_->map(scene, c.spec.content_class, c.spec.slot);',
+        ].join('\n'),
+        [
+          '        {',
+          '            const uint16_t sid = wire_->map(scene, c.spec.content_class, c.spec.slot);',
+          '            if (up_)',
+          '                track_inflight(dcsm::kReqMapContent, sid, InFlight{scene, 0, c.gen, false});',
+          '        }',
+        ].join('\n'),
+        'dcsm2_port.cpp FETCHED map'
+      );
+      pc = replaceExactOrThrow(
+        pc,
+        [
+          '    maps_.push_back(t.scene_id);',
+          '    wire_->map(t.scene_id, c.spec.content_class, c.spec.slot);',
+        ].join('\n'),
+        [
+          '    const uint16_t sid = wire_->map(t.scene_id, c.spec.content_class, c.spec.slot);',
+          '    track_inflight(dcsm::kReqMapContent, sid, InFlight{t.scene_id, 0, c.gen, false});',
+        ].join('\n'),
+        'dcsm2_port.cpp remind map'
+      );
+      fs.writeFileSync(portCppPath, pc, 'utf8');
+    }
+  }
+
+  // 5. test/dcsm2_port_test.cpp
+  const testPath = path.join(crDir, 'test', 'dcsm2_port_test.cpp');
+  if (fs.existsSync(testPath)) {
+    let tc = fs.readFileSync(testPath, 'utf8');
+    if (tc.indexOf('missing_map_reply()') === -1) {
+      tc = replaceExactOrThrow(
+        tc,
+        [
+          'struct Wire : Dcsm2Wire {',
+          '    void fetch(uint64_t s) override { calls.push_back("fetch " + hex(s)); }',
+          '    void map(uint64_t s, uint32_t c, uint64_t slot) override',
+          '    {',
+          '        calls.push_back("map " + hex(s) + " class " + std::to_string(c) + " slot " + hex(slot));',
+          '    }',
+          '    void unmap(uint64_t s) override { calls.push_back("unmap " + hex(s)); }',
+          '    void unmap_as(uint64_t h, uint64_t s) override { calls.push_back("unmap " + hex(s) + " as " + hex(h)); }',
+          '    void unfetch(uint64_t s) override { calls.push_back("unfetch " + hex(s)); }',
+          '    void slots() override { calls.push_back("slots?"); }',
+          '};',
+        ].join('\n'),
+        [
+          'struct Wire : Dcsm2Wire {',
+          '    uint16_t next_sid = 1;',
+          '    std::map<uint16_t, std::deque<uint16_t>> sids;',
+          '    uint16_t alloc_sid(uint16_t m) { uint16_t s = next_sid++; sids[m].push_back(s); return s; }',
+          '    uint16_t pop_sid(uint16_t m) {',
+          '        auto &q = sids[m];',
+          '        if (q.empty()) return 0xBEEF;',
+          '        uint16_t s = q.front();',
+          '        q.pop_front();',
+          '        return s;',
+          '    }',
+          '    uint16_t fetch(uint64_t s) override { calls.push_back("fetch " + hex(s)); return alloc_sid(dcsm::kReqFetchContent); }',
+          '    uint16_t map(uint64_t s, uint32_t c, uint64_t slot) override',
+          '    {',
+          '        calls.push_back("map " + hex(s) + " class " + std::to_string(c) + " slot " + hex(slot));',
+          '        return alloc_sid(dcsm::kReqMapContent);',
+          '    }',
+          '    uint16_t unmap(uint64_t s) override { calls.push_back("unmap " + hex(s)); return alloc_sid(dcsm::kReqUnmapContent); }',
+          '    uint16_t unmap_as(uint64_t h, uint64_t s) override { calls.push_back("unmap " + hex(s) + " as " + hex(h)); return alloc_sid(dcsm::kReqUnmapContent); }',
+          '    uint16_t unfetch(uint64_t s) override { calls.push_back("unfetch " + hex(s)); return alloc_sid(dcsm::kReqUnfetchContent); }',
+          '    void slots() override { calls.push_back("slots?"); }',
+          '};',
+        ].join('\n'),
+        'dcsm2_port_test.cpp Wire'
+      );
+      tc = tc.replace(/([A-Za-z0-9_]+\.)?port\.on_reply\((dcsm::kReq[A-Za-z0-9_]+),\s*/g, '$1port.on_reply($2, $1wire.pop_sid($2), ');
+      tc = replaceExactOrThrow(
+        tc,
+        'int main()\n{',
+        [
+          'static void missing_map_reply()',
+          '{',
+          '    Rig r;',
+          '    r.m.want(0, true, false);',
+          '    r.tick();',
+          '    r.port.on_reply(dcsm::kReqFetchContent, r.wire.pop_sid(dcsm::kReqFetchContent), true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);',
+          '    r.port.on_fetch_status(kMap, dcsm::E_FETCH_STATUS_FETCHED, r.now);',
+          '    const uint16_t map_sid = r.wire.pop_sid(dcsm::kReqMapContent);',
+          '    (void)map_sid; /* map reply lost */',
+          '    r.m.want(1, true, false);',
+          '    r.tick();',
+          '    r.port.on_reply(dcsm::kReqFetchContent, r.wire.pop_sid(dcsm::kReqFetchContent), true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);',
+          '    r.port.on_fetch_status(kPanel, dcsm::E_FETCH_STATUS_FETCHED, r.now);',
+          '    const uint16_t panel_sid = r.wire.pop_sid(dcsm::kReqMapContent);',
+          '    calls.clear();',
+          '    r.port.on_reply(dcsm::kReqMapContent, panel_sid, true, dcsm::E_DCSM_PRIOTOOLOW, "E_DCSM_PRIOTOOLOW", r.now);',
+          '    ok("missing_map_reply: panel refused, map unaffected",',
+          '       r.m.status(1).state == TargetState::Waiting && r.m.status(0).state == TargetState::Acquiring);',
+          '}',
+          '',
+          'static void late_replies_after_reuse()',
+          '{',
+          '    Rig r;',
+          '    const TargetSpec &map = r.m.targets()[0];',
+          '    r.m.want(0, true, false);',
+          '    r.tick();',
+          '    const uint16_t old_fetch = r.wire.pop_sid(dcsm::kReqFetchContent);',
+          '    r.port.on_reply(dcsm::kReqFetchContent, old_fetch, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);',
+          '    r.port.on_fetch_status(kMap, dcsm::E_FETCH_STATUS_FETCHED, r.now);',
+          '    const uint16_t old_map = r.wire.pop_sid(dcsm::kReqMapContent);',
+          '    r.port.on_map_status(kMap, 0, dcsm::E_MAP_STATUS_MAPPED_FOREGROUND, r.now);',
+          '    r.m.want(0, false, false);',
+          '    while (r.m.status(0).state != TargetState::Idle) r.tick();',
+          '    const uint16_t old_unfetch = r.wire.pop_sid(dcsm::kReqUnfetchContent);',
+          '    r.port.on_fetch_status(kMap, dcsm::E_FETCH_STATUS_REMOVED, r.now);',
+          '    r.port.on_reply(dcsm::kReqUnfetchContent, old_unfetch, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);',
+          '    r.m.want(0, true, false);',
+          '    r.tick();',
+          '    r.port.on_reply(dcsm::kReqMapContent, old_map, true, dcsm::E_DCSM_PRIOTOOLOW, "E_DCSM_PRIOTOOLOW", r.now);',
+          '    ok("late_replies_after_reuse: old map refusal ignored", r.m.status(0).state == TargetState::Acquiring);',
+          '    r.port.on_reply(dcsm::kReqFetchContent, r.wire.pop_sid(dcsm::kReqFetchContent), true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);',
+          '    r.port.on_fetch_status(kMap, dcsm::E_FETCH_STATUS_FETCHED, r.now);',
+          '    r.port.on_map_status(kMap, 0, dcsm::E_MAP_STATUS_MAPPED_FOREGROUND, r.now);',
+          '    r.m.want(0, false, false);',
+          '    while (r.m.status(0).state != TargetState::Idle) r.tick();',
+          '    /* Duplicate/late old unfetch refusal must not confirm new release */',
+          '    r.port.on_reply(dcsm::kReqUnfetchContent, old_unfetch, true, dcsm::E_DCSM_CONTENTID_UNKNOWN, "E_DCSM_CONTENTID_UNKNOWN", r.now);',
+          '    ok("late_replies_after_reuse: old unfetch does not confirm new release", !r.port.confirmed(map));',
+          '}',
+          '',
+          'static void session_wrap_and_duplicate()',
+          '{',
+          '    Rig r;',
+          '    r.wire.next_sid = 0xFFFE;',
+          '    r.m.want(0, true, false);',
+          '    r.tick();',
+          '    const uint16_t s_fetch = r.wire.pop_sid(dcsm::kReqFetchContent);',
+          '    ok("session_wrap: fetch sid 0xFFFE", s_fetch == 0xFFFE);',
+          '    r.port.on_reply(dcsm::kReqFetchContent, s_fetch, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);',
+          '    r.port.on_fetch_status(kMap, dcsm::E_FETCH_STATUS_FETCHED, r.now);',
+          '    const uint16_t s_map = r.wire.pop_sid(dcsm::kReqMapContent);',
+          '    ok("session_wrap: map sid 0xFFFF", s_map == 0xFFFF);',
+          '    r.port.on_reply(dcsm::kReqMapContent, s_map, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);',
+          '    /* Duplicate reply with same session must be ignored */',
+          '    r.port.on_reply(dcsm::kReqMapContent, s_map, true, dcsm::E_DCSM_PRIOTOOLOW, "E_DCSM_PRIOTOOLOW", r.now);',
+          '    ok("duplicate_reply: second refusal for consumed session ignored", r.m.status(0).state == TargetState::Acquiring);',
+          '    r.m.want(1, true, false);',
+          '    r.tick();',
+          '    const uint16_t s_wrap0 = r.wire.pop_sid(dcsm::kReqFetchContent);',
+          '    ok("session_wrap: panel fetch wrapped to 0x0000", s_wrap0 == 0x0000);',
+          '    r.port.on_reply(dcsm::kReqFetchContent, s_wrap0, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);',
+          '    r.port.on_fetch_status(kPanel, dcsm::E_FETCH_STATUS_FETCHED, r.now);',
+          '    const uint16_t s_wrap1 = r.wire.pop_sid(dcsm::kReqMapContent);',
+          '    ok("session_wrap: panel map wrapped to 0x0001", s_wrap1 == 0x0001);',
+          '    r.port.on_reply(dcsm::kReqMapContent, s_wrap1, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);',
+          '    r.port.on_map_status(kPanel, 0, dcsm::E_MAP_STATUS_MAPPED_FOREGROUND, r.now);',
+          '    ok("session_wrap: panel shown across 16-bit wrap", r.m.status(1).state == TargetState::Shown);',
+          '}',
+          '',
+          'int main()\n{',
+        ].join('\n'),
+        'dcsm2_port_test.cpp new regression tests'
+      );
+      tc = replaceExactOrThrow(
+        tc,
+        '    hidden_slot();\n    std::printf(',
+        '    hidden_slot();\n    missing_map_reply();\n    late_replies_after_reuse();\n    session_wrap_and_duplicate();\n    std::printf(',
+        'dcsm2_port_test.cpp main calls'
+      );
+      fs.writeFileSync(testPath, tc, 'utf8');
+    }
+  }
+}
+
+// Backport UW-014 (idrive-apps#454): reset AndroidAuto guidance state on AA PID change
+function patchAaPidGuidanceReset(wocDir) {
+  const ghPath = path.join(wocDir, 'src', 'guidance_hook.cpp');
+  if (fs.existsSync(ghPath)) {
+    let src = fs.readFileSync(ghPath, 'utf8');
+    if (src.indexOf('if (s.pid != pid)\n        s = State();') === -1) {
+      src = replaceExactOrThrow(
+        src,
+        [
+          '    State &s = src_[AndroidAuto];',
+          '    s.pid = pid;',
+          '    s.at = now;',
+        ].join('\n'),
+        [
+          '    State &s = src_[AndroidAuto];',
+          '    if (s.pid != pid)',
+          '        s = State();',
+          '    s.pid = pid;',
+          '    s.at = now;',
+        ].join('\n'),
+        'waze-on-cluster/src/guidance_hook.cpp AA PID reset'
+      );
+      fs.writeFileSync(ghPath, src, 'utf8');
+    }
+  }
+
+  const testPath = path.join(wocDir, 'test', 'guidance_hook_test.cpp');
+  if (fs.existsSync(testPath)) {
+    let tc = fs.readFileSync(testPath, 'utf8');
+    if (tc.indexOf('AA new pid active clears stale list') === -1) {
+      tc = replaceExactOrThrow(
+        tc,
+        '    std::printf(failures ? "%d FAILED\\n" : "all ok\\n", failures);',
+        [
+          '    {',
+          '        PhoneGuidance g;',
+          '        feed(&g, update(1, "300", 2, {}), 100, 10);',
+          '        feed(&g, someip(11, event_list({turn("150", 4, "Rua Um", 5)})), 200, 20);',
+          '        Payload active_st;',
+          '        active_st.u32(1).u32(2);',
+          '        feed(&g, someip(9, active_st.b), 200, 30);',
+          '        ok("AA same pid active keeps maneuver", g.list(PhoneGuidance::AndroidAuto).size() == 1 && g.list(PhoneGuidance::AndroidAuto)[0].distance == "150 m");',
+          '        feed(&g, someip(9, active_st.b), 201, 40);',
+          '        ok("AA new pid active clears stale list and preserves CarPlay",',
+          '           g.list(PhoneGuidance::AndroidAuto).empty() && g.pick(2) == -1 && g.pick(1) == PhoneGuidance::CarPlay);',
+          '        feed(&g, someip(11, event_list({turn("80", 4, "Rua Nova", 5)})), 201, 50);',
+          '        ok("AA new pid recovers on fresh events",',
+          '           g.list(PhoneGuidance::AndroidAuto).size() == 1 && g.list(PhoneGuidance::AndroidAuto)[0].distance == "80 m" && g.pick(2) == PhoneGuidance::AndroidAuto);',
+          '    }',
+          '    std::printf(failures ? "%d FAILED\\n" : "all ok\\n", failures);',
+        ].join('\n'),
+        'waze-on-cluster/test/guidance_hook_test.cpp AA PID reset test'
+      );
+      fs.writeFileSync(testPath, tc, 'utf8');
     }
   }
 }
@@ -2459,6 +3912,9 @@ function patchIdriveApps(rootDir) {
   patchHostVideoMask(crDir);
   // 1c. Inject 1632x720 MapUpload + host_mask C++ unit test into upstream compositor_test.cpp
   patchCompositorFullviewTests(crDir);
+  // 1d. Backport UW-013 (early SIGINT/SIGTERM mask before log thread) & UW-012 (Dcsm2 session reply matching)
+  patchIdrive7EarlySigmask(crDir);
+  patchDcsm2SessionReplyMatch(crDir);
 
   // 2. Bump cluster-render SemVer cleanly (> 2.0.29 forks) & ensure uninstallable in MGU Store
   const crCompPath = path.join(crDir, 'component.json');
@@ -2493,10 +3949,14 @@ function patchIdriveApps(rootDir) {
   patchNativeMapZoom(wocDir);
   // 3b2. Zero-extra-decode dynamic HUD junction crop overlay via /dev/shm/cockpit-hud-junction
   patchHudJunctionOverlay(wocDir);
-  // 3b3. Experimental Day/Night YUV420 HUD Pure Background Filter (default OFF, ctl.sock controlled)
+  // 3b3. Experimental Day/Night YUV420 HUD Visual Purity v5.0 Filter (auto/pure/off, ctl.sock controlled)
   patchHudPureFilter(wocDir);
+  // 3b4. HUD v2 independent target rect & full-height source crop (288x288 / 288x240)
+  patchHudV2CropGeometry(wocDir);
   // 3c. Scale CarPlay physical mm proportionally with --res so 1632x720 stays at ~200 PPI (@2x, never @3x)
   patchCarplayPhysicalSize(wocDir);
+  // 3d. Backport UW-014 (reset Android Auto guidance state when AA PID changes)
+  patchAaPidGuidanceReset(wocDir);
 
   // 4. Patch patchd.js so --panel high defaults to 1632x720 when waze-on-cluster.conf sets tex_size = 1632x720
   // (Leaving mock unit tests without that conf expecting 1088x480 passing 100%)

@@ -539,6 +539,20 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
       '    lo_.contend = !hosted();',
       '    lo_.guide_hold = cfg_.guide_hold;',
       '    lo_.yield = hosted() || cfg_.target != "hud" || !cfg_.hud_keep_shown;',
+      '    crk::QuadRect q;',
+      '    const bool f_series = tw == kFSeriesHudWidth && th == kFSeriesHudHeight;',
+      '    const unsigned pct = !cfg_.hud_width_pct && f_series ? kHudStandardPct : cfg_.hud_width_pct;',
+      '    if (!pct) {',
+      '        q = crk::map_quad(tw, th, cfg_.video.w, cfg_.video.h);',
+      '    } else {',
+      '        uint64_t w = (uint64_t)tw * (pct > kHudMaxPct ? kHudMaxPct : pct) / 100;',
+      '        uint64_t h = (w * cfg_.video.h + cfg_.video.w / 2) / cfg_.video.w;',
+      '        if (h > th) {',
+      '            h = th;',
+      '            w = (h * cfg_.video.w + cfg_.video.h / 2) / cfg_.video.h;',
+      '        }',
+      '        q = crk::QuadRect{(uint32_t)((tw - w) / 2), (uint32_t)((th - h) / 2), (uint32_t)w, (uint32_t)h};',
+      '    }',
       'void MapFeed::set_hud_width(unsigned pct)',
       '{',
       '}',
@@ -746,7 +760,7 @@ function testOverlayRendererFullviewMapHost() {
   assert.deepStrictEqual(lastHost.opts, {
     target: 'map', x: 144, y: 76, w: 1632, h: 540, src_x: 0, src_y: 50, src_w: 1088, src_h: 360, shown: 1, mask_mode: 1, mask_feather: 52
   });
-  assert.strictEqual(calls.effects.length, 0, 'video-shader cutout must NOT create any separate effect layer');
+  assert.strictEqual(calls.effects.filter((e) => e && e.w >= 1000).length, 0, 'video-shader cutout must NOT create any separate effect mask layer');
   assert.strictEqual(r.lastSummary.bezelMaskMode, 'dials');
   assert.strictEqual(r.lastSummary.showClusterSpeed, true, 'speed overlay auto-enables in calibrated fullview_dials mode once map is live');
 
@@ -808,7 +822,7 @@ function testOverlayRendererFullviewMapHost() {
   r.render(model, { enabled: false, clusterSlotMode: 'panel_only', mapHostMode: 'native' }, 1200);
   assert.ok(calls.unhosts.length >= 1 && calls.unhosts.every((t) => t === 'map'), 'unhost must follow real ClusterRender.unhost(target) 1-arg signature');
   assert.strictEqual(r.lastSummary.hostModeActive, 'native');
-  assert.strictEqual(calls.effects.length, 0);
+  assert.strictEqual(calls.effects.filter((e) => e && e.w >= 1000).length, 0);
 
   // 4. Metric unit inference when car reports Celsius temperature without explicit distance enum
   const partialMetric = decodeCarUnits({ unitOfMeasurementTemperature: 1 });

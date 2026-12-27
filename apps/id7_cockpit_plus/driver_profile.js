@@ -49,6 +49,17 @@ function migrateLaneSettings(values) {
         values.hudNavMode='yield_route';
         changed = true;
     }
+    if (values.hudMapSize === 'large' || values.hudMapSize === 'wide' || values.hudMapSize === 'xlarge') {
+        values.hudMapSize = 'standard';
+        changed = true;
+    }
+    if (values.hudMapPureFilter === true || values.hudMapPureFilter === 'soft') {
+        values.hudMapPureFilter = 'auto';
+        changed = true;
+    } else if (values.hudMapPureFilter === false) {
+        values.hudMapPureFilter = 'off';
+        changed = true;
+    }
     return changed;
 }
 
