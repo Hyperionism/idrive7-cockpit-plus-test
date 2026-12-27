@@ -12,7 +12,7 @@
 const mgu = require('./kit/mgu');
 const fontsMod = require('./kit/fonts');
 const { t: tr, getLanguage, setLanguage } = require('./kit/i18n');
-const { installStockBmwFonts, warmupCjkAsync, getFontStatus } = require('./bmw_font');
+const { installStockBmwFonts, warmupCjkAsync, getFontStatus, trimGlyphCache } = require('./bmw_font');
 const { SignalHub } = require('./signals');
 const { EfficiencyTracker } = require('./efficiency');
 const { VehicleProfile } = require('./vehicle_profile');
@@ -174,18 +174,20 @@ function bindMemoryLevelListener(bg, deps) {
         try {
             let clearedLayers = 0;
             let evictedCovers = 0;
+            let trimmedGlyphs = 0;
             if (!(lastMemShedAt > 0 && now >= lastMemShedAt && now - lastMemShedAt < 10000)) {
                 lastMemShedAt = now;
                 clearedLayers = (renderer && typeof renderer.shedInactiveCaches === 'function') ? renderer.shedInactiveCaches() : 0;
                 evictedCovers = (hub && hub.mediaTracker && typeof hub.mediaTracker.shedInactiveCaches === 'function')
                     ? hub.mediaTracker.shedInactiveCaches() : 0;
+                trimmedGlyphs = typeof trimGlyphCache === 'function' ? trimGlyphCache(lvl === 'out' ? 0 : 512 * 1024) : 0;
             }
             const mem = process.memoryUsage();
             const rssMB = Math.round(mem.rss / 1048576);
             const heapMB = Math.round(mem.heapUsed / 1048576);
             const extMB = Math.round((mem.external || 0) / 1048576);
             log.warn('memoryLevelChanged=' + lvl + ' rss=' + rssMB + 'MB heap=' + heapMB + 'MB ext=' + extMB +
-                'MB shedLayers=' + clearedLayers + ' shedCovers=' + evictedCovers);
+                'MB shedLayers=' + clearedLayers + ' shedCovers=' + evictedCovers + ' trimmedGlyphs=' + trimmedGlyphs);
             if (diagRecorder && diagRecorder.active) {
                 diagRecorder.recordEvent('mem_pressure', {
                     level: lvl,
@@ -444,7 +446,9 @@ function createBackgroundRuntime(bg) {
             if (!mt) return null;
             return Object.assign({}, mt.coverDecodeStats || {}, {
                 queryStats: mt.coverQueryStats ? Object.assign({}, mt.coverQueryStats) : undefined,
+                rpcStats: mt.rpcStats ? Object.assign({}, mt.rpcStats) : undefined,
                 trackGenReasons: mt.trackGenReasons ? Object.assign({}, mt.trackGenReasons) : undefined,
+                bcDiag: typeof mt.getBcDiag === 'function' ? mt.getBcDiag().slice(-12) : undefined,
             });
         },
     });
@@ -603,6 +607,9 @@ function isStationaryForDemo(tel) {
                 !(hub.navTracker && hub.navTracker.isSelfInjectingLanes()));
             const wantCidLane = (clusterLane || (hudNeedsLane && settings.get('hudShowLanes') !== false)) && !nativeLaneLocked && (!(hn && hn.hasLanes) || laneOutputMode === 'oem');
             const sleeping = Boolean(telemetry && (telemetry.carLocked || telemetry.huPowerOff));
+            if (hub && hub.mediaTracker && typeof hub.mediaTracker.setVehicleSleeping === 'function') {
+                hub.mediaTracker.setVehicleSleeping(sleeping);
+            }
             const cockpitMenuForeground = Object.keys(visiblePages).some((k) => k !== 'HUD_CALIB' && visiblePages[k]);
             if (sleeping) {
                 const ph = visionClient.getPhoneCalibrationStatus(now);
@@ -949,11 +956,11 @@ mgu.run({
         };
         function syncHudControls() {
             if (!ui.visible) return;
-            const mode = settings.get('hudNavMode') || 'own_nav_minimap';
+            const rawMode = settings.get('hudNavMode') || 'own_nav_minimap';
+            const mode = (rawMode === 'oem_nav_vision' || rawMode === 'yield_lanes') ? 'yield_route' : rawMode;
             const isMap = mode === 'map_projection';
             const isYield = mode === 'yield_route';
-            const isOemVis = mode === 'oem_nav_vision';
-            ['hudMapMode', 'hudMapSize', 'hudMapPureFilter', 'hudMapNavOverlay'].forEach((k) => {
+            ['hudMapMode', 'hudMapSize', 'hudMapZoom', 'hudMapPureFilter', 'hudMapNavOverlay'].forEach((k) => {
                 ui.visible('SET_' + k.toUpperCase(), isMap);
             });
             ['hudLayoutProfile', 'hudJunctionMode', 'hudJunctionTriggerM'].forEach((k) => {
@@ -961,7 +968,7 @@ mgu.run({
             });
             ui.visible('SET_HUDSHOWLANES', !isYield);
             ['hudShowTurn', 'hudShowRoad'].forEach((k) => {
-                ui.visible('SET_' + k.toUpperCase(), !isYield && !isOemVis);
+                ui.visible('SET_' + k.toUpperCase(), !isYield);
             });
         }
         syncUiLanguage(true);

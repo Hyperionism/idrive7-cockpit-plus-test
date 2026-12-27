@@ -159,6 +159,9 @@ function sanitizeRwDiag(rw) {
             drawMs: safeInt(h.drawMs),
             diffMs: safeInt(h.diffMs),
             uploadB: safeInt(h.uploadB),
+            backdrop: Boolean(h.backdrop),
+            viaDrain: Boolean(h.viaDrain),
+            unblockObs: /^(drain|observed|unknown|)$/.test(String(h.unblockObs || '')) ? String(h.unblockObs || '') : '',
             curBufB: safeInt(h.curBufB),
             pendingImgB: safeInt(h.pendingImgB),
         });

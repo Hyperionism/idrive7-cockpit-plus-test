@@ -1028,10 +1028,7 @@ function inBox(x, y, box) {
             hu.ui.comp('SET_HUDNAVMODE').emit('action', { row: 1 }); // 'map_projection'
             await wait(15);
             assert.strictEqual(hu.settings.get('hudNavMode'), 'map_projection');
-            hu.ui.comp('SET_HUDNAVMODE').emit('action', { row: 2 }); // 'oem_nav_vision'
-            await wait(15);
-            assert.strictEqual(hu.settings.get('hudNavMode'), 'oem_nav_vision');
-            hu.ui.comp('SET_HUDNAVMODE').emit('action', { row: 3 }); // 'yield_route'
+            hu.ui.comp('SET_HUDNAVMODE').emit('action', { row: 2 }); // 'yield_route'
             await wait(15);
             assert.strictEqual(hu.settings.get('hudNavMode'), 'yield_route');
             hu.ui.comp('SET_HUDNAVMODE').emit('action', { row: 0 }); // 'own_nav_minimap'
@@ -1746,10 +1743,10 @@ function inBox(x, y, box) {
         assert.strictEqual(r.layers.right_widget.visible, true);
 
         // Cycle 2: Left-stalk momentary BC button pulse (operationColumnStalks 0 -> 64 -> 0, bit 0x40) -> flips 'trip' -> 'off' (when widgetTpms not enabled)
-        mt.feedStalk({ operationColumnStalks: 0 }, 13000); // baseline rest
-        mt.feedStalk({ operationColumnStalks: 64 }, 13100); // press BC (0x40)
-        assert.strictEqual(mt.feedStalk({ operationColumnStalks: 0 }, 13220), true); // release
-        mSnap = mt.snapshot(13220, false);
+        mt.feedStalk({ operationColumnStalks: 0 }, 13500); // baseline rest
+        mt.feedStalk({ operationColumnStalks: 64 }, 13700); // press BC (0x40)
+        assert.strictEqual(mt.feedStalk({ operationColumnStalks: 0 }, 13820), true); // release (>1200ms after kombi_sel)
+        mSnap = mt.snapshot(13820, false);
         assert.strictEqual(mSnap.page, 'tpms');
         model.telemetry.media = mSnap;
         r.render(model, { enabled: true, rightWidgetMode: 'cycle' }, 13220);
@@ -1800,8 +1797,8 @@ function inBox(x, y, box) {
         mtCh.feedKombiSelection({ statusActivationInstrumentPackContent: 1, statusActivationInstrumentPackBC: 1 }, 900);
         assert.strictEqual(mtCh.feedKombiSelection({ statusActivationInstrumentPackContent: 2, statusActivationInstrumentPackBC: 2 }, 1220), false,
             'kombi_sel within 420ms of stalk_bc must dedup instead of double-cycling');
-        // Genuine next press after 600ms advances cleanly:
-        assert.strictEqual(mtCh.feedKombiSelection({ statusActivationInstrumentPackContent: 3, statusActivationInstrumentPackBC: 3 }, 1820), true);
+        // Genuine next press after >=1200ms cross-source window advances cleanly:
+        assert.strictEqual(mtCh.feedKombiSelection({ statusActivationInstrumentPackContent: 3, statusActivationInstrumentPackBC: 3 }, 2400), true);
         assert.strictEqual(bcCbCount, 2);
         mtCh.stop();
 
@@ -1941,8 +1938,8 @@ function inBox(x, y, box) {
         mtCh.feedKombiSelection({ statusActivationInstrumentPackContent: 1, statusActivationInstrumentPackBC: 1 }, 900);
         assert.strictEqual(mtCh.feedKombiSelection({ statusActivationInstrumentPackContent: 2, statusActivationInstrumentPackBC: 2 }, 1220), false,
             'kombi_sel within 420ms of stalk_bc must dedup instead of double-cycling');
-        // Genuine next press after 600ms advances cleanly:
-        assert.strictEqual(mtCh.feedKombiSelection({ statusActivationInstrumentPackContent: 3, statusActivationInstrumentPackBC: 3 }, 1820), true);
+        // Genuine next press after >=1200ms cross-source window advances cleanly:
+        assert.strictEqual(mtCh.feedKombiSelection({ statusActivationInstrumentPackContent: 3, statusActivationInstrumentPackBC: 3 }, 2400), true);
         assert.strictEqual(bcCbCount, 2);
         mtCh.stop();
 
@@ -3840,13 +3837,13 @@ function inBox(x, y, box) {
         const { resolveRightWidgetPage } = require(path.join(APP_DIR, 'media_tracker'));
         assert.strictEqual(resolveRightWidgetPage({ rightWidget: true, widgetMedia: true, widgetTrip: true, widgetTpms: true }, sHold, false, 0), 'media', 'Must not flash TPMS on transient media packet drop');
 
-        // 4. BC cross-channel dedup within 650ms advances page only ONCE, while >= 650ms advances cleanly!
+        // 4. BC cross-channel dedup within 1200ms advances page only ONCE, while >= 1200ms advances cleanly!
         assert.strictEqual(mt.pageIndex, 0);
         assert.strictEqual(mt.triggerBcClick('stalk_isc', 20000), true);
         assert.strictEqual(mt.pageIndex, 1);
-        assert.strictEqual(mt.triggerBcClick('kombi_sel', 20400), false, 'Cross-channel BC duplicate within 650ms must be ignored');
+        assert.strictEqual(mt.triggerBcClick('kombi_sel', 20800), false, 'Cross-channel BC duplicate within 1200ms must be ignored');
         assert.strictEqual(mt.pageIndex, 1);
-        assert.strictEqual(mt.triggerBcClick('kombi_sel', 20700), true, 'BC press after >= 650ms gap must advance page');
+        assert.strictEqual(mt.triggerBcClick('kombi_sel', 21300), true, 'BC press after >= 1200ms gap must advance page');
         assert.strictEqual(mt.pageIndex, 2);
 
         // 5. BC false-trigger immunity while driving:
@@ -4034,7 +4031,7 @@ function inBox(x, y, box) {
         const rGpu = new OverlayRenderer({ ClusterRender: GpuTextCR, allowPanel: true });
         rGpu.connect();
         rGpu.cr.emit('hosting', 'map', { state: 'live' });
-        const cfgGpu = { enabled: true, mapHostMode: 'fullview_dials', speedDisplayOffset: 'oem', speedFontStyle: 'sport' };
+        const cfgGpu = { enabled: true, mapHostMode: 'fullview_dials', speedDisplayOffset: 'oem', speedFontStyle: 'sport', cornerRightDisplay: 'off' };
         rGpu.render(model, cfgGpu, 2000);
         assert.strictEqual(rGpu.lastSummary.speedGpuText, true, 'Must use GPU text layer when cluster-render announces texts:1');
         assert.strictEqual(gpuOps.fonts.length, 2, 'Must upload 2 R8 digit glyph atlases (main + dilated bold shadow)');
@@ -5635,7 +5632,7 @@ function inBox(x, y, box) {
         assert.strictEqual(rectsOverlap(r.layers.hud_main.rect, r.layers.hud_nav.rect), false, 'Reduced-Height + hud_main: hud_main and hud_nav strip must have 0 overlap');
         assert.strictEqual(rectsOverlap(r.layers.hud_nav.rect, r.layers.hud_junction.rect), false, 'Reduced-Height + hud_main: hud_nav strip and hud_junction must have 0 overlap');
 
-        // 7e. hudNavMode === 'oem_nav_vision' hides hud_nav & hud_road while keeping hud_cid_lane & hud_junction
+        // 7e. Legacy hudNavMode === 'oem_nav_vision' normalizes to yield_route and yields all 0x323 HUD layers during active route
         r.render(mkModel({
             telemetry: {
                 speedKmh: 55, stage: 'D', driveMode: 'comfort', media: { bcStep: 1, active: false },
@@ -5647,9 +5644,9 @@ function inBox(x, y, box) {
             },
             cidVision: { daemonAlive: true, app: 'amap', lane: Object.assign({ active: true }, demoLane), junction: { active: false, rgba: null }, layout: vc.layout },
         }), Object.assign({}, baseSettings, { hudNavMode: 'oem_nav_vision' }), 6100);
-        assert.strictEqual(r.layers.hud_nav.visible, false, 'oem_nav_vision must not draw duplicate hud_nav');
-        assert.strictEqual(r.layers.hud_road.visible, false, 'oem_nav_vision must not draw duplicate hud_road');
-        assert.strictEqual(r.layers.hud_cid_lane.visible, true, 'oem_nav_vision must still show hud_cid_lane');
+        assert.strictEqual(r.layers.hud_nav.visible, false, 'migrated oem_nav_vision -> yield_route must yield hud_nav');
+        assert.strictEqual(r.layers.hud_road.visible, false, 'migrated oem_nav_vision -> yield_route must yield hud_road');
+        assert.strictEqual(r.layers.hud_cid_lane.visible, false, 'migrated oem_nav_vision -> yield_route must yield hud_cid_lane on active route');
 
         // 7f. Unlocked hudNudgeY shifts right-side HUD nav/junction/lane layers freely while keeping left telemetry above ACC (y<=201)
         r.render(mkModel(), Object.assign({}, baseSettings, { hudLayoutProfile: 'reduced', hudLine1: 'efficiency_gear', hudNudgeY: 28 }), 6300);
@@ -8684,12 +8681,12 @@ function inBox(x, y, box) {
         assert.strictEqual(mg.visible, true, 'offline-changed GPU marquee must reveal once drained');
         rReal.close();
 
-        // 8. app.json must keep default 192 MB budget (no memoryKB override), brakeIndicator default 'off', and synced 0.10.8 / 1.2.24 / 2.9.17 / 2.9.13 versions
+        // 8. app.json must keep default 192 MB budget (no memoryKB override), brakeIndicator default 'off', and synced 0.10.9 / 1.2.24 / 2.9.18 / 2.9.13 versions
         const appSpec2 = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'app.json'), 'utf8'));
         assert.strictEqual(appSpec2.memoryKB, undefined, 'app.json must NOT set memoryKB override');
-        assert.strictEqual(appSpec2.version, '0.10.8', 'app.json version must be 0.10.8');
+        assert.strictEqual(appSpec2.version, '0.10.9', 'app.json version must be 0.10.9');
         assert.strictEqual(appSpec2.requires['cockpit-fullview'], '1.2.24', 'app.json must require cockpit-fullview 1.2.24');
-        assert.strictEqual(appSpec2.requires['waze-on-cluster'], '2.9.17', 'app.json must require waze-on-cluster 2.9.17');
+        assert.strictEqual(appSpec2.requires['waze-on-cluster'], '2.9.18', 'app.json must require waze-on-cluster 2.9.18');
         assert.strictEqual(appSpec2.requires['cluster-render'], '2.9.13', 'app.json must require cluster-render 2.9.13');
         const brakeItem = appSpec2.settings.find((it) => it && it.key === 'brakeIndicator');
         assert.strictEqual(brakeItem && brakeItem.default, 'off', 'brakeIndicator default in app.json must be off');
@@ -10730,18 +10727,18 @@ function inBox(x, y, box) {
         };
         const baseS = { enabled: true, displayTarget: 'both', mapHostMode: 'fullview_dials', widgetMedia: true, widgetTrip: true, brakeIndicator: 'bar_only' };
 
-        // Rejected pixels -> prevBuf stays null
+        // Rejected pixels -> prevBuf stays null (and per C057-T073 P1-2, media sub-layers wait for main commit)
         acceptPixels = false;
         r.render(baseM, baseS, 10000);
         assert.strictEqual(r.layers.right_widget.prevBuf, null, 'rejected cr.pixels() must NOT populate prevBuf');
-        assert.ok(effectCalls.length >= 2, 'GPU progress bar & brake rail effects must be created');
-        assert.ok(uniformCalls.some((u) => u.name === 'u_prog'), 'u_prog uniform must be sent');
-        assert.ok(uniformCalls.some((u) => u.name === 'u_brake'), 'u_brake uniform must be sent');
 
-        // Accepted pixels -> prevBuf populated
+        // Accepted pixels -> prevBuf populated & GPU progress bar + brake rail effects created
         acceptPixels = true;
         r.render(baseM, baseS, 10500);
         assert.ok(r.layers.right_widget.prevBuf !== null, 'accepted cr.pixels() must populate prevBuf');
+        assert.ok(effectCalls.length >= 2, 'GPU progress bar & brake rail effects must be created');
+        assert.ok(uniformCalls.some((u) => u.name === 'u_prog'), 'u_prog uniform must be sent');
+        assert.ok(uniformCalls.some((u) => u.name === 'u_brake'), 'u_brake uniform must be sent');
 
         // BC page switch must NOT emit removed BC dots shader or invalid opacity animate
         baseM.telemetry.media.bcStep = 1;
@@ -11559,7 +11556,7 @@ function inBox(x, y, box) {
             seenSkipProg = Boolean(opts && opts.skipProgBar);
             return origPaint(cv, media, ti, x, y, bd, opts);
         };
-        r.renderMediaFast(mkModel(0, 'Song B').telemetry.media, baseS, 10200);
+        r.renderMediaFast(mkModel(0, 'Song B').telemetry.media, baseS, 12000);
         assert.strictEqual(seenSkipProg, true, 'renderMediaFast must pass skipProgBar: true when GPU progress is active');
         r._paintRightMedia = origPaint;
 
@@ -11575,13 +11572,13 @@ function inBox(x, y, box) {
         assert.strictEqual(r._brakeGpuFailed, true, 'refused must disable brakeGpu');
         assert.strictEqual(r._brakeGpu, null, 'refused must drop brakeGpu');
 
-        // 4. Real page switch media -> trip must upload whole frame (rects === null), skipping JS diffDirtyRects
+        // 4. Real page switch media -> trip uploads once via O(1) direct union rect (or whole frame if backdrop >75%), byte-exact with canvas
         pixelCalls.length = 0;
         r.render(mkModel(1, 'Song B'), baseS, 11000);
         const rwTripCalls = pixelCalls.filter((c) => c.ref === rwRef);
         assert.strictEqual(rwTripCalls.length, 1, 'trip switch must upload once');
-        assert.strictEqual(rwTripCalls[0].rects, null, 'real page switch must force whole frame (skip diffDirtyRects)');
         assert.strictEqual(r._rwDeliveredPage, 'trip');
+        assert.ok(r.layers.right_widget.prevBuf && r.layers.right_widget.prevBuf.equals(Buffer.from(r.layers.right_widget.cv.d.buffer, r.layers.right_widget.cv.d.byteOffset, r.layers.right_widget.cv.d.length)), 'prevBuf must match canvas byte-for-byte after trip switch');
 
         // 5. Under cr.blocked=true: rapid trip -> tpms -> media (new song) must coalesce before drawing (0 intermediate uploads)
         fakeCr.blocked = true;
@@ -11596,14 +11593,14 @@ function inBox(x, y, box) {
         // Stale renderMediaFast while blockedPending must return false
         assert.strictEqual(r.renderMediaFast(mkModel(4, 'Song C').telemetry.media, baseS, 11350), false);
 
-        // Unblock -> delivers ONLY latest media page once with forceWhole
+        // Unblock -> delivers ONLY latest media page once, byte-exact with canvas
         fakeCr.blocked = false;
         r.render(mkModel(4, 'Song C'), baseS, 11500);
         const rwUnblockedCalls = pixelCalls.filter((c) => c.ref === rwRef);
         assert.strictEqual(rwUnblockedCalls.length, 1, 'unblock must deliver only final coalesced page');
-        assert.strictEqual(rwUnblockedCalls[0].rects, null, 'delivered coalesced page must use whole frame');
         assert.strictEqual(r._rwDeliveredPage, 'media');
         assert.strictEqual(r._rwBlockedPending, false);
+        assert.ok(r.layers.right_widget.prevBuf && r.layers.right_widget.prevBuf.equals(Buffer.from(r.layers.right_widget.cv.d.buffer, r.layers.right_widget.cv.d.byteOffset, r.layers.right_widget.cv.d.length)), 'prevBuf must match canvas byte-for-byte after unblock delivery');
 
         // 6. Under cr.blocked=true: media -> trip -> off must immediately hide right_widget with priority
         fakeCr.blocked = true;
@@ -12405,6 +12402,791 @@ function inBox(x, y, box) {
             } finally {
                 fs.rmSync(tmpDir, { recursive: true, force: true });
             }
+        }
+    });
+
+    await test('C057 / v0.10.9 M1-M5 + T071/T072 regressions: direct rect across off, hudMapZoom, yield_route demand, 61s l.cv reclaim, 1-slot GPU text, late cover stat guard & marquee throttle', async () => {
+        const { OverlayRenderer, resolveWocHudPreset, normalizeHudMapZoom } = require(path.join(APP_DIR, 'overlay_renderer'));
+        const { MediaTracker } = require(path.join(APP_DIR, 'media_tracker'));
+        const { migrateLaneSettings } = require(path.join(APP_DIR, 'driver_profile'));
+        const { SignalHub } = require(path.join(APP_DIR, 'signals'));
+        const bmwFont = require(path.join(APP_DIR, 'bmw_font'));
+        const visible = require(path.join(ROOT, 'shared', 'visible'));
+        const EventEmitter = require('events');
+
+        // 1. M2/M3: hudMapZoom default 133 & 5-level normalization + OEM ACC/speed zero-overlap across standard/compact/compat/nudge extremes
+        assert.strictEqual(normalizeHudMapZoom(undefined), 133);
+        assert.strictEqual(normalizeHudMapZoom('100'), 100);
+        assert.strictEqual(normalizeHudMapZoom('120'), 120);
+        assert.strictEqual(normalizeHudMapZoom('133'), 133);
+        assert.strictEqual(normalizeHudMapZoom('140'), 140);
+        assert.strictEqual(normalizeHudMapZoom('150'), 150);
+        assert.strictEqual(normalizeHudMapZoom('999'), 133);
+        for (const sz of ['standard', 'compact']) {
+            for (const compat of [false, true]) {
+                for (const hx of [-40, 0, 40]) {
+                    for (const hy of [-40, 0, 80]) {
+                        const p = resolveWocHudPreset(sz, hx, hy, compat, '133');
+                        assert.strictEqual(p.zoom, 133);
+                        assert(p.x >= (compat ? 408 : 406), 'map x must stay clear of OEM ACC/speed (<=395), got ' + p.x);
+                        assert(!visible.overlaps({ x: p.x, y: p.y, w: p.w, h: p.h }, visible.HUD_BMW), 'map must not overlap BMW ACC/speed');
+                    }
+                }
+            }
+        }
+        // Standard left card (136,100,268,100) must clear OEM ACC (y>=202) and map (x>=408)
+        assert(!visible.overlaps({ x: 136, y: 100, w: 268, h: 100 }, visible.HUD_BMW), '268x100 left card must stay strictly above ACC');
+
+        // 2. M4: oem_nav_vision -> yield_route migration without enabling amapLaneOutput='oem', and SignalHub keeps nav=true on HUD-only yield_route
+        const legacyProfile = { hudNavMode: 'oem_nav_vision', amapLaneOutput: 'cutout', hudMapZoom: 'bad' };
+        assert.strictEqual(migrateLaneSettings(legacyProfile), true);
+        assert.strictEqual(legacyProfile.hudNavMode, 'yield_route');
+        assert.strictEqual(legacyProfile.amapLaneOutput, 'cutout', 'migration must NEVER auto-enable oem lane injection');
+        assert.strictEqual(legacyProfile.hudMapZoom, '133');
+        assert.strictEqual(migrateLaneSettings(legacyProfile), false, 're-migration must be idempotent');
+
+        const hubHudOnly = new SignalHub({ log: { info() {}, warn() {}, error() {}, debug() {} } });
+        const demHudOnly = hubHudOnly.syncDemand({ enabled: true, displayTarget: 'hud', hudNavMode: 'yield_route' });
+        assert.strictEqual(demHudOnly.nav, true, 'yield_route on hud-only must keep navTracker active for routeActive');
+        const demBothOff = hubHudOnly.syncDemand({ enabled: true, displayTarget: 'both', hudNavMode: 'yield_route', clusterLaneBar: false, clusterTurnCard: false, clusterEtaPill: false });
+        assert.strictEqual(demBothOff.nav, true, 'yield_route on both with cluster nav items off must still keep navTracker active');
+
+        // 3. M5-4: bmw_font byte budget & trimGlyphCache
+        const stBefore = bmwFont.getGlyphCacheStats();
+        assert.strictEqual(stBefore.maxEntries, 700);
+        assert.strictEqual(stBefore.maxBytes, 2 * 1024 * 1024);
+        assert.strictEqual(typeof bmwFont.trimGlyphCache(0), 'number');
+        assert.strictEqual(bmwFont.getGlyphCacheStats().entries, 0);
+        assert.strictEqual(bmwFont.getGlyphCacheStats().bytes, 0);
+
+        // 4. M1 + M5-2 + M5-6 + M5-7: direct rect across off (packet-reconstructed byte equivalence), 61s l.cv reclaim + pre-textWidth restore, 1-slot singleFont GPU budget & refused fallback, corner_right zero-canvas bypass, shared 1500ms lyric throttle
+        class FakeCrC057 extends EventEmitter {
+            constructor() {
+                super();
+                this.nextRef = 1;
+                this.layers = new Map();
+                this.targets = 'panel hud';
+                this.texts = true;
+                this.blocked = false;
+                this.failNextPixels = false;
+                this.failNextPixelsRef = 0;
+                this.pixelCalls = [];
+                this.fontCalls = [];
+                this.textCalls = [];
+                this.dropCalls = [];
+                this.fbByRef = new Map();
+            }
+            image(opts) {
+                const ref = this.nextRef++;
+                this.layers.set(ref, { kind: 'image', opts: Object.assign({}, opts), whole: false, dirty: [], pendingShow: false });
+                this.fbByRef.set(ref, Buffer.alloc(opts.iw * opts.ih * 4));
+                return ref;
+            }
+            asset(opts) {
+                const ref = this.nextRef++;
+                this.layers.set(ref, { kind: 'asset', opts: Object.assign({}, opts), whole: false, dirty: [], have: false });
+                return ref;
+            }
+            effect(opts) {
+                const ref = this.nextRef++;
+                this.layers.set(ref, { kind: 'effect', opts: Object.assign({}, opts) });
+                return ref;
+            }
+            bind() { return true; }
+            font(opts) {
+                const ref = this.nextRef++;
+                const atlasRef = this.nextRef++;
+                this.layers.set(ref, { kind: 'font', opts: Object.assign({}, opts, { font: atlasRef }) });
+                this.fontCalls.push({ ref, opts });
+                return ref;
+            }
+            text(opts) {
+                const ref = this.nextRef++;
+                this.layers.set(ref, { kind: 'text', opts: Object.assign({}, opts) });
+                this.textCalls.push({ ref, opts });
+                return ref;
+            }
+            setText(ref, txt) {
+                const l = this.layers.get(ref);
+                if (l) l.opts.text = txt;
+                return true;
+            }
+            uniform() { return true; }
+            set(ref, opts) {
+                const l = this.layers.get(ref);
+                if (l) Object.assign(l.opts, opts);
+                return true;
+            }
+            pixels(ref, rects, buf) {
+                if (this.failNextPixels && (!this.failNextPixelsRef || this.failNextPixelsRef === ref)) {
+                    this.failNextPixels = false;
+                    this.failNextPixelsRef = 0;
+                    return false;
+                }
+                this.pixelCalls.push({ ref, rects, len: buf ? buf.length : 0 });
+                const l = this.layers.get(ref);
+                if (l && l.kind === 'asset') l.have = true;
+                const fb = this.fbByRef.get(ref);
+                if (fb && l && l.kind === 'image' && buf) {
+                    const stride = l.opts.iw * 4;
+                    if (!rects) {
+                        buf.copy(fb);
+                    } else {
+                        let pos = 0;
+                        for (let i = 0; i < rects.length; i++) {
+                            const rc = rects[i];
+                            const rowB = rc.w * 4;
+                            for (let y = 0; y < rc.h; y++) {
+                                buf.copy(fb, (rc.y + y) * stride + rc.x * 4, pos, pos + rowB);
+                                pos += rowB;
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+            drop(ref) {
+                this.dropCalls.push(ref);
+                this.layers.delete(ref);
+                this.fbByRef.delete(ref);
+                return true;
+            }
+            connect() {}
+            host() {}
+            unhost() {}
+            close() {}
+        }
+
+        const fakeCr = new FakeCrC057();
+        const r = new OverlayRenderer({
+            ClusterRender: function () { return fakeCr; },
+            allowPanel: true,
+            log: { info() {}, warn() {}, error() {}, debug() {} },
+        });
+        r.connect();
+        fakeCr.emit('ready');
+
+        const mkModel = (bcStep, title, elapsedSec, trackGen) => ({
+            telemetry: {
+                speedKmh: 60, stage: 'D', gear: 4, driveMode: 'comfort',
+                soc12: 72, oilTempC: 90, coolantTempC: 90,
+                tpms: { FL: { pressureBar: 2.4, tempC: 30 }, FR: { pressureBar: 2.4, tempC: 30 }, RL: { pressureBar: 2.6, tempC: 30 }, RR: { pressureBar: 2.6, tempC: 30 } },
+                media: {
+                    active: true, everActive: true, playing: true, source: 'CarPlay',
+                    title: title || 'Short Title', artist: 'Artist A', album: '',
+                    elapsedSec: typeof elapsedSec === 'number' ? elapsedSec : 30,
+                    totalSec: 200, remainSec: 200 - (typeof elapsedSec === 'number' ? elapsedSec : 30),
+                    frac: (typeof elapsedSec === 'number' ? elapsedSec : 30) / 200,
+                    cover: null, coverRev: 1, trackSinceMs: 1000, titleSinceMs: 1000,
+                    trackBoundaryKey: (trackGen || 1) + '|CarPlay|CarPlayMedia|Artist A||200',
+                    bcStep,
+                },
+            },
+            profile: { vehicleType: 'ice', isEv: false, isIce: true, mode: 'ice' },
+            efficiency: { fuelLPer100km: 7.2, fuelBarLPer100km: 7.2, isDfco: false },
+            units: { system: 'metric', speedUnit: 'kmh', distUnit: 'km', tempUnit: 'C', pressUnit: 'bar', fuelEffUnit: 'l_100km', evEffUnit: 'kwh_100km' },
+        });
+        const baseS = { enabled: true, displayTarget: 'both', widgetMedia: true, widgetTrip: true, widgetTpms: true, mediaBackdrop: false, cornerRightDisplay: 'soc12', bcDefaultPage: 'tpms' };
+
+        // 4a. corner_right GPU zero-canvas bypass + 1-slot font counting
+        r.render(mkModel(0, 'Short Title', 30, 1), baseS, 10000);
+        assert.strictEqual(r.layers.corner_right, undefined, 'corner_right must bypass CPU canvas allocation when GPU singleFont succeeds');
+        assert(r._gpuTexts.corner_right_val && r._gpuTexts.corner_right_val.visible, 'corner_right_val GPU text must be active');
+        assert(r._gpuTexts.corner_right_tag && r._gpuTexts.corner_right_tag.visible, 'corner_right_tag GPU text must be active');
+        assert(r._activeGpuFontCount() <= 8, 'active GPU font slots must respect <=8 ceiling, got ' + r._activeGpuFontCount());
+
+        // 4b. tpms -> off -> media (no backdrop): direct union rect upload must be byte-for-byte identical to canvas!
+        r.render(mkModel(1, 'Short Title', 30, 1), baseS, 10500); // off
+        assert.strictEqual(r._rwDeliveredPage, 'off');
+        fakeCr.pixelCalls.length = 0;
+        r.render(mkModel(2, 'Short Title', 30, 1), baseS, 11000); // media (no backdrop)
+        const rwRef = r.layers.right_widget.ref;
+        const rwFb = fakeCr.fbByRef.get(rwRef);
+        const rwCvBuf = Buffer.from(r.layers.right_widget.cv.d.buffer, r.layers.right_widget.cv.d.byteOffset, r.layers.right_widget.cv.d.length);
+        assert.ok(rwFb.equals(rwCvBuf), 'tpms -> off -> media reconstructed framebuffer must equal canvas byte-for-byte (zero stale pixels!)');
+        assert(r._gpuTexts.media_remain && r._gpuTexts.media_remain.visible, 'media_remain GPU text must be active when playing');
+
+        // 4c. Playing remain-time 1 Hz ticks with GPU media_remain must produce 0 right_widget pixel uploads!
+        fakeCr.pixelCalls.length = 0;
+        r.render(mkModel(2, 'Short Title', 31, 1), baseS, 12000);
+        r.render(mkModel(2, 'Short Title', 32, 1), baseS, 13000);
+        assert.strictEqual(fakeCr.pixelCalls.filter((c) => c.ref === rwRef).length, 0, '1 Hz remain-time ticks with GPU media_remain must send 0 right_widget pixel uploads');
+
+        // 4d. refused on media_remain GPU text falls back cleanly to CPU on next render
+        const remRef = r._gpuTexts.media_remain.textRef;
+        fakeCr.emit('refused', 'set', remRef, 'no_slot');
+        assert.strictEqual(r._gpuTextFailedSlots.media_remain, true);
+        r.render(mkModel(2, 'Short Title', 33, 1), baseS, 14000);
+        assert(fakeCr.pixelCalls.filter((c) => c.ref === rwRef).length >= 1, 'refused media_remain must fall back to CPU upload');
+
+        // 4e. Shared 1500ms lyric throttle across render + renderMediaFast + immediate flush on real track change
+        const longA = 'Very Long Lyric Line Number One That Exceeds Card Width Easily 111';
+        const longB = 'Very Long Lyric Line Number Two That Exceeds Card Width Easily 222';
+        const longC = 'Brand New Song Title After Real Track Change Exceeds Card Width 333';
+        r.render(mkModel(2, longA, 34, 2), baseS, 20000);
+        const uploadsAtA = r.marqueeStats.texUploads;
+        r.renderMediaFast(mkModel(2, longB, 34.4, 2).telemetry.media, baseS, 20400);
+        assert.strictEqual(r.marqueeStats.texUploads, uploadsAtA, 'same-track lyric update within 1500ms must be throttled');
+        r.renderMediaFast(mkModel(2, longC, 1, 3).telemetry.media, baseS, 20600);
+        assert(r._mediaTitleThrottle.dispTitle === longC, 'real track boundary change must bypass 1500ms lyric throttle immediately');
+
+        // 4f. 31s prevBuf & 61s l.cv reclaim + safe pre-textWidth restore on off -> media!
+        r.render(mkModel(1, longC, 2, 3), baseS, 21000); // off
+        r.layers.right_widget._hiddenSinceMs = 21000;
+        r._lastPrevBufReclaimAt = 0;
+        r._reclaimHiddenPrevBufs(52000); // +31s
+        assert.strictEqual(r.layers.right_widget.prevBuf, null, '31s hidden must reclaim prevBuf');
+        assert.ok(r.layers.right_widget.cv, '31s hidden must still keep l.cv');
+        r._lastPrevBufReclaimAt = 0;
+        r._reclaimHiddenPrevBufs(82000); // +61s
+        assert.strictEqual(r.layers.right_widget.cv, null, '61s hidden must reclaim whitelisted l.cv even after prevBuf was cleared at 31s');
+        // Reshowing media after 61s reclaim must restore l.cv BEFORE computeTitleMarquee(lRw.cv, ...) without throwing!
+        // Because we switched off -> media with a NEW scrolling title, frame 1 defers GPU marquee (static title drawn);
+        // frame 2 clears static title background and reveals GPU marquee!
+        const longD = 'New Scrolling Track After Reclaim Exceeding Card Width Easily 444';
+        r.render(mkModel(2, longD, 3, 4), baseS, 83000);
+        assert.ok(r.layers.right_widget.cv, 'off -> media after 61s reclaim must restore l.cv before measuring textWidth');
+        assert.strictEqual(r._rwDeliveredPage, 'media');
+        assert.ok(r._marqueeDeferred, 'off -> media with new scrolling title must defer GPU marquee on frame 1');
+        assert.strictEqual(r._marqueeGpu && r._marqueeGpu.visible, false, 'GPU marquee must stay hidden on frame 1');
+        // Frame 2: main layer drained & unblocked -> clears static title & uploads/reveals GPU marquee
+        const texBeforeReveal = r.marqueeStats.texUploads;
+        r.render(mkModel(2, longD, 3.2, 4), baseS, 83200);
+        assert.strictEqual(r._marqueeDeferred, null, 'frame 2 must settle deferred marquee handoff');
+        assert(r.marqueeStats.texUploads > texBeforeReveal, 'frame 2 must upload marquee texture');
+        assert.strictEqual(r._marqueeGpu && r._marqueeGpu.visible, true, 'frame 2 must reveal GPU marquee');
+        // Failed cr.pixels on marquee asset must NOT advance titleTexKey or reveal stale texture
+        const prevTexKey = r._marqueeGpu.titleTexKey;
+        const prevTexUps = r.marqueeStats.texUploads;
+        fakeCr.failNextPixels = true;
+        const okFail = r._syncMarqueeGpu({ x: 1260, y: 370, w: 400, h: 56 }, { text: 'Brand New Fail Title Exceeding Width 999999999999999999', size: 32, textW: 800, overflow: 400, offsetPx: 0, scrolling: true }, 'en|32|FailTitle', r.layers.right_widget);
+        assert.strictEqual(okFail, false, 'failed cr.pixels on marquee asset must return false');
+        assert.strictEqual(r._marqueeGpu.titleTexKey, prevTexKey, 'failed cr.pixels must NOT advance titleTexKey');
+        assert.strictEqual(r.marqueeStats.texUploads, prevTexUps, 'failed cr.pixels must NOT increment texUploads');
+        assert.strictEqual(r._marqueeGpu.visible, false, 'failed cr.pixels must keep marquee hidden');
+
+        // 4g. T073 P1-2: Marquee retry after asset pixels=false MUST clear static title base in BOTH render() and renderMediaFast()!
+        const alphaDiff = (a, b) => {
+            let diff = 0;
+            for (let i = 3; i < a.length; i += 4) if (a[i] !== b[i]) diff++;
+            return diff;
+        };
+        const longRetry1 = 'Retry Track One After Marquee Refusal Exceeding Card Width 555';
+        const longRetry2 = 'Retry Track Two Fast Path After Marquee Refusal Exceeding Width 666';
+        // Path A: render() marquee refusal -> fallback static -> next render() retry -> must equal clean title-free base
+        r.render(mkModel(1, longRetry1, 1, 5), baseS, 84000); // off
+        r.render(mkModel(2, longRetry1, 1.1, 5), baseS, 84100); // frame 1 deferred (static)
+        assert.ok(r._marqueeDeferred, 'frame 1 deferred');
+        fakeCr.failNextPixels = true;
+        fakeCr.failNextPixelsRef = r._marqueeGpu.assetRef;
+        r.render(mkModel(2, longRetry1, 1.3, 5), baseS, 84300); // marquee asset pixels fails -> static fallback drawn
+        assert.strictEqual(r._marqueeGpu.visible, false, 'marquee must stay hidden after asset pixels failure');
+        const fbAfterFailRender = Buffer.from(fakeCr.fbByRef.get(rwRef));
+        r.render(mkModel(2, longRetry1, 1.5, 5), baseS, 84500); // retry succeeds -> MUST repaint clean base without static title!
+        assert.strictEqual(r._marqueeGpu.visible, true, 'marquee must reveal on retry in render()');
+        const fbAfterRetryRender = Buffer.from(fakeCr.fbByRef.get(rwRef));
+        assert(alphaDiff(fbAfterFailRender, fbAfterRetryRender) > 100, 'render() retry MUST clear static fallback title from right_widget base');
+
+        // Path B: renderMediaFast() marquee refusal -> fallback static -> next renderMediaFast() retry -> must clear static title
+        fakeCr.failNextPixels = true;
+        fakeCr.failNextPixelsRef = r._marqueeGpu.assetRef;
+        r.renderMediaFast(mkModel(2, longRetry2, 2.0, 6).telemetry.media, baseS, 85000);
+        assert.strictEqual(r._marqueeGpu.visible, false, 'renderMediaFast marquee must stay hidden on asset failure');
+        const fbAfterFailFast = Buffer.from(fakeCr.fbByRef.get(rwRef));
+        r.renderMediaFast(mkModel(2, longRetry2, 2.2, 6).telemetry.media, baseS, 85200);
+        assert.strictEqual(r._marqueeGpu.visible, true, 'renderMediaFast marquee must reveal on retry');
+        const fbAfterRetryFast = Buffer.from(fakeCr.fbByRef.get(rwRef));
+        assert(alphaDiff(fbAfterFailFast, fbAfterRetryFast) > 100, 'renderMediaFast() retry MUST clear static fallback title from right_widget base');
+
+        // 4h. T073 P1-2: off -> media with right_widget pixels=false MUST keep media_remain & media_prog hidden, then recover!
+        r.render(mkModel(1, 'Short', 10, 7), baseS, 86000); // off
+        fakeCr.failNextPixels = true;
+        fakeCr.failNextPixelsRef = rwRef;
+        r.render(mkModel(2, 'Short', 11, 7), baseS, 86200); // right_widget rejected
+        assert.strictEqual(r._rwDeliveredPage, 'off', 'rejected off->media must keep delivered=off');
+        assert.strictEqual(r.layers.right_widget.visible, false, 'rejected right_widget must stay hidden');
+        const remainSlotAfterRefuse = r._gpuTextSlots && r._gpuTextSlots.media_remain;
+        assert.strictEqual(Boolean(remainSlotAfterRefuse && remainSlotAfterRefuse.visible), false, 'rejected right_widget must NOT show orphan media_remain');
+        assert.strictEqual(Boolean(r._mediaProgGpu && r._mediaProgGpu.visible), false, 'rejected right_widget must NOT show orphan media_prog');
+        // Next frame succeeds -> right_widget and media_remain recover cleanly
+        r.render(mkModel(2, 'Short', 12, 7), baseS, 86400);
+        assert.strictEqual(r._rwDeliveredPage, 'media');
+        assert.strictEqual(r.layers.right_widget.visible, true);
+
+        // 4i. T073: renderMediaFast toggling mediaBackdrop off -> on then switching to trip MUST leave 0 alpha ghost residual!
+        const bdOffS = Object.assign({}, baseS, { mediaBackdrop: false });
+        const bdOnS = Object.assign({}, baseS, { mediaBackdrop: true });
+        r.render(mkModel(2, 'Short', 13, 7), bdOffS, 87000);
+        r.renderMediaFast(mkModel(2, 'Short', 14, 7).telemetry.media, bdOnS, 87200);
+        r.render(mkModel(3, 'Short', 15, 7), bdOnS, 87400); // trip
+        const fbTripAfterBd = fakeCr.fbByRef.get(rwRef);
+        const cvTripAfterBd = Buffer.from(r.layers.right_widget.cv.d.buffer, r.layers.right_widget.cv.d.byteOffset, r.layers.right_widget.cv.d.length);
+        assert.strictEqual(alphaDiff(fbTripAfterBd, cvTripAfterBd), 0, 'renderMediaFast backdrop toggle + trip switch must have 0 alpha ghost residual');
+
+        // 4j. T073 Diag: rwHistory records backdrop & viaDrain
+        const rwHist = r.lastSummary && r.lastSummary.rwDiag && r.lastSummary.rwDiag.history;
+        assert(Array.isArray(rwHist) && rwHist.length > 0 && typeof rwHist[rwHist.length - 1].backdrop === 'boolean' && typeof rwHist[rwHist.length - 1].viaDrain === 'boolean', 'rwHistory must include backdrop and viaDrain booleans');
+        r.close();
+
+        // 5. M5-5 + T073 P1-1: Late-arrival cover overwrite (>7.1s) BOTH when overwritten before 1st check AND when 1st check still reads old image!
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-c057-'));
+        try {
+            const zlibC057 = require('zlib');
+            const makeTinyPngC057 = (r, g, b) => {
+                const crcTbl = new Uint32Array(256);
+                for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1); crcTbl[n] = c >>> 0; }
+                const crc32 = (buf) => { let c = 0xffffffff; for (let i = 0; i < buf.length; i++) c = crcTbl[(c ^ buf[i]) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+                const chunk = (type, data) => {
+                    const b = Buffer.alloc(12 + data.length);
+                    b.writeUInt32BE(data.length, 0); b.write(type, 4, 4, 'ascii'); data.copy(b, 8);
+                    b.writeUInt32BE(crc32(b.slice(4, 8 + data.length)), 8 + data.length);
+                    return b;
+                };
+                const ihdr = Buffer.alloc(13);
+                ihdr.writeUInt32BE(2, 0); ihdr.writeUInt32BE(2, 4); ihdr[8] = 8; ihdr[9] = 2;
+                const raw = Buffer.from([0, r, g, b, r, g, b, 0, r, g, b, r, g, b]);
+                return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), chunk('IDAT', zlibC057.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
+            };
+            const covPath = path.join(tmpDir, 'carplay_cover.png');
+            const pngRed = makeTinyPngC057(220, 20, 20);
+            const pngGreen = makeTinyPngC057(20, 220, 40);
+            fs.writeFileSync(covPath, pngRed);
+
+            const mt = new MediaTracker({ log: { info() {}, warn() {}, error() {}, debug() {} } });
+            mt.feedMediaPlayerState({ playerState: 1 }, 1000, 'CarPlayMedia');
+            mt.feedMediaPlayerMetadata([{ key: 3, value: 'Track 1' }, { key: 5, value: 'Same Artist' }, { key: 7, value: 'Album 1' }, { key: 16, value: covPath }], 1000, 'CarPlayMedia');
+            await new Promise((res) => setTimeout(res, 120));
+            assert.strictEqual(mt.coverRev, 1, 'initial red cover must load (rev=1)');
+
+            // Round 2 (harder T073 case): first guard check still reads old red PNG -> guard MUST stay armed -> later overwrite to green MUST update to rev=2!
+            mt.feedMediaPlayerMetadata([{ key: 3, value: 'Track 2' }, { key: 5, value: 'Same Artist' }, { key: 7, value: 'Album 2' }, { key: 16, value: covPath }], 2000, 'CarPlayMedia');
+            await new Promise((res) => setTimeout(res, 80));
+            mt._lastTrackChangeAt = Date.now() - 7200;
+            mt.feedMediaPlayerMetadata([{ key: 3, value: 'Track 2 Lyric 1' }, { key: 5, value: 'Same Artist' }, { key: 7, value: 'Album 2' }, { key: 16, value: covPath }], 9200, 'CarPlayMedia');
+            await new Promise((res) => setTimeout(res, 80));
+            assert.strictEqual(mt._coverPending, false, 'after >=7s unchanged_stale, intensive _coverPending must stop');
+            assert.ok(mt._staleCoverGuard, 'late-arrival stat guard must be armed');
+            // 1st guard check at +1.2s while file is STILL old red PNG
+            mt.feedMediaPlayerMetadata([{ key: 3, value: 'Track 2 Lyric 2' }, { key: 5, value: 'Same Artist' }, { key: 7, value: 'Album 2' }, { key: 16, value: covPath }], mt._staleCoverGuard.armedAt + 1200, 'CarPlayMedia');
+            await new Promise((res) => setTimeout(res, 120));
+            assert.strictEqual(mt.coverRev, 1, 'old red PNG on 1st guard check must keep rev=1');
+            assert.ok(mt._staleCoverGuard, '1st guard check hitting still-old image MUST keep _staleCoverGuard armed!');
+            // Now overwrite file with green PNG and check +3.2s later (no manual baseStat tampering!)
+            fs.writeFileSync(covPath, pngGreen);
+            mt.feedMediaPlayerMetadata([{ key: 3, value: 'Track 2 Lyric 3' }, { key: 5, value: 'Same Artist' }, { key: 7, value: 'Album 2' }, { key: 16, value: covPath }], mt._staleCoverGuard.lastStatAt + 3200, 'CarPlayMedia');
+            await new Promise((res) => setTimeout(res, 150));
+            assert.strictEqual(mt.coverRev, 2, 'subsequent overwrite after stale 1st guard check MUST update cover to rev=2');
+            assert.strictEqual(mt._staleCoverGuard, null, 'stat guard must clear after genuinely new cover commits');
+            // Sleep cancels any active guard
+            mt._enterStaleCoverGuard('CarPlayMedia', Date.now(), covPath);
+            assert.ok(mt._staleCoverGuard, 'guard armed before sleep');
+            mt.onVehicleSleep();
+            assert.strictEqual(mt._staleCoverGuard, null, 'onVehicleSleep must cancel stale cover guard and timer');
+            mt.stop();
+        } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+
+        // 6. T073 P2-1: BC primary-channel suppression (669/888/1200/1300/1706ms), secondary-only primary confirmation, real double-click, HBA, long press, silent takeover & raw downAt/upAt
+        for (const delayMs of [669, 888, 1200, 1300, 1706]) {
+            const mtBc = new MediaTracker();
+            mtBc.feedStalk({ operationColumnStalks: 0 }, 1000, 'isc');
+            mtBc.feedStalk({ operationColumnStalks: 16 }, 1000, 'isc_complete');
+            mtBc.feedStalk({ operationColumnStalks: 64 }, 1100, 'isc');
+            assert.strictEqual(mtBc.feedStalk({ operationColumnStalks: 0 }, 1200, 'isc'), true, 'primary isc click accepted');
+            mtBc.feedStalk({ operationColumnStalks: 80 }, 1100 + delayMs, 'isc_complete');
+            assert.strictEqual(mtBc.feedStalk({ operationColumnStalks: 16 }, 1200 + delayMs, 'isc_complete'), false, 'secondary replica at +' + delayMs + 'ms must be suppressed while primary is active');
+            assert.strictEqual(mtBc.bcStep, 1, 'bcStep must stay 1 for delay ' + delayMs);
+        }
+        // Only secondary (isc_complete) clicks while isc only sent rest -> isc_complete becomes primary & updates _bcPrimaryClickAt
+        const mtSecOnly = new MediaTracker();
+        mtSecOnly.feedStalk({ operationColumnStalks: 0 }, 1000, 'isc');
+        mtSecOnly.feedStalk({ operationColumnStalks: 16 }, 1000, 'isc_complete');
+        mtSecOnly.feedStalk({ operationColumnStalks: 80 }, 1100, 'isc_complete');
+        assert.strictEqual(mtSecOnly.feedStalk({ operationColumnStalks: 16 }, 1200, 'isc_complete'), true, 'secondary-only click accepted');
+        assert.strictEqual(mtSecOnly._bcPrimaryChannel, 'isc_complete', 'secondary-only real BC edge must confirm as primary');
+        assert.strictEqual(mtSecOnly._bcPrimaryClickAt, 1200, '_bcPrimaryClickAt must update on confirmed primary');
+        // Real rapid double-click on same primary (>=160ms) accepted
+        mtSecOnly.feedStalk({ operationColumnStalks: 80 }, 1350, 'isc_complete');
+        assert.strictEqual(mtSecOnly.feedStalk({ operationColumnStalks: 16 }, 1450, 'isc_complete'), true, 'real rapid double-click on same primary accepted');
+        // HBA and long press (>1200ms) ignored
+        mtSecOnly.feedStalk({ operationColumnStalks: 80, statusPushButtonMainBeamAssistant: 'PRESSED' }, 2000, 'isc_complete');
+        assert.strictEqual(mtSecOnly.feedStalk({ operationColumnStalks: 16 }, 2080, 'isc_complete'), false, 'HBA press must be ignored');
+        mtSecOnly.feedStalk({ operationColumnStalks: 80 }, 3000, 'isc_complete');
+        assert.strictEqual(mtSecOnly.feedStalk({ operationColumnStalks: 16 }, 4400, 'isc_complete'), false, 'long press >1200ms must be ignored');
+        // Silent primary >10s -> backup takes over and re-baselines cleanly
+        assert.strictEqual(mtSecOnly.feedStalk({ operationColumnStalks: 64 }, 16000, 'isc'), false, 'silent primary takeover re-baselines');
+        assert.strictEqual(mtSecOnly._bcPrimaryChannel, 'isc', 'isc promoted after primary silent >10s');
+        assert.strictEqual(mtSecOnly.feedStalk({ operationColumnStalks: 0 }, 16100, 'isc'), true, 'release after takeover press fires cleanly');
+        const diagRing = mtSecOnly.getBcDiag();
+        assert(diagRing.some((e) => e.accepted && e.downAt > 0 && e.upAt >= e.downAt && e.heldMs >= 0), 'bcDiag must record raw downAt, upAt, heldMs');
+
+        // 7. T074 P1: 8 font slots full OR font/text refused MUST settle to 0 repaints & 0 uploads on static frames, partial on countdown, and recover when freed/resized/reconnected
+        const fakeCrF = new FakeCrC057();
+        const rF = new OverlayRenderer({
+            ClusterRender: function () { return fakeCrF; },
+            allowPanel: true,
+            log: { info() {}, warn() {}, error() {}, debug() {} },
+        });
+        rF.connect();
+        fakeCrF.emit('ready');
+        const fullSlotS = Object.assign({}, baseS, {
+            mediaBackdrop: false,
+            belowSpeedLine1: 'odometer',
+            gearDisplay: 'next_to_d',
+            cornerRightDisplay: 'soc12',
+            clusterSpeedOverlay: 'on',
+        });
+        const fullSlotM = (bcStep, elapsedSec) => {
+            const m = mkModel(bcStep, 'Song', elapsedSec, 1);
+            m.telemetry.speedKmh = 60;
+            m.telemetry.gear = 4;
+            m.telemetry.stage = 'D';
+            m.telemetry.odoKm = 54321;
+            m.telemetry.soc12 = 72;
+            return m;
+        };
+        rF.render(fullSlotM(0, 3), fullSlotS, 1000); // tpms
+        rF.render(fullSlotM(2, 3), fullSlotS, 1200); // media (8 font slots full -> media_remain must fall back cleanly to CPU)
+        assert.strictEqual(rF._activeGpuFontCount(), 8, '8 GPU font slots must be full');
+        const rwRefF = rF.layers.right_widget.ref;
+        let paintCalls = 0;
+        const origPaintMedia = rF._paintRightMedia.bind(rF);
+        rF._paintRightMedia = function () { paintCalls++; return origPaintMedia.apply(this, arguments); };
+        fakeCrF.pixelCalls = [];
+        for (let k = 0; k < 20; k++) {
+            rF.render(fullSlotM(2, 3), fullSlotS, 1400 + k * 250);
+            rF.renderMediaFast(fullSlotM(2, 3).telemetry.media, fullSlotS, 1500 + k * 250);
+        }
+        assert.strictEqual(paintCalls, 0, '8 font slots full: 20 static render+fast frames must do 0 _paintRightMedia');
+        assert.strictEqual(fakeCrF.pixelCalls.filter((c) => c.ref === rwRefF).length, 0, '8 font slots full: 20 static frames must do 0 right_widget uploads');
+        // Countdown tick while 8 slots full -> partial update only (0 full _paintRightMedia!)
+        rF.render(fullSlotM(2, 4), fullSlotS, 7000);
+        assert.strictEqual(paintCalls, 0, 'countdown tick on CPU fallback must use partial upload, 0 full _paintRightMedia');
+        const tickBytes = fakeCrF.pixelCalls.filter((c) => c.ref === rwRefF).reduce((s, c) => s + c.len, 0);
+        assert(tickBytes > 0 && tickBytes < 16000, 'countdown partial upload must be small (<16KB), got ' + tickBytes);
+        // Free font slots (disable gear & belowSpeedLine1) -> frame 1 hides them, frame 2 reclaims fonts & recovers media_remain to GPU!
+        const freedS = Object.assign({}, fullSlotS, { gearDisplay: 'off', belowSpeedLine1: 'off' });
+        rF.render(fullSlotM(2, 5), freedS, 8000);
+        rF.render(fullSlotM(2, 5), freedS, 8100);
+        assert.ok(rF._gpuTexts && rF._gpuTexts.media_remain && rF._gpuTexts.media_remain.visible, 'freeing font slots must recover media_remain to GPU');
+        // Font ref refused -> settles to 0 static repaints/uploads; size change (mediaShowAlbum=true -> 20px) recovers to GPU!
+        const remFontKey = rF._gpuTexts.media_remain.fontKey;
+        const remFontRef = rF._gpuFonts[remFontKey].fontRef;
+        fakeCrF.emit('refused', 'font', remFontRef, 'limit');
+        rF.render(fullSlotM(2, 5), freedS, 8200); // settle fallback
+        paintCalls = 0;
+        fakeCrF.pixelCalls = [];
+        for (let k = 0; k < 20; k++) {
+            rF.render(fullSlotM(2, 5), freedS, 8400 + k * 250);
+            rF.renderMediaFast(fullSlotM(2, 5).telemetry.media, freedS, 8500 + k * 250);
+        }
+        assert.strictEqual(paintCalls, 0, 'font refused: 20 static render+fast frames must do 0 _paintRightMedia');
+        assert.strictEqual(fakeCrF.pixelCalls.filter((c) => c.ref === rwRefF).length, 0, 'font refused: 20 static frames must do 0 right_widget uploads');
+        const albS = Object.assign({}, freedS, { mediaShowAlbum: true });
+        const albM = fullSlotM(2, 6);
+        albM.telemetry.media.album = 'Album A';
+        rF.render(albM, albS, 14000);
+        assert.ok(rF._gpuTexts && rF._gpuTexts.media_remain && rF._gpuTexts.media_remain.visible, 'font size change (21->20) must recover media_remain to GPU');
+        rF.close();
+
+        // 8. T074 P2: Sleep epoch invalidates in-flight MP query + wake-up bounded same-track recheck catches overwrite during sleep
+        const tmpDirSlp = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-t074-slp-'));
+        try {
+            const zlibSlp = require('zlib');
+            const mkPngSlp = (r, g, b) => {
+                const crcTbl = new Uint32Array(256);
+                for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1); crcTbl[n] = c >>> 0; }
+                const crc32 = (buf) => { let c = 0xffffffff; for (let i = 0; i < buf.length; i++) c = crcTbl[(c ^ buf[i]) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+                const chunk = (type, data) => {
+                    const b = Buffer.alloc(12 + data.length);
+                    b.writeUInt32BE(data.length, 0); b.write(type, 4, 4, 'ascii'); data.copy(b, 8);
+                    b.writeUInt32BE(crc32(b.slice(4, 8 + data.length)), 8 + data.length);
+                    return b;
+                };
+                const ihdr = Buffer.alloc(13);
+                ihdr.writeUInt32BE(2, 0); ihdr.writeUInt32BE(2, 4); ihdr[8] = 8; ihdr[9] = 2;
+                const raw = Buffer.from([0, r, g, b, r, g, b, 0, r, g, b, r, g, b]);
+                return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), chunk('IDAT', zlibSlp.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
+            };
+            const covPathS = path.join(tmpDirSlp, 'sleep_cover.png');
+            fs.writeFileSync(covPathS, mkPngSlp(220, 20, 20));
+            const mtS = new MediaTracker({ log: { info() {}, warn() {}, error() {}, debug() {} } });
+            let heldResolve = null;
+            mtS._mpSubs = [{ inst: 'CarPlayMedia', sub: { proxy: { getValue: () => new Promise((res) => { heldResolve = res; }) } } }];
+            mtS.feedMediaPlayerState({ playerState: 1 }, 1000, 'CarPlayMedia');
+            mtS.feedMediaPlayerMetadata([{ key: 3, value: 'Track 1' }, { key: 5, value: 'Artist' }, { key: 7, value: 'Alb 1' }, { key: 16, value: covPathS }], 1000, 'CarPlayMedia');
+            await new Promise((res) => setTimeout(res, 120));
+            assert.strictEqual(mtS.coverRev, 1);
+            // Track 2 -> triggers in-flight MP query
+            mtS.feedMediaPlayerMetadata([{ key: 3, value: 'Track 2' }, { key: 5, value: 'Artist' }, { key: 7, value: 'Alb 2' }, { key: 16, value: covPathS }], 2000, 'CarPlayMedia');
+            await new Promise((res) => setTimeout(res, 60));
+            mtS._queryCoverArtNow('s4_5000', null, null);
+            assert.ok(typeof heldResolve === 'function', 'MP query must be in-flight');
+            const seqBeforeSleep = mtS._coverFileSeq;
+            mtS.setVehicleSleeping(true);
+            mtS.setVehicleSleeping(true); // repeat tick is a no-op
+            heldResolve([{ key: 3, value: 'Track 2' }, { key: 5, value: 'Artist' }, { key: 7, value: 'Alb 2' }, { key: 16, value: covPathS }]);
+            await new Promise((res) => setTimeout(res, 80));
+            assert.strictEqual(mtS._coverFileSeq, seqBeforeSleep + 1, 'late MP resolve after sleep must NOT trigger extra _loadCoverFile');
+            assert.strictEqual(mtS._staleCoverGuard, null, 'late MP resolve after sleep must NOT re-arm guard');
+            assert.ok(mtS._sleepResumeGuard, 'sleep must snapshot interrupted same-track guard intent');
+            // Overwrite file during sleep -> wake up -> same-track lyric push MUST catch green cover (rev=2)!
+            fs.writeFileSync(covPathS, mkPngSlp(20, 220, 40));
+            mtS.setVehicleSleeping(false);
+            assert.ok(mtS._staleCoverGuard, 'wake-up must arm bounded recheck guard for interrupted same track');
+            mtS.feedMediaPlayerMetadata([{ key: 3, value: 'Track 2 Lyric' }, { key: 5, value: 'Artist' }, { key: 7, value: 'Alb 2' }, { key: 16, value: covPathS }], Date.now() + 100, 'CarPlayMedia');
+            await new Promise((res) => setTimeout(res, 150));
+            assert.strictEqual(mtS.coverRev, 2, 'wake-up bounded recheck must update cover overwritten during sleep');
+            mtS.stop();
+
+            // 8b. T075 P2-1: Early sleep while _coverPending -> wake-up hands off cleanly (no per-lyric read storm, no 8-check overwrite across >7s!)
+            fs.writeFileSync(covPathS, mkPngSlp(220, 20, 20));
+            const mtEarly = new MediaTracker({ log: { info() {}, warn() {}, error() {}, debug() {} } });
+            mtEarly.feedMediaPlayerState({ playerState: 1 }, 1000, 'CarPlayMedia');
+            mtEarly.feedMediaPlayerMetadata([{ key: 3, value: 'T1' }, { key: 5, value: 'Art' }, { key: 7, value: 'A1' }, { key: 16, value: covPathS }], 1000, 'CarPlayMedia');
+            await new Promise((res) => setTimeout(res, 120));
+            assert.strictEqual(mtEarly.coverRev, 1);
+            // Track 2 change -> sleep immediately while _coverPending is still true & simulate >7s elapsed
+            mtEarly.feedMediaPlayerMetadata([{ key: 3, value: 'T2' }, { key: 5, value: 'Art' }, { key: 7, value: 'A2' }, { key: 16, value: covPathS }], 2000, 'CarPlayMedia');
+            await new Promise((res) => setTimeout(res, 60));
+            assert.strictEqual(mtEarly._coverPending, true);
+            mtEarly.setVehicleSleeping(true);
+            mtEarly._lastTrackChangeAt = Date.now() - 8000;
+            mtEarly.setVehicleSleeping(false);
+            assert.strictEqual(mtEarly._coverPending, false, 'wake-up handoff must clear _coverPending');
+            assert.strictEqual(mtEarly._prevCoverIdBeforeTrackChange, '', 'wake-up handoff must clear _prevCoverIdBeforeTrackChange');
+            assert.ok(mtEarly._staleCoverGuard && mtEarly._staleCoverGuard.maxChecks === 3, 'wake-up guard must keep maxChecks=3');
+            const fseqWake = mtEarly._coverFileSeq;
+            const tWake = Date.now();
+            for (let li = 0; li < 8; li++) {
+                mtEarly.feedMediaPlayerMetadata([{ key: 3, value: 'T2 Lyric ' + li }, { key: 5, value: 'Art' }, { key: 7, value: 'A2' }, { key: 16, value: covPathS }], tWake + li * 250, 'CarPlayMedia');
+                await new Promise((res) => setTimeout(res, 30));
+            }
+            assert(mtEarly._coverFileSeq - fseqWake <= 1, '8 rapid lyrics after early-sleep wake must do at most 1 bounded read, got ' + (mtEarly._coverFileSeq - fseqWake));
+            assert.ok(mtEarly._staleCoverGuard && mtEarly._staleCoverGuard.maxChecks === 3 && mtEarly._staleCoverGuard.checksDone === 1, 'cross-7s first stale check must preserve maxChecks=3 & checksDone=1');
+            // Subsequent overwrite after 3.2s updates cleanly to rev=2
+            fs.writeFileSync(covPathS, mkPngSlp(20, 220, 40));
+            mtEarly.feedMediaPlayerMetadata([{ key: 3, value: 'T2 Lyric 9' }, { key: 5, value: 'Art' }, { key: 7, value: 'A2' }, { key: 16, value: covPathS }], mtEarly._staleCoverGuard.lastStatAt + 3200, 'CarPlayMedia');
+            await new Promise((res) => setTimeout(res, 150));
+            assert.strictEqual(mtEarly.coverRev, 2, 'subsequent overwrite after stale wake check must update to rev=2');
+            assert.strictEqual(mtEarly._staleCoverGuard, null);
+            mtEarly.stop();
+
+            // 8c. T075 P2-2a: refresh() cross-sleep late MP reply MUST NOT overwrite newer Track C
+            const mtRef = new MediaTracker({ log: { info() {}, warn() {}, error() {}, debug() {} } });
+            let heldRefreshMp = null;
+            mtRef._mpSubs = [{
+                inst: 'CarPlayMedia',
+                sub: {
+                    proxy: {
+                        getValue: (k) => (k === 'currentItemMetadata'
+                            ? new Promise((res) => { heldRefreshMp = res; })
+                            : Promise.resolve(null)),
+                    },
+                },
+            }];
+            mtRef.feedMediaPlayerState({ playerState: 1 }, 1000, 'CarPlayMedia');
+            mtRef.refresh();
+            assert.ok(typeof heldRefreshMp === 'function', 'refresh MP query must be in-flight');
+            mtRef.setVehicleSleeping(true);
+            mtRef.setVehicleSleeping(false);
+            mtRef.feedMediaPlayerMetadata([{ key: 3, value: 'Track C' }, { key: 5, value: 'ArtC' }, { key: 7, value: 'AlbC' }, { key: 16, value: covPathS }], 3000, 'CarPlayMedia');
+            await new Promise((res) => setTimeout(res, 100));
+            const genC = mtRef._trackGen;
+            heldRefreshMp([{ key: 3, value: 'Track A Stale' }, { key: 5, value: 'ArtA' }, { key: 7, value: 'AlbA' }, { key: 16, value: covPathS }]);
+            await new Promise((res) => setTimeout(res, 60));
+            assert.strictEqual(mtRef._mpInstances.CarPlayMedia.meta.title, 'Track C', 'late pre-sleep refresh() reply must NOT overwrite Track C');
+            assert.strictEqual(mtRef._trackGen, genC, 'late pre-sleep refresh() reply must NOT advance _trackGen');
+            mtRef.stop();
+
+            // 8d. T075 P2-2b: Inline cover (key 18) cache-hit & cache-miss blocked during sleep, latest Track C restored on wake with zero pushes!
+            const pngRedIn = mkPngSlp(220, 20, 20);
+            const pngGreenIn = mkPngSlp(20, 220, 40);
+            const pngBlueIn = mkPngSlp(30, 80, 230);
+            const mtIn = new MediaTracker({ log: { info() {}, warn() {}, error() {}, debug() {} } });
+            mtIn.feedMediaPlayerState({ playerState: 1 }, 1000, 'CarPlayMedia');
+            mtIn.feedMediaPlayerMetadata([{ key: 3, value: 'A' }, { key: 5, value: 'Art' }, { key: 7, value: 'AlbA' }, { key: 18, value: pngRedIn }], 1000, 'CarPlayMedia');
+            await new Promise((res) => setTimeout(res, 120));
+            mtIn.feedMediaPlayerMetadata([{ key: 3, value: 'B' }, { key: 5, value: 'Art' }, { key: 7, value: 'AlbB' }, { key: 18, value: pngGreenIn }], 2000, 'CarPlayMedia');
+            await new Promise((res) => setTimeout(res, 120));
+            assert.strictEqual(mtIn.coverRev, 2, 'A & B cached (rev=2)');
+            const revBeforeSlp = mtIn.coverRev;
+            const decSeqBeforeSlp = mtIn._decodeSeq;
+            mtIn.setVehicleSleeping(true);
+            // Cached A arrives during sleep -> MUST NOT commit!
+            mtIn.feedMediaPlayerMetadata([{ key: 3, value: 'A' }, { key: 5, value: 'Art' }, { key: 7, value: 'AlbA' }, { key: 18, value: pngRedIn }], 3000, 'CarPlayMedia');
+            assert.strictEqual(mtIn.coverRev, revBeforeSlp, 'cached inline cover during sleep must NOT commit');
+            // Uncached C blue arrives during sleep -> MUST NOT launch decode while sleeping!
+            mtIn.feedMediaPlayerMetadata([{ key: 3, value: 'C' }, { key: 5, value: 'Art' }, { key: 7, value: 'AlbC' }, { key: 18, value: pngBlueIn }], 4000, 'CarPlayMedia');
+            assert.strictEqual(mtIn._decodeSeq, decSeqBeforeSlp + 1, 'uncached inline cover during sleep must NOT launch decode job');
+            assert.strictEqual(mtIn.coverRev, revBeforeSlp, 'uncached inline cover during sleep must NOT commit');
+            // Wake up with NO new pushes -> Track C blue cover restores cleanly!
+            mtIn.setVehicleSleeping(false);
+            await new Promise((res) => setTimeout(res, 150));
+            assert.strictEqual(mtIn.coverRev, revBeforeSlp + 1, 'wake-up must restore latest deferred inline cover C');
+            assert.strictEqual(mtIn._mpInstances.CarPlayMedia.meta.title, 'C');
+            const pxC = mtIn.cover && (mtIn.cover.d || mtIn.cover.rgba);
+            assert.ok(pxC && pxC[2] > 180 && pxC[0] < 80, 'restored cover must be C blue, not A red');
+            mtIn.stop();
+
+            // 8e. T076/T078: During-sleep file track change (SDMW) + during-sleep new USB file + PAUSED->PLAYING cache sleep guard + CarPlay->no-meta USB zero wasted decode
+            fs.writeFileSync(covPathS, pngRedIn);
+            const mtSdmw = new MediaTracker({ log: { info() {}, warn() {}, error() {}, debug() {} } });
+            mtSdmw.feedMediaPlayerState({ playerState: 1 }, 1000, 'CarPlayMedia');
+            mtSdmw.feedMediaPlayerMetadata([{ key: 3, value: 'A' }, { key: 5, value: 'Art' }, { key: 7, value: 'AlbA' }, { key: 16, value: covPathS }], 1000, 'CarPlayMedia');
+            await new Promise((res) => setTimeout(res, 120));
+            assert.strictEqual(mtSdmw.coverRev, 1);
+            mtSdmw.setVehicleSleeping(true);
+            fs.writeFileSync(covPathS, pngGreenIn);
+            mtSdmw.feedMediaPlayerMetadata([{ key: 3, value: 'B' }, { key: 5, value: 'Art' }, { key: 7, value: 'AlbB' }, { key: 16, value: covPathS }], 2000, 'CarPlayMedia');
+            mtSdmw.setVehicleSleeping(false); // NO repeated metadata push!
+            await new Promise((res) => setTimeout(res, 150));
+            const snapSdmw = mtSdmw.snapshot(Date.now());
+            assert.strictEqual(snapSdmw.title, 'B');
+            assert.strictEqual(mtSdmw.coverRev, 2, 'SDMW during-sleep file track change must recover green cover on wake with zero extra pushes');
+            assert.ok(mtSdmw.cover && mtSdmw.cover.d && mtSdmw.cover.d[1] > 180, 'SDMW recovered cover must be green');
+            mtSdmw.stop();
+
+            // During-sleep new USB file
+            const mtUsbSlp = new MediaTracker({ log: { info() {}, warn() {}, error() {}, debug() {} } });
+            mtUsbSlp.setVehicleSleeping(true);
+            mtUsbSlp.feedMediaPlayerState({ playerState: 1 }, 1000, 'UsbFrontA');
+            mtUsbSlp.feedMediaPlayerMetadata([{ key: 3, value: 'USB B' }, { key: 5, value: 'ArtU' }, { key: 7, value: 'AlbU' }, { key: 16, value: covPathS }], 1000, 'UsbFrontA');
+            assert.strictEqual(mtUsbSlp.cover, null, 'USB file must not load while sleeping');
+            mtUsbSlp.setVehicleSleeping(false);
+            await new Promise((res) => setTimeout(res, 150));
+            assert.ok(mtUsbSlp.cover && mtUsbSlp.cover.d && mtUsbSlp.cover.d[1] > 180, 'USB file arriving during sleep must load on wake without extra push');
+            mtUsbSlp.stop();
+
+            // Sleep PAUSED -> A(key 18 cached) -> PLAYING must NOT commit during sleep, and recovers on wake
+            const mtPause = new MediaTracker({ log: { info() {}, warn() {}, error() {}, debug() {} } });
+            mtPause.feedMediaPlayerState({ playerState: 1 }, 1000, 'CarPlayMedia');
+            mtPause.feedMediaPlayerMetadata([{ key: 3, value: 'A' }, { key: 5, value: 'Art' }, { key: 7, value: 'AlbA' }, { key: 18, value: pngRedIn }], 1000, 'CarPlayMedia');
+            await new Promise((res) => setTimeout(res, 120));
+            mtPause.feedMediaPlayerMetadata([{ key: 3, value: 'B' }, { key: 5, value: 'Art' }, { key: 7, value: 'AlbB' }, { key: 18, value: pngGreenIn }], 2000, 'CarPlayMedia');
+            await new Promise((res) => setTimeout(res, 120));
+            assert.strictEqual(mtPause.coverRev, 2);
+            mtPause.setVehicleSleeping(true);
+            mtPause.feedMediaPlayerState({ playerState: 2 }, 3000, 'CarPlayMedia'); // PAUSED
+            mtPause.feedMediaPlayerMetadata([{ key: 3, value: 'A' }, { key: 5, value: 'Art' }, { key: 7, value: 'AlbA' }, { key: 18, value: pngRedIn }], 3100, 'CarPlayMedia');
+            mtPause.feedMediaPlayerState({ playerState: 1 }, 3200, 'CarPlayMedia'); // PLAYING
+            assert.strictEqual(mtPause.coverRev, 2, 'PAUSED->A->PLAYING during sleep must NOT commit cached cover while sleeping');
+            mtPause.setVehicleSleeping(false);
+            await new Promise((res) => setTimeout(res, 80));
+            assert.strictEqual(mtPause.coverRev, 3, 'wake-up must commit cached A cover');
+            assert.ok(mtPause.cover && mtPause.cover.d && mtPause.cover.d[0] > 180, 'wake-up cover must be A red');
+            mtPause.stop();
+
+            // Sleep CarPlay(C inline) -> USB1(PLAYING, no meta) must NOT wastefully decode old CarPlay C on wake
+            const mtNoMeta = new MediaTracker({ log: { info() {}, warn() {}, error() {}, debug() {} } });
+            mtNoMeta.feedMediaPlayerState({ playerState: 1 }, 1000, 'CarPlayMedia');
+            mtNoMeta.feedMediaPlayerMetadata([{ key: 3, value: 'A' }, { key: 5, value: 'Art' }, { key: 7, value: 'AlbA' }, { key: 18, value: pngRedIn }], 1000, 'CarPlayMedia');
+            await new Promise((res) => setTimeout(res, 120));
+            mtNoMeta.setVehicleSleeping(true);
+            mtNoMeta.feedMediaPlayerMetadata([{ key: 3, value: 'C' }, { key: 5, value: 'Art' }, { key: 7, value: 'AlbC' }, { key: 18, value: pngBlueIn }], 2000, 'CarPlayMedia');
+            mtNoMeta.feedMediaPlayerState({ playerState: 2 }, 2100, 'CarPlayMedia');
+            mtNoMeta.feedMediaPlayerState({ playerState: 1 }, 2200, 'UsbFrontA'); // no meta!
+            const decBeforeWakeNoMeta = mtNoMeta._decodeSeq;
+            mtNoMeta.setVehicleSleeping(false);
+            await new Promise((res) => setTimeout(res, 100));
+            assert.strictEqual(mtNoMeta._decodeSeq, decBeforeWakeNoMeta, 'CarPlay->no-meta USB wake must NOT decode stale CarPlay C');
+            assert.strictEqual(mtNoMeta.cover, null);
+            mtNoMeta.stop();
+
+            // 8f. T079: HMI-paused takeover & MP-HMI supplement during sleep restore green cover on wake, plus USB-late arms bounded guard
+            const mtHmiP = new MediaTracker({ log: { info() {}, warn() {}, error() {}, debug() {} } });
+            mtHmiP.feedMediaPlayerState({ playerState: 1 }, 1000, 'CarPlayMedia');
+            mtHmiP.feedMediaPlayerMetadata([{ key: 3, value: 'A' }, { key: 5, value: 'Artist A' }, { key: 7, value: 'Album A' }, { key: 18, value: pngRedIn }], 1000, 'CarPlayMedia');
+            await new Promise((res) => setTimeout(res, 120));
+            mtHmiP.setVehicleSleeping(true);
+            mtHmiP.feedMediaPlayerState({ playerState: 2 }, 2000, 'CarPlayMedia');
+            mtHmiP.feedHmiMetadata({ firstLineText: 'B', firstLineType: 3, secondLineText: 'Artist B', secondLineType: 1, trackId: 2 }, 2100);
+            mtHmiP.feedHmiCoverArt({ coverArtId: 2, trackId: 2, totalSize: pngGreenIn.length, offset: 0, coverArt: pngGreenIn }, false);
+            mtHmiP.setVehicleSleeping(false);
+            await new Promise((res) => setTimeout(res, 120));
+            assert.ok(mtHmiP.cover && mtHmiP.cover.d && mtHmiP.cover.d[1] > 180, 'HMI-paused wake must restore HMI green cover');
+            mtHmiP.stop();
+
+            const mtMpHmi = new MediaTracker({ log: { info() {}, warn() {}, error() {}, debug() {} } });
+            mtMpHmi.feedMediaPlayerState({ playerState: 1 }, 1000, 'CarPlayMedia');
+            mtMpHmi.feedMediaPlayerMetadata([{ key: 3, value: 'A' }, { key: 5, value: 'Artist A' }, { key: 7, value: 'Album A' }, { key: 18, value: pngRedIn }], 1000, 'CarPlayMedia');
+            await new Promise((res) => setTimeout(res, 120));
+            mtMpHmi.setVehicleSleeping(true);
+            mtMpHmi.feedMediaPlayerMetadata([{ key: 3, value: 'B' }, { key: 5, value: 'Artist B' }, { key: 7, value: 'Album B' }], 2000, 'CarPlayMedia');
+            mtMpHmi.feedHmiMetadata({ firstLineText: 'B', firstLineType: 3, secondLineText: 'Artist B', secondLineType: 1, trackId: 2 }, 2100);
+            mtMpHmi.feedHmiCoverArt({ coverArtId: 2, trackId: 2, totalSize: pngGreenIn.length, offset: 0, coverArt: pngGreenIn }, false);
+            mtMpHmi.setVehicleSleeping(false);
+            await new Promise((res) => setTimeout(res, 120));
+            assert.ok(mtMpHmi.cover && mtMpHmi.cover.d && mtMpHmi.cover.d[1] > 180, 'MP-HMI wake must restore matching HMI green cover');
+            mtMpHmi.stop();
+
+            // USB-late: file missing at wake -> arms bounded maxChecks=3 guard -> later file creation updates cleanly
+            const lateUsbPath = path.join(tmpDirSlp, 'late_usb_cover.png');
+            const mtUsbLate = new MediaTracker({ log: { info() {}, warn() {}, error() {}, debug() {} } });
+            mtUsbLate.setVehicleSleeping(true);
+            mtUsbLate.feedMediaPlayerState({ playerState: 1 }, 1000, 'UsbFrontA');
+            mtUsbLate.feedMediaPlayerMetadata([{ key: 3, value: 'USB Late' }, { key: 5, value: 'ArtU' }, { key: 7, value: 'AlbU' }, { key: 16, value: lateUsbPath }], 1000, 'UsbFrontA');
+            mtUsbLate.setVehicleSleeping(false);
+            await new Promise((res) => setTimeout(res, 80));
+            assert.ok(mtUsbLate._staleCoverGuard && mtUsbLate._staleCoverGuard.maxChecks === 3, 'USB-late wake must arm bounded maxChecks=3 guard');
+            fs.writeFileSync(lateUsbPath, pngGreenIn);
+            mtUsbLate._checkStaleCoverGuard('UsbFrontA', lateUsbPath, mtUsbLate._staleCoverGuard.lastStatAt + 3100, true);
+            await new Promise((res) => setTimeout(res, 120));
+            assert.ok(mtUsbLate.cover && mtUsbLate.cover.d && mtUsbLate.cover.d[1] > 180, 'USB-late bounded guard must load green cover once file appears');
+            mtUsbLate.stop();
+        } finally {
+            fs.rmSync(tmpDirSlp, { recursive: true, force: true });
+        }
+
+        // 9. T074 P3: Real vendor ClusterRender sock drain lifecycle (attach, drain, detach on disconnect, reattach on reconnect, close detach)
+        const netMod = require('net');
+        const RealClusterRender = require(path.join(__dirname, '..', 'vendor', 'cauliflowermossgrape-idrive7-apps', 'apps', 'redline', 'cluster_render_client.js')).ClusterRender;
+        const origNetConnect = netMod.connect;
+        const createdSocks = [];
+        try {
+            netMod.connect = () => {
+                const sock = new EventEmitter();
+                sock.writableLength = 0;
+                sock.write = () => true;
+                sock.destroy = () => {};
+                createdSocks.push(sock);
+                return sock;
+            };
+            const rReal = new OverlayRenderer({
+                ClusterRender: RealClusterRender,
+                allowPanel: true,
+                log: { info() {}, warn() {}, error() {}, debug() {} },
+            });
+            rReal.connect();
+            assert.strictEqual(createdSocks.length, 1);
+            const s1 = createdSocks[0];
+            assert.strictEqual(s1.listenerCount('drain'), 2, 'sock1 must have client drain + OverlayRenderer drain listeners');
+            rReal.cr.blocked = true;
+            rReal._rwBlockedPending = true;
+            rReal._rwSawDrainSinceBlock = false;
+            s1.emit('drain');
+            assert.strictEqual(rReal._crDrainCount, 1, 'real sock1 drain must increment _crDrainCount');
+            assert.strictEqual(rReal._rwSawDrainSinceBlock, true, 'real sock1 drain must set _rwSawDrainSinceBlock');
+            // Simulate disconnect -> sock1 listener detached, late sock1 drain ignored!
+            rReal.cr.ready = true;
+            s1.emit('close');
+            assert.strictEqual(s1.listenerCount('drain'), 1, 'disconnected must detach OverlayRenderer drain listener from sock1');
+            s1.emit('drain');
+            assert.strictEqual(rReal._crDrainCount, 1, 'late drain on closed sock1 must NOT increment _crDrainCount');
+            // Simulate reconnect -> new sock2 attached and drains cleanly
+            if (rReal.cr.timer) { clearTimeout(rReal.cr.timer); rReal.cr.timer = null; }
+            rReal.cr._open();
+            assert.strictEqual(createdSocks.length, 2);
+            const s2 = createdSocks[1];
+            rReal.cr.emit('ready');
+            assert.strictEqual(s2.listenerCount('drain'), 2, 'reconnected sock2 must attach OverlayRenderer drain listener');
+            s2.emit('drain');
+            assert.strictEqual(rReal._crDrainCount, 2, 'sock2 drain must increment _crDrainCount');
+            rReal.close();
+            assert.strictEqual(s2.listenerCount('drain'), 1, 'close() must detach drain listener from sock2');
+        } finally {
+            netMod.connect = origNetConnect;
         }
     });
 

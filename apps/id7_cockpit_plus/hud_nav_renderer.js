@@ -448,7 +448,7 @@ function drawCompactWocLaneRow(cv, L, x, y, w, h, col, dim, accent) {
     }
     const lanes = src.slice(start, start + maxLanes);
     const n = lanes.length;
-    const cellW = w / n;
+    const cellW = Math.min(LANE_W, w / n);
     const arrowH = Math.max(16, h - 5);
     const y0 = y;
     const cy = y0 + arrowH / 2;
@@ -805,26 +805,26 @@ function drawHudNav(cv, m, opts) {
         const roadStrip = !hideRoadStrip && m.road ? cleanDisplayText(m.road) : '';
 
         if (wocMapBar && cv.h >= 92) {
-            // HUD v2 Standard side-by-side card (268x100): top 0..60 turn+dist+exit+road, bottom 64..100 compact lanes (or ETA)
+            // HUD v2 Standard side-by-side card (268x100, bottom<=200 clear of ACC): top 0..60 turn+dist+exit+road, bottom 64..100 fixed-width lanes (or uniform 19px ETA)
             const topLimitX = cv.w - 4;
             if (showTurnStrip) {
-                drawArrow(cv, m, 24, 30, 0.66, col, dim);
-                const rx = 48;
+                drawArrow(cv, m, 24, 29, 0.74, col, dim);
+                const rx = 50;
                 const rMax = Math.max(40, topLimitX - rx - 2);
                 let distEndX = rx;
                 if (rawDist) {
-                    let dSz = 26, uSz = 15;
+                    let dSz = 30, uSz = 18;
                     let uW = unit ? cv.textWidth(unit, uSz, UOPTS) : 0;
                     let dW = cv.textWidth(rawDist, dSz, DOPTS);
                     if (dW + (uW ? 4 + uW : 0) > rMax) {
-                        dSz = 22; uSz = 13;
+                        dSz = 24; uSz = 15;
                         uW = unit ? cv.textWidth(unit, uSz, UOPTS) : 0;
                     }
                     const dStr = fitAscii(cv, rawDist, dSz, Math.max(24, rMax - (uW ? 4 + uW : 0)), DOPTS);
-                    const drawnW = textOutline(cv, dStr, rx, 26, dSz, col, DOPTS);
+                    const drawnW = textOutline(cv, dStr, rx, 27, dSz, col, DOPTS);
                     distEndX = rx + drawnW;
                     if (unit) {
-                        const uwDrawn = textOutline(cv, unit, distEndX + 4, 25, uSz, unitCol, UOPTS);
+                        const uwDrawn = textOutline(cv, unit, distEndX + 4, 26, uSz, unitCol, UOPTS);
                         distEndX += 4 + uwDrawn;
                     }
                 }
@@ -851,10 +851,10 @@ function drawHudNav(cv, m, opts) {
                 }
                 if (roadStrip) {
                     const availRoadW = Math.max(36, topLimitX - curX);
-                    let rSz = 19;
-                    if (cv.textWidth(roadStrip, rSz, ROPTS) > availRoadW) rSz = 17;
+                    let rSz = 20;
+                    if (cv.textWidth(roadStrip, rSz, ROPTS) > availRoadW) rSz = 18;
                     const rFit = fitDisplayText(cv, roadStrip, rSz, availRoadW, ROPTS);
-                    textOutline(cv, rFit, curX, 53, rSz, col, ROPTS);
+                    textOutline(cv, rFit, curX, 54, rSz, col, ROPTS);
                 }
             }
             if (wocLanes) {
@@ -867,8 +867,8 @@ function drawHudNav(cv, m, opts) {
                     ex += textOutline(cv, eStr, ex, etaLineY, 19, [91, 200, 255, 255], DOPTS) + 8;
                 }
                 if (etaSub && ex < cv.w - 24) {
-                    const sStr = fitDisplayText(cv, etaSub, 15, cv.w - 6 - ex, ROPTS);
-                    textOutline(cv, sStr, ex, etaLineY - 1, 15, [203, 210, 220, 255], ROPTS);
+                    const sStr = fitDisplayText(cv, etaSub, 19, cv.w - 6 - ex, ROPTS);
+                    textOutline(cv, sStr, ex, etaLineY, 19, [203, 210, 220, 255], ROPTS);
                 }
             }
             return true;

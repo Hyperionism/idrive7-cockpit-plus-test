@@ -623,5 +623,11 @@
   "HUD background filter": "HUD 背景纯净滤波",
   "Smart (Day Soft / Night Pure)": "智能（白天柔和 / 夜晚纯黑）",
   "Full Pure (All-Day Black BG)": "全天纯黑去背景",
-  "Off (WOC Default)": "关闭（原厂默认）"
+  "Off (WOC Default)": "关闭（原厂默认）",
+  "HUD map zoom": "HUD 地图缩放",
+  "1.0x (Wide)": "1.0×（最宽视野）",
+  "1.2x": "1.2×",
+  "1.33x (Recommended)": "1.33×（推荐）",
+  "1.4x": "1.4×",
+  "1.5x (Close)": "1.5×（特写放大）"
 }

@@ -144,15 +144,15 @@ const names = {
         '将导航 3D 地图直接投屏至前挡风玻璃，顶部悬浮转向/路名/到达时间，自动避让原车车速与 ACC。',
         '將導航 3D 地圖直接投屏至前擋風玻璃，頂部懸浮轉向/路名/到達時間，自動避讓原車車速與 ACC。',
     ],
-    hudHintOemVis: [
-        'Keeps BMW original turn arrows while Cockpit+ adds Amap lane bar & 3D junction view.',
-        '保留宝马原厂转向提示，仅由 Cockpit+ 补全高德车道线与 3D 路口放大图。',
-        '保留寶馬原廠轉向提示，僅由 Cockpit+ 補全高德車道線與 3D 路口放大圖。',
-    ],
     hudHintYield: [
-        'Hides Cockpit+ guidance during navigation so BMW native HUD takes full control.',
-        '导航时隐藏 Cockpit+ 导航界面，完全交由宝马原车 HUD 显示。',
-        '導航時隱藏 Cockpit+ 導航介面，完全交由寶馬原廠 HUD 顯示。',
+        'Hides Cockpit+ HUD guidance during active routes so BMW native HUD takes control.',
+        '导航时隐藏 Cockpit+ HUD 引导，交由宝马原厂 HUD 显示（如需原厂车道请在含仪表目标下开启协议注入）。',
+        '導航時隱藏 Cockpit+ HUD 引導，交由寶馬原廠 HUD 顯示（如需原廠車道請在含儀表目標下開啟協議注入）。',
+    ],
+    hudHintZoom: [
+        'Adjusts HUD map crop zoom (default 1.33x). Higher zoom enlarges road names & limits; 1.0x shows widest view.',
+        '调节 HUD 实时地图缩放倍率（默认 1.33×）：更高倍率可放大路名与限速，1.0× 视野最宽。',
+        '調節 HUD 即時地圖縮放倍率（預設 1.33×）：更高倍率可放大路名與限速，1.0× 視野最寬。',
     ],
     hudHintTiming: [
         'Choose always-on (cruise 3D lanes + nav) or project the HUD map only during active routes.',
@@ -196,7 +196,7 @@ const pages = {
     nav: 'mapHostMode mClusterMode mClusterYieldSM nativeMapZoom mapBezelFeather mapBezelFeatherCustomPx clusterPauseInSport ' +
         'clusterTurnCard turnCardTriggerM turnCardAlign turnCardScale turnCardPlate ' +
         'clusterEtaPill etaPillScale etaPillPlate cidJunctionCluster amapLaneOutput clusterCidLaneScale callsHudOnly',
-    hud: 'scene hudNavMode hudMapMode hudMapSize hudMapPureFilter hudMapNavOverlay hudLayoutProfile hudCalib hudShowRoad hudShowTurn hudJunctionMode hudJunctionTriggerM ' +
+    hud: 'scene hudNavMode hudMapMode hudMapSize hudMapZoom hudMapPureFilter hudMapNavOverlay hudLayoutProfile hudCalib hudShowRoad hudShowTurn hudJunctionMode hudJunctionTriggerM ' +
         'hudShowLanes hudHeadway hudShowVitals hudLine1 hudLine2 hudLine3 hudPauseInSport',
     hudCalib: 'calibBox calibDemo calibPhoneQr',
     layout: 'posTarget posStep xAxis yAxis reset',
@@ -471,9 +471,8 @@ function createMenu(ctx, actions) {
             if (page === 'nav' && k === 'mClusterYieldSM' && !settings.get('mClusterMode')) return false;
             if (page === 'hud') {
                 const hMode = settings.get('hudNavMode') || 'own_nav_minimap';
-                if (hMode !== 'map_projection' && /^(hudMapMode|hudMapSize|hudMapPureFilter|hudMapNavOverlay)$/.test(k)) return false;
+                if (hMode !== 'map_projection' && /^(hudMapMode|hudMapSize|hudMapZoom|hudMapPureFilter|hudMapNavOverlay)$/.test(k)) return false;
                 if (hMode === 'map_projection' && /^(hudLayoutProfile|hudJunctionMode|hudJunctionTriggerM)$/.test(k)) return false;
-                if (hMode === 'oem_nav_vision' && (k === 'hudShowTurn' || k === 'hudShowRoad')) return false;
                 if (hMode === 'yield_route' && /^(scene|hudLayoutProfile|hudShowLanes|hudShowRoad|hudShowTurn|hudJunctionMode|hudJunctionTriggerM)$/.test(k)) return false;
             }
             return true;
@@ -1454,19 +1453,14 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
             cv.strokeRoundRect(vx + 340, vy + 94, 286, 86, 10, 1.2, '#274059');
             text(word('hudOemTag'), vx + 483, vy + 145, 22, muted, 'center');
         } else if (hMode !== 'yield_route' || layout) {
-            if (hMode === 'oem_nav_vision' && !layout) {
-                cv.roundRect(ox - 84, oy + 22, 198, 66, 8, '#0b182699');
-                cv.strokeRoundRect(ox - 84, oy + 22, 198, 66, 8, 1.2, '#305070');
-                text(word('hudOemTurnTag'), ox + 15, oy + 62, 18, muted, 'center');
-            }
             if (junction) {
-                if ((s.hudShowTurn !== false && hMode !== 'oem_nav_vision') || layout) {
+                if (s.hudShowTurn !== false || layout) {
                     turn(ox - 84, oy + 32, 0.85, amber);
                     text('350 m', ox - 56, oy + 36, 26, amber, 'left');
                     cv.roundRect(ox + 28, oy + 14, 42, 22, 5, '#12734b');
                     text(word('exit'), ox + 49, oy + 31, 15, ink, 'center');
                 }
-                if ((s.hudShowRoad !== false && hMode !== 'oem_nav_vision') || layout) {
+                if (s.hudShowRoad !== false || layout) {
                     text(word('road'), ox - 56, oy + 62, 20, ink, 'left');
                 }
                 const jImg = getPixmapAsset('junc');
@@ -1475,11 +1469,11 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
                     cv.roundRect(ox - 84, oy + 76, 198, 99, 8, '#142a42');
                     cv.polyline([[ox - 12, oy + 168], [ox - 4, oy + 126], [ox + 64, oy + 104]], 8, '#38e6a2');
                 }
-            } else if (hMode !== 'oem_nav_vision' || layout) {
-                if ((s.hudShowRoad && hMode !== 'oem_nav_vision') || layout) {
+            } else {
+                if (s.hudShowRoad || layout) {
                     text(word('road'), ox + 6, oy + (compact ? 94 : 66), compact ? 22 : 24, ink, 'center');
                 }
-                if ((s.hudShowTurn && hMode !== 'oem_nav_vision') || layout) {
+                if (s.hudShowTurn || layout) {
                     const ty = oy + (compact ? 148 : 122);
                     turn(ox - 54, ty, compact ? 0.92 : 1.08, amber);
                     text(scene === 2 ? '1.2 km' : '350 m', ox - 20, ty + 11, compact ? 30 : 34, amber, 'left');
@@ -1499,12 +1493,12 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
             const modeHintMap = {
                 own_nav_minimap: 'hudHintOwn',
                 map_projection: 'hudHintMap',
-                oem_nav_vision: 'hudHintOemVis',
                 yield_route: 'hudHintYield',
             };
             let hintKey = modeHintMap[hMode] || 'hudHintOwn';
             if (focusedKey === 'hudMapMode') hintKey = 'hudHintTiming';
             else if (focusedKey === 'hudMapSize') hintKey = szHintMap[s.hudMapSize || 'standard'] || 'hudHintSzStd';
+            else if (focusedKey === 'hudMapZoom') hintKey = 'hudHintZoom';
             else if (focusedKey === 'hudMapPureFilter') hintKey = 'hudHintPure';
             else if (focusedKey === 'hudMapNavOverlay') hintKey = 'hudHintBar';
             const hintText = word(hintKey);

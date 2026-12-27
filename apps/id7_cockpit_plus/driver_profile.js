@@ -45,9 +45,16 @@ function migrateLaneSettings(values) {
         values.mClusterMode = true;
         changed = true;
     }
-    if (values.hudNavMode==='yield_lanes') {
+    if (values.hudNavMode==='yield_lanes' || values.hudNavMode==='oem_nav_vision') {
         values.hudNavMode='yield_route';
         changed = true;
+    }
+    if (values.hudMapZoom !== undefined) {
+        const zStr = String(values.hudMapZoom);
+        if (zStr !== '100' && zStr !== '120' && zStr !== '133' && zStr !== '140' && zStr !== '150') {
+            values.hudMapZoom = '133';
+            changed = true;
+        }
     }
     if (values.hudMapSize === 'large' || values.hudMapSize === 'wide' || values.hudMapSize === 'xlarge') {
         values.hudMapSize = 'standard';
