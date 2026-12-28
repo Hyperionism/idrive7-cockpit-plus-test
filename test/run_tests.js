@@ -492,9 +492,9 @@ function inBox(x, y, box) {
                 }
             });
 
-            // Also verify right_widget stays inside KOMBI4's right-wing pocket, clear of HOOD, CENTER_MAP, telltales & gauges
-            const rwL = r.layers.right_widget;
-            assert(rwL && rwL.visible, scenarios[si].name + ' expected right_widget visible');
+            // Also verify active right-widget layer stays inside KOMBI4's right-wing pocket, clear of HOOD, CENTER_MAP, telltales & gauges
+            const rwL = r.activeRightWidgetLayer();
+            assert(rwL && rwL.visible, scenarios[si].name + ' expected active right-widget layer visible');
             const rwKeepouts = keepoutBoxes.filter((kb) => kb[0] !== 'MEDIA_WIDGET' && kb[0] !== 'BLACK_BOX');
             let rwPainted = 0;
             for (let py = 0; py < rwL.rect.h; py++) {
@@ -836,7 +836,7 @@ function inBox(x, y, box) {
         assert.strictEqual(rDefault.layers.below_speed.visible, true);
         assert.strictEqual(rDefault.layers.corner_left.visible, true);
         assert.strictEqual(rDefault.layers.corner_right.visible, true);
-        assert.strictEqual(rDefault.layers.right_widget.visible, true);
+        assert.strictEqual(Boolean(rDefault.activeRightWidgetLayer() && rDefault.activeRightWidgetLayer().visible), true);
         assert(!rDefault.layers.map_speed || !rDefault.layers.map_speed.visible);
         assert(!rDefault.layers.map_left || !rDefault.layers.map_left.visible);
         assert(!rDefault.layers.map_right || !rDefault.layers.map_right.visible);
@@ -1705,7 +1705,7 @@ function inBox(x, y, box) {
         };
         r.render(model, { enabled: true, rightWidgetMode: 'cycle', hudLine1: 'efficiency_gear', hudLine2: 'power', hudLine3: 'brake' }, 12000);
         assert.strictEqual(r.lastSummary.rightWidgetPage, 'media');
-        assert.strictEqual(r.layers.right_widget.visible, true);
+        assert.strictEqual(r.layers.rw_media.visible, true);
 
         // Verify non-shifting HUD Line 1 Efficiency + Gear alignment (uniform Row-2 band y=38..62):
         //   - Changing efficiency value ("3.8" -> "12.0" -> "--") keeps Gear "D5" pixel slice (x=110..146) identical!
@@ -1740,7 +1740,7 @@ function inBox(x, y, box) {
         model.telemetry.media = mSnap;
         r.render(model, { enabled: true, rightWidgetMode: 'cycle' }, 12500);
         assert.strictEqual(r.lastSummary.rightWidgetPage, 'trip');
-        assert.strictEqual(r.layers.right_widget.visible, true);
+        assert.strictEqual(r.layers.rw_trip.visible, true);
 
         // Cycle 2: Left-stalk momentary BC button pulse (operationColumnStalks 0 -> 64 -> 0, bit 0x40) -> flips 'trip' -> 'off' (when widgetTpms not enabled)
         mt.feedStalk({ operationColumnStalks: 0 }, 13500); // baseline rest
@@ -1751,7 +1751,7 @@ function inBox(x, y, box) {
         model.telemetry.media = mSnap;
         r.render(model, { enabled: true, rightWidgetMode: 'cycle' }, 13220);
         assert.strictEqual(r.lastSummary.rightWidgetPage, 'off');
-        assert.strictEqual(r.layers.right_widget.visible, false);
+        assert.strictEqual(r.activeRightWidgetLayer(), null);
 
         // Cycle 3: Quick double-tap of left-stalk HBA button must NOT cycle right_widget; genuine BC click cycles back to 'media'
         mt.feedStalk({ operationColumnStalks: 0, statusPushButtonMainBeamAssistant: 'TASTER_GEDRUECKT' }, 14000);
@@ -1770,10 +1770,10 @@ function inBox(x, y, box) {
         // Fallback rendering when audio source has no cover art or is inactive
         model.telemetry.media = { active: true, title: 'FM 88.5 KQED', artist: 'Live Radio', cover: null, playing: true, page: 'media', bcStep: 0 };
         r.render(model, { enabled: true, rightWidgetMode: 'media' }, 15200);
-        assert.strictEqual(r.layers.right_widget.visible, true, 'right_widget visible for no-cover active media');
+        assert.strictEqual(r.layers.rw_media.visible, true, 'rw_media visible for no-cover active media');
         model.telemetry.media = { active: false, page: 'media', bcStep: 0 };
         r.render(model, { enabled: true, rightWidgetMode: 'media' }, 15300);
-        assert.strictEqual(r.layers.right_widget.visible, true, 'right_widget visible for inactive media standby');
+        assert.strictEqual(r.layers.rw_media.visible, true, 'rw_media visible for inactive media standby');
         // Cycle 4: When media is paused/inactive (active: false), resolveRightWidgetPage must exclude 'media'
         // from the cycle (trip -> off -> trip) with ZERO duplicate consecutive pages!
         const { resolveRightWidgetPage } = require(path.join(APP_DIR, 'media_tracker'));
@@ -1861,18 +1861,19 @@ function inBox(x, y, box) {
             },
         };
         r.render(model, { enabled: true, widgetMedia: true, widgetTrip: true }, 4100);
-        assert.strictEqual(r.layers.right_widget.rect.x, 1244, 'right_widget shifted to x=1244 (cover top-left at world 1376,164)');
+        assert.strictEqual(r.layers.rw_backdrop.rect.x, 1244, 'rw_backdrop anchored at x=1244');
+        assert.strictEqual(r.layers.rw_media.rect.x, 1252, 'rw_media anchored at x=1244+8=1252 (cover top-left at world 1376,186)');
         let titleGlyphPixels = 0;
         let artistGlyphPixels = 0;
-        const rwCv = r.layers.right_widget.cv;
-        for (let y = 290; y <= 330; y++) {
-            for (let x = 90; x <= 340; x++) {
+        const rwCv = r.layers.rw_media.cv;
+        for (let y = 290 - 56; y <= 330 - 56; y++) {
+            for (let x = 90 - 8; x <= 340 - 8; x++) {
                 const o = (y * rwCv.w + x) * 4;
                 if (rwCv.d[o] > 210 && rwCv.d[o + 1] > 210 && rwCv.d[o + 2] > 210 && rwCv.d[o + 3] > 200) titleGlyphPixels++;
             }
         }
-        for (let y = 338; y <= 374; y++) {
-            for (let x = 90; x <= 340; x++) {
+        for (let y = 338 - 56; y <= 374 - 56; y++) {
+            for (let x = 90 - 8; x <= 340 - 8; x++) {
                 const o = (y * rwCv.w + x) * 4;
                 if (rwCv.d[o] > 165 && rwCv.d[o + 1] > 170 && rwCv.d[o + 3] > 200) artistGlyphPixels++;
             }
@@ -1883,7 +1884,7 @@ function inBox(x, y, box) {
         // C. Checkbox cycling + Charge detection + Charging widget lock + Charging speed hero meter
         r.render(model, { enabled: true, widgetMedia: false, widgetTrip: false }, 4200);
         assert.strictEqual(r.lastSummary.rightWidgetPage, 'off', 'both checkboxes unchecked -> right_widget off when not charging');
-        assert.strictEqual(r.layers.right_widget.visible, false);
+        assert.strictEqual(r.activeRightWidgetLayer(), null);
 
         const chgRaw = {
             wirePlugged: true, lscStatus: 'active',
@@ -1901,7 +1902,7 @@ function inBox(x, y, box) {
         r.render(model, { enabled: true, widgetMedia: false, widgetTrip: false }, 5100);
         assert.strictEqual(r.lastSummary.isCharging, true);
         assert.strictEqual(r.lastSummary.rightWidgetPage, 'charging', 'charging widget must auto-activate and cannot be turned off while charging');
-        assert.strictEqual(r.layers.right_widget.visible, true);
+        assert.strictEqual(r.layers.rw_aux.visible, true);
         assert.strictEqual(r.lastSummary.hero.value, '+3.5', 'below_speed must replace -- mi/kWh with charging speed +kW');
         assert.strictEqual(r.lastSummary.hero.bolt, true, 'charging speed hero must display lightning bolt');
         assert.strictEqual(r.lastSummary.hero.unit, 'kW');
@@ -2313,7 +2314,7 @@ function inBox(x, y, box) {
             },
         };
         r.render(chgModel, { enabled: true }, 20100);
-        const rwCv = r.layers.right_widget.cv;
+        const rwCv = r.layers.rw_aux.cv;
         let heroClockPixels = 0;
         let lowerGridPixels = 0;
         let belowSafeZonePixels = 0;
@@ -2664,11 +2665,11 @@ function inBox(x, y, box) {
         // Step 2 in ['media', 'trip', 'tpms', 'off'] -> normal 4-wheel 'tpms' view!
         r.render(m, settingsObj, 3000);
         assert.strictEqual(r.lastSummary.rightWidgetPage, 'tpms');
-        // Upgraded Vehicle Health + 4-wheel TPMS widget keeps ry >= 455 (world y >= 543) clear of stock range labels (world y >= 550)!
+        // Upgraded Vehicle Health + 4-wheel TPMS widget keeps ry >= 455 (world y >= 543 -> local y >= 399 on rw_tpms) clear of stock range labels!
         let belowSafe = 0;
-        for (let y = 455; y < r.layers.right_widget.cv.h; y++) {
-            for (let x = 0; x < r.layers.right_widget.cv.w; x++) {
-                if (r.layers.right_widget.cv.d[(y * r.layers.right_widget.cv.w + x) * 4 + 3] > 0) belowSafe++;
+        for (let y = 455 - 56; y < r.layers.rw_tpms.cv.h; y++) {
+            for (let x = 0; x < r.layers.rw_tpms.cv.w; x++) {
+                if (r.layers.rw_tpms.cv.d[(y * r.layers.rw_tpms.cv.w + x) * 4 + 3] > 0) belowSafe++;
             }
         }
         assert.strictEqual(belowSafe, 0, 'Vehicle Health TPMS widget must keep ry >= 455 (world y >= 543) clear of stock labels');
@@ -2795,18 +2796,18 @@ function inBox(x, y, box) {
         assert.strictEqual(r.lastSummary.subText, '2143 RPM  +5.1 PSI', 'Warm gas mode must show raw Live RPM + Turbo Boost PSI');
         assert.strictEqual(r.lastSummary.subCol, '#f2f5fa', 'Warm gas mode Line 2 must stay white');
 
-        // Check '/' forward-slash right end of cyan progress fill bar at barY=424 (top row y=424 vs bottom row y=435)
-        const rw = r.layers.right_widget.cv;
+        // Check '/' forward-slash right end of cyan progress fill bar at barY=424-56=368 (top row y=368 vs bottom row y=379)
+        const rw = r.layers.rw_media.cv;
         const maxCyanX = (py) => {
             let mx = -1;
-            for (let x = 52; x < 395; x++) {
+            for (let x = 44; x < 387; x++) {
                 const o = (py * rw.w + x) * 4;
                 if (rw.d[o + 1] > 190 && rw.d[o + 2] > 235 && rw.d[o + 3] === 255) mx = x;
             }
             return mx;
         };
-        const topBarRight = maxCyanX(424);
-        const botBarRight = maxCyanX(435);
+        const topBarRight = maxCyanX(424 - 56);
+        const botBarRight = maxCyanX(435 - 56);
         assert(topBarRight > botBarRight + 8,
             'Media progress bar must slant "/" (top-right > bottom-right), got top=' + topBarRight + ' vs bot=' + botBarRight);
     });
@@ -3345,7 +3346,7 @@ function inBox(x, y, box) {
         r.render(model, settings, 2050);
         assert.strictEqual(r.layers.guidance_turn_card.visible, true, 'turn card must trigger at 220m <= 350m');
         const tc = r.layers.guidance_turn_card;
-        const rw = r.layers.right_widget;
+        const rw = r.activeRightWidgetLayer();
         assert.strictEqual(tc.rect.x, 760);
         assert.strictEqual(tc.rect.y, 18);
         assert.strictEqual(tc.rect.w, 400);
@@ -3399,9 +3400,11 @@ function inBox(x, y, box) {
         }));
         model.telemetry.hudNav = nt.snapshot(wallNow + 6000, 7050, 480);
         r.render(model, Object.assign({}, settings, { gearDisplay: 'next_to_d' }), 8200);
-        assert.strictEqual(r.layers.right_widget.rect.x, RIGHT_WIDGET_BASE.x, 'right_widget MUST stay locked against layout overrides');
-        assert.strictEqual(r.layers.right_widget.rect.y, RIGHT_WIDGET_BASE.y);
-        assert.strictEqual(r.layers.right_widget.rect.w, RIGHT_WIDGET_BASE.w);
+        const rwLock = r.activeRightWidgetLayer();
+        assert(rwLock, 'active right-widget layer must exist');
+        assert.strictEqual(rwLock.rect.x, RIGHT_WIDGET_BASE.x + 8, 'right_widget MUST stay locked against layout overrides');
+        assert.strictEqual(rwLock.rect.y, RIGHT_WIDGET_BASE.y + 56);
+        assert.strictEqual(rwLock.rect.w, 432);
         assert.strictEqual(r.layers.guidance_turn_card.rect.x, 730);
         assert.strictEqual(r.layers.guidance_turn_card.rect.y, 140);
         assert.strictEqual(r.layers.eta_pill.rect.x, 745);
@@ -3915,11 +3918,11 @@ function inBox(x, y, box) {
             return { r: cv.d[off], g: cv.d[off + 1], b: cv.d[off + 2], a: cv.d[off + 3] };
         };
         rBg.render(makeMediaModel('Song 1', 'Artist 1', cov1, 1), bgCfg, 1000);
-        const px1 = samplePx(rBg.layers.right_widget.cv, 350, 260);
+        const px1 = samplePx(rBg.layers.rw_backdrop.cv, 88, 65);
         assert(px1.a > 0 && px1.b > px1.r + 20, 'Curved wing backdrop for Song 1 must reflect blue album art, got ' + JSON.stringify(px1));
 
         rBg.render(makeMediaModel('Song 2', 'Artist 2', cov2, 2), bgCfg, 2000);
-        const px2 = samplePx(rBg.layers.right_widget.cv, 350, 260);
+        const px2 = samplePx(rBg.layers.rw_backdrop.cv, 88, 65);
         assert(px2.a > 0 && px2.r > px2.b + 20, 'Curved wing backdrop for Song 2 must update to red/orange art, got ' + JSON.stringify(px2));
         const cachedRef2 = rBg._backdropCache && rBg._backdropCache.buf;
         assert(cachedRef2, 'Backdrop cache must be populated');
@@ -3930,8 +3933,7 @@ function inBox(x, y, box) {
 
         // 6. mediaBackdrop: false turns off curved ambient album backdrop while keeping cover/text visible
         rBg.render(makeMediaModel('Song 2', 'Artist 2', cov2, 2), Object.assign({}, bgCfg, { mediaBackdrop: false }), 2300);
-        const pxOff = samplePx(rBg.layers.right_widget.cv, 350, 260);
-        assert.strictEqual(pxOff.a, 0, 'mediaBackdrop=false must keep curved wing background transparent, got ' + JSON.stringify(pxOff));
+        assert.strictEqual(rBg.layers.rw_backdrop.visible, false, 'mediaBackdrop=false must hide rw_backdrop');
 
         // 7. MediaTracker.onMediaChange + OverlayRenderer.renderMediaFast() pushes lyric updates immediately
         let mediaChangeCount = 0;
@@ -4373,12 +4375,12 @@ function inBox(x, y, box) {
         bc.connect();
         const page = mode => bc.render(modelBase, { enabled: true, mapHostMode: 'center_panel', rightWidgetMode: mode }, 2100);
         page('tpms');
-        const widget = bc.layers.right_widget;
+        const tpmsL = bc.layers.rw_tpms;
         page('off');
-        assert(widget && !widget.visible);
+        assert(tpmsL && !tpmsL.visible);
         const order = [];
-        bc.cr.pixels = ref => { if (ref === widget.ref) order.push('pixels'); };
-        bc.cr.set = (ref, options) => { if (ref === widget.ref && options.visible) order.push('show'); };
+        bc.cr.pixels = ref => { if (bc.layers.rw_media && ref === bc.layers.rw_media.ref) order.push('pixels'); };
+        bc.cr.set = (ref, options) => { if (bc.layers.rw_media && ref === bc.layers.rw_media.ref && options.visible) order.push('show'); };
         page('media');
         assert.deepStrictEqual(order, ['pixels', 'show']);
 
@@ -5335,7 +5337,7 @@ function inBox(x, y, box) {
         // Priority 1 active: CID 3D junction wins on HUD & Right-BC, CarPlay HUD crop stays on=0, hud_cid_lane shows below
         r.render(mkModel(), baseSettings, 3000);
         assert.strictEqual(r.lastSummary.rightWidgetPage, 'junction3d', 'Right-BC must auto-switch to 3D junction');
-        const rwCv = r.layers.right_widget.cv;
+        const rwCv = r.layers.rw_aux.cv;
         const rwAlpha = (x, y) => rwCv.d[(y * rwCv.w + x) * 4 + 3];
         assert(rwAlpha(70, 130) >= 230 && rwAlpha(386, 130) >= 230 && rwAlpha(70, 366) >= 230 && rwAlpha(386, 366) >= 230,
             'Right-BC 3D junction must render as a clean 4:3 rectangle with all 4 corners unclipped');
@@ -6439,11 +6441,11 @@ function inBox(x, y, box) {
         // 4. tripArcTheme palettes (gray / orange / blue / red) + regenerated blue bottom slot
         const sampleRightPixel = (theme) => {
             rGear.render(iceModel, { enabled: true, rightWidgetMode: 'trip', widgetTrip: true, widgetMedia: false, tripArcTheme: theme }, 1200 + ['gray', 'orange', 'blue', 'red'].indexOf(theme) * 50);
-            const cv = rGear.layers.right_widget.cv;
+            const cv = rGear.layers.rw_trip.cv;
             const d = cv.d;
             let best = null;
-            for (let y = 240; y <= 318; y++) {
-                for (let x = 280; x <= 380; x++) {
+            for (let y = 240 - 56; y <= 318 - 56; y++) {
+                for (let x = 280 - 8; x <= 380 - 8; x++) {
                     const o = (y * cv.w + x) * 4;
                     if (d[o + 3] === 236) best = [d[o], d[o + 1], d[o + 2]];
                 }
@@ -7403,14 +7405,17 @@ function inBox(x, y, box) {
         assert.strictEqual(r.renderMediaFast(mMarqueeOnly, cfg, 3400), true, 'after drain, marquee must resume immediately');
         assert.strictEqual(pixelCalls.length, 1, 'after drain, 1 partial title packet must be uploaded');
 
-        // 5. Leaving media page clears _backdropCache/_mediaTitleBg/_mediaFooterBg; ending hudCalib drops hud_calib layer
+        // 5. Leaving media -> trip keeps lightweight 68KB _backdropCache while clearing _mediaTitleBg/_mediaFooterBg;
+        //    switching to 'off' clears _backdropCache; ending hudCalib drops hud_calib layer
         r._backdropCache = { sig: 'fake', coverRef: null, buf: Buffer.alloc(16) };
         r.render(mkModel(mkMedia(12, 3500), 'trip', false), cfg, 3500);
-        assert.strictEqual(r._backdropCache, null, 'switching away from media must clear _backdropCache');
+        assert.ok(r._backdropCache !== null, 'switching media -> trip keeps lightweight 68KB _backdropCache warm');
         assert.strictEqual(r._mediaTitleBg, null, 'switching away from media must clear _mediaTitleBg');
         assert.strictEqual(r._mediaFooterBg, null, 'switching away from media must clear _mediaFooterBg');
         assert(!r.layers.hud_calib, 'ending hudCalibActive must drop hud_calib layer');
         assert(droppedRefs.length >= 1, 'cr.drop must be called when dropping hud_calib');
+        r.render(mkModel(mkMedia(12, 3600), 'off', false), Object.assign({}, cfg, { widgetMedia: false, widgetTrip: false, widgetTpms: false }), 3600);
+        assert.strictEqual(r._backdropCache, null, 'switching to off must clear _backdropCache');
 
         // 6. Marquee interval is 66ms (15Hz GPU) / 100ms (10Hz CPU fallback) in main.js and jpeg_decoder.js has no ES2018 object spread
         const mainSrc = fs.readFileSync(path.join(APP_DIR, 'main.js'), 'utf8');
@@ -8267,8 +8272,8 @@ function inBox(x, y, box) {
         assert(firstUpload && firstUpload.rects && firstUpload.rects[0].w < 2048, 'must upload active width sub-rect, not full 2048px');
         assert(r.lastSummary.layerKB && r.lastSummary.layerKB.media_marquee >= 0, 'lastSummary.layerKB must track layers');
 
-        // 15Hz fast ticks during scroll -> only u_scroll/u_fade uniforms, zero extra texture uploads and zero right_widget uploads
-        const rwPixelsBefore = cr.ops.filter((o) => o.op === 'pixels' && o.ref === r.layers.right_widget.ref).length;
+        // 15Hz fast ticks during scroll -> only u_scroll/u_fade uniforms, zero extra texture uploads and zero rw_media uploads
+        const rwPixelsBefore = cr.ops.filter((o) => o.op === 'pixels' && o.ref === r.layers.rw_media.ref).length;
         const shiftsBefore = r.marqueeStats.uniformShifts;
         for (let i = 1; i <= 5; i++) {
             const m = makeModel();
@@ -8276,8 +8281,8 @@ function inBox(x, y, box) {
         }
         assert.strictEqual(r.marqueeStats.texUploads, 1, 'scrolling ticks must NOT re-upload marquee texture');
         assert(r.marqueeStats.uniformShifts > shiftsBefore, 'scrolling ticks must emit u_scroll uniform updates');
-        const rwPixelsAfter = cr.ops.filter((o) => o.op === 'pixels' && o.ref === r.layers.right_widget.ref).length;
-        assert.strictEqual(rwPixelsAfter, rwPixelsBefore, 'pure scroll ticks must NOT upload right_widget pixels');
+        const rwPixelsAfter = cr.ops.filter((o) => o.op === 'pixels' && o.ref === r.layers.rw_media.ref).length;
+        assert.strictEqual(rwPixelsAfter, rwPixelsBefore, 'pure scroll ticks must NOT upload rw_media pixels');
 
         // titleTexKey independence: changing remKey / coverRev / clusterNudgeX must NOT re-upload marquee texture
         r.render(makeModel({ media: { elapsedSec: 11, remainSec: 189, coverRev: 2 } }), Object.assign({}, baseSettings, { clusterNudgeX: 6 }), 3500);
@@ -8681,12 +8686,12 @@ function inBox(x, y, box) {
         assert.strictEqual(mg.visible, true, 'offline-changed GPU marquee must reveal once drained');
         rReal.close();
 
-        // 8. app.json must keep default 192 MB budget (no memoryKB override), brakeIndicator default 'off', and synced 0.10.9 / 1.2.24 / 2.9.18 / 2.9.13 versions
+        // 8. app.json must keep default 192 MB budget (no memoryKB override), brakeIndicator default 'off', and synced 0.10.10 / 1.2.24 / 2.9.19 / 2.9.13 versions
         const appSpec2 = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'app.json'), 'utf8'));
         assert.strictEqual(appSpec2.memoryKB, undefined, 'app.json must NOT set memoryKB override');
-        assert.strictEqual(appSpec2.version, '0.10.9', 'app.json version must be 0.10.9');
+        assert.strictEqual(appSpec2.version, '0.10.10', 'app.json version must be 0.10.10');
         assert.strictEqual(appSpec2.requires['cockpit-fullview'], '1.2.24', 'app.json must require cockpit-fullview 1.2.24');
-        assert.strictEqual(appSpec2.requires['waze-on-cluster'], '2.9.18', 'app.json must require waze-on-cluster 2.9.18');
+        assert.strictEqual(appSpec2.requires['waze-on-cluster'], '2.9.19', 'app.json must require waze-on-cluster 2.9.19');
         assert.strictEqual(appSpec2.requires['cluster-render'], '2.9.13', 'app.json must require cluster-render 2.9.13');
         const brakeItem = appSpec2.settings.find((it) => it && it.key === 'brakeIndicator');
         assert.strictEqual(brakeItem && brakeItem.default, 'off', 'brakeIndicator default in app.json must be off');
@@ -10511,8 +10516,8 @@ function inBox(x, y, box) {
             }
         });
 
-        // M Sport bracket yield releases panel ONLY (no sportPaused / no -sport lease), HUD stays independent
-        r.render(mkModel('sport', false), baseSettings, 11000);
+        // M Sport yield_panel policy releases panel ONLY (no sportPaused / no -sport lease), HUD stays independent
+        r.render(mkModel('sport', false), Object.assign({}, baseSettings, { mClusterSportPolicy: 'yield_panel' }), 11000);
         assert.strictEqual(r.lastSummary.mPanelYield, true);
         assert.strictEqual(r.lastSummary.sportPaused, false, 'mPanelYield must NOT trigger legacy sportPaused');
         assert.strictEqual(r.lastSummary.panelAllowed, false);
@@ -10730,12 +10735,12 @@ function inBox(x, y, box) {
         // Rejected pixels -> prevBuf stays null (and per C057-T073 P1-2, media sub-layers wait for main commit)
         acceptPixels = false;
         r.render(baseM, baseS, 10000);
-        assert.strictEqual(r.layers.right_widget.prevBuf, null, 'rejected cr.pixels() must NOT populate prevBuf');
+        assert.strictEqual(r.layers.rw_media.prevBuf, null, 'rejected cr.pixels() must NOT populate prevBuf');
 
         // Accepted pixels -> prevBuf populated & GPU progress bar + brake rail effects created
         acceptPixels = true;
         r.render(baseM, baseS, 10500);
-        assert.ok(r.layers.right_widget.prevBuf !== null, 'accepted cr.pixels() must populate prevBuf');
+        assert.ok(r.layers.rw_media.prevBuf !== null, 'accepted cr.pixels() must populate prevBuf');
         assert.ok(effectCalls.length >= 2, 'GPU progress bar & brake rail effects must be created');
         assert.ok(uniformCalls.some((u) => u.name === 'u_prog'), 'u_prog uniform must be sent');
         assert.ok(uniformCalls.some((u) => u.name === 'u_brake'), 'u_brake uniform must be sent');
@@ -11546,7 +11551,7 @@ function inBox(x, y, box) {
 
         // 1. Initial media render creates GPU prog & brake effects
         r.render(mkModel(0, 'Song A'), baseS, 10000);
-        const rwRef = r.layers.right_widget.ref;
+        const rwMediaRef = r.layers.rw_media.ref;
         assert.ok(r._mediaProgGpu && r._brakeGpu, 'mediaProg & brake GPU effects must exist');
 
         // 2. renderMediaFast passes skipProgBar: true when GPU prog is active
@@ -11572,20 +11577,21 @@ function inBox(x, y, box) {
         assert.strictEqual(r._brakeGpuFailed, true, 'refused must disable brakeGpu');
         assert.strictEqual(r._brakeGpu, null, 'refused must drop brakeGpu');
 
-        // 4. Real page switch media -> trip uploads once via O(1) direct union rect (or whole frame if backdrop >75%), byte-exact with canvas
+        // 4. First page switch media -> trip uploads rw_trip once, byte-exact with shared canvas
         pixelCalls.length = 0;
         r.render(mkModel(1, 'Song B'), baseS, 11000);
-        const rwTripCalls = pixelCalls.filter((c) => c.ref === rwRef);
-        assert.strictEqual(rwTripCalls.length, 1, 'trip switch must upload once');
+        const rwTripRef = r.layers.rw_trip.ref;
+        const rwTripCalls = pixelCalls.filter((c) => c.ref === rwTripRef);
+        assert.strictEqual(rwTripCalls.length, 1, 'trip first paint must upload once');
         assert.strictEqual(r._rwDeliveredPage, 'trip');
-        assert.ok(r.layers.right_widget.prevBuf && r.layers.right_widget.prevBuf.equals(Buffer.from(r.layers.right_widget.cv.d.buffer, r.layers.right_widget.cv.d.byteOffset, r.layers.right_widget.cv.d.length)), 'prevBuf must match canvas byte-for-byte after trip switch');
+        assert.ok(r.layers.rw_trip.prevBuf && r.layers.rw_trip.prevBuf.equals(Buffer.from(r.layers.rw_trip.cv.d.buffer, r.layers.rw_trip.cv.d.byteOffset, r.layers.rw_trip.cv.d.length)), 'prevBuf must match canvas byte-for-byte after trip switch');
 
         // 5. Under cr.blocked=true: rapid trip -> tpms -> media (new song) must coalesce before drawing (0 intermediate uploads)
         fakeCr.blocked = true;
         pixelCalls.length = 0;
         r.render(mkModel(2, 'Song B'), baseS, 11200); // tpms
         r.render(mkModel(4, 'Song C'), baseS, 11300); // media (new song)
-        const rwBlockedCalls = pixelCalls.filter((c) => c.ref === rwRef);
+        const rwBlockedCalls = pixelCalls.filter((c) => c.ref === rwMediaRef || c.ref === rwTripRef);
         assert.strictEqual(rwBlockedCalls.length, 0, 'blocked intermediate page switches must NOT upload frames');
         assert.strictEqual(r._rwBlockedPending, true);
         assert.strictEqual(r._rwTargetPage, 'media');
@@ -11596,13 +11602,13 @@ function inBox(x, y, box) {
         // Unblock -> delivers ONLY latest media page once, byte-exact with canvas
         fakeCr.blocked = false;
         r.render(mkModel(4, 'Song C'), baseS, 11500);
-        const rwUnblockedCalls = pixelCalls.filter((c) => c.ref === rwRef);
+        const rwUnblockedCalls = pixelCalls.filter((c) => c.ref === rwMediaRef);
         assert.strictEqual(rwUnblockedCalls.length, 1, 'unblock must deliver only final coalesced page');
         assert.strictEqual(r._rwDeliveredPage, 'media');
         assert.strictEqual(r._rwBlockedPending, false);
-        assert.ok(r.layers.right_widget.prevBuf && r.layers.right_widget.prevBuf.equals(Buffer.from(r.layers.right_widget.cv.d.buffer, r.layers.right_widget.cv.d.byteOffset, r.layers.right_widget.cv.d.length)), 'prevBuf must match canvas byte-for-byte after unblock delivery');
+        assert.ok(r.layers.rw_media.prevBuf && r.layers.rw_media.prevBuf.equals(Buffer.from(r.layers.rw_media.cv.d.buffer, r.layers.rw_media.cv.d.byteOffset, r.layers.rw_media.cv.d.length)), 'prevBuf must match canvas byte-for-byte after unblock delivery');
 
-        // 6. Under cr.blocked=true: media -> trip -> off must immediately hide right_widget with priority
+        // 6. Under cr.blocked=true: media -> trip -> off must immediately hide rw_media with priority
         fakeCr.blocked = true;
         setCalls.length = 0;
         pixelCalls.length = 0;
@@ -11610,8 +11616,8 @@ function inBox(x, y, box) {
         r.render(mkModel(7, 'Song C'), baseS, 12100); // off (priority hide)
         assert.strictEqual(r._rwBlockedPending, false, 'off must clear blockedPending');
         assert.strictEqual(r._rwTargetPage, 'off');
-        assert.ok(setCalls.some((s) => s.ref === rwRef && s.opts && s.opts.visible === false), 'off must hide right_widget immediately even while blocked');
-        assert.strictEqual(pixelCalls.filter((c) => c.ref === rwRef).length, 0, 'off must not upload stale trip frame');
+        assert.ok(setCalls.some((s) => s.ref === rwMediaRef && s.opts && s.opts.visible === false), 'off must hide rw_media immediately even while blocked');
+        assert.strictEqual(pixelCalls.filter((c) => c.ref === rwTripRef).length, 0, 'off must not upload stale trip frame');
         r.close();
     });
 
@@ -12595,14 +12601,14 @@ function inBox(x, y, box) {
         assert(r._gpuTexts.corner_right_tag && r._gpuTexts.corner_right_tag.visible, 'corner_right_tag GPU text must be active');
         assert(r._activeGpuFontCount() <= 8, 'active GPU font slots must respect <=8 ceiling, got ' + r._activeGpuFontCount());
 
-        // 4b. tpms -> off -> media (no backdrop): direct union rect upload must be byte-for-byte identical to canvas!
+        // 4b. tpms -> off -> media (no backdrop): rw_media framebuffer must be byte-for-byte identical to canvas!
         r.render(mkModel(1, 'Short Title', 30, 1), baseS, 10500); // off
         assert.strictEqual(r._rwDeliveredPage, 'off');
         fakeCr.pixelCalls.length = 0;
         r.render(mkModel(2, 'Short Title', 30, 1), baseS, 11000); // media (no backdrop)
-        const rwRef = r.layers.right_widget.ref;
+        const rwRef = r.layers.rw_media.ref;
         const rwFb = fakeCr.fbByRef.get(rwRef);
-        const rwCvBuf = Buffer.from(r.layers.right_widget.cv.d.buffer, r.layers.right_widget.cv.d.byteOffset, r.layers.right_widget.cv.d.length);
+        const rwCvBuf = Buffer.from(r.layers.rw_media.cv.d.buffer, r.layers.rw_media.cv.d.byteOffset, r.layers.rw_media.cv.d.length);
         assert.ok(rwFb.equals(rwCvBuf), 'tpms -> off -> media reconstructed framebuffer must equal canvas byte-for-byte (zero stale pixels!)');
         assert(r._gpuTexts.media_remain && r._gpuTexts.media_remain.visible, 'media_remain GPU text must be active when playing');
 
@@ -12630,22 +12636,22 @@ function inBox(x, y, box) {
         r.renderMediaFast(mkModel(2, longC, 1, 3).telemetry.media, baseS, 20600);
         assert(r._mediaTitleThrottle.dispTitle === longC, 'real track boundary change must bypass 1500ms lyric throttle immediately');
 
-        // 4f. 31s prevBuf & 61s l.cv reclaim + safe pre-textWidth restore on off -> media!
+        // 4f. C058-R1: rw_media preserves prevBuf & shared cv across hidden periods for 0 B visible_flip,
+        // while deferred marquee handoff still works cleanly on off -> media with a new scrolling title!
         r.render(mkModel(1, longC, 2, 3), baseS, 21000); // off
-        r.layers.right_widget._hiddenSinceMs = 21000;
+        r.layers.rw_media._hiddenSinceMs = 21000;
         r._lastPrevBufReclaimAt = 0;
         r._reclaimHiddenPrevBufs(52000); // +31s
-        assert.strictEqual(r.layers.right_widget.prevBuf, null, '31s hidden must reclaim prevBuf');
-        assert.ok(r.layers.right_widget.cv, '31s hidden must still keep l.cv');
+        assert.ok(r.layers.rw_media.prevBuf, 'rw_media keeps prevBuf across hidden periods for hot visible_flip');
+        assert.ok(r.layers.rw_media.cv, 'rw_media keeps shared cv');
         r._lastPrevBufReclaimAt = 0;
         r._reclaimHiddenPrevBufs(82000); // +61s
-        assert.strictEqual(r.layers.right_widget.cv, null, '61s hidden must reclaim whitelisted l.cv even after prevBuf was cleared at 31s');
-        // Reshowing media after 61s reclaim must restore l.cv BEFORE computeTitleMarquee(lRw.cv, ...) without throwing!
-        // Because we switched off -> media with a NEW scrolling title, frame 1 defers GPU marquee (static title drawn);
+        assert.ok(r.layers.rw_media.cv, 'rw_media keeps shared cv at 61s');
+        // Reshowing media with a NEW scrolling title: frame 1 defers GPU marquee (static title drawn);
         // frame 2 clears static title background and reveals GPU marquee!
         const longD = 'New Scrolling Track After Reclaim Exceeding Card Width Easily 444';
         r.render(mkModel(2, longD, 3, 4), baseS, 83000);
-        assert.ok(r.layers.right_widget.cv, 'off -> media after 61s reclaim must restore l.cv before measuring textWidth');
+        assert.ok(r.layers.rw_media.cv, 'off -> media must have valid l.cv before measuring textWidth');
         assert.strictEqual(r._rwDeliveredPage, 'media');
         assert.ok(r._marqueeDeferred, 'off -> media with new scrolling title must defer GPU marquee on frame 1');
         assert.strictEqual(r._marqueeGpu && r._marqueeGpu.visible, false, 'GPU marquee must stay hidden on frame 1');
@@ -12659,7 +12665,7 @@ function inBox(x, y, box) {
         const prevTexKey = r._marqueeGpu.titleTexKey;
         const prevTexUps = r.marqueeStats.texUploads;
         fakeCr.failNextPixels = true;
-        const okFail = r._syncMarqueeGpu({ x: 1260, y: 370, w: 400, h: 56 }, { text: 'Brand New Fail Title Exceeding Width 999999999999999999', size: 32, textW: 800, overflow: 400, offsetPx: 0, scrolling: true }, 'en|32|FailTitle', r.layers.right_widget);
+        const okFail = r._syncMarqueeGpu({ x: 1260, y: 370, w: 400, h: 56 }, { text: 'Brand New Fail Title Exceeding Width 999999999999999999', size: 32, textW: 800, overflow: 400, offsetPx: 0, scrolling: true }, 'en|32|FailTitle', r.layers.rw_media);
         assert.strictEqual(okFail, false, 'failed cr.pixels on marquee asset must return false');
         assert.strictEqual(r._marqueeGpu.titleTexKey, prevTexKey, 'failed cr.pixels must NOT advance titleTexKey');
         assert.strictEqual(r.marqueeStats.texUploads, prevTexUps, 'failed cr.pixels must NOT increment texUploads');
@@ -12698,29 +12704,33 @@ function inBox(x, y, box) {
         const fbAfterRetryFast = Buffer.from(fakeCr.fbByRef.get(rwRef));
         assert(alphaDiff(fbAfterFailFast, fbAfterRetryFast) > 100, 'renderMediaFast() retry MUST clear static fallback title from right_widget base');
 
-        // 4h. T073 P1-2: off -> media with right_widget pixels=false MUST keep media_remain & media_prog hidden, then recover!
+        // 4h. T073 P1-2: off -> media with rw_media pixels=false MUST keep media_remain & media_prog hidden, then recover!
         r.render(mkModel(1, 'Short', 10, 7), baseS, 86000); // off
         fakeCr.failNextPixels = true;
         fakeCr.failNextPixelsRef = rwRef;
-        r.render(mkModel(2, 'Short', 11, 7), baseS, 86200); // right_widget rejected
+        r.render(mkModel(2, 'Short', 11, 7), baseS, 86200); // rw_media rejected
         assert.strictEqual(r._rwDeliveredPage, 'off', 'rejected off->media must keep delivered=off');
-        assert.strictEqual(r.layers.right_widget.visible, false, 'rejected right_widget must stay hidden');
+        assert.strictEqual(r.layers.rw_media.visible, false, 'rejected rw_media must stay hidden');
         const remainSlotAfterRefuse = r._gpuTextSlots && r._gpuTextSlots.media_remain;
-        assert.strictEqual(Boolean(remainSlotAfterRefuse && remainSlotAfterRefuse.visible), false, 'rejected right_widget must NOT show orphan media_remain');
-        assert.strictEqual(Boolean(r._mediaProgGpu && r._mediaProgGpu.visible), false, 'rejected right_widget must NOT show orphan media_prog');
-        // Next frame succeeds -> right_widget and media_remain recover cleanly
+        assert.strictEqual(Boolean(remainSlotAfterRefuse && remainSlotAfterRefuse.visible), false, 'rejected rw_media must NOT show orphan media_remain');
+        assert.strictEqual(Boolean(r._mediaProgGpu && r._mediaProgGpu.visible), false, 'rejected rw_media must NOT show orphan media_prog');
+        // Next frame succeeds -> rw_media and media_remain recover cleanly
         r.render(mkModel(2, 'Short', 12, 7), baseS, 86400);
         assert.strictEqual(r._rwDeliveredPage, 'media');
-        assert.strictEqual(r.layers.right_widget.visible, true);
+        assert.strictEqual(r.layers.rw_media.visible, true);
 
-        // 4i. T073: renderMediaFast toggling mediaBackdrop off -> on then switching to trip MUST leave 0 alpha ghost residual!
+        // 4i. T073: renderMediaFast toggling mediaBackdrop off -> on then switching to trip MUST hide rw_backdrop & leave 0 alpha ghost residual!
         const bdOffS = Object.assign({}, baseS, { mediaBackdrop: false });
         const bdOnS = Object.assign({}, baseS, { mediaBackdrop: true });
         r.render(mkModel(2, 'Short', 13, 7), bdOffS, 87000);
         r.renderMediaFast(mkModel(2, 'Short', 14, 7).telemetry.media, bdOnS, 87200);
+        assert.strictEqual(r.layers.rw_backdrop.visible, true, 'renderMediaFast backdrop toggle on must show rw_backdrop');
         r.render(mkModel(3, 'Short', 15, 7), bdOnS, 87400); // trip
-        const fbTripAfterBd = fakeCr.fbByRef.get(rwRef);
-        const cvTripAfterBd = Buffer.from(r.layers.right_widget.cv.d.buffer, r.layers.right_widget.cv.d.byteOffset, r.layers.right_widget.cv.d.length);
+        assert.strictEqual(r.layers.rw_backdrop.visible, false, 'switching to trip must hide rw_backdrop');
+        assert.strictEqual(r.layers.rw_media.visible, false, 'switching to trip must hide rw_media');
+        assert.strictEqual(r.layers.rw_trip.visible, true, 'switching to trip must show rw_trip');
+        const fbTripAfterBd = fakeCr.fbByRef.get(r.layers.rw_trip.ref);
+        const cvTripAfterBd = Buffer.from(r.layers.rw_trip.cv.d.buffer, r.layers.rw_trip.cv.d.byteOffset, r.layers.rw_trip.cv.d.length);
         assert.strictEqual(alphaDiff(fbTripAfterBd, cvTripAfterBd), 0, 'renderMediaFast backdrop toggle + trip switch must have 0 alpha ghost residual');
 
         // 4j. T073 Diag: rwHistory records backdrop & viaDrain
@@ -12849,7 +12859,7 @@ function inBox(x, y, box) {
         rF.render(fullSlotM(0, 3), fullSlotS, 1000); // tpms
         rF.render(fullSlotM(2, 3), fullSlotS, 1200); // media (8 font slots full -> media_remain must fall back cleanly to CPU)
         assert.strictEqual(rF._activeGpuFontCount(), 8, '8 GPU font slots must be full');
-        const rwRefF = rF.layers.right_widget.ref;
+        const rwRefF = rF.layers.rw_media.ref;
         let paintCalls = 0;
         const origPaintMedia = rF._paintRightMedia.bind(rF);
         rF._paintRightMedia = function () { paintCalls++; return origPaintMedia.apply(this, arguments); };
@@ -13187,6 +13197,480 @@ function inBox(x, y, box) {
             assert.strictEqual(s2.listenerCount('drain'), 1, 'close() must detach drain listener from sock2');
         } finally {
             netMod.connect = origNetConnect;
+        }
+    });
+
+    await test('C058-R1 Batch A: BcStateStore isolation, zero re-entrancy, 134x130 backdrop, 0 B visible_flip, disconnect drop & rw_aux reclaim', async () => {
+        const { BcStateStore } = require(path.join(APP_DIR, 'bc_state_store'));
+        const { OverlayRenderer } = require(path.join(APP_DIR, 'overlay_renderer'));
+        const { buildStockBackdrop } = require(path.join(APP_DIR, 'image_decode'));
+        const EventEmitter = require('events');
+
+        // 1. BcStateStore isolated file + debounced async atomic write + flushSync + zero settings.json touch
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-c058a-'));
+        try {
+            const store = new BcStateStore({ dataDir: tmpDir, debounceMs: 80 });
+            store.loadSync();
+            assert.strictEqual(store.getPage(0, false), '');
+            store.setPage(0, false, 'trip');
+            store.setPage(2, true, 'tpms');
+            assert.strictEqual(store.getPage(0, false), 'trip');
+            assert.strictEqual(store.getPage(2, true), 'tpms');
+            assert.strictEqual(store.setPage(0, false, 'trip'), false, 'unchanged page must be a no-op');
+            assert.strictEqual(store.setPage(0, false, 'charging'), false, 'temporary page must be rejected');
+            store.flushSync();
+            const reload = new BcStateStore({ dataDir: tmpDir });
+            reload.loadSync();
+            assert.strictEqual(reload.getPage(0, false), 'trip');
+            assert.strictEqual(reload.getPage(2, true), 'tpms');
+            assert.strictEqual(fs.existsSync(path.join(tmpDir, 'settings.json')), false, 'BcStateStore must never write settings.json');
+            store.stop();
+        } finally {
+            try { fs.unlinkSync(path.join(tmpDir, 'bc_last_page.json')); } catch (e) {}
+            try { fs.rmdirSync(tmpDir); } catch (e) {}
+        }
+
+        // 2. buildStockBackdrop 134x130 world-coordinate scaling matches 536x520 wing geometry
+        const cov = { id: 'cov1', w: 176, h: 176, d: Buffer.alloc(176 * 176 * 4) };
+        for (let i = 0; i < cov.d.length; i += 4) { cov.d[i] = 30; cov.d[i + 1] = 140; cov.d[i + 2] = 240; cov.d[i + 3] = 255; }
+        const bgSmall = buildStockBackdrop(cov, 134, 130, { ox: 1244, oy: 88, dispW: 536, dispH: 520, vx: 220, vy: 274 });
+        assert.strictEqual(bgSmall.length, 134 * 130 * 4, '134x130 backdrop must be 69680 bytes (68 KB)');
+        const midOff = (65 * 134 + 88) * 4;
+        assert(bgSmall[midOff + 3] > 0 && bgSmall[midOff + 2] > bgSmall[midOff], '134x130 backdrop must cover right wing with album tint');
+
+        // 3. Layer split: hot media -> trip -> tpms -> media is 0 B visible_flip, onStableBcPage non-reentrant,
+        //    disconnected drops hidden rw_* layers, rw_aux 61s reclaim drops via cr.drop
+        class C058FakeCR extends EventEmitter {
+            constructor() {
+                super();
+                this.nextRef = 1;
+                this.pixelCalls = [];
+                this.setCalls = [];
+                this.dropCalls = [];
+                this.imgCalls = [];
+                this.layers = new Map();
+                this.blocked = false;
+                this.ready = true;
+                this.hostLayers = true;
+                this.hostMask = true;
+                this.texts = false;
+            }
+            connect() { this.emit('ready'); }
+            close() {}
+            image(opts) {
+                const ref = this.nextRef++;
+                this.imgCalls.push(Object.assign({ ref }, opts));
+                this.layers.set(ref, { have: false, opts });
+                return ref;
+            }
+            effect() { return 0; }
+            set(ref, opts) { this.setCalls.push({ ref, opts: Object.assign({}, opts) }); }
+            drop(ref) { this.dropCalls.push(ref); this.layers.delete(ref); }
+            pixels(ref, rects, buf) {
+                const l = this.layers.get(ref);
+                if (l) l.have = true;
+                this.pixelCalls.push({ ref, bytes: buf.length, rects });
+                return true;
+            }
+        }
+        const cr = new C058FakeCR();
+        const r = new OverlayRenderer({ ClusterRender: function () { return cr; }, allowPanel: true });
+        r.connect();
+        let cbDepth = -1;
+        let cbPages = [];
+        r.onStableBcPage = (pg) => {
+            cbDepth = r._renderDepth;
+            cbPages.push(pg);
+        };
+        const mkM = (bcStep, charging) => ({
+            units: { system: 'metric', tempUnit: 'C', speedUnit: 'kmh', distUnit: 'km', fuelEffUnit: 'l_100km', evEffUnit: 'kwh_100km', pressUnit: 'bar' },
+            profile: { vehicleType: 'ice', isEv: false, mode: 'gas_warm', isCold: false },
+            efficiency: { fuelLPer100km: 7.5, fuelBarLPer100km: 7.5 },
+            telemetry: {
+                speedKmh: 50, rpm: 1800, stage: 'D', gear: 3, oilTempC: 90, coolantTempC: 90,
+                media: { active: true, playing: true, title: 'Track One', artist: 'Artist', cover: cov, coverRev: 1, totalSec: 200, elapsedSec: 40, remainSec: 160, frac: 0.2, bcStep },
+                charging: charging ? { active: true, finishTimeText: '22:00', remainText: '1h', chargeKw: 3.6 } : { active: false },
+            },
+        });
+        const s = { enabled: true, displayTarget: 'cluster', mapHostMode: 'fullview_dials', widgetMedia: true, widgetTrip: true, widgetTpms: true, mediaBackdrop: true };
+
+        // Cold first paint for media, trip, tpms
+        r.render(mkM(0, false), s, 1000); // media
+        const bgImg = cr.imgCalls.find((c) => c.ref === r.layers.rw_backdrop.ref);
+        assert.strictEqual(bgImg.iw, 134, 'rw_backdrop must use 134px texture width');
+        assert.strictEqual(bgImg.ih, 130, 'rw_backdrop must use 130px texture height');
+        assert.strictEqual(bgImg.w, 536, 'rw_backdrop must GPU-upscale to 536px');
+        assert.strictEqual(bgImg.h, 520, 'rw_backdrop must GPU-upscale to 520px');
+        r.render(mkM(1, false), s, 1500); // trip
+        r.render(mkM(2, false), s, 2000); // tpms
+        assert.strictEqual(r.layers.rw_media.cv, r.layers.rw_trip.cv, 'rw_media and rw_trip must share 1 Canvas(432,408)');
+        assert.strictEqual(r.layers.rw_trip.cv, r.layers.rw_tpms.cv, 'rw_trip and rw_tpms must share 1 Canvas(432,408)');
+        assert.strictEqual(r.layers.rw_media.cv.w, 432);
+        assert.strictEqual(r.layers.rw_media.cv.h, 408);
+        assert.deepStrictEqual(cbPages, ['trip', 'tpms'], 'onStableBcPage must fire for each stable BC step');
+
+        // Hot roundtrip: tpms -> media -> trip -> tpms must upload 0 bytes (pure visible_flip!)
+        cr.pixelCalls.length = 0;
+        r.render(mkM(4, false), s, 2500); // media (hot)
+        r.render(mkM(5, false), s, 3000); // trip (hot)
+        r.render(mkM(6, false), s, 3500); // tpms (hot)
+        const rwRefs = new Set([r.layers.rw_backdrop.ref, r.layers.rw_media.ref, r.layers.rw_trip.ref, r.layers.rw_tpms.ref]);
+        const hotRwBytes = cr.pixelCalls.filter((c) => rwRefs.has(c.ref)).reduce((acc, c) => acc + c.bytes, 0);
+        assert.strictEqual(hotRwBytes, 0, 'hot media/trip/tpms BC switches must upload 0 bytes (visible_flip), got ' + hotRwBytes);
+        const hist = r.lastSummary.rwDiag.history;
+        assert.strictEqual(hist[hist.length - 1].switchMode, 'visible_flip', 'hot switch must record switchMode=visible_flip');
+        assert.strictEqual(hist[hist.length - 1].reentrant, false, 'switch must record reentrant=false');
+
+        // rw_aux 61s hidden reclaim drops via cr.drop while keeping rw_tpms hot
+        r.render(mkM(6, true), s, 4000); // charging -> rw_aux
+        assert.ok(r.layers.rw_aux && r.layers.rw_aux.visible, 'charging must render on rw_aux');
+        const auxRef = r.layers.rw_aux.ref;
+        r.render(mkM(6, false), s, 4500); // back to tpms
+        assert.strictEqual(r.layers.rw_aux.visible, false);
+        r.layers.rw_aux._hiddenSinceMs = 4500;
+        r._lastPrevBufReclaimAt = 0;
+        r._reclaimHiddenPrevBufs(66000); // +61.5s
+        assert.strictEqual(r.layers.rw_aux, undefined, 'rw_aux hidden >60s must be dropped');
+        assert.ok(cr.dropCalls.indexOf(auxRef) >= 0, 'rw_aux reclaim must call cr.drop');
+        assert.ok(r.layers.rw_media && r.layers.rw_media.prevBuf, 'rw_media must stay warm across rw_aux reclaim');
+
+        // disconnected drops all hidden rw_* layers (keeping only visible rw_tpms)
+        cr.dropCalls.length = 0;
+        const hiddenMediaRef = r.layers.rw_media.ref;
+        const hiddenTripRef = r.layers.rw_trip.ref;
+        const hiddenBgRef = r.layers.rw_backdrop.ref;
+        const visibleTpmsRef = r.layers.rw_tpms.ref;
+        cr.emit('disconnected');
+        assert.ok(cr.dropCalls.indexOf(hiddenMediaRef) >= 0, 'disconnected must drop hidden rw_media');
+        assert.ok(cr.dropCalls.indexOf(hiddenTripRef) >= 0, 'disconnected must drop hidden rw_trip');
+        assert.ok(cr.dropCalls.indexOf(hiddenBgRef) >= 0, 'disconnected must drop hidden rw_backdrop');
+        assert.strictEqual(cr.dropCalls.indexOf(visibleTpmsRef), -1, 'disconnected must keep visible rw_tpms for minimal _replay');
+        r.close();
+    });
+
+    await test('C058-R1 Batch C: isComfortPlusDriveMode, mClusterSportPolicy migration, m_normal/m_bracket lockstep shift & layout overrides', () => {
+        const { isComfortPlusDriveMode } = require(path.join(APP_DIR, 'signals'));
+        const { migrateLaneSettings } = require(path.join(APP_DIR, 'driver_profile'));
+        const { OverlayRenderer } = require(path.join(APP_DIR, 'overlay_renderer'));
+        const { M_BRACKET_DEFAULT_OFFSET } = require(path.join(APP_DIR, 'image_decode'));
+
+        // 1. Official BMW 12218 enum COMFORT_PLUS=5 strictly distinct from COMFORT=4, COMFORT_INDIVIDUAL=6, ADAPTIVE=10
+        assert.strictEqual(isComfortPlusDriveMode(5), true);
+        assert.strictEqual(isComfortPlusDriveMode('5'), true);
+        assert.strictEqual(isComfortPlusDriveMode('COMFORT_PLUS'), true);
+        assert.strictEqual(isComfortPlusDriveMode('comfort_plus'), true);
+        assert.strictEqual(isComfortPlusDriveMode(4), false, 'COMFORT=4 must NOT trigger Comfort+');
+        assert.strictEqual(isComfortPlusDriveMode('COMFORT'), false);
+        assert.strictEqual(isComfortPlusDriveMode(6), false, 'COMFORT_INDIVIDUAL=6 must NOT trigger Comfort+');
+        assert.strictEqual(isComfortPlusDriveMode(10), false, 'ADAPTIVE=10 must NOT trigger Comfort+');
+        assert.strictEqual(isComfortPlusDriveMode(null), false);
+
+        // 2. Legacy mClusterYieldSM=true migrates to mClusterSportPolicy='yield_panel'
+        const mig = { mClusterMode: true, mClusterYieldSM: true };
+        assert.strictEqual(migrateLaneSettings(mig), true);
+        assert.strictEqual(mig.mClusterSportPolicy, 'yield_panel');
+
+        // 3. mLayoutMode transitions + lockstep shift (x+w<=1900, y+h<=644) + solid backing on trip/tpms in m_bracket
+        const tmpLayDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-c058c-'));
+        const layFile = path.join(tmpLayDir, 'cockpit_layout.json');
+        try {
+            const r = new OverlayRenderer({ allowPanel: true, layoutPath: layFile });
+            const mkM = (driveMode, driveModeRaw, bcStep) => ({
+                units: { system: 'metric', tempUnit: 'C', speedUnit: 'kmh', distUnit: 'km', fuelEffUnit: 'l_100km', evEffUnit: 'kwh_100km', pressUnit: 'bar' },
+                profile: { vehicleType: 'ice', isEv: false, mode: 'gas_warm', isCold: false },
+                efficiency: { fuelLPer100km: 8.2, fuelBarLPer100km: 8.2 },
+                telemetry: {
+                    speedKmh: 60, rpm: 2200, stage: 'D', gear: 4, driveMode, driveModeRaw,
+                    oilTempC: 92, coolantTempC: 90,
+                    media: { active: true, playing: true, title: 'M Track Song', artist: 'Artist', totalSec: 180, elapsedSec: 30, remainSec: 150, frac: 0.16, bcStep },
+                },
+            });
+            const sBase = { enabled: true, displayTarget: 'cluster', mapHostMode: 'fullview_dials', mClusterMode: true, mClusterSportPolicy: 'bracket_sport', widgetMedia: true, widgetTrip: true, widgetTpms: true, mediaBackdrop: true };
+
+            // Comfort (4) -> m_normal, no shift
+            r.render(mkM('comfort', 4, 0), sBase, 1000);
+            assert.strictEqual(r.lastSummary.mLayoutMode, 'm_normal');
+            assert.strictEqual(r.lastSummary.driveModeRaw, 4);
+            assert.strictEqual(r.layers.rw_backdrop.rect.x, 1244);
+            assert.strictEqual(r.layers.rw_media.rect.x, 1252);
+
+            // Sport (1) with default bracket_sport -> m_bracket, shifted by +M_BRACKET_DEFAULT_OFFSET.dx, clamped <= 1900 & <= 644
+            r.render(mkM('sport', 1, 0), sBase, 2000);
+            assert.strictEqual(r.lastSummary.mLayoutMode, 'm_bracket');
+            assert.strictEqual(r.lastSummary.mPanelYield, false);
+            assert.strictEqual(r.layers.rw_backdrop.rect.x, 1244 + M_BRACKET_DEFAULT_OFFSET.dx);
+            assert.strictEqual(r.layers.rw_media.rect.x, 1244 + M_BRACKET_DEFAULT_OFFSET.dx + 8);
+            assert(r.layers.rw_backdrop.rect.x + r.layers.rw_backdrop.rect.w <= 1900, 'm_bracket backdrop must stay <= 1900');
+            assert(r.layers.rw_media.rect.y + r.layers.rw_media.rect.h <= 644, 'm_bracket foreground must stay <= 644');
+
+            // Trip page in m_bracket enables solid backing on rw_backdrop (visible=true, alpha >= 200 inside wing)
+            r.render(mkM('sport', 1, 1), sBase, 2500);
+            assert.strictEqual(r.lastSummary.rightWidgetPage, 'trip');
+            assert.strictEqual(r.layers.rw_backdrop.visible, true, 'm_bracket trip must enable high-opacity solid wing backing');
+            assert.strictEqual(r.layers.rw_trip.rect.x, 1244 + M_BRACKET_DEFAULT_OFFSET.dx + 8);
+            const bgCv = r.layers.rw_backdrop.cv;
+            let solidPx = 0;
+            for (let i = 3; i < bgCv.d.length; i += 4) if (bgCv.d[i] >= 200) solidPx++;
+            assert(solidPx > 200, 'm_bracket solid backing must have opaque pixels, got ' + solidPx);
+
+            // Comfort+ (5) triggers m_bracket ONLY under bracket_comfort_plus (NOT under bracket_sport, and Comfort=4 never triggers it!)
+            r.render(mkM('comfort', 5, 0), sBase, 3000);
+            assert.strictEqual(r.lastSummary.mLayoutMode, 'm_normal', 'bracket_sport must keep Comfort+ in m_normal');
+            r.render(mkM('comfort', 5, 0), Object.assign({}, sBase, { mClusterSportPolicy: 'bracket_comfort_plus' }), 3500);
+            assert.strictEqual(r.lastSummary.mLayoutMode, 'm_bracket', 'bracket_comfort_plus must enter m_bracket on Comfort+ (5)');
+            r.render(mkM('comfort', 4, 0), Object.assign({}, sBase, { mClusterSportPolicy: 'bracket_comfort_plus' }), 4000);
+            assert.strictEqual(r.lastSummary.mLayoutMode, 'm_normal', 'bracket_comfort_plus must NOT trigger on standard Comfort (4)');
+
+            // Runtime cockpit_layout.json mCluster overrides work while right_widget stays locked
+            fs.writeFileSync(layFile, JSON.stringify({
+                widgets: { right_widget: { x: 100, y: 100 } },
+                mCluster: { mBracketOffsetX: 90, mBracketOffsetY: -10 },
+            }));
+            r.render(mkM('sport', 1, 0), sBase, 6000);
+            assert.strictEqual(r.layers.rw_backdrop.rect.x, 1244 + 90, 'mBracketOffsetX runtime override must shift rw_backdrop');
+            assert.strictEqual(r.layers.rw_backdrop.rect.y, 88 - 10, 'mBracketOffsetY runtime override must shift rw_backdrop');
+            r.close();
+        } finally {
+            try { fs.unlinkSync(layFile); } catch (e) {}
+            try { fs.rmdirSync(tmpLayDir); } catch (e) {}
+        }
+    });
+
+    await test('C058-T082 + gear_d baseline: GPU gear_d baseline=696, real Settings migration, BcStateStore races, reconnect reuse, dirty_diff & M geom hot reload', async () => {
+        const EventEmitter = require('events');
+        const { OverlayRenderer } = require(path.join(APP_DIR, 'overlay_renderer'));
+        const { BcStateStore } = require(path.join(APP_DIR, 'bc_state_store'));
+        const { migrateBootSettings } = require(path.join(APP_DIR, 'driver_profile'));
+
+        // 1. User bug: non-M GPU gear_d world baseline must match CPU _paintGearNextToD (650 + 46 = 696, NOT 682!)
+        class BaselineFakeCR extends EventEmitter {
+            constructor() {
+                super();
+                this.nextRef = 1;
+                this.texts = true;
+                this.hostLayers = true;
+                this.hostMask = true;
+                this.ready = true;
+                this.blocked = false;
+                this.layers = new Map();
+                this.textCalls = [];
+                this.pixelCalls = [];
+            }
+            connect() { this.emit('ready'); }
+            close() {}
+            font() { return this.nextRef++; }
+            text(opts) { const ref = this.nextRef++; this.textCalls.push(Object.assign({ ref }, opts)); return ref; }
+            setText() {}
+            image(opts) { const ref = this.nextRef++; this.layers.set(ref, { have: false, opts }); return ref; }
+            effect() { return 0; }
+            set() {}
+            drop(ref) { this.layers.delete(ref); }
+            pixels(ref, rects, buf) {
+                const l = this.layers.get(ref);
+                if (l) l.have = true;
+                this.pixelCalls.push({ ref, bytes: buf.length, rects });
+                return true;
+            }
+        }
+        const crG = new BaselineFakeCR();
+        const rG = new OverlayRenderer({ ClusterRender: function () { return crG; }, allowPanel: true });
+        rG.connect();
+        const mkStdM = (oilTempC, bcStep) => ({
+            units: { system: 'metric', tempUnit: 'C', speedUnit: 'kmh', distUnit: 'km', fuelEffUnit: 'l_100km', evEffUnit: 'kwh_100km', pressUnit: 'bar' },
+            profile: { vehicleType: 'ice', isEv: false, mode: 'gas_warm', isCold: false },
+            efficiency: { fuelLPer100km: 7.5, fuelBarLPer100km: 7.5 },
+            telemetry: {
+                speedKmh: 55, rpm: 1900, stage: 'D', program: 'D', gear: 4, driveMode: 'comfort', driveModeRaw: 4,
+                oilTempC, coolantTempC: 90,
+                media: { active: true, playing: true, title: 'Song', artist: 'Art', totalSec: 200, elapsedSec: 20, remainSec: 180, frac: 0.1, bcStep },
+            },
+        });
+        const sStd = { enabled: true, displayTarget: 'cluster', mapHostMode: 'fullview_dials', mClusterMode: false, gearDisplay: 'next_to_d', widgetMedia: true, widgetTrip: true, widgetTpms: true };
+        rG.render(mkStdM(90, 0), sStd, 1000);
+        const gdSlot = rG._gpuTexts && rG._gpuTexts.gear_d;
+        assert(gdSlot && gdSlot.visible, 'GPU gear_d slot must be active in non-M next_to_d mode');
+        const gdFont = rG._gpuFonts[gdSlot.fontKey];
+        assert(gdFont && gdFont.atlas, 'gear_d GPU font atlas must exist');
+        const worldBaseline = gdSlot.rect.y + gdFont.atlas.baselineY;
+        assert.strictEqual(worldBaseline, 650 + 46, 'non-M GPU gear_d baseline must match CPU (696), got ' + worldBaseline);
+        assert(gdSlot.rect.y > 650, 'non-M GPU gear_d rect.y must be shifted down from 650 to align baseline, got ' + gdSlot.rect.y);
+        assert(gdSlot.rect.y + gdSlot.rect.h <= 720, 'non-M GPU gear_d must stay inside 720px panel');
+        // T083 P3: Downward nudge parity (+10, +20, +24) between GPU and CPU while keeping y+h <= 720
+        const rGcpu = new OverlayRenderer({ allowPanel: true });
+        for (const [ny, expBase] of [[0, 696], [10, 706], [20, 716], [24, 716]]) {
+            const sNy = Object.assign({}, sStd, { gearNudgeY: ny });
+            rG.render(mkStdM(90, 0), sNy, 1050 + ny);
+            rGcpu.render(mkStdM(90, 0), sNy, 1050 + ny);
+            const gSl = rG._gpuTexts.gear_d;
+            const cLy = rGcpu.layers.gear_d;
+            assert.strictEqual(gSl.rect.y + gdFont.atlas.baselineY, expBase, 'GPU gear_d baseline at nudgeY=' + ny);
+            assert.strictEqual(cLy.rect.y + 46, expBase, 'CPU gear_d baseline at nudgeY=' + ny);
+            assert(gSl.rect.y + gSl.rect.h <= 720, 'GPU gear_d must stay <=720 at nudgeY=' + ny);
+            assert(cLy.rect.y + cLy.rect.h <= 720, 'CPU gear_d must stay <=720 at nudgeY=' + ny);
+        }
+        rGcpu.close();
+        rG.render(mkStdM(90, 0), sStd, 1100);
+
+        // 2. T082 P2-2: Dynamic return to cached rw_tpms with oil 90->91 must use dirty_diff (<20 KB, NOT 705 KB!),
+        //    and disconnect/reconnect with cr.layers.have===true must reuse replay baseline (0 B duplicate upload)
+        rG.render(mkStdM(90, 2), sStd, 1500); // cold tpms
+        rG.render(mkStdM(90, 0), sStd, 2000); // back to media
+        crG.pixelCalls.length = 0;
+        rG.render(mkStdM(91, 2), sStd, 2500); // return to tpms with 90->91 oil temp change
+        const tpmsRef = rG.layers.rw_tpms.ref;
+        const tpmsBytes = crG.pixelCalls.filter((c) => c.ref === tpmsRef).reduce((a, c) => a + c.bytes, 0);
+        assert(tpmsBytes > 0 && tpmsBytes < 20000, 'dynamic return to cached tpms (oil 90->91) must send small dirty_diff (<20 KB), got ' + tpmsBytes);
+        const hLast = rG.lastSummary.rwDiag.history[rG.lastSummary.rwDiag.history.length - 1];
+        assert.strictEqual(hLast.switchMode, 'dirty_diff', 'dynamic return must record switchMode=dirty_diff');
+
+        // Reconnect with same content -> 0 B duplicate upload because ClusterRender._replay already sent it
+        crG.emit('disconnected');
+        crG.emit('ready');
+        crG.pixelCalls.length = 0;
+        rG.render(mkStdM(91, 2), sStd, 3000);
+        assert.strictEqual(crG.pixelCalls.filter((c) => c.ref === tpmsRef).length, 0, 'reconnect with unchanged visible tpms must send 0 duplicate pixel uploads');
+        // Reconnect with changed content -> tiny dirty diff, not whole frame
+        rG.render(mkStdM(92, 2), sStd, 3500);
+        const postRecBytes = crG.pixelCalls.filter((c) => c.ref === tpmsRef).reduce((a, c) => a + c.bytes, 0);
+        assert(postRecBytes > 0 && postRecBytes < 20000, 'post-reconnect small update must send dirty diff (<20 KB), got ' + postRecBytes);
+        // Never skip an uncommitted layer (crLayer.have === false) on reconnect
+        crG.layers.get(tpmsRef).have = false;
+        crG.emit('disconnected');
+        crG.emit('ready');
+        assert.strictEqual(rG.layers.rw_tpms.prevBuf, null, 'uncommitted layer (have=false) must clear prevBuf on ready');
+        rG.close();
+
+        // 3. T082/T083 P1-2/P2-1: Real Settings-style disk file + shared migrateBootSettings(settings) across all paths
+        const appSpec = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'app.json'), 'utf8'));
+        const tmpSetDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-t083-set-'));
+        try {
+            const runBoot = (name, rawContent) => {
+                const fpath = path.join(tmpSetDir, name + '.json');
+                if (rawContent !== null) {
+                    fs.writeFileSync(fpath, typeof rawContent === 'string' ? rawContent : JSON.stringify(rawContent), 'utf8');
+                }
+                const values = {};
+                for (const item of appSpec.settings) values[item.key] = item.default;
+                try { if (fs.existsSync(fpath)) Object.assign(values, JSON.parse(fs.readFileSync(fpath, 'utf8'))); } catch (e) {}
+                let setCalls = 0;
+                const fakeSettings = {
+                    file: fpath,
+                    values,
+                    set(k, v) { setCalls++; values[k] = v; fs.writeFileSync(fpath, JSON.stringify(values, null, 1)); },
+                };
+                migrateBootSettings(fakeSettings);
+                return { values, setCalls, exists: fs.existsSync(fpath) };
+            };
+            const freshBoot = runBoot('fresh', null);
+            assert.strictEqual(freshBoot.values.mClusterSportPolicy, 'bracket_sport', 'fresh install must default to bracket_sport');
+            assert.strictEqual(freshBoot.setCalls, 0, 'fresh install must do 0 settings writes');
+            const upgTrue = runBoot('upg_true', { mClusterMode: true, mClusterYieldSM: true });
+            assert.strictEqual(upgTrue.values.mClusterSportPolicy, 'yield_panel', 'upgrade from legacy mClusterYieldSM=true must become yield_panel');
+            assert.strictEqual(upgTrue.values._mClusterPolicyV, 1);
+            const upgFalse = runBoot('upg_false', { mClusterMode: true, mClusterYieldSM: false });
+            assert.strictEqual(upgFalse.values.mClusterSportPolicy, 'bracket_sport', 'upgrade from legacy mClusterYieldSM=false must stay bracket_sport');
+            // Explicit bracket_comfort_plus WITHOUT _mClusterPolicyV + legacy mClusterYieldSM=true must NOT be clobbered!
+            const explicitNoVer = runBoot('explicit_nover', { mClusterMode: true, mClusterYieldSM: true, mClusterSportPolicy: 'bracket_comfort_plus' });
+            assert.strictEqual(explicitNoVer.values.mClusterSportPolicy, 'bracket_comfort_plus', 'explicit bracket_comfort_plus without _mClusterPolicyV must be preserved');
+            // Explicit re-selection to bracket_sport + restart must NEVER revert to yield_panel
+            const reselected = runBoot('reselected', Object.assign({}, upgTrue.values, { mClusterSportPolicy: 'bracket_sport' }));
+            assert.strictEqual(reselected.values.mClusterSportPolicy, 'bracket_sport', 'explicit re-selection + restart must persist bracket_sport');
+            // Corrupt file must not overwrite or crash
+            const corruptBoot = runBoot('corrupt', '{bad json');
+            assert.strictEqual(corruptBoot.values.mClusterSportPolicy, 'bracket_sport');
+            assert.strictEqual(corruptBoot.setCalls, 0);
+        } finally {
+            try { fs.readdirSync(tmpSetDir).forEach((f) => fs.unlinkSync(path.join(tmpSetDir, f))); } catch (e) {}
+            try { fs.rmdirSync(tmpSetDir); } catch (e) {}
+        }
+
+        // 4. T082 P2-1: BcStateStore in-flight write + stop() AND in-flight trip + tpms flushSync + late callback
+        const tmpBc = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-t082-bc-'));
+        const origWriteFile = fs.writeFile;
+        const origRenameSync = fs.renameSync;
+        try {
+            // 4a. In-flight trip + stop() must NOT lose file
+            let heldCb = null;
+            fs.writeFile = function (p, data, enc, cb) {
+                fs.writeFileSync(p, data, enc);
+                heldCb = cb;
+            };
+            const st1 = new BcStateStore({ dataDir: tmpBc, debounceMs: 0 });
+            st1.setPage(0, false, 'trip');
+            st1._writeAsync();
+            assert(heldCb, 'async write must be in-flight');
+            st1.stop();
+            heldCb(null); // late callback after stop()
+            const check1 = new BcStateStore({ dataDir: tmpBc });
+            assert.strictEqual(check1.getPage(0, false), 'trip', 'in-flight trip + stop() must persist trip on disk');
+
+            // 4b. In-flight media -> user picks tpms -> flushSync -> user picks trip before callback ->
+            //     late media callback must NOT overwrite tpms AND must reschedule save for trip!
+            heldCb = null;
+            const st2 = new BcStateStore({ dataDir: tmpBc, debounceMs: 15 });
+            st2.setPage(0, false, 'media');
+            st2._writeAsync();
+            assert(heldCb, 'media write must be in-flight');
+            st2.setPage(0, false, 'tpms');
+            st2.flushSync();
+            st2.setPage(0, false, 'trip');
+            fs.writeFile = origWriteFile;
+            heldCb(null); // stale media callback arrives late -> unlinks tmp AND schedules trip save
+            const check2a = new BcStateStore({ dataDir: tmpBc });
+            assert.strictEqual(check2a.getPage(0, false), 'tpms', 'stale async callback must NOT overwrite newer flushSync commit');
+            await new Promise((res) => setTimeout(res, 80));
+            const check2b = new BcStateStore({ dataDir: tmpBc });
+            assert.strictEqual(check2b.getPage(0, false), 'trip', 'new page selected after flushSync during in-flight write must reschedule and persist');
+            assert.strictEqual(st2._committedGen, st2._changeGen, 'rescheduled write must converge committedGen === changeGen');
+            st2.stop();
+
+            // 4c. renameSync failure keeps store dirty (_committedGen < _changeGen)
+            fs.writeFile = origWriteFile;
+            fs.renameSync = () => { throw new Error('EIO'); };
+            const st3 = new BcStateStore({ dataDir: tmpBc, debounceMs: 0 });
+            st3.setPage(0, false, 'media');
+            assert.strictEqual(st3.flushSync(), false);
+            assert(st3._committedGen < st3._changeGen, 'failed renameSync must preserve dirty generation');
+            fs.renameSync = origRenameSync;
+            assert.strictEqual(st3.flushSync(), true, 'retry after renameSync recovers must succeed');
+            st3.stop();
+        } finally {
+            fs.writeFile = origWriteFile;
+            fs.renameSync = origRenameSync;
+            try { fs.readdirSync(tmpBc).forEach((f) => fs.unlinkSync(path.join(tmpBc, f))); } catch (e) {}
+            try { fs.rmdirSync(tmpBc); } catch (e) {}
+        }
+
+        // 5. T082 P2-3: Second hot update to custom mBracketWingGeom must invalidate rw_backdrop & module cache
+        const tmpGeomDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-t082-geom-'));
+        const layPath = path.join(tmpGeomDir, 'cockpit_layout.json');
+        try {
+            const mkGeom = (bottomY, outerShift) => ({
+                top: [[1410, 118], [1725, 178]],
+                handleBottom: [[1410, 118], [1464, 188]],
+                outer: [[178, 1725 + outerShift], [bottomY, 1678 + outerShift]],
+                inner: [[188, 1464], [bottomY, 1436]],
+                bottomY,
+            });
+            fs.writeFileSync(layPath, JSON.stringify({ mCluster: { mBracketWingGeom: mkGeom(580, 0) } }));
+            const rM = new OverlayRenderer({ allowPanel: true, layoutPath: layPath });
+            const sM = { enabled: true, displayTarget: 'cluster', mapHostMode: 'fullview_dials', mClusterMode: true, mClusterSportPolicy: 'bracket_sport', widgetMedia: true, widgetTrip: true, mediaBackdrop: true };
+            const mSport = mkStdM(90, 1); // trip (solid backing)
+            mSport.telemetry.driveMode = 'sport';
+            mSport.telemetry.driveModeRaw = 1;
+            rM.render(mSport, sM, 1000);
+            const buf1 = Buffer.from(rM.layers.rw_backdrop.cv.d);
+            // Update geometry with new bottomY & outerShift -> must recompute backdrop!
+            fs.writeFileSync(layPath, JSON.stringify({ mCluster: { mBracketWingGeom: mkGeom(520, -40) } }));
+            const nextMtime = new Date(Date.now() + 2000);
+            fs.utimesSync(layPath, nextMtime, nextMtime);
+            rM.render(mSport, sM, 5000);
+            const buf2 = Buffer.from(rM.layers.rw_backdrop.cv.d);
+            assert.strictEqual(buf1.equals(buf2), false, 'second custom mBracketWingGeom hot update must invalidate rw_backdrop cache');
+            rM.close();
+        } finally {
+            try { fs.unlinkSync(layPath); } catch (e) {}
+            try { fs.rmdirSync(tmpGeomDir); } catch (e) {}
         }
     });
 

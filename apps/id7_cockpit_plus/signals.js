@@ -252,6 +252,19 @@ function isMSportBracketDriveMode(raw) {
     return /^(SPORT_?EXPERT|SPORT_?PLUS|PHEV_SPORT_PLUS|M_?SPORT|M_?TRACK|TRACK|M1|M2|MDM|BOOST)/.test(u);
 }
 
+function isComfortPlusDriveMode(raw) {
+    let v = raw;
+    if (typeof v === 'string' && /^\d+$/.test(v.trim())) v = Number(v.trim());
+    if (typeof v === 'number') {
+        // Official BMW 12218 FES ActualValueModeDrivingExperience2:
+        //   4 = COMFORT, 5 = COMFORT_PLUS (strictly distinct), 6 = COMFORT_INDIVIDUAL, 10 = ADAPTIVE
+        return v === 5;
+    }
+    if (typeof v !== 'string') return false;
+    const u = v.trim().toUpperCase();
+    return u === 'COMFORT_PLUS' || u === 'COMFORT+';
+}
+
 function pad2(n) {
     const v = Math.max(0, Math.min(99, Math.round(n)));
     return v < 10 ? ('0' + v) : String(v);
@@ -3998,6 +4011,7 @@ class SignalHub {
             rpm: l.rpm !== undefined ? l.rpm : 0,
             mdriveActive: Boolean(l.mdriveActive),
             mSportBracketActive: Boolean(l.mSportBracketActive),
+            comfortPlusActive: isComfortPlusDriveMode(l.driveModeRaw),
             driveModeRaw: l.driveModeRaw !== undefined ? l.driveModeRaw : null,
             gear: gear !== undefined ? gear : null,
             stage: l.stage || null,
@@ -4142,5 +4156,5 @@ module.exports = {
     calcCarClockOffsetMin, calcFullLocalDateOffsetMin, calcAutoTimeOffsetMin, calcKombiShowTimeOffsetMin, parseHmiTimeZoneOffsetMin,
     computeFrictionBrake, computeChargingState, computeIceBatteryCharge, decodeIceStartReason,
     decodeDscPressure, decodeDscPedal, decodeDscRegen, bcToL100, bcEvToKmPerKwh, decodeResetOption, decodeResetLogicData,
-    flagActive, gearOf, stageOf, selectionOf, programOf, driveModeOf,
+    flagActive, gearOf, stageOf, selectionOf, programOf, driveModeOf, isMSportBracketDriveMode, isComfortPlusDriveMode,
 };

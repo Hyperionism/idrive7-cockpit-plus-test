@@ -6,7 +6,7 @@
 
 **Bring CarPlay / Android Auto maps, junction views, and key vehicle telemetry to the stock KOMBI4 cluster and HUD**
 
-[![Version](https://img.shields.io/badge/version-v0.10.9-2b7fff?style=flat-square)](docs/releases/v0.10.9.md)
+[![Version](https://img.shields.io/badge/version-v0.10.10-2b7fff?style=flat-square)](docs/releases/v0.10.10.md)
 [![Platform](https://img.shields.io/badge/BMW%20iDrive%207-MGU%20%7C%20KOMBI4%20%7C%20HUD-1e293b?style=flat-square)](#compatibility)
 [![Steering](https://img.shields.io/badge/Vehicles-LHD%20%26%20RHD-1e293b?style=flat-square)](#compatibility)
 [![License](https://img.shields.io/badge/license-GPL--3.0-475569?style=flat-square)](LICENSE)
@@ -124,8 +124,8 @@
 
 - **Never uninstall `mgu-store` or `mgu-deploy`**: Removing these base components removes the store interface and requires recovery over SSH or USB.
 - **Avoid competing overlay plugins**: Do not install other cluster/HUD map overlay or card enhancement plugins alongside Cockpit+. Multiple tools sharing the same display slot can cause ghost artifacts, flicker, or layout conflicts.
-- **Keep component versions matched**: Do not mix builds across releases. `v0.10.6` expects `cockpit-fullview 1.2.24`, `waze-on-cluster 2.9.15`, and `cluster-render 2.9.12`.
-- **Upgrading from `v0.9.x`**: Ensure **`mgu-deploy >= 0.7.0`** is installed, keep only one feed carrying these components, update all four packages together (`cluster-render 2.9.12`, `waze-on-cluster 2.9.15`, `cockpit-fullview 1.2.24`, `id7_cockpit_plus 0.10.6`) while parked, and reboot iDrive once by holding the volume knob for ~**30 seconds**. `gearDisplay` and `brakeIndicator` remain off by default.
+- **Keep component versions matched**: Do not mix builds across releases. `v0.10.10` expects `cockpit-fullview 1.2.24`, `waze-on-cluster 2.9.19`, and `cluster-render 2.9.13`.
+- **Upgrading from `v0.9.x`**: Ensure **`mgu-deploy >= 0.7.0`** is installed, keep only one feed carrying these components, update all four packages together (`cluster-render 2.9.13`, `waze-on-cluster 2.9.19`, `cockpit-fullview 1.2.24`, `id7_cockpit_plus 0.10.10`) while parked, and reboot iDrive once by holding the volume knob for ~**30 seconds**. `gearDisplay` and `brakeIndicator` remain off by default.
 - **Parked adjustment**: Adjust map modes, widget positions, HUD calibration, and log exports only while parked.
 - **Free & open source / third-party notice**: Cockpit+ is 100% free and open source, and voluntary donations never restrict features. Any third-party fees or installation services are handled solely by the seller; the author offers no commercial warranty or after-sales commitment.
 
@@ -212,13 +212,13 @@ Not necessarily. On some MGU firmware builds, installed OAP apps share an ~**1 G
 <details>
 <summary><b>Expand component versions, runtime notes, and local build commands</b></summary>
 
-### Components (`v0.10.9`)
+### Components (`v0.10.10`)
 
 | Component | Kind | Version | Purpose |
 | :--- | :--- | :--- | :--- |
-| **`id7_cockpit_plus`** | App | `0.10.9` | Main app: cluster & HUD rendering, graphical menu, media/nav/vitals trackers, `zh-CN`/`zh-TW`/`en`, QR UI |
+| **`id7_cockpit_plus`** | App | `0.10.10` | Main app: cluster & HUD rendering, graphical menu, media/nav/vitals trackers, `zh-CN`/`zh-TW`/`en`, QR UI |
 | **`cockpit-fullview`** | Tool | `1.2.24` | Slot configuration maintenance plus on-demand C++ CID vision daemon (`cockpit-cid-vision` with `stb_image` cover-decode offload), Amap OEM lane injector, calibration web UI, and log export service |
-| **`waze-on-cluster`** | Tool | `2.9.18` | FullView CarPlay / Android Auto decoder (`1632×720`, centered `0x100` zoom crop, HUD v2 adjustable `1.0–1.5×` crop & Visual Purity v5.0) |
+| **`waze-on-cluster`** | Tool | `2.9.19` | FullView CarPlay / Android Auto decoder (`1632×720`, centered `0x100` zoom crop, HUD v2 adjustable `1.0–1.5×` crop & Visual Purity v5.1) |
 | **`cluster-render`** | Tool | `2.9.13` | RAMSES 19 + Dcsm2 compositor with `host_layers`, native GPU text layers, and transparency-feathered bezel mask |
 | **`robertn_waze_cluster`** | App | `0.7.1` | *Maps on cluster* UI recognizing `1632×720` FullView patching |
 

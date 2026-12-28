@@ -193,7 +193,7 @@ const pages = {
         'widgetMedia mediaBackdrop mediaShowAlbum widgetTrip tripArcTheme widgetTpms bcDefaultPage ' +
         'gearDisplay brakeIndicator cabinTempDisplay hvSocGauge iceChargeBar cornerLeftDisplay cornerRightDisplay ' +
         'belowSpeedLine1 belowSpeedLine2 belowSpeedPlate',
-    nav: 'mapHostMode mClusterMode mClusterYieldSM nativeMapZoom mapBezelFeather mapBezelFeatherCustomPx clusterPauseInSport ' +
+    nav: 'mapHostMode mClusterMode mClusterSportPolicy nativeMapZoom mapBezelFeather mapBezelFeatherCustomPx clusterPauseInSport ' +
         'clusterTurnCard turnCardTriggerM turnCardAlign turnCardScale turnCardPlate ' +
         'clusterEtaPill etaPillScale etaPillPlate cidJunctionCluster amapLaneOutput clusterCidLaneScale callsHudOnly',
     hud: 'scene hudNavMode hudMapMode hudMapSize hudMapZoom hudMapPureFilter hudMapNavOverlay hudLayoutProfile hudCalib hudShowRoad hudShowTurn hudJunctionMode hudJunctionTriggerM ' +
@@ -468,7 +468,7 @@ function createMenu(ctx, actions) {
                 const ex = actions.recording().exportState;
                 return ex && (ex.active || ex.busy);
             }
-            if (page === 'nav' && k === 'mClusterYieldSM' && !settings.get('mClusterMode')) return false;
+            if (page === 'nav' && (k === 'mClusterYieldSM' || k === 'mClusterSportPolicy') && !settings.get('mClusterMode')) return false;
             if (page === 'hud') {
                 const hMode = settings.get('hudNavMode') || 'own_nav_minimap';
                 if (hMode !== 'map_projection' && /^(hudMapMode|hudMapSize|hudMapZoom|hudMapPureFilter|hudMapNavOverlay)$/.test(k)) return false;

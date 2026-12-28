@@ -30,8 +30,9 @@ function extractProfileId(v) {
 }
 
 // Driver profiles are applied after boot and can still contain v0.9.49 keys.
-function migrateLaneSettings(values) {
-    if (!values) return false;
+function migrateLaneSettings(values, opts) {
+    if (!values || typeof values !== 'object') return false;
+    const o = opts || {};
     let changed = false;
     const mode=values.cidLaneMode;
     const legacy=mode!==undefined || values.hudNativeLaneStyle!==undefined;
@@ -44,6 +45,21 @@ function migrateLaneSettings(values) {
     if (values.clusterProfile === 'm_compat' && values.mClusterMode === undefined) {
         values.mClusterMode = true;
         changed = true;
+    }
+    // One-time migration from legacy mClusterYieldSM=true to mClusterSportPolicy='yield_panel'.
+    // Note: Settings constructor pre-fills schema defaults before Object.assign(rawFile), so callers
+    // loading settings.json pass opts.rawHasMClusterPolicy to distinguish real upgrades from explicit choices.
+    if (values._mClusterPolicyV !== 1 && (typeof o.rawHasMClusterPolicy === 'boolean' ||
+        values.mClusterYieldSM !== undefined || values.mClusterSportPolicy !== undefined)) {
+        const hasExplicit = typeof o.rawHasMClusterPolicy === 'boolean'
+            ? o.rawHasMClusterPolicy
+            : (values.mClusterSportPolicy !== undefined);
+        if (!hasExplicit && values.mClusterYieldSM === true) {
+            values.mClusterSportPolicy = 'yield_panel';
+            changed = true;
+        }
+        values._mClusterPolicyV = 1;
+        if (!o.freshInstall) changed = true;
     }
     if (values.hudNavMode==='yield_lanes' || values.hudNavMode==='oem_nav_vision') {
         values.hudNavMode='yield_route';
@@ -367,8 +383,43 @@ class DriverProfileStore {
     }
 }
 
+function migrateBootSettings(settings, fsMod) {
+    if (!settings || !settings.values) return false;
+    const f = fsMod || fs;
+    const sf = settings.file;
+    let rawHasMClusterPolicy = false;
+    let freshInstall = false;
+    let readError = false;
+    try {
+        if (!sf || !f.existsSync(sf)) {
+            freshInstall = true;
+            rawHasMClusterPolicy = true;
+        } else {
+            const rawSaved = JSON.parse(f.readFileSync(sf, 'utf8'));
+            if (rawSaved && typeof rawSaved === 'object') {
+                rawHasMClusterPolicy = Object.prototype.hasOwnProperty.call(rawSaved, 'mClusterSportPolicy');
+            } else {
+                readError = true;
+                rawHasMClusterPolicy = true;
+            }
+        }
+    } catch (e) {
+        readError = true;
+        rawHasMClusterPolicy = true;
+    }
+    if (settings.values.mClusterSportPolicy && settings.values.mClusterSportPolicy !== 'bracket_sport') {
+        rawHasMClusterPolicy = true;
+    }
+    const changed = migrateLaneSettings(settings.values, { rawHasMClusterPolicy, freshInstall });
+    if (changed && !readError && typeof settings.set === 'function') {
+        settings.set('hudShowLanes', settings.values.hudShowLanes !== false);
+        return true;
+    }
+    return false;
+}
+
 module.exports = {
-    DriverProfileStore, migrateLaneSettings,
+    DriverProfileStore, migrateLaneSettings, migrateBootSettings,
     extractProfileId,
     SESSION_IFACE,
     SESSION_INSTANCE,

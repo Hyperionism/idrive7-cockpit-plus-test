@@ -9,6 +9,7 @@
  * Strict Node 8.16.2 (ES2017): no optional chaining, no ??, no dependencies.
  */
 
+const fs = require('fs');
 const mgu = require('./kit/mgu');
 const fontsMod = require('./kit/fonts');
 const { t: tr, getLanguage, setLanguage } = require('./kit/i18n');
@@ -18,7 +19,8 @@ const { EfficiencyTracker } = require('./efficiency');
 const { VehicleProfile } = require('./vehicle_profile');
 const { OverlayRenderer } = require('./overlay_renderer');
 const { CidVisionClient } = require('./cid_vision_client');
-const { DriverProfileStore, migrateLaneSettings } = require('./driver_profile');
+const { DriverProfileStore, migrateBootSettings } = require('./driver_profile');
+const { BcStateStore } = require('./bc_state_store');
 const { DiagRecorder } = require('./diag_recorder');
 const { renderQrPng } = require('./qr_gen');
 const { formatTemp, formatSpeed } = require('./units');
@@ -380,10 +382,7 @@ function createBackgroundRuntime(bg) {
     setLanguage(settings.get('uiLanguage') || 'auto');
     installStockBmwFonts(fontsMod, { cacheDir: dataDir, log });
 
-    if (migrateLaneSettings(settings.values)) {
-        // Persist all migrated keys in a single write, including retired fields.
-        settings.set('hudShowLanes', settings.values.hudShowLanes !== false);
-    }
+    migrateBootSettings(settings, fs);
 
     // Migrate legacy v0.6/v0.7.0 rightWidgetMode dropdown into widgetMedia + widgetTrip checkboxes once
     if (settings.values && settings.values.rightWidgetMode !== undefined) {
@@ -413,14 +412,22 @@ function createBackgroundRuntime(bg) {
     const effTracker = new EfficiencyTracker();
     const profileEval = new VehicleProfile();
     const renderer = new OverlayRenderer({ log, dataDir });
+    const bcStateStore = new BcStateStore({ dataDir, log });
+    let driverProfiles = null;
+    const syncBcLastPageFromStore = () => {
+        const pid = (driverProfiles && driverProfiles.activeProfileId) || '';
+        const own = Boolean(driverProfiles && typeof driverProfiles.isOwnActive === 'function' && driverProfiles.isOwnActive(pid));
+        const stored = bcStateStore.getPage(pid, own);
+        if (stored) {
+            settings.values.bcLastPage = stored;
+        }
+    };
     renderer.onStableBcPage = (page) => {
         if (page === 'media' || page === 'trip' || page === 'tpms') {
-            if (settings.get('bcLastPage') !== page) {
-                settings.set('bcLastPage', page);
-                if (driverProfiles && typeof driverProfiles.onSettingChanged === 'function') {
-                    driverProfiles.onSettingChanged('bcLastPage', page);
-                }
-            }
+            settings.values.bcLastPage = page;
+            const pid = (driverProfiles && driverProfiles.activeProfileId) || '';
+            const own = Boolean(driverProfiles && typeof driverProfiles.isOwnActive === 'function' && driverProfiles.isOwnActive(pid));
+            bcStateStore.setPage(pid, own, page);
         }
     };
     const visionClient = new CidVisionClient();
@@ -483,12 +490,13 @@ function createBackgroundRuntime(bg) {
         if (cur !== norm) settings.set('posTarget', norm);
         return norm;
     };
-    const driverProfiles = new DriverProfileStore({
+    driverProfiles = new DriverProfileStore({
         settings,
         dataDir,
         log,
         onApplied: (st) => {
             ensureValidPosTarget();
+            syncBcLastPageFromStore();
             setLanguage(settings.get('uiLanguage') || 'auto');
             if (typeof renderer.resetBcProfileAnchor === 'function') renderer.resetBcProfileAnchor();
             else renderer._bcInitPage = undefined;
@@ -497,6 +505,7 @@ function createBackgroundRuntime(bg) {
             if (typeof onProfileApplied === 'function') onProfileApplied(st);
         },
     });
+    syncBcLastPageFromStore();
     ensureValidPosTarget();
     if (bg && bg.signals) driverProfiles.attach(bg.signals, log);
     let prevEnabled = settings.get('enabled') !== false;
@@ -698,6 +707,7 @@ function isStationaryForDemo(tel) {
             if (huOff) {
                 if (!state._huPowerOffSent) {
                     state._huPowerOffSent = true;
+                    bcStateStore.flushSync();
                     renderer.render(model, Object.assign({}, settings.values, { enabled: false }), now);
                 }
                 syncLaneAnimTimer(false);
@@ -737,6 +747,7 @@ function isStationaryForDemo(tel) {
                 bg.app.removeListener('shutdown', flushOnShutdown);
             }
             memListener.cleanup();
+            bcStateStore.stop();
             diagRecorder.shutdown();
             visionClient.shutdown();
             hub.stop();
@@ -890,7 +901,8 @@ function isStationaryForDemo(tel) {
     renderer.connect();
     hub.syncDemand(settings.values, { diagVisible: false });
 
-    settings.onChange(() => {
+    settings.onChange((key) => {
+        if (key === 'bcLastPage') return;
         setLanguage(settings.get('uiLanguage') || 'auto');
         state.syncDiagDemand();
         const nowEnabled = settings.get('enabled') !== false;
@@ -974,6 +986,10 @@ mgu.run({
         syncUiLanguage(true);
         syncHudControls();
         settings.onChange((key, value) => {
+            if (key === 'bcLastPage') return;
+            if (key === 'mClusterSportPolicy' && settings.values) {
+                settings.values._mClusterPolicyV = 1;
+            }
             driverProfiles.onSettingChanged(key, value);
             if (key==='hudNavMode') syncHudControls();
             if (key === 'uiLanguage') {
