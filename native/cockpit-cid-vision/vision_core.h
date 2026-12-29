@@ -80,8 +80,10 @@ struct LaneResult {
 
 struct JunctionResult {
     bool media = false;
+    bool strongReject = false;
     float aspect = 0;
     bool active = false;
+    std::string rejectReason;
     std::string roiName;
     RoiPct box;                       // Frame-% bounding box of detected junction diagram
     ImageRgba img;
@@ -121,6 +123,11 @@ bool isValidLaneCutout(const ImageRgba &cutout, const std::vector<ParsedLane> &l
 bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
                        const VisionConfig &cfg, LaneResult *out, int precomputedSide = -1,
                        const CardBox *card = nullptr, const JunctionResult *junc = nullptr);
+
+// Negative detector for Amap CarPlay two-tile expressway service-area / exit banners
+// sitting directly above the bottom ETA card (both LHD and RHD polarities).
+bool isExpresswayTwoTileBanner(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
+                               const RoiPct &candBox, const CardBox *cardPtr = nullptr);
 
 // Detect and bilinearly downscale 2D/3D junction view (320x280 RGBA), supporting daylight green
 // & nighttime teal/cyan diagrams, adaptive vertical search, excluding Dashboard.

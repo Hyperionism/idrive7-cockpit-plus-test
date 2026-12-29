@@ -38,6 +38,34 @@ class EfficiencyTracker {
         this.tripFuelL = 0;
         this.tripEvDistKm = 0;
         this.tripEvKwh = 0;
+        this.tripEvNetKwh = 0;
+        this.tripEvPowerSamples = 0;
+        this.estEdriveDistKm = 0;
+        this._edriveAnchorDistKm = null;
+        this._edriveSegmentOpen = false;
+        this._prevEvDistEligible = false;
+        this._prevEvEnergyEligible = false;
+        this._prevDistSourceKey = '';
+        this._lastTripDistKm = null;
+        this._lastVehicleType = null;
+        this._wasSleeping = false;
+    }
+
+    resetTrip() {
+        this.lastSampleT = 0;
+        this.tripDistKm = 0;
+        this.tripFuelL = 0;
+        this.tripEvDistKm = 0;
+        this.tripEvKwh = 0;
+        this.tripEvNetKwh = 0;
+        this.tripEvPowerSamples = 0;
+        this.estEdriveDistKm = 0;
+        this._edriveAnchorDistKm = null;
+        this._edriveSegmentOpen = false;
+        this._prevEvDistEligible = false;
+        this._prevEvEnergyEligible = false;
+        this._prevDistSourceKey = '';
+        this._lastTripDistKm = null;
     }
 
     _updateInjectionFlow(injRaw, nowMs, dmeFuelLh, rpm) {
@@ -103,6 +131,30 @@ class EfficiencyTracker {
         const rpm = typeof s.rpm === 'number' && isFinite(s.rpm) ? Math.max(0, s.rpm) : 0;
         const engineOn = typeof s.engineOn === 'boolean' ? s.engineOn : (rpm >= 450);
         const hvKw = typeof s.hvKw === 'number' && isFinite(s.hvKw) ? s.hvKw : null;
+        const chargingActive = Boolean(s.chargingActive);
+        const sleeping = Boolean(s.sleeping);
+        const isConfirmedBev = Boolean(s.isConfirmedBev);
+        const rpmValid = s.rpmValid === undefined ? true : Boolean(s.rpmValid);
+        const engineStateValid = s.engineStateValid === undefined ? rpmValid : Boolean(s.engineStateValid);
+        const tripDistIn = (typeof s.tripDistKm === 'number' && isFinite(s.tripDistKm) && s.tripDistKm >= 0) ? s.tripDistKm : null;
+        const vType = s.vehicleType || null;
+        if (vType && this._lastVehicleType && vType !== this._lastVehicleType) {
+            this.resetTrip();
+        }
+        if (vType) this._lastVehicleType = vType;
+        if (sleeping) {
+            if (!this._wasSleeping) this.resetTrip();
+            this._wasSleeping = true;
+        } else {
+            this._wasSleeping = false;
+        }
+        if (tripDistIn !== null && this._lastTripDistKm !== null && tripDistIn + 0.5 < this._lastTripDistKm) {
+            this.resetTrip();
+        } else if (tripDistIn === null && this._lastTripDistKm !== null && this._lastTripDistKm > 0.5) {
+            this._edriveSegmentOpen = false;
+            this._edriveAnchorDistKm = null;
+        }
+        this._lastTripDistKm = tripDistIn;
         const dmeFuelLh = typeof s.dmeFuelLh === 'number' && isFinite(s.dmeFuelLh) ? s.dmeFuelLh : null;
         const bcL100 = typeof s.bcFuelLPer100km === 'number' && isFinite(s.bcFuelLPer100km) && s.bcFuelLPer100km > 0
             ? s.bcFuelLPer100km : null;
@@ -152,29 +204,73 @@ class EfficiencyTracker {
             }
         }
 
-        // 3) Cumulative current-trip average consumption fallback
-        if (this.lastSampleT > 0 && t > this.lastSampleT) {
-            const dtS = (t - this.lastSampleT) / 1000;
-            if (dtS > 0 && dtS <= 5.0) {
-                const dtH = dtS / 3600;
-                const dKm = speedKmh * dtH;
-                if (engineOn && lPerHour !== null && isFinite(lPerHour) && lPerHour >= 0) {
-                    this.tripDistKm += dKm;
-                    this.tripFuelL += lPerHour * dtH;
-                } else if (!engineOn && hvKw !== null && isFinite(hvKw) && speedKmh > 0.5) {
-                    this.tripEvDistKm += dKm;
-                    this.tripEvKwh += Math.max(0, hvKw) * dtH;
+        // 3) Cumulative current-trip average consumption fallback & observed-only eDRIVE distance
+        const dtS = (this.lastSampleT > 0 && t > this.lastSampleT) ? ((t - this.lastSampleT) / 1000) : 0;
+        const dtOk = dtS > 0 && dtS <= 5.0;
+        const speedValid = typeof s.speedKmh === 'number' && isFinite(s.speedKmh) && s.speedKmh >= 0;
+        const hvKwValid = typeof s.hvKw === 'number' && isFinite(s.hvKw);
+        const distSrcKey = (s.bcResetOption || '') + '|' + (s.tripDistSource || '');
+        if (this._prevDistSourceKey && distSrcKey && distSrcKey !== this._prevDistSourceKey) {
+            this._edriveSegmentOpen = false;
+            this._edriveAnchorDistKm = null;
+            this._prevEvDistEligible = false;
+            this._prevEvEnergyEligible = false;
+        }
+        if (distSrcKey) this._prevDistSourceKey = distSrcKey;
+        const evEligible = Boolean(
+            !sleeping && !chargingActive &&
+            (isConfirmedBev ? !engineOn : (rpmValid && engineStateValid && !engineOn && rpm === 0))
+        );
+        const evDistEligible = Boolean(evEligible && speedValid);
+        const evEnergyEligible = Boolean(evEligible && speedValid && hvKwValid);
+        if (sleeping || chargingActive || !dtOk) {
+            this._edriveSegmentOpen = false;
+            this._edriveAnchorDistKm = null;
+            this._prevEvDistEligible = false;
+            this._prevEvEnergyEligible = false;
+        }
+        if (!sleeping && !chargingActive && dtOk) {
+            const dtH = dtS / 3600;
+            const dKm = speedKmh * dtH;
+            if (engineOn && speedValid && lPerHour !== null && isFinite(lPerHour) && lPerHour >= 0) {
+                this.tripDistKm += dKm;
+                this.tripFuelL += lPerHour * dtH;
+            } else if (evEnergyEligible && this._prevEvEnergyEligible && speedKmh > 0.5) {
+                this.tripEvDistKm += dKm;
+                this.tripEvKwh += Math.max(0, hvKw) * dtH;
+                this.tripEvNetKwh += hvKw * dtH;
+                this.tripEvPowerSamples++;
+            }
+            if (evDistEligible && this._prevEvDistEligible && speedKmh > 0.5) {
+                this.estEdriveDistKm += dKm;
+                if (tripDistIn !== null && this.estEdriveDistKm > tripDistIn) {
+                    this.estEdriveDistKm = tripDistIn;
                 }
             }
         }
-        this.lastSampleT = t;
+        this._edriveSegmentOpen = evDistEligible;
+        this._edriveAnchorDistKm = evDistEligible ? tripDistIn : null;
+        this._prevEvDistEligible = evDistEligible;
+        this._prevEvEnergyEligible = evEnergyEligible;
+        this.lastSampleT = sleeping ? 0 : t;
 
         const tripAvgFuelL100 = (this.tripDistKm >= 0.05 && this.tripFuelL > 0)
             ? clamp((this.tripFuelL / this.tripDistKm) * 100, 0.5, 99.9)
             : null;
-        const tripAvgEvKmPerKwh = (this.tripEvDistKm >= 0.05 && this.tripEvKwh > 0.002)
-            ? clamp(this.tripEvDistKm / this.tripEvKwh, 0.1, 200.0)
-            : null;
+        let tripAvgEvState = 'no_power_samples';
+        let tripAvgEvKmPerKwh = null;
+        let tripAvgEvKwh100 = null;
+        if (this.tripEvPowerSamples > 0 && this.tripEvDistKm >= 0.05) {
+            if (this.tripEvNetKwh < -0.001) {
+                tripAvgEvState = 'net_regen';
+            } else if (Math.abs(this.tripEvNetKwh) <= 0.001) {
+                tripAvgEvState = 'zero_net';
+            } else {
+                tripAvgEvState = 'ok';
+                tripAvgEvKmPerKwh = clamp(this.tripEvDistKm / this.tripEvNetKwh, 0.1, 200.0);
+                tripAvgEvKwh100 = clamp((this.tripEvNetKwh / this.tripEvDistKm) * 100, 0.5, 99.9);
+            }
+        }
 
         return {
             evKmPerKwh,
@@ -186,6 +282,10 @@ class EfficiencyTracker {
             isDfco: this.isDfco,
             tripAvgFuelL100,
             tripAvgEvKmPerKwh,
+            tripAvgEvKwh100,
+            tripAvgEvState,
+            tripEvNetKwh: this.tripEvNetKwh,
+            estEdriveDistKm: this.estEdriveDistKm,
         };
     }
 }

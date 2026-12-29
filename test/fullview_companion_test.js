@@ -341,6 +341,8 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
     'bool set_edge(const VideoEdge &e, int atlas_effect, int block_effect);',
     '    void make_edge_quads();',
     '    void drop_edge_quads();',
+    '    bool source() const { return source_; }',
+    '        bool packed = false;   /* an exact plan written as packed blocks (always_packed) */',
     '    bool map_banks() const { return p_.map_updates && p_.w == 1088 && p_.h == 480; }'
   ].join('\n'), 'utf8');
   fs.writeFileSync(path.join(crDir, 'src', 'video_layer.cpp'), [
@@ -392,6 +394,19 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
     '        make_edge_quads();',
     '    }',
     '    set_opacity();',
+    '    if (transient && fresh) {',
+    '        const UploadPlan m = motion_.plan(block_src_.data(), front_.data(), now_ms, nullptr, nullptr, false);',
+    '        if (m.rects.empty()) {',
+    '            (m.quiet_tiles ? quiet_ : same_)++;',
+    '            front_pending_ = false;',
+    '            if (!p_.map_updates || now_ms < refine_due_ms_)',
+    '                return Stage::Idle;',
+    '            fresh = false;',
+    '        }',
+    '    }',
+    '    staged_.was_parked = parked_;',
+    '        motion_.reset();   /* the packed frame is front_: nothing of it is left quiet */',
+    '        refine_due_ms_ = now_ms + kRefineMs;',
     '    map_.pixels(staged_.next_bank).data(), 544, 4, plan.rects,'
   ].join('\n'), 'utf8');
   fs.writeFileSync(path.join(crDir, 'src', 'service.cpp'), '    comp_.reset(new Compositor(gpu, &slots_, budget, cfg_.upload_burst_ms));\n', 'utf8');
@@ -653,6 +668,7 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
   assert.ok(vlCppOut.includes('VideoLayer::set_mask()'));
   assert.ok(vlCppOut.includes('(!atlas_quad_ && !block_quad_)'));
   assert.ok(vlCppOut.includes('(atlas_quad_ || block_quad_)'));
+  assert.ok(vlCppOut.includes('staged_.small_motion = !m.whole && m.bytes < (MapUpload::frame_bytes(p_.w, p_.h) / 4);'));
   assert.ok(vlCppOut.includes('if (p_.always_packed)\n        masked_quads_ = ok && masked;'));
   assert.ok(vlCppOut.includes('p_.always_packed ? (mask_fx_[1] != 0)'));
   const mfOut = fs.readFileSync(path.join(wocDir, 'src', 'map_feed.cpp'), 'utf8');

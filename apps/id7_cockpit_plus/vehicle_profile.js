@@ -204,9 +204,11 @@ class VehicleProfile {
 
     reset() {
         this.detectedType = null; // null until clear evidence ('bev' | 'phev' | 'ice')
+        this.inferredType = null;
         this.iceOnlySince = 0;
         this.bevOnlySince = 0;
         this.seenIce = false;
+        this.confirmedIce = false;
         this.engineOn = false;
         this.engineOffSince = 0;
         this._alertState = {
@@ -227,52 +229,65 @@ class VehicleProfile {
         const now = typeof nowMs === 'number' && isFinite(nowMs) ? nowMs : Date.now();
 
         // 1. Vehicle type ('auto' | 'bev' | 'phev' | 'ice')
+        // Always update inferredType & confirmedIce independently of manual override so switching back to 'auto'
+        // or reading powertrain telemetry/alerts is never poisoned or missing verified ICE proof.
         const rpmVal = typeof t.rpm === 'number' && isFinite(t.rpm) ? t.rpm : 0;
+        const rpmValid = t.rpmValid === undefined ? true : Boolean(t.rpmValid);
         const oilVal = typeof t.oilTempC === 'number' && isFinite(t.oilTempC) ? t.oilTempC : null;
         const coolVal = typeof t.coolantTempC === 'number' && isFinite(t.coolantTempC) ? t.coolantTempC : null;
+        const measuredGear = (typeof t.measuredGear === 'number' && isFinite(t.measuredGear))
+            ? t.measuredGear
+            : (t.measuredGear === undefined && typeof t.gear === 'number' && isFinite(t.gear) ? t.gear : null);
         const hasHv = (t.soc !== null && t.soc !== undefined) ||
             (t.hvKw !== null && t.hvKw !== undefined) ||
             (t.battTempC !== null && t.battTempC !== undefined) ||
             (t.erangeKm !== null && t.erangeKm !== undefined) ||
             Boolean(t.smeAnswered);
-        const hasIce = (rpmVal > 0) ||
-            (oilVal !== null) ||
-            (typeof t.frangeKm === 'number' && isFinite(t.frangeKm) && t.frangeKm > 0) ||
-            (typeof t.dmeFuelLh === 'number' && isFinite(t.dmeFuelLh)) ||
-            (typeof t.gear === 'number' && isFinite(t.gear) && t.gear >= 1);
-        if (hasIce) {
+        const frangePos = typeof t.frangeKm === 'number' && isFinite(t.frangeKm) && t.frangeKm > 0;
+        const frangeIsFuelDedicated = t.frangeSource === 'fuel_dedicated' || (t.frangeSource === undefined && !hasHv);
+        const oilIsIceProof = oilVal !== null && (oilVal !== 0 || t.oilTempSource === 'dme_uds');
+        // Strong ICE proof (deliberately excludes coolantTempC, guessedGear, generic oilTempC===0, and combined BEV range)
+        const hasStrongIce =
+            (rpmValid && rpmVal >= 350) ||
+            (typeof t.dmeFuelLh === 'number' && isFinite(t.dmeFuelLh) && t.dmeFuelLh > 0) ||
+            Boolean(t.injDeltaActive) ||
+            (measuredGear !== null && measuredGear >= 2 && measuredGear <= 8) ||
+            (frangePos && frangeIsFuelDedicated) ||
+            oilIsIceProof;
+        if (hasStrongIce) {
             this.seenIce = true;
+            this.confirmedIce = true;
             this.bevOnlySince = 0;
         }
 
-        if (s.vehicle === 'bev' || s.vehicle === 'phev' || s.vehicle === 'ice') {
-            this.detectedType = s.vehicle;
-        } else if (hasHv) {
+        if (hasHv) {
             this.iceOnlySince = 0;
-            if (hasIce || this.seenIce) {
-                this.detectedType = 'phev';
+            if (hasStrongIce || this.confirmedIce) {
+                this.inferredType = 'phev';
             } else {
                 if (!this.bevOnlySince) this.bevOnlySince = now;
                 const explicitNoFuelRange = (typeof t.frangeKm === 'number' && isFinite(t.frangeKm) && t.frangeKm === 0);
                 const earlyBevStartup = Boolean(
                     typeof t.erangeKm === 'number' && isFinite(t.erangeKm) && t.erangeKm > 0 &&
-                    (t.frangeKm === null || t.frangeKm === undefined) &&
-                    oilVal === null && coolVal === null && rpmVal === 0 &&
-                    (t.gear === null || t.gear === undefined)
+                    (!frangePos || !frangeIsFuelDedicated) &&
+                    !oilIsIceProof && (!rpmValid || rpmVal === 0) &&
+                    (measuredGear === null || measuredGear <= 1)
                 );
                 if (explicitNoFuelRange || earlyBevStartup || (now - this.bevOnlySince >= 3000)) {
-                    this.detectedType = 'bev';
-                } else if (!this.detectedType) {
-                    this.detectedType = 'phev';
+                    this.inferredType = 'bev';
                 }
             }
-        } else if (oilVal !== null || coolVal !== null || (typeof t.frangeKm === 'number' && isFinite(t.frangeKm) && t.frangeKm > 0)) {
-            this.detectedType = 'ice';
+        } else if (hasStrongIce || (frangePos && t.frangeSource !== 'electric')) {
+            this.inferredType = 'ice';
             this.bevOnlySince = 0;
-        } else if (rpmVal > 400 && !t.smeAnswered) {
+        } else if (rpmValid && rpmVal > 400 && !t.smeAnswered) {
             if (!this.iceOnlySince) this.iceOnlySince = now;
-            if (now - this.iceOnlySince >= 5000) this.detectedType = 'ice';
+            if (now - this.iceOnlySince >= 5000) this.inferredType = 'ice';
         }
+
+        const isManual = s.vehicle === 'bev' || s.vehicle === 'phev' || s.vehicle === 'ice';
+        this.detectedType = isManual ? s.vehicle : this.inferredType;
+        const vehicleConfirmed = isManual ? true : Boolean(this.inferredType);
         const vehicleType = this.detectedType || 'phev';
 
         // 2. Engine running hysteresis (prevent flicker on quick PHEV starts/stops)
@@ -324,6 +339,10 @@ class VehicleProfile {
 
         return {
             vehicleType,
+            effectiveType: vehicleType,
+            inferredType: this.inferredType,
+            confirmedIce: this.confirmedIce,
+            vehicleConfirmed,
             engineOn: this.engineOn,
             mode,
             isEv: mode === 'ev_drive' || mode === 'ev_regen',

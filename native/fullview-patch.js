@@ -16,7 +16,7 @@ const path = require('path');
 const UPSTREAM_PINS = {
   idriveAppsRepo: 'robertnisipeanu/idrive-apps',
   idriveAppsCommit: '2cafdd61153b2b285aa34c2ba6c79347f2b53926',
-  clusterRenderVersion: '2.9.13',
+  clusterRenderVersion: '2.9.14',
   wazeOnClusterVersion: '2.9.19',
   robertnWazeAppVersion: '0.7.1'
 };
@@ -4364,6 +4364,188 @@ function patchAaPidGuidanceReset(wocDir) {
   }
 }
 
+function patchClusterRenderMovingMapPacked(crDir) {
+  // UW-017 (robertnisipeanu/idrive-apps#462): keep moving maps in packed RGB565
+  // blocks across brief budget refills instead of flipping packed <-> exact YUV
+  // (which causes visible road/background color shifts and redundant full-frame
+  // atlas writes). Uses dynamic MapUpload::frame_bytes(p_.w, p_.h) / 4 so both
+  // 1088x480 (65,280 B) and 1632x720 (146,880 B) share the exact proportional
+  // small-motion threshold; small_motion avoids extending the 250 ms refine
+  // deadline so marker-only / quiet frames settle cleanly back to exact YUV.
+  const vlHPath = path.join(crDir, 'src', 'video_layer.h');
+  if (fs.existsSync(vlHPath)) {
+    let vlH = fs.readFileSync(vlHPath, 'utf8');
+    if (vlH.indexOf('small_motion') === -1) {
+      vlH = replaceExactOrThrow(
+        vlH,
+        '    bool source() const { return source_; }',
+        '    bool source() const { return source_; }\n' +
+        '    bool blocks_shown() const { return blocks_shown_; }',
+        'src/video_layer.h blocks_shown getter'
+      );
+      vlH = replaceExactOrThrow(
+        vlH,
+        '        bool packed = false;   /* an exact plan written as packed blocks (always_packed) */',
+        '        bool packed = false;   /* an exact plan written as packed blocks (always_packed) */\n' +
+        '        bool small_motion = false;',
+        'src/video_layer.h Staged::small_motion'
+      );
+      fs.writeFileSync(vlHPath, vlH, 'utf8');
+    }
+  }
+
+  const vlCPath = path.join(crDir, 'src', 'video_layer.cpp');
+  if (fs.existsSync(vlCPath)) {
+    let vlC = fs.readFileSync(vlCPath, 'utf8');
+    if (vlC.indexOf('staged_.small_motion') === -1) {
+      vlC = replaceExactOrThrow(
+        vlC,
+        [
+          '    if (transient && fresh) {',
+          '        const UploadPlan m = motion_.plan(block_src_.data(), front_.data(), now_ms, nullptr, nullptr, false);',
+          '        if (m.rects.empty()) {',
+          '            (m.quiet_tiles ? quiet_ : same_)++;',
+          '            front_pending_ = false;',
+          '            if (!p_.map_updates || now_ms < refine_due_ms_)',
+          '                return Stage::Idle;',
+          '            fresh = false;',
+          '        }',
+          '    }'
+        ].join('\n'),
+        [
+          '    if (transient && fresh) {',
+          '        const UploadPlan m = motion_.plan(block_src_.data(), front_.data(), now_ms, nullptr, nullptr, false);',
+          '        if (m.rects.empty()) {',
+          '            (m.quiet_tiles ? quiet_ : same_)++;',
+          '            front_pending_ = false;',
+          '            if (!p_.map_updates || now_ms < refine_due_ms_)',
+          '                return Stage::Idle;',
+          '            fresh = false;',
+          '        } else if (map_banks() && !source_ && now_ms < refine_due_ms_) {',
+          '            planner_.reset();',
+          '            const Stage st = stage_blocks(now_ms, fresh);',
+          '            staged_.small_motion = !m.whole && m.bytes < (MapUpload::frame_bytes(p_.w, p_.h) / 4);',
+          '            return st;',
+          '        }',
+          '    }'
+        ].join('\n'),
+        'src/video_layer.cpp stage_exact moving-map stay packed'
+      );
+      vlC = replaceExactOrThrow(
+        vlC,
+        '    staged_.was_parked = parked_;',
+        '    staged_.was_parked = parked_;\n    staged_.small_motion = false;',
+        'src/video_layer.cpp stage_blocks reset small_motion'
+      );
+      vlC = replaceExactOrThrow(
+        vlC,
+        '        motion_.reset();   /* the packed frame is front_: nothing of it is left quiet */\n' +
+        '        refine_due_ms_ = now_ms + kRefineMs;',
+        '        motion_.reset();   /* the packed frame is front_: nothing of it is left quiet */\n' +
+        '        if (!s.small_motion || refine_due_ms_ < 0)\n' +
+        '            refine_due_ms_ = now_ms + kRefineMs;',
+        'src/video_layer.cpp committed conditional refine_due_ms_'
+      );
+      fs.writeFileSync(vlCPath, vlC, 'utf8');
+    }
+  }
+
+  const ctPath = path.join(crDir, 'test', 'compositor_test.cpp');
+  if (fs.existsSync(ctPath)) {
+    let ct = fs.readFileSync(ctPath, 'utf8');
+    if (ct.indexOf('moving_map_stays_packed_uw017') === -1) {
+      ct = replaceExactOrThrow(
+        ct,
+        'static void fullview_map_upload_and_mask()',
+        [
+          'static void moving_map_stays_packed_uw017()',
+          '{',
+          '    using Bytes = std::vector<uint8_t>;',
+          '    for (int mode = 0; mode < 2; ++mode) {',
+          '        const uint32_t MW = mode == 0 ? 1088 : 1632;',
+          '        const uint32_t MH = mode == 0 ? 480 : 720;',
+          '        const uint32_t MAH = MH + MH / 2;',
+          '        CompositorLimits lim;',
+          '        lim.pixel_bytes = 24u << 20;',
+          '        Rig r(5500 * 1024, lim);',
+          '        VideoParams vp;',
+          '        vp.w = MW; vp.h = MH; vp.level_bits = 0; vp.map_updates = true; vp.pan_blocks = true;',
+          '        std::string err;',
+          '        const uint32_t img = r.comp->add_image(2, r.panel, params(Klass::Overlay, R(200, 100, 8, 8)), 8, 8, 30, Sampling::Nearest, r.now, &err);',
+          '        std::vector<uint8_t> px(8 * 8 * 4, 255);',
+          '        static_cast<ImageLayer *>(r.comp->layer(2, img))->update({}, px.data(), px.size(), &err);',
+          '        r.step(10);',
+          '        r.slots.on_shown(0x01000400, r.now);',
+          '        r.step(10);',
+          '        Host h;',
+          '        h.rect = R(144, 76, MW, mode == 0 ? 480 : 540);',
+          '        h.src = R(0, 50, W, 360);',
+          '        h.shown = true;',
+          '        h.edge.mask_mode = mode == 0 ? 0 : 1;',
+          '        h.edge.mask_feather = 52;',
+          '        ok(mode == 0 ? "UW-017 1088x480 host ok" : "UW-017 1632x720 host ok", r.comp->host_layers(2, r.panel, r.map, h, &err));',
+          '        r.step(10);',
+          '        LayerParams vlp = params(Klass::Content, h.rect);',
+          '        vlp.hosted = "map";',
+          '        const uint32_t vid = r.comp->add_video(1, r.panel, vlp, vp, r.now, &err);',
+          '        ok(mode == 0 ? "UW-017 1088x480 video ok" : "UW-017 1632x720 video ok", vid != 0);',
+          '        auto *v = static_cast<VideoLayer *>(r.comp->layer(1, vid));',
+          '        auto make_pan = [&](uint32_t step) {',
+          '            Bytes f(MW * MAH, 128);',
+          '            for (uint32_t y = 0; y < MH; ++y) {',
+          '                for (uint32_t x = 0; x < MW; ++x) {',
+          '                    const uint32_t gx = x + step * 12u;',
+          '                    const uint32_t gy = y + step * 8u;',
+          '                    f[y * MW + x] = (uint8_t)(((gx / 16u + gy / 16u) & 1u) ? 210u : 60u);',
+          '                }',
+          '            }',
+          '            return f;',
+          '        };',
+          '        Bytes f0 = make_pan(0);',
+          '        v->offer(f0.data(), r.now);',
+          '        r.step(33);',
+          '        bool prev_packed = v->blocks_shown();',
+          '        int flips_back_to_exact = 0;',
+          '        bool entered_packed = prev_packed;',
+          '        for (uint32_t i = 1; i <= 24; ++i) {',
+          '            Bytes fi = make_pan(i);',
+          '            v->offer(fi.data(), r.now);',
+          '            r.step(i % 6 == 0 ? 120 : 33);',
+          '            const bool cur = v->blocks_shown();',
+          '            if (cur) entered_packed = true;',
+          '            if (prev_packed && !cur) ++flips_back_to_exact;',
+          '            prev_packed = cur;',
+          '        }',
+          '        ok(mode == 0 ? "UW-017 1088x480 enters packed during pan" : "UW-017 1632x720 enters packed during pan", entered_packed);',
+          '        ok(mode == 0 ? "UW-017 1088x480 stays packed through budget refills" : "UW-017 1632x720 stays packed through budget refills", flips_back_to_exact == 0);',
+          '        // Small marker-only changes must NOT extend the 250 ms refine deadline indefinitely',
+          '        Bytes settled = make_pan(24);',
+          '        for (int k = 1; k <= 12; ++k) {',
+          '            for (uint32_t y = 100; y < 116; ++y)',
+          '                for (uint32_t x = 100; x < 116; ++x)',
+          '                    settled[y * MW + x] = (uint8_t)(40 + (k * 17) % 180);',
+          '            v->offer(settled.data(), r.now);',
+          '            r.step(33);',
+          '        }',
+          '        ok(mode == 0 ? "UW-017 1088x480 settles back to exact after small motion" : "UW-017 1632x720 settles back to exact after small motion", !v->blocks_shown());',
+          '    }',
+          '}',
+          '',
+          'static void fullview_map_upload_and_mask()'
+        ].join('\n'),
+        'test/compositor_test.cpp moving_map_stays_packed_uw017'
+      );
+      ct = replaceExactOrThrow(
+        ct,
+        '    fullview_map_upload_and_mask();',
+        '    moving_map_stays_packed_uw017();\n    fullview_map_upload_and_mask();',
+        'test/compositor_test.cpp call moving_map_stays_packed_uw017'
+      );
+      fs.writeFileSync(ctPath, ct, 'utf8');
+    }
+  }
+}
+
 function patchIdriveApps(rootDir) {
   const crDir = path.join(rootDir, 'native', 'cluster-render');
   const wocDir = path.join(rootDir, 'native', 'waze-on-cluster');
@@ -4380,6 +4562,7 @@ function patchIdriveApps(rootDir) {
   // 1d. Backport UW-013 (early SIGINT/SIGTERM mask before log thread) & UW-012 (Dcsm2 session reply matching)
   patchIdrive7EarlySigmask(crDir);
   patchDcsm2SessionReplyMatch(crDir);
+  patchClusterRenderMovingMapPacked(crDir);
 
   // 2. Bump cluster-render SemVer cleanly (> 2.0.29 forks) & ensure uninstallable in MGU Store
   const crCompPath = path.join(crDir, 'component.json');

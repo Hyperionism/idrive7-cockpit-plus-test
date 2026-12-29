@@ -398,14 +398,29 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
             }
         }
         if (noisy * 2 > rw) return false;
-        const int radius = std::max(5,rh*18/100);
+        const int radius = std::max(5, rh * 18 / 100);
         for (int x = 0; x < rw; ++x) {
             const int i0 = std::max(0, x - radius);
             const int i1 = std::min(rw, x + radius + 1);
-            int best = i0;
-            for (int k = i0 + 1; k < i1; ++k) {
-                if (isLightCard ? (refCol[k] > refCol[best]) : (refCol[k] < refCol[best]))
-                    best = k;
+            // Only replace refCol[x] with a neighborhood extreme when column x itself
+            // spikes against BOTH sides (an isolated foreground bar), never across a
+            // monotonic wallpaper luminance step (prevents bright-patch edge bleed).
+            int leftBest = refCol[x], rightBest = refCol[x];
+            for (int k = i0; k < x; ++k) {
+                if (isLightCard ? (refCol[k] > leftBest) : (refCol[k] < leftBest)) leftBest = refCol[k];
+            }
+            for (int k = x + 1; k < i1; ++k) {
+                if (isLightCard ? (refCol[k] > rightBest) : (refCol[k] < rightBest)) rightBest = refCol[k];
+            }
+            const bool isolatedSpike = isLightCard
+                ? (refCol[x] + 10 < leftBest && refCol[x] + 10 < rightBest)
+                : (refCol[x] > leftBest + 10 && refCol[x] > rightBest + 10);
+            int best = x;
+            if (isolatedSpike) {
+                for (int k = i0; k < i1; ++k) {
+                    if (isLightCard ? (refCol[k] > refCol[best]) : (refCol[k] < refCol[best]))
+                        best = k;
+                }
             }
             local[x] = refCol[best];
             localR[x] = refR[best];
@@ -763,6 +778,23 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
                     const int v = std::max(0, std::min(255, (drop * 255) / denom));
                     cR = cG = cB = (uint8_t)v;
                 }
+            } else if (dashboard && isDarkCard) {
+                const int lum = lumaOf(cR, cG, cB);
+                const int refBg = !local.empty() ? local[(size_t)sx] : bgLuma;
+                const int bgR0 = !localR.empty() ? localR[(size_t)sx] : medR;
+                const int bgG0 = !localG.empty() ? localG[(size_t)sx] : medG;
+                const int bgB0 = !localB.empty() ? localB[(size_t)sx] : medB;
+                const int bgChroma = chromaOf((uint8_t)bgR0, (uint8_t)bgG0, (uint8_t)bgB0);
+                const int dR = (int)cR - bgR0;
+                const int dG = (int)cG - bgG0;
+                const int dB = (int)cB - bgB0;
+                const int relChroma = std::max(dR, std::max(dG, dB)) - std::min(dR, std::min(dG, dB));
+                if (bgChroma >= 24 && relChroma < 40 && lum > refBg) {
+                    const int lift = lum - refBg;
+                    const int denom = std::max(96, 255 - refBg);
+                    const int v = std::max(0, std::min(255, (lift * 255) / denom));
+                    cR = cG = cB = (uint8_t)v;
+                }
             }
             raw[didx] = cR;
             raw[didx + 1] = cG;
@@ -794,9 +826,186 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     return true;
 }
 
+bool isExpresswayTwoTileBannerImpl(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
+                                   const RoiPct &candBox, const CardBox *cardPtr) {
+    if (!frame || fw < 320 || fh < 200 || candBox.w <= 0.0f || candBox.h <= 0.0f) return false;
+    const RectPx r = roiToPx(candBox, fw, fh);
+    const int bx0 = (cardPtr && cardPtr->valid) ? std::max(0, cardPtr->x0 + 4) : std::max(0, r.x0 + 4);
+    const int bx1 = (cardPtr && cardPtr->valid) ? std::min((int)fw, cardPtr->x1 - 4) : std::min((int)fw, r.x1 - 4);
+    const int bw = bx1 - bx0;
+    if (bw < (int)(fw * 0.16f)) return false;
+
+    const int scanY0 = std::max(0, (int)(fh * 0.48f));
+    const int scanY1 = std::min((int)fh - 2, (int)(fh * 0.86f));
+    if (scanY1 - scanY0 < (int)(fh * 0.10f)) return false;
+
+    auto isHighwayGreen = [](uint8_t cr, uint8_t cg, uint8_t cb) -> bool {
+        const int ch = chromaOf(cr, cg, cb);
+        return ch >= 30 && (int)cg >= (int)cr + 16 && (int)cg >= (int)cb + 10 && (int)cg >= 56;
+    };
+    auto isHighwayBlue = [](uint8_t cr, uint8_t cg, uint8_t cb) -> bool {
+        const int ch = chromaOf(cr, cg, cb);
+        return ch >= 68 && (int)cb >= (int)cr + 68 && (int)cb >= (int)cg + 38 && (int)cb >= 95;
+    };
+
+    for (int hueKind = 0; hueKind < 2; ++hueKind) {
+        std::vector<uint8_t> rowHue((size_t)(scanY1 - scanY0), 0);
+        const int xStep = std::max(2, bw / 80);
+        for (int y = scanY0; y < scanY1; ++y) {
+            int hits = 0, tot = 0;
+            for (int x = bx0 + 6; x < bx1 - 6; x += xStep) {
+                uint8_t cr, cg, cb;
+                readRgb(frame, fw, fmt, x, y, cr, cg, cb);
+                const bool m = (hueKind == 0) ? isHighwayGreen(cr, cg, cb) : isHighwayBlue(cr, cg, cb);
+                if (m) ++hits;
+                ++tot;
+            }
+            if (tot > 0 && hits * 100 >= tot * 40) rowHue[(size_t)(y - scanY0)] = 1;
+        }
+        int bestY0 = -1, bestY1 = -1, curY0 = -1, lastHit = -1;
+        for (int i = 0; i < (int)rowHue.size(); ++i) {
+            if (rowHue[(size_t)i]) {
+                if (curY0 < 0) curY0 = i;
+                lastHit = i;
+            } else if (curY0 >= 0 && (i - lastHit) > 3) {
+                if (lastHit - curY0 > bestY1 - bestY0) { bestY0 = curY0; bestY1 = lastHit; }
+                curY0 = -1;
+            }
+        }
+        if (curY0 >= 0 && (lastHit - curY0 > bestY1 - bestY0)) { bestY0 = curY0; bestY1 = lastHit; }
+        if (bestY0 < 0) continue;
+
+        const int sy0 = scanY0 + bestY0;
+        const int sy1 = scanY0 + bestY1;
+        const int sh = sy1 - sy0 + 1;
+        if (sh < (int)(fh * 0.10f) || sh > (int)(fh * 0.25f)) continue;
+
+        const int ov0 = std::max(r.y0, sy0);
+        const int ov1 = std::min(r.y1, sy1);
+        const int overlapH = ov1 >= ov0 ? (ov1 - ov0 + 1) : 0;
+        if (overlapH * 2 < sh) continue;
+
+        const int divLo = bx0 + bw * 36 / 100;
+        const int divHi = bx0 + bw * 64 / 100;
+        int bestDivX = -1, bestDivScore = 0;
+        for (int x = divLo; x <= divHi; ++x) {
+            int brightHits = 0, edgeHits = 0, rows = 0;
+            for (int y = sy0 + 2; y <= sy1 - 2; ++y) {
+                uint8_t cr, cg, cb, lr, lg, lb, rr, rg, rb;
+                readRgb(frame, fw, fmt, x, y, cr, cg, cb);
+                readRgb(frame, fw, fmt, std::max(0, x - 3), y, lr, lg, lb);
+                readRgb(frame, fw, fmt, std::min((int)fw - 1, x + 3), y, rr, rg, rb);
+                const int mn = std::min(cr, std::min(cg, cb));
+                if (mn >= 165) ++brightHits;
+                if (colorDistL1(lr, lg, lb, rr, rg, rb) >= 36) ++edgeHits;
+                ++rows;
+            }
+            const int sc = std::max(brightHits, edgeHits);
+            if (rows > 0 && sc > bestDivScore) {
+                bestDivScore = sc;
+                bestDivX = x;
+            }
+        }
+        const int innerRows = std::max(1, sh - 4);
+        if (bestDivX < 0 || bestDivScore * 100 < innerRows * 38) continue;
+
+        int64_t lSum = 0, rSum = 0, lChSum = 0, rChSum = 0;
+        int lCnt = 0, rCnt = 0, lHue = 0, rHue = 0, whitePx = 0, totPx = 0;
+        for (int y = sy0 + 4; y <= sy1 - 4; y += 2) {
+            for (int x = bx0 + 8; x < bx1 - 8; x += xStep) {
+                if (std::abs(x - bestDivX) <= 4) continue;
+                uint8_t cr, cg, cb;
+                readRgb(frame, fw, fmt, x, y, cr, cg, cb);
+                const int lum = lumaOf(cr, cg, cb);
+                const int ch = chromaOf(cr, cg, cb);
+                const bool m = (hueKind == 0) ? isHighwayGreen(cr, cg, cb) : isHighwayBlue(cr, cg, cb);
+                if (lum >= 175 && ch <= 48) ++whitePx;
+                ++totPx;
+                if (x < bestDivX) { lSum += lum; lChSum += ch; ++lCnt; if (m) ++lHue; }
+                else { rSum += lum; rChSum += ch; ++rCnt; if (m) ++rHue; }
+            }
+        }
+        if (lCnt < 20 || rCnt < 20 || totPx < 40) continue;
+        const float lHueR = (float)lHue / (float)lCnt;
+        const float rHueR = (float)rHue / (float)rCnt;
+        const float lMean = (float)lSum / (float)lCnt;
+        const float rMean = (float)rSum / (float)rCnt;
+        const float stripBrightChroma = std::max((float)lChSum / (float)lCnt, (float)rChSum / (float)rCnt);
+        const float whiteR = (float)whitePx / (float)totPx;
+        if (lHueR < 0.30f || rHueR < 0.30f) continue;
+        if (std::fabs(lMean - rMean) < 16.0f) continue;
+        if (whiteR < 0.012f || whiteR > 0.42f) continue;
+
+        const int seamDelta = std::max(4, (int)(fh / 110));
+        const int seamDy = std::max(5, (int)(fh / 85));
+        auto seamScore = [&](int yLine) -> float {
+            const int ya = std::max(0, yLine - seamDelta);
+            const int yb = std::min((int)fh - 1, yLine + seamDelta);
+            int hits = 0, tot = 0;
+            for (int x = bx0 + 10; x < bx1 - 10; x += xStep) {
+                uint8_t ar, ag, ab, br, bg, bb;
+                readRgb(frame, fw, fmt, x, ya, ar, ag, ab);
+                readRgb(frame, fw, fmt, x, yb, br, bg, bb);
+                if (colorDistL1(ar, ag, ab, br, bg, bb) >= 34) ++hits;
+                ++tot;
+            }
+            return tot > 0 ? (float)hits / (float)tot : 0.0f;
+        };
+        float topSeam = 0.0f, botSeam = 0.0f;
+        for (int dy = -seamDy; dy <= seamDy; ++dy) {
+            topSeam = std::max(topSeam, seamScore(sy0 + dy));
+            botSeam = std::max(botSeam, seamScore(sy1 + dy));
+        }
+        if (topSeam < 0.32f || botSeam < 0.20f || (topSeam + botSeam) < 0.70f) continue;
+
+        const int etaY0 = std::min((int)fh - 2, sy1 + 4);
+        const int etaY1 = std::min((int)fh - 2, sy1 + (int)(fh * 0.22f));
+        if (etaY1 - etaY0 < (int)(fh * 0.08f)) continue;
+        int etaVividHue = 0, etaSoftCard = 0, etaTot = 0;
+        int64_t etaChSum = 0;
+        const int vividChFloor = std::max(72, (int)(stripBrightChroma * 0.65f));
+        const int softChCeil = std::max(76, (int)(stripBrightChroma * 0.48f));
+        for (int y = etaY0; y < etaY1; y += 3) {
+            for (int x = bx0 + 10; x < bx1 - 10; x += xStep) {
+                uint8_t cr, cg, cb;
+                readRgb(frame, fw, fmt, x, y, cr, cg, cb);
+                const int ch = chromaOf(cr, cg, cb);
+                const bool m = (hueKind == 0) ? isHighwayGreen(cr, cg, cb) : isHighwayBlue(cr, cg, cb);
+                if (m && ch >= vividChFloor) ++etaVividHue;
+                if (ch <= softChCeil) ++etaSoftCard;
+                etaChSum += ch;
+                ++etaTot;
+            }
+        }
+        if (etaTot < 20) continue;
+        const float etaMeanCh = (float)etaChSum / (float)etaTot;
+        if ((float)etaVividHue / (float)etaTot >= 0.20f) continue;
+        if ((float)etaSoftCard / (float)etaTot < 0.50f) continue;
+        if (etaMeanCh >= std::max(74.0f, stripBrightChroma * 0.65f)) continue;
+
+        int crossRoad = 0, crossTot = 0;
+        for (int x = bx0 + 12; x < bx1 - 12; x += xStep) {
+            uint8_t ar, ag, ab, mr, mg, mb, br, bg, bb;
+            readRgb(frame, fw, fmt, x, std::max(0, sy0 - 5), ar, ag, ab);
+            readRgb(frame, fw, fmt, x, (sy0 + sy1) / 2, mr, mg, mb);
+            readRgb(frame, fw, fmt, x, std::min((int)fh - 1, sy1 + 5), br, bg, bb);
+            auto isAsphalt = [](uint8_t r0, uint8_t g0, uint8_t b0) {
+                return lumaOf(r0, g0, b0) <= 68 && chromaOf(r0, g0, b0) <= 20;
+            };
+            if (isAsphalt(ar, ag, ab) && isAsphalt(mr, mg, mb) && isAsphalt(br, bg, bb)) ++crossRoad;
+            ++crossTot;
+        }
+        if (crossTot > 0 && crossRoad * 100 >= crossTot * 18) continue;
+
+        return true;
+    }
+    return false;
+}
+
 bool tryExtractJunctionRect(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
                             const RectPx &r, bool mirroredRhd, bool requireTopSeam,
-                            ImageRgba *out, RoiPct *boxOut = nullptr) {
+                            ImageRgba *out, RoiPct *boxOut = nullptr,
+                            const CardBox *cardPtr = nullptr, bool *strongRejectOut = nullptr) {
     const int rw = r.w();
     const int rh = r.h();
     if (rw < 80 || rh < 80) return false;
@@ -941,6 +1150,18 @@ bool tryExtractJunctionRect(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixe
     }
     if (top < 0.32f || bottom < 0.32f || minSideBorder < 0.24f) return false;
 
+    RoiPct candPct;
+    if (fw > 0 && fh > 0) {
+        candPct.x = (float)r.x0 * 100.0f / (float)fw;
+        candPct.y = (float)r.y0 * 100.0f / (float)fh;
+        candPct.w = (float)rw * 100.0f / (float)fw;
+        candPct.h = (float)rh * 100.0f / (float)fh;
+    }
+    if (isExpresswayTwoTileBannerImpl(frame, fw, fh, fmt, candPct, cardPtr)) {
+        if (strongRejectOut) *strongRejectOut = true;
+        return false;
+    }
+
     // Read the capture directly. Avoid a second full resolution RGBA crop.
     const int dstW = 320, dstH = 280;
     const int channels = fmt == PixelFormat::RGB24 ? 3 : 4;
@@ -959,13 +1180,15 @@ bool tryExtractJunctionRect(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixe
 }
 
 bool tryExtractJunctionRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
-                           const RoiPct &roi, bool mirroredRhd, ImageRgba *out, RoiPct *boxOut = nullptr) {
+                           const RoiPct &roi, bool mirroredRhd, ImageRgba *out, RoiPct *boxOut = nullptr,
+                           const CardBox *cardPtr = nullptr, bool *strongRejectOut = nullptr) {
     const RectPx r = roiToPx(roi, fw, fh);
-    return tryExtractJunctionRect(frame, fw, fh, fmt, r, mirroredRhd, true, out, boxOut);
+    return tryExtractJunctionRect(frame, fw, fh, fmt, r, mirroredRhd, true, out, boxOut, cardPtr, strongRejectOut);
 }
 
 bool findAdaptiveJunctionInCard(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
-                                const CardBox &card, ImageRgba *out, RoiPct *boxOut) {
+                                const CardBox &card, ImageRgba *out, RoiPct *boxOut,
+                                bool *strongRejectOut = nullptr) {
     if (!card.valid || card.x1 - card.x0 < (int)(fw * 0.14f)) return false;
     const int x0 = std::max(0, card.x0 + 4);
     const int x1 = std::min((int)fw, card.x1 - 4);
@@ -1107,7 +1330,7 @@ bool findAdaptiveJunctionInCard(const uint8_t *frame, uint32_t fw, uint32_t fh, 
         inner += step;
     }
     RectPx cand{jx0, jy0, jx1, jy1};
-    return tryExtractJunctionRect(frame, fw, fh, fmt, cand, card.side == 2, false, out, boxOut);
+    return tryExtractJunctionRect(frame, fw, fh, fmt, cand, card.side == 2, false, out, boxOut, &card, strongRejectOut);
 }
 
 bool checkHeaderRoiWithBg(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
@@ -1628,8 +1851,12 @@ static std::vector<ParsedLane> classifyLaneSpans(const ImageRgba &cutout, bool k
                 ++hist[lum];
             }
         }
-        // Ignore isolated compression highlights in both local and row references.
-        int peak = 255, remaining = 4;
+        // Ignore isolated compression / stroke-overlap highlights (e.g. doubly-blended
+        // shaft+head corners on semi-transparent arrows) using the ~72nd percentile of
+        // opaque neutral pixels (at least 4 pixels from the top).
+        int totalHist = 0;
+        for (int b = 0; b < 256; ++b) totalHist += hist[b];
+        int peak = 255, remaining = std::max(4, totalHist * 28 / 100);
         while (peak && (remaining -= hist[peak]) > 0) --peak;
         spans[i].maxLum = peak;
         const int sh = (spanYMax[i] >= spanYMin[i]) ? (spanYMax[i] - spanYMin[i] + 1) : 0;
@@ -1834,7 +2061,9 @@ static std::vector<ParsedLane> classifyLaneSpans(const ImageRgba &cutout, bool k
             }
             pl.hi = !pl.follows.empty();
         } else {
-            pl.hi = brightCount >= std::max(4, normH * normH / 150) && brightCount * 8 >= inkCount;
+            const int hiFloor = (int)std::lround(std::max(absLumFloor * 0.96f, globalMaxLum * 0.72f));
+            pl.hi = spans[i].maxLum >= hiFloor &&
+                    brightCount >= std::max(4, normH * normH / 150) && brightCount * 8 >= inkCount;
             if (pl.hi) pl.follows = dirs;
             else pl.others = dirs;
         }
@@ -2099,14 +2328,21 @@ static bool playerPanel(const uint8_t *frame,int w,int h,PixelFormat fmt,int sid
     return false;
 }
 
+bool isExpresswayTwoTileBanner(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
+                               const RoiPct &candBox, const CardBox *cardPtr) {
+    return isExpresswayTwoTileBannerImpl(frame, fw, fh, fmt, candBox, cardPtr);
+}
+
 bool extractJunction3d(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
                        const VisionConfig &cfg, JunctionResult *out, int precomputedSide,
                        const CardBox *cardPtr) {
     out->active = false;
     out->roiName.clear();
+    out->rejectReason.clear();
     out->box = RoiPct();
     out->img = ImageRgba();
     out->media = false;
+    out->strongReject = false;
     out->aspect = 0;
     if (!frame || !cfg.junctionEnabled) return false;
 
@@ -2135,24 +2371,41 @@ bool extractJunction3d(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     };
     // 1. Adaptive connected-band search inside dynamically anchored guidance card (handles night teal/cyan & shifted headers)
     if (card && card->valid) {
-        if (findAdaptiveJunctionInCard(frame, fw, fh, fmt, *card, &out->img, &out->box)) {
+        bool strongRej = false;
+        if (findAdaptiveJunctionInCard(frame, fw, fh, fmt, *card, &out->img, &out->box, &strongRej)) {
             out->active = true;
             out->roiName = rhd ? "junctionAdaptive_rhd" : "junctionAdaptive";
             return accept();
+        }
+        if (strongRej) {
+            out->strongReject = true;
+            out->rejectReason = "expressway_banner";
+            return false;
         }
     }
 
     // 2. Fallback to configured ROIs (supports manual Web calibration overrides)
     if (card && card->valid) {
-        if (tryExtractJunctionRoi(frame, fw, fh, fmt, adj(cfg.junction3d), rhd, &out->img, &out->box)) {
+        bool strongRej = false;
+        if (tryExtractJunctionRoi(frame, fw, fh, fmt, adj(cfg.junction3d), rhd, &out->img, &out->box, card, &strongRej)) {
             out->active = true;
             out->roiName = rhd ? "junction3d_rhd" : "junction3d";
             return accept();
         }
-        if (tryExtractJunctionRoi(frame, fw, fh, fmt, adj(cfg.junction3dShifted), rhd, &out->img, &out->box)) {
+        if (strongRej) {
+            out->strongReject = true;
+            out->rejectReason = "expressway_banner";
+            return false;
+        }
+        if (tryExtractJunctionRoi(frame, fw, fh, fmt, adj(cfg.junction3dShifted), rhd, &out->img, &out->box, card, &strongRej)) {
             out->active = true;
             out->roiName = rhd ? "junction3dShifted_rhd" : "junction3dShifted";
             return accept();
+        }
+        if (strongRej) {
+            out->strongReject = true;
+            out->rejectReason = "expressway_banner";
+            return false;
         }
     }
     return false;
@@ -2311,7 +2564,7 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
         } else {
             juncMissStreak_++;
             juncHitStreak_ = 0;
-            if (curJunc.media || juncMissStreak_ >= 2) {
+            if (curJunc.media || curJunc.strongReject || juncMissStreak_ >= 2) {
                 juncCommitted_ = false;
                 lastJunc_ = JunctionResult();
             }
@@ -2401,6 +2654,8 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
     if (juncOut) {
         *juncOut = juncCommitted_ ? lastJunc_ : JunctionResult();
         juncOut->media = curJunc.media;
+        juncOut->strongReject = curJunc.strongReject;
+        if (!curJunc.rejectReason.empty()) juncOut->rejectReason = curJunc.rejectReason;
     }
 }
 

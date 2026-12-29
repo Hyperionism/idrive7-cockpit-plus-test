@@ -351,6 +351,9 @@ class DiagRecorder {
         this.getIpcDiag = typeof o.getIpcDiag === 'function' ? o.getIpcDiag : null;
         this.getMediaDiag = typeof o.getMediaDiag === 'function' ? o.getMediaDiag : null;
         this.getRwDiag = typeof o.getRwDiag === 'function' ? o.getRwDiag : null;
+        this.getMemComposition = typeof o.getMemComposition === 'function' ? o.getMemComposition : null;
+        this._lastSampledRssMB = 0;
+        this._lastMemCompAtMs = 0;
         this.maxRecordMs = typeof o.maxRecordMs === 'number' ? o.maxRecordMs : MAX_RECORD_MS;
         this.active = false;
         this.startedAt = 0;
@@ -397,6 +400,8 @@ class DiagRecorder {
         this._lastFrameMs = 0;
         this._lastPreviewMtime = 0;
         this._lastNavSig = '';
+        this._slowWinLastEmitMs = 0;
+        this._slowWinRing = [];
         this._exportState = {
             busy: false,
             active: false,
@@ -415,6 +420,8 @@ class DiagRecorder {
         if (this.active) return true;
         this.active = true;
         this.startedAt = now;
+        this._slowWinLastEmitMs = 0;
+        this._slowWinRing = [];
         const prior = this._inspectPriorTrace();
         this.session = require('crypto').randomBytes(8).toString('hex');
         if (prior.recovered) {
@@ -886,6 +893,28 @@ class DiagRecorder {
         this._memRing.push(entry);
         while (this._memRing.length > MEM_RING_MAX) this._memRing.shift();
 
+        const prevRssMB = this._lastSampledRssMB || 0;
+        this._lastSampledRssMB = rssMB;
+        const rssDropMB = (prevRssMB > 0 && prevRssMB - rssMB >= 25) ? (prevRssMB - rssMB) : 0;
+        if ((rssMB >= 175 || rssDropMB >= 25) && (now - (this._lastMemCompAtMs || 0) >= 5000 || rssDropMB >= 25)) {
+            this._lastMemCompAtMs = now;
+            let comp = null;
+            if (this.getMemComposition) {
+                try { comp = this.getMemComposition(); } catch (e) { comp = null; }
+            }
+            this.recordEvent('mem_composition', {
+                reason: rssDropMB >= 25 ? 'rss_drop_25' : 'rss_high_175',
+                rssMB,
+                prevRssMB,
+                rssDropMB,
+                heapUsedMB: entry.heapUsedMB,
+                heapTotalMB: entry.heapTotalMB,
+                extMB: entry.extMB,
+                anonMB: entry.anonMB,
+                composition: comp,
+            }, now);
+        }
+
         const reasons = [];
         const rssDeltaMB = rssMB - minRecentRss;
         if (rssDeltaMB >= SPIKE_RSS_DELTA_MB) reasons.push('rss_jump');
@@ -904,6 +933,59 @@ class DiagRecorder {
         if (reasons.length) {
             this._handleMemSpike(reasons, entry, now, rssDeltaMB);
         }
+    }
+
+    recordSlowWindow(phases, nowMs) {
+        if (!this.active || !phases || typeof phases !== 'object') return false;
+        const winStartMs = typeof phases.winStartMs === 'number' ? phases.winStartMs : 0;
+        const winEndMs = typeof phases.winEndMs === 'number' ? phases.winEndMs : (typeof nowMs === 'number' ? nowMs : Date.now());
+        const totalMs = Math.max(0, winEndMs - winStartMs);
+        if (totalMs <= 200) return false;
+        const optNum = (v) => (typeof v === 'number' && isFinite(v) && v >= 0 ? Math.round(v) : null);
+        const modelMs = optNum(phases.modelMs);
+        const renderMs = optNum(phases.renderMs);
+        const menuMs = optNum(phases.menuMs);
+        const settingsWriteMs = optNum(phases.settingsWriteMs);
+        const rwMs = optNum(phases.rwMs);
+        const hudMs = optNum(phases.hudMs);
+        const clusterMs = optNum(phases.clusterMs);
+        const coverMs = optNum(phases.coverMs);
+        const ipcMs = optNum(phases.ipcMs);
+        const diagMs = optNum(phases.diagMs);
+        const sumParts =
+            (modelMs || 0) + (menuMs || 0) + (settingsWriteMs || 0) +
+            (rwMs || 0) + (hudMs || 0) + (clusterMs || 0) +
+            (coverMs || 0) + (ipcMs || 0) + (diagMs || 0);
+        const otherMs = typeof phases.otherMs === 'number' && isFinite(phases.otherMs)
+            ? Math.max(0, Math.round(phases.otherMs))
+            : Math.max(0, Math.round(totalMs - sumParts));
+        const entry = {
+            winStartMs,
+            winEndMs,
+            totalMs: Math.round(totalMs),
+            trigger: typeof phases.trigger === 'string' ? phases.trigger : '',
+            layer: typeof phases.layer === 'string' ? phases.layer : '',
+            modelMs,
+            renderMs,
+            menuMs,
+            settingsWriteMs,
+            rwMs,
+            hudMs,
+            clusterMs,
+            coverMs,
+            ipcMs,
+            otherMs,
+            diagMs,
+        };
+        if (!Array.isArray(this._slowWinRing)) this._slowWinRing = [];
+        this._slowWinRing.push(entry);
+        if (this._slowWinRing.length > 16) this._slowWinRing.shift();
+        if (this._slowWinLastEmitMs > 0 && (winEndMs - this._slowWinLastEmitMs) < 2000) {
+            return false;
+        }
+        this._slowWinLastEmitMs = winEndMs;
+        this.recordEvent('slow_window', entry, winEndMs);
+        return true;
     }
 
     _handleMemSpike(reasons, entry, now, rssDeltaMB) {

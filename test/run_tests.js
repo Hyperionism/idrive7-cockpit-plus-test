@@ -4033,7 +4033,7 @@ function inBox(x, y, box) {
         const rGpu = new OverlayRenderer({ ClusterRender: GpuTextCR, allowPanel: true });
         rGpu.connect();
         rGpu.cr.emit('hosting', 'map', { state: 'live' });
-        const cfgGpu = { enabled: true, mapHostMode: 'fullview_dials', speedDisplayOffset: 'oem', speedFontStyle: 'sport', cornerRightDisplay: 'off' };
+        const cfgGpu = { enabled: true, mapHostMode: 'fullview_dials', speedDisplayOffset: 'oem', speedFontStyle: 'sport', cornerRightDisplay: 'off', widgetTrip: false, widgetMedia: false };
         rGpu.render(model, cfgGpu, 2000);
         assert.strictEqual(rGpu.lastSummary.speedGpuText, true, 'Must use GPU text layer when cluster-render announces texts:1');
         assert.strictEqual(gpuOps.fonts.length, 2, 'Must upload 2 R8 digit glyph atlases (main + dilated bold shadow)');
@@ -4989,7 +4989,7 @@ function inBox(x, y, box) {
     await test('v0.9.28 media pause freeze, disconnect reset, Android Auto metadata/cover & Efficiency polish', async () => {
         const unitsMod = require(path.join(APP_DIR, 'units'));
         const { imageSize } = require(path.join(APP_DIR, 'image_decode'));
-        const { decodeResetLogicData } = require(path.join(APP_DIR, 'signals'));
+        const { decodeResetLogicData, bcEvToKmPerKwh } = require(path.join(APP_DIR, 'signals'));
         const { formatEfficiencyStatus } = require(path.join(APP_DIR, 'overlay_renderer'));
 
         // 1. Pause-at-boot stays frozen; play advances; pause + re-emitted HmiMediaState metadata stays frozen; numeric 0 / IDLE pauses; silent pause works without >=2 ticks
@@ -8686,13 +8686,13 @@ function inBox(x, y, box) {
         assert.strictEqual(mg.visible, true, 'offline-changed GPU marquee must reveal once drained');
         rReal.close();
 
-        // 8. app.json must keep default 192 MB budget (no memoryKB override), brakeIndicator default 'off', and synced 0.10.10 / 1.2.24 / 2.9.19 / 2.9.13 versions
+        // 8. app.json must keep default 192 MB budget (no memoryKB override), brakeIndicator default 'off', and synced 0.10.11 / 1.2.25 / 2.9.19 / 2.9.14 versions
         const appSpec2 = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'app.json'), 'utf8'));
         assert.strictEqual(appSpec2.memoryKB, undefined, 'app.json must NOT set memoryKB override');
-        assert.strictEqual(appSpec2.version, '0.10.10', 'app.json version must be 0.10.10');
-        assert.strictEqual(appSpec2.requires['cockpit-fullview'], '1.2.24', 'app.json must require cockpit-fullview 1.2.24');
+        assert.strictEqual(appSpec2.version, '0.10.11', 'app.json version must be 0.10.11');
+        assert.strictEqual(appSpec2.requires['cockpit-fullview'], '1.2.25', 'app.json must require cockpit-fullview 1.2.25');
         assert.strictEqual(appSpec2.requires['waze-on-cluster'], '2.9.19', 'app.json must require waze-on-cluster 2.9.19');
-        assert.strictEqual(appSpec2.requires['cluster-render'], '2.9.13', 'app.json must require cluster-render 2.9.13');
+        assert.strictEqual(appSpec2.requires['cluster-render'], '2.9.14', 'app.json must require cluster-render 2.9.14');
         const brakeItem = appSpec2.settings.find((it) => it && it.key === 'brakeIndicator');
         assert.strictEqual(brakeItem && brakeItem.default, 'off', 'brakeIndicator default in app.json must be off');
         r.close();
@@ -12724,9 +12724,10 @@ function inBox(x, y, box) {
         const bdOnS = Object.assign({}, baseS, { mediaBackdrop: true });
         r.render(mkModel(2, 'Short', 13, 7), bdOffS, 87000);
         r.renderMediaFast(mkModel(2, 'Short', 14, 7).telemetry.media, bdOnS, 87200);
-        assert.strictEqual(r.layers.rw_backdrop.visible, true, 'renderMediaFast backdrop toggle on must show rw_backdrop');
+        const isBgVis = () => Boolean((r.layers.rw_backdrop && r.layers.rw_backdrop.visible) || (r._rwBgGpu && (r._rwBgGpu.artVisible || r._rwBgGpu.solidVisible)));
+        assert.strictEqual(isBgVis(), true, 'renderMediaFast backdrop toggle on must show backdrop (GPU or CPU)');
         r.render(mkModel(3, 'Short', 15, 7), bdOnS, 87400); // trip
-        assert.strictEqual(r.layers.rw_backdrop.visible, false, 'switching to trip must hide rw_backdrop');
+        assert.strictEqual(isBgVis(), false, 'switching to trip must hide backdrop (GPU or CPU)');
         assert.strictEqual(r.layers.rw_media.visible, false, 'switching to trip must hide rw_media');
         assert.strictEqual(r.layers.rw_trip.visible, true, 'switching to trip must show rw_trip');
         const fbTripAfterBd = fakeCr.fbByRef.get(r.layers.rw_trip.ref);
@@ -13672,6 +13673,999 @@ function inBox(x, y, box) {
             try { fs.unlinkSync(layPath); } catch (e) {}
             try { fs.rmdirSync(tmpGeomDir); } catch (e) {}
         }
+    });
+
+    /* 95. C059 Batch B (T089 + T090 #2): BEV/PHEV/ICE truth, rpmValid/measuredGear isolation, ResetLogic & Trip refresh */
+    await test('v0.10.11 C059 Batch B (#95): 184114 BEV truth, rpmValid outage/sleep, guessedGear isolation, ResetLogic & rw_trip key', () => {
+        const { decodeResetLogicData, bcEvToKmPerKwh } = require(path.join(APP_DIR, 'signals'));
+        const appSpec = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'app.json'), 'utf8'));
+        const watches = {};
+        const hub = new SignalHub({
+            log: { info: () => {}, warn: () => {}, error: () => {} },
+            spec: appSpec,
+            settings: { get: (k) => (k === 'demo' ? 'off' : undefined) },
+            signals: {
+                watch(iface, _inst, handlers) { watches[iface] = handlers; return Promise.resolve({ shutdown() {} }); },
+            },
+        });
+        hub.start();
+
+        // 1. Real 184114 BEV snapshot: coolant=26, oil=0 (cds), frange=234 (combined), erange=261, soc=73.49, hvKw=17.4, rpm=0, gear=1
+        watches['de.bmw.infotainment.vehicle.CDS'].statusEngineSpeed2({ actualValueRPMEngineCrankshaft: 0 });
+        watches['de.bmw.infotainment.vehicle.CDS'].statusEngineTemperature({ temperatureEngineDrive: 74, temperatureEngineOilDrive: 48 }); // raw 74->26C, 48->0C
+        watches['de.bmw.infotainment.KombiIF'].statusRangeTankStatus({ range: 234 });
+        watches['de.bmw.infotainment.KombiIF'].displayRangeElectricVehicle({ displayRangeElectricVehicle: 261 });
+        watches['de.bmw.infotainment.KombiIF'].statusBordcomputerTravelData({ wayPassed: 105 });
+        watches['de.bmw.infotainment.vehicle.Vehicle2'].highVoltageStorageInfoToExternal({
+            electricRange: 261,
+            energyDischargeHighVoltageStoragePresentDynamic: 7349,
+            energyDischargeHighVoltageStorageMaximalDynamic: 10000,
+        });
+        hub.live.udsKw = 17.4; hub.live.udsKwT = Date.now();
+        hub.live.udsHvV = 365.3; hub.live.udsHvVT = Date.now();
+        hub.live.gear = 1;
+        const s184 = hub.snapshot(Date.now());
+        assert.strictEqual(s184.rpmValid, true);
+        assert.strictEqual(s184.frangeSource, 'combined_or_generic');
+        assert.strictEqual(s184.oilTempC, 0);
+        assert.strictEqual(s184.measuredGear, 1);
+        const vpBev = new VehicleProfile();
+        const p184 = vpBev.evaluate(s184, { vehicle: 'auto' }, unitsMod.METRIC_PRESET, 10000);
+        assert.strictEqual(p184.confirmedIce, false, '184114 BEV snapshot must NOT latch confirmedIce');
+        assert.strictEqual(p184.inferredType, 'bev', '184114 BEV snapshot must infer bev');
+        assert.strictEqual(p184.vehicleType, 'bev');
+        assert.strictEqual(p184.vehicleConfirmed, true);
+
+        // 2. guessedGear 2..8 alone (measuredGear=null) must NEVER latch confirmedIce; real measuredGear 2..8 MUST
+        delete hub.live.gear;
+        hub.live.guessedGear = 5;
+        const sGuess = hub.snapshot(Date.now());
+        assert.strictEqual(sGuess.gear, 5, 'display gear still falls back to guessedGear');
+        assert.strictEqual(sGuess.measuredGear, null, 'measuredGear must remain null when only guessedGear is present');
+        const vpGuess = new VehicleProfile();
+        const pGuess = vpGuess.evaluate(sGuess, { vehicle: 'auto' }, unitsMod.METRIC_PRESET, 12000);
+        assert.strictEqual(pGuess.confirmedIce, false, 'guessedGear 5 alone must NEVER latch confirmedIce');
+        hub.live.gear = 4;
+        const pMeas = vpGuess.evaluate(hub.snapshot(Date.now()), { vehicle: 'auto' }, unitsMod.METRIC_PRESET, 13000);
+        assert.strictEqual(pMeas.confirmedIce, true, 'real measuredGear 4 MUST latch confirmedIce');
+
+        // 3. Manual override never early-returns past powertrain updates, never poisons inference, never erases confirmedIce
+        const vpMan = new VehicleProfile();
+        vpMan.evaluate({ soc: 70, erangeKm: 40, rpm: 1800, rpmValid: true }, { vehicle: 'bev' }, unitsMod.METRIC_PRESET, 1000);
+        assert.strictEqual(vpMan.confirmedIce, true, 'manual bev override must still record confirmedIce');
+        const pBackAuto = vpMan.evaluate({ soc: 70, erangeKm: 40, rpm: 0, rpmValid: true }, { vehicle: 'auto' }, unitsMod.METRIC_PRESET, 2000);
+        assert.strictEqual(pBackAuto.confirmedIce, true, 'manual override must never erase confirmedIce');
+        assert.strictEqual(pBackAuto.vehicleType, 'phev', 'returning to auto with confirmedIce+HV must resolve phev');
+
+        // 4. wayPassed >= 65530 clears BOTH tripDistKm AND rawWayPassed; valid 0 works
+        watches['de.bmw.infotainment.KombiIF'].statusBordcomputerTravelData({ wayPassed: 65535 });
+        const sInvWay = hub.snapshot(Date.now());
+        assert.strictEqual(sInvWay.tripDistKm, null, 'wayPassed=65535 must clear tripDistKm');
+        assert.strictEqual(sInvWay.rawWayPassed, null, 'wayPassed=65535 must clear rawWayPassed too');
+        watches['de.bmw.infotainment.KombiIF'].statusBordcomputerTravelData({ wayPassed: 0 });
+        const sZeroWay = hub.snapshot(Date.now());
+        assert.strictEqual(sZeroWay.tripDistKm, 0, 'wayPassed=0 must be accepted as 0 km');
+        assert.strictEqual(sZeroWay.rawWayPassed, 0);
+
+        // 5. SrcA > SrcB priority + ResetLogic period clear, 0xFFFFFF & edrive>trip+0.5 reject, selectionConfirmed=false nulls distances
+        watches['de.bmw.infotainment.KombiIF'].statusBordcomputerElectricData({
+            consumptionAverageElectricBC1: 150, statusUnitOfMeasurementConsumptionElectricBC: 1, commaPositionValueBC: 1,
+        });
+        watches['de.bmw.infotainment.KombiIF'].statusConsumptionAverageElectricVehicle({
+            consumptionAverageElectricVehicleBC1: 220, unitOfMeasurementConsumptionElectricVehicleBC: 1,
+        });
+        const sEvSrc = hub.snapshot(Date.now());
+        assert.strictEqual(sEvSrc.bcEvMeta && sEvSrc.bcEvMeta.source, 'SrcA', 'SrcA must take priority over SrcB');
+        const decBad = decodeResetLogicData({
+            activeResetLogic: 4,
+            bcUnits: { averageConsumptionElectric: 1, tachoDigital: 1 },
+            bcData3: [{
+                resetOption: 4,
+                consumptionElectricAverageDigit: 180,
+                counterDistance: 100, // 10.0 km
+                counterDistanceEDrive: 120, // 12.0 km > 10.0 + 0.5 -> reject!
+                counterDistanceCoasting: 0xFFFFFF, // 24-bit sentinel -> reject!
+            }],
+        }, unitsMod.METRIC_PRESET, {});
+        assert.strictEqual(decBad.selectionConfirmed, true);
+        assert.strictEqual(decBad.tripDistKm, 10);
+        assert.strictEqual(decBad.edriveDistKm, null, 'edrive > trip + 0.5 must be rejected');
+        assert.strictEqual(decBad.coastingDistKm, null, '0xFFFFFF sentinel must be rejected');
+        const decUnconf = decodeResetLogicData({
+            activeResetLogic: 99,
+            bcUnits: { averageConsumptionElectric: 1, tachoDigital: 1 },
+            bcData3: [{ resetOption: 4, consumptionElectricAverageDigit: 180, counterDistance: 150, counterDistanceEDrive: 80 }],
+        }, unitsMod.METRIC_PRESET, {});
+        assert.strictEqual(decUnconf.selectionConfirmed, false);
+        assert.strictEqual(decUnconf.tripDistKm, null, 'unconfirmed ResetLogic must emit null tripDistKm');
+        assert.strictEqual(decUnconf.edriveDistKm, null, 'unconfirmed ResetLogic must emit null edriveDistKm');
+
+        // 6. T090 #2: Valid rpm=0 -> invalid RPM while speed/distance keep updating -> recovery; sleep reset; charging pause; net regen
+        watches['de.bmw.infotainment.vehicle.CDS'].statusEngineSpeed2({ actualValueRPMEngineCrankshaft: 0 });
+        assert.strictEqual(hub.snapshot(Date.now()).rpmValid, true);
+        watches['de.bmw.infotainment.vehicle.CDS'].statusEngineSpeed2({ actualValueRPMEngineCrankshaft: 65535 }); // invalid
+        assert.strictEqual(hub.snapshot(Date.now()).rpmValid, false, 'invalid RPM callback must revoke rpmValid even if old rpm=0 retained');
+        watches['de.bmw.infotainment.vehicle.CDS'].statusEngineSpeed2({ actualValueRPMEngineCrankshaft: 0 });
+        assert.strictEqual(hub.snapshot(Date.now()).rpmValid, true);
+        watches['de.bmw.infrastructure.VehicleCondition'].VehicleCondition({ statusConditionVehicle: 'PARKEN_BN_IO' });
+        assert.strictEqual(hub.snapshot(Date.now()).rpmValid, false, 'entering sleep/locked must revoke rpmValid');
+
+        const eff = new EfficiencyTracker();
+        // Start with pre-existing tripDistKm=6.0 -> must NOT backfill 6 km!
+        eff.update({ speedKmh: 50, rpm: 0, rpmValid: true, engineStateValid: true, engineOn: false, hvKw: 15, tripDistKm: 6.0, vehicleType: 'phev' }, 1000);
+        assert.strictEqual(eff.estEdriveDistKm, 0, 'pre-existing tripDistKm=6.0 must never be backfilled into estEdriveDistKm');
+        // Integer wayPassed rollover (+1.0 km in 1 s at 60 km/h) must integrate continuous speed (~0.0167 km), NOT jump +1.0 km!
+        eff.update({ speedKmh: 60, rpm: 0, rpmValid: true, engineStateValid: true, engineOn: false, hvKw: 15, tripDistKm: 7.0, vehicleType: 'phev' }, 2000);
+        assert(Math.abs(eff.estEdriveDistKm - (60 / 3600)) < 0.002, 'integer wayPassed rollover must not jump +1.0 km');
+        const edAfter1s = eff.estEdriveDistKm;
+        // RPM becomes invalid while speed & distance keep advancing 7.0 -> 9.0 -> MUST pause and NOT count!
+        eff.update({ speedKmh: 60, rpm: 0, rpmValid: false, engineStateValid: false, engineOn: false, hvKw: 15, tripDistKm: 8.0, vehicleType: 'phev' }, 3000);
+        eff.update({ speedKmh: 60, rpm: 0, rpmValid: false, engineStateValid: false, engineOn: false, hvKw: 15, tripDistKm: 9.0, vehicleType: 'phev' }, 4000);
+        assert(Math.abs(eff.estEdriveDistKm - edAfter1s) < 0.001, 'invalid RPM outage must pause estEdriveDistKm');
+        // RPM recovers at 9.0 (anchor frame = 0 delta), then drives 4s at 90 km/h -> adds ONLY 0.1 km (no gap backfill!)
+        eff.update({ speedKmh: 90, rpm: 0, rpmValid: true, engineStateValid: true, engineOn: false, hvKw: 15, tripDistKm: 9.0, vehicleType: 'phev' }, 5000);
+        assert(Math.abs(eff.estEdriveDistKm - edAfter1s) < 0.001, 'first eligible frame after outage must only anchor (0 km)');
+        eff.update({ speedKmh: 90, rpm: 0, rpmValid: true, engineStateValid: true, engineOn: false, hvKw: 15, tripDistKm: 9.5, vehicleType: 'phev' }, 9000);
+        assert(Math.abs(eff.estEdriveDistKm - (edAfter1s + 0.1)) < 0.002, 'RPM recovery must resume continuously without backfilling outage gap');
+        // Charging active pauses integration
+        eff.update({ speedKmh: 0, rpm: 0, rpmValid: true, engineStateValid: true, engineOn: false, hvKw: -7.0, chargingActive: true, tripDistKm: 9.5, vehicleType: 'phev' }, 10000);
+        // Sleep resets trip
+        eff.update({ speedKmh: 0, rpm: 0, rpmValid: false, sleeping: true, tripDistKm: 9.5, vehicleType: 'phev' }, 11000);
+        assert.strictEqual(eff.estEdriveDistKm, 0, 'sleep must reset estEdriveDistKm');
+
+        // Confirmed BEV does NOT require rpmValid + signed net regen sets tripAvgEvState='net_regen'
+        const effBev = new EfficiencyTracker();
+        effBev.update({ speedKmh: 60, rpm: 0, rpmValid: false, engineStateValid: false, engineOn: false, hvKw: -20, isConfirmedBev: true, tripDistKm: 1.0, vehicleType: 'bev' }, 1000);
+        const rBev = effBev.update({ speedKmh: 60, rpm: 0, rpmValid: false, engineStateValid: false, engineOn: false, hvKw: -20, isConfirmedBev: true, tripDistKm: 1.5, vehicleType: 'bev' }, 5000);
+        assert(Math.abs(rBev.estEdriveDistKm - (60 * 4 / 3600)) < 0.002, 'confirmed BEV must integrate continuously without requiring rpmValid');
+        assert.strictEqual(rBev.tripAvgEvState, 'net_regen', 'net regeneration must report tripAvgEvState=net_regen');
+
+        // 6b. C059-T091 P1-2/P1-3/P1-4 regressions:
+        // (a) bcEvToKmPerKwh: no magnitude /10 guess when comma missing; explicit comma=3 sentinel returns null
+        const evNoComma = bcEvToKmPerKwh(1213, 1, undefined, false, 'kwh_100km');
+        assert(evNoComma !== null && Math.abs((100 / evNoComma) - 121.3) < 0.2, 'missing comma must not silently /10 to 12.13');
+        assert.strictEqual(bcEvToKmPerKwh(1213, 1, 3, false, 'kwh_100km'), null, 'comma=3 SIGNAL_UNBEFUELLT must return null');
+        // (b) 0 -> 1 -> 0 RPM noise does NOT flip BEV -> PHEV or latch confirmedIce
+        const vpNoise = new VehicleProfile();
+        const pN0 = vpNoise.evaluate({ soc: 80, hvKw: 12, erangeKm: 300, rpm: 0, rpmValid: true, speedKmh: 40 }, { vehicle: 'auto' }, 1000);
+        const pN1 = vpNoise.evaluate({ soc: 80, hvKw: 12, erangeKm: 300, rpm: 1, rpmValid: true, speedKmh: 40 }, { vehicle: 'auto' }, 2000);
+        const pN2 = vpNoise.evaluate({ soc: 80, hvKw: 12, erangeKm: 300, rpm: 0, rpmValid: true, speedKmh: 40 }, { vehicle: 'auto' }, 3000);
+        assert.strictEqual(pN0.vehicleType, 'bev');
+        assert.strictEqual(pN1.vehicleType, 'bev', '1 rpm noise must not flip BEV to PHEV');
+        assert.strictEqual(pN2.confirmedIce, false, '1 rpm noise must not latch confirmedIce');
+        // (c) 180s stale rpmValid expires to false; 180s stale SrcA yields to fresh SrcB
+        const tBase = Date.now();
+        watches['de.bmw.infotainment.vehicle.CDS'].statusEngineSpeed2({ actualValueRPMEngineCrankshaft: 0 });
+        assert.strictEqual(hub.snapshot(tBase).rpmValid, true);
+        assert.strictEqual(hub.snapshot(tBase + 180000).rpmValid, false, 'rpmValid must expire after 120s silence');
+        watches['de.bmw.infotainment.KombiIF'].statusBordcomputerElectricData({
+            consumptionAverageElectricBC1: 150, statusUnitOfMeasurementConsumptionElectricBC: 1, commaPositionValueBC: 1,
+        });
+        hub._bcEvSrcA.atMs = tBase - 180000; // stale SrcA (180s old)
+        watches['de.bmw.infotainment.KombiIF'].statusConsumptionAverageElectricVehicle({
+            consumptionAverageElectricVehicleBC1: 220, unitOfMeasurementConsumptionElectricVehicleBC: 1,
+        });
+        const snapStale = hub.snapshot(tBase);
+        assert.strictEqual(snapStale.bcEvMeta.source, 'SrcB', 'stale SrcA must yield to fresh SrcB');
+        assert(Math.abs((100 / snapStale.avgEvKmPerKwh) - 22.0) < 0.05, 'fresh SrcB value must be selected');
+        // (d) 0xFFFFF0..0xFFFFF9 24-bit sentinels decode to null
+        for (const sent of [0xFFFFF0, 0xFFFFF9, 0xFFFFFA]) {
+            const decS = decodeResetLogicData({
+                activeResetLogic: 4,
+                bcUnits: { averageConsumptionElectric: 1, tachoDigital: 1 },
+                bcData3: [{ resetOption: 4, counterDistance: sent, counterDistanceEDrive: sent, counterDistanceCoasting: sent }],
+            }, unitsMod.METRIC_PRESET, {});
+            assert.strictEqual(decS.tripDistKm, null, 'sentinel ' + sent + ' must decode to null');
+            assert.strictEqual(decS.edriveDistKm, null, 'edrive sentinel ' + sent + ' must decode to null');
+            assert.strictEqual(decS.coastingDistKm, null, 'coasting sentinel ' + sent + ' must decode to null');
+        }
+        // (e) Absent CH3 period must NOT borrow distances from SINCE START
+        const decMiss = decodeResetLogicData({
+            activeResetLogic: 4,
+            bcUnits: { averageConsumptionElectric: 1, tachoDigital: 1 },
+            bcData3: [{ resetOption: 4, counterDistance: 730, counterDistanceEDrive: 111, consumptionElectricAverageDigit: 180 }],
+        }, unitsMod.METRIC_PRESET, { preferredResetOption: 3 });
+        assert.strictEqual(decMiss.resetOption, 'charge');
+        assert.strictEqual(decMiss.selectionConfirmed, false, 'absent CH3 period must be unconfirmed');
+        assert.strictEqual(decMiss.tripDistKm, null, 'absent CH3 period must not borrow SINCE START tripDistKm');
+        assert.strictEqual(decMiss.edriveDistKm, null, 'absent CH3 period must not borrow SINCE START edriveDistKm');
+        // (f) RL1 10 km -> incomplete RL3 -> RL1 20 km recovers cleanly
+        hub.live.ch3ResetOption = 3;
+        watches['de.bmw.infotainment.resetlogic.ResetLogic'].bcDataAll({
+            activeResetLogic: 3, bcUnits: { tachoDigital: 1 },
+            bcData3: [{ resetOption: 3, counterDistance: 100 }],
+        });
+        assert.strictEqual(hub.snapshot(Date.now()).bcTripDistKm, 10);
+        watches['de.bmw.infotainment.resetlogic.ResetLogic3'].bcDataAll({
+            activeResetLogic: 4, bcUnits: { tachoDigital: 1 },
+            bcData3: [{ resetOption: 4, counterDistance: 730 }], // missing CH3=3 -> incomplete!
+        });
+        watches['de.bmw.infotainment.resetlogic.ResetLogic'].bcDataAll({
+            activeResetLogic: 3, bcUnits: { tachoDigital: 1 },
+            bcData3: [{ resetOption: 3, counterDistance: 200 }],
+        });
+        assert.strictEqual(hub.snapshot(Date.now()).bcTripDistKm, 20, 'RL1 must recover after incomplete RL3');
+        // (g) Cross-boundary EV energy/distance: 3 boundary cases integrate 0 kWh and 0 km
+        for (const bCase of [
+            { rpmValid: false, engineStateValid: false, engineOn: false, chargingActive: false },
+            { rpmValid: true, engineStateValid: true, engineOn: false, chargingActive: true },
+            { rpmValid: true, engineStateValid: true, engineOn: true, chargingActive: false },
+        ]) {
+            const effB = new EfficiencyTracker();
+            effB.update(Object.assign({ speedKmh: 72, rpm: bCase.engineOn ? 1500 : 0, hvKw: 18, tripDistKm: 5, vehicleType: 'phev' }, bCase), 1000);
+            const rB = effB.update({ speedKmh: 72, rpm: 0, rpmValid: true, engineStateValid: true, engineOn: false, chargingActive: false, hvKw: 18, tripDistKm: 5.08, vehicleType: 'phev' }, 5000);
+            assert.strictEqual(rB.tripAvgEvState, 'no_power_samples', 'cross-boundary frame must not integrate energy');
+            assert.strictEqual(rB.estEdriveDistKm, 0, 'cross-boundary frame must not integrate eDRIVE distance');
+        }
+        // (h) BEV tripDistKm 105 -> null -> 0 -> 0 -> 1 repaints cleanly on null -> 0
+        const rBevTrip = new OverlayRenderer({ allowPanel: true });
+        const sBevTrip = { enabled: true, displayTarget: 'cluster', mapHostMode: 'fullview_dials', widgetTrip: true, widgetMedia: false };
+        let bevPaints = 0;
+        const origPaintTrip = rBevTrip._paintRightTrip.bind(rBevTrip);
+        rBevTrip._paintRightTrip = function () { bevPaints++; return origPaintTrip.apply(rBevTrip, arguments); };
+        const mBevTrip = {
+            telemetry: { speedKmh: 30, rpm: 0, erangeKm: 280, tripDistKm: 105, tripMinutes: 45, media: { active: false }, hudNav: { routeActive: false } },
+            profile: { vehicleType: 'bev', effectiveType: 'bev', vehicleConfirmed: true, confirmedIce: false, isEv: true, mode: 'ev_drive', engineOn: false },
+            units: unitsMod.METRIC_PRESET,
+            efficiency: { evKmPerKwh: 5.5 },
+        };
+        rBevTrip.render(mBevTrip, sBevTrip, 1000);
+        mBevTrip.telemetry.tripDistKm = null;
+        rBevTrip.render(mBevTrip, sBevTrip, 2000);
+        const kNull = rBevTrip._rwPageKeys.rw_trip;
+        mBevTrip.telemetry.tripDistKm = 0;
+        rBevTrip.render(mBevTrip, sBevTrip, 3000);
+        const kZero = rBevTrip._rwPageKeys.rw_trip;
+        assert.notStrictEqual(kNull, kZero, 'BEV tripDistKm null vs 0 must produce distinct rwKey');
+        assert.strictEqual(bevPaints, 3, 'BEV 105 -> null -> 0 must repaint 3 times');
+        rBevTrip.render(mBevTrip, sBevTrip, 4000);
+        assert.strictEqual(bevPaints, 3, 'BEV 0 -> 0 must skip redundant repaint');
+        mBevTrip.telemetry.tripDistKm = 1;
+        rBevTrip.render(mBevTrip, sBevTrip, 5000);
+        assert.strictEqual(bevPaints, 4, 'BEV 0 -> 1 must repaint');
+
+        // 6c. C059-T094 P1-2 & P1-3 regressions:
+        // (i) Cross-period EV average isolation (trip SrcA=15 must NOT leak into charge period)
+        const mkRlData = (d, opt, evRaw) => ({
+            activeResetLogic: opt,
+            bcUnits: { averageConsumptionElectric: 1, tachoDigital: 1 },
+            bcData3: [{ resetOption: opt, counterDistance: d, counterDistanceEDrive: d, consumptionElectricAverageDigit: evRaw || 0 }],
+        });
+        hub.live.ch3ResetOption = undefined;
+        hub._bcEvSrcA = null;
+        hub._bcEvSrcB = null;
+        hub._rlEvSrc = null;
+        hub._rlStore = null;
+        watches['de.bmw.infotainment.resetlogic.ResetLogic'].bcDataAll(mkRlData(110, 4, 0));
+        watches['de.bmw.infotainment.KombiIF'].statusBordcomputerElectricData({
+            consumptionAverageElectricBC1: 150, statusUnitOfMeasurementConsumptionElectricBC: 1, commaPositionValueBC: 1,
+        });
+        assert(Math.abs((100 / hub.snapshot(Date.now()).avgEvKmPerKwh) - 15.0) < 0.05);
+        watches['de.bmw.infotainment.resetlogic.ResetLogic'].bcDataAll(mkRlData(420, 3, 0));
+        const snapChg = hub.snapshot(Date.now());
+        assert(snapChg.avgEvKmPerKwh === null || snapChg.bcEvMeta.period === 'charge', 'trip SrcA=15 must not leak into charge period');
+        // (j) Explicit comma=3 SIGNAL_UNBEFUELLT revokes old SrcA so fresh SrcB takes over
+        watches['de.bmw.infotainment.KombiIF'].statusBordcomputerElectricData({
+            consumptionAverageElectricBC1: 190, statusUnitOfMeasurementConsumptionElectricBC: 1, commaPositionValueBC: 1,
+        });
+        watches['de.bmw.infotainment.KombiIF'].statusConsumptionAverageElectricVehicle({
+            consumptionAverageElectricVehicleBC1: 220, unitOfMeasurementConsumptionElectricVehicleBC: 1,
+        });
+        assert.strictEqual(hub.snapshot(Date.now()).bcEvMeta.source, 'SrcA');
+        watches['de.bmw.infotainment.KombiIF'].statusBordcomputerElectricData({
+            consumptionAverageElectricBC1: 190, statusUnitOfMeasurementConsumptionElectricBC: 1, commaPositionValueBC: 3,
+        });
+        assert.strictEqual(hub.snapshot(Date.now()).bcEvMeta.source, 'SrcB', 'explicit comma=3 must revoke old SrcA and yield to SrcB');
+        // (k) Isolated fresh hub: assert RL3=18 active first, advance +130s to expire, then SrcA=18.1 takes over without reviving RL3
+        const mkFreshHub = () => {
+            const w = {};
+            const h = new SignalHub({
+                log: { info: () => {}, warn: () => {}, error: () => {} },
+                spec: appSpec,
+                settings: { get: (k) => (k === 'demo' ? 'off' : undefined) },
+                signals: { watch(iface, _inst, handlers) { w[iface] = handlers; return Promise.resolve({ shutdown() {} }); } },
+            });
+            h.start();
+            h.syncDemand({ enabled: true, widgetTrip: true });
+            return { h, w };
+        };
+        const origDateNow = Date.now;
+        try {
+            let fakeT = 1798550000000;
+            Date.now = () => fakeT;
+            const multiRl = {
+                activeResetLogic: 3,
+                bcUnits: { averageConsumptionElectric: 1, tachoDigital: 1 },
+                bcData3: [
+                    { resetOption: 3, counterDistance: 420, counterDistanceEDrive: 420, consumptionElectricAverageDigit: 220 },
+                    { resetOption: 4, counterDistance: 110, counterDistanceEDrive: 110, consumptionElectricAverageDigit: 150 },
+                ],
+            };
+            // (k) expire: RL3=18 active -> +130s expired -> SrcA=18.1 takes over (no RL3 revival)
+            {
+                const { h, w } = mkFreshHub();
+                w['de.bmw.infotainment.resetlogic.ResetLogic3'].bcDataAll(mkRlData(110, 4, 180));
+                const s0 = h.snapshot(fakeT);
+                assert.strictEqual(s0.bcEvMeta.source, 'rl3', 'T097 expire: RL3=18 must be active first');
+                assert(Math.abs((100 / s0.avgEvKmPerKwh) - 18.0) < 0.05);
+                fakeT += 130000;
+                const sExp = h.snapshot(fakeT);
+                assert.strictEqual(sExp.avgEvKmPerKwh, null, 'T097 expire: RL3 must expire after 120s');
+                w['de.bmw.infotainment.KombiIF'].statusBordcomputerElectricData({
+                    consumptionAverageElectricBC1: 181, statusUnitOfMeasurementConsumptionElectricBC: 1, commaPositionValueBC: 1,
+                });
+                const sA = h.snapshot(fakeT);
+                assert.strictEqual(sA.bcEvMeta.source, 'SrcA', 'T097 expire: new SrcA=18.1 must win without reviving RL3');
+                assert(Math.abs((100 / sA.avgEvKmPerKwh) - 18.1) < 0.05);
+                assert.strictEqual(sA.bcResetOption, 'trip');
+                assert.strictEqual(sA.bcEdriveKm, 11);
+            }
+            // (m1) stale: expired trip SrcA=15 must NOT hijack RL3 multi away from active charge 42/22
+            {
+                const { h, w } = mkFreshHub();
+                w['de.bmw.infotainment.resetlogic.ResetLogic'].bcDataAll(mkRlData(110, 4, 0));
+                w['de.bmw.infotainment.KombiIF'].statusBordcomputerElectricData({
+                    consumptionAverageElectricBC1: 150, statusUnitOfMeasurementConsumptionElectricBC: 1, commaPositionValueBC: 1,
+                });
+                fakeT += 130000;
+                w['de.bmw.infotainment.resetlogic.ResetLogic3'].bcDataAll(multiRl);
+                const sStale = h.snapshot(fakeT);
+                assert.strictEqual(sStale.bcResetOption, 'charge', 'T097 stale: expired trip SrcA must not hijack active charge');
+                assert.strictEqual(sStale.bcEdriveKm, 42);
+                assert(Math.abs((100 / sStale.avgEvKmPerKwh) - 22.0) < 0.05);
+            }
+            // (m2) rl1: fresh RL1 12/18 takes over when RL3 expires at 121s and beats SrcA=18.1 at 122s
+            {
+                const { h, w } = mkFreshHub();
+                w['de.bmw.infotainment.resetlogic.ResetLogic3'].bcDataAll(mkRlData(110, 4, 150));
+                fakeT += 100000;
+                w['de.bmw.infotainment.resetlogic.ResetLogic'].bcDataAll(mkRlData(120, 4, 180));
+                assert.strictEqual(h.snapshot(fakeT).bcEdriveKm, 11, 'T097 rl1: RL3 still fresh at 100s');
+                fakeT += 21000;
+                const sRl1 = h.snapshot(fakeT);
+                assert.strictEqual(sRl1.bcEvMeta.source, 'rl1', 'T097 rl1: fresh RL1 must take over after RL3 expiry');
+                assert.strictEqual(sRl1.bcEdriveKm, 12);
+                assert(Math.abs((100 / sRl1.avgEvKmPerKwh) - 18.0) < 0.05);
+                fakeT += 1000;
+                w['de.bmw.infotainment.KombiIF'].statusBordcomputerElectricData({
+                    consumptionAverageElectricBC1: 181, statusUnitOfMeasurementConsumptionElectricBC: 1, commaPositionValueBC: 1,
+                });
+                assert.strictEqual(h.snapshot(fakeT).bcEvMeta.source, 'rl1', 'T097 rl1: fresh RL1 must still beat SrcA');
+            }
+            // (m3) ch3: CH3 switching trip -> charge promotes cached fresh RL1 charge 42/22 when RL3 lacks charge
+            {
+                const { h, w } = mkFreshHub();
+                w['de.bmw.infotainment.ConsumptionHistory3'].resetOption(4);
+                w['de.bmw.infotainment.resetlogic.ResetLogic3'].bcDataAll(mkRlData(110, 4, 150));
+                fakeT += 30000;
+                w['de.bmw.infotainment.resetlogic.ResetLogic'].bcDataAll(multiRl);
+                fakeT += 30000;
+                w['de.bmw.infotainment.ConsumptionHistory3'].resetOption(3);
+                const sCh3 = h.snapshot(fakeT);
+                assert.strictEqual(sCh3.bcResetOption, 'charge', 'T097 ch3: CH3 charge must promote cached fresh RL1');
+                assert.strictEqual(sCh3.bcEdriveKm, 42);
+                assert(Math.abs((100 / sCh3.avgEvKmPerKwh) - 22.0) < 0.05);
+            }
+            // (m4) partial: incomplete RL3 promotes fresh RL1 12/18 and later SrcA=15.1 cannot restore old RL3
+            {
+                const { h, w } = mkFreshHub();
+                w['de.bmw.infotainment.resetlogic.ResetLogic3'].bcDataAll(mkRlData(110, 4, 150));
+                fakeT += 1000;
+                w['de.bmw.infotainment.resetlogic.ResetLogic'].bcDataAll(mkRlData(120, 4, 180));
+                fakeT += 1000;
+                w['de.bmw.infotainment.resetlogic.ResetLogic3'].bcDataAll(mkRlData(0xffffff, 4, 0));
+                const sPart1 = h.snapshot(fakeT);
+                assert.strictEqual(sPart1.bcEdriveKm, 12, 'T097 partial: incomplete RL3 must promote fresh RL1');
+                assert(Math.abs((100 / sPart1.avgEvKmPerKwh) - 18.0) < 0.05);
+                fakeT += 1000;
+                w['de.bmw.infotainment.KombiIF'].statusBordcomputerElectricData({
+                    consumptionAverageElectricBC1: 151, statusUnitOfMeasurementConsumptionElectricBC: 1, commaPositionValueBC: 1,
+                });
+                const sPart2 = h.snapshot(fakeT);
+                assert.strictEqual(sPart2.bcEvMeta.source, 'rl1', 'T097 partial: SrcA update must not restore invalidated RL3');
+                assert.strictEqual(sPart2.bcEdriveKm, 12);
+                assert(Math.abs((100 / sPart2.avgEvKmPerKwh) - 18.0) < 0.05);
+            }
+            // (n1) T098 reuse + after-switch: trip averageConsumption must NOT leak into charge (even after full expiry)
+            {
+                const { h, w } = mkFreshHub();
+                const bothRows = {
+                    activeResetLogic: 4,
+                    bcUnits: { averageConsumptionElectric: 1, tachoDigital: 1 },
+                    bcData3: [
+                        { resetOption: 4, counterDistance: 110, counterDistanceEDrive: 110, consumptionElectricAverageDigit: 0 },
+                        { resetOption: 3, counterDistance: 420, counterDistanceEDrive: 420, consumptionElectricAverageDigit: 0 },
+                    ],
+                };
+                w['de.bmw.infotainment.ConsumptionHistory3'].resetOption(4);
+                w['de.bmw.infotainment.resetlogic.ResetLogic'].bcDataAll(bothRows);
+                fakeT += 1000;
+                w['de.bmw.infotainment.resetlogic.ResetLogic'].averageConsumption({ consumptionElectricCurrentDigit: 150, electricUnit: 1 });
+                assert(Math.abs((100 / h.snapshot(fakeT).avgEvKmPerKwh) - 15.0) < 0.05);
+                fakeT += 1000;
+                w['de.bmw.infotainment.ConsumptionHistory3'].resetOption(3);
+                const sChg = h.snapshot(fakeT);
+                assert.strictEqual(sChg.bcResetOption, 'charge');
+                assert.strictEqual(sChg.bcEdriveKm, 42);
+                assert.strictEqual(sChg.avgEvKmPerKwh, null, 'T098 reuse: trip averageConsumption must not leak into charge');
+                fakeT += 1000;
+                w['de.bmw.infotainment.KombiIF'].statusBordcomputerElectricData({
+                    consumptionAverageElectricBC1: 220, statusUnitOfMeasurementConsumptionElectricBC: 1, commaPositionValueBC: 1,
+                });
+                assert(Math.abs((100 / h.snapshot(fakeT).avgEvKmPerKwh) - 22.0) < 0.05);
+                fakeT += 1000;
+                w['de.bmw.infotainment.resetlogic.ResetLogic'].averageConsumption({ consumptionElectricCurrentDigit: 210, electricUnit: 1 });
+                assert(Math.abs((100 / h.snapshot(fakeT).avgEvKmPerKwh) - 21.0) < 0.05);
+            }
+            // (n2) T098 expired-ch3 + only + late: explicit CH3 switch after full expiry or avg-only clears old period fields
+            {
+                const { h, w } = mkFreshHub();
+                w['de.bmw.infotainment.ConsumptionHistory3'].resetOption(4);
+                w['de.bmw.infotainment.resetlogic.ResetLogic3'].bcDataAll(mkRlData(110, 4, 150));
+                fakeT += 110000;
+                w['de.bmw.infotainment.KombiIF'].statusBordcomputerElectricData({
+                    consumptionAverageElectricBC1: 170, statusUnitOfMeasurementConsumptionElectricBC: 1, commaPositionValueBC: 1,
+                });
+                fakeT += 10001;
+                assert(Math.abs((100 / h.snapshot(fakeT).avgEvKmPerKwh) - 17.0) < 0.05);
+                w['de.bmw.infotainment.ConsumptionHistory3'].resetOption(3);
+                const sExpCh3 = h.snapshot(fakeT);
+                assert.strictEqual(sExpCh3.bcResetOption, 'charge', 'T098 expired-ch3: CH3 switch after full expiry must update period');
+                assert.strictEqual(sExpCh3.bcTripDistKm, null, 'T098 expired-ch3: old tripDistKm must be cleared');
+                assert.strictEqual(sExpCh3.bcEdriveKm, null, 'T098 expired-ch3: old edriveKm must be cleared');
+                assert.strictEqual(sExpCh3.avgEvKmPerKwh, null, 'T098 expired-ch3: old trip SrcA must not leak into charge');
+                assert.strictEqual(sExpCh3.rlSelectionConfirmed, false);
+            }
+            // (n3) T098 fuel: same-source same-period averageConsumption fills both fuel and EV immediately alongside full row
+            {
+                const { h, w } = mkFreshHub();
+                w['de.bmw.infotainment.ConsumptionHistory3'].resetOption(4);
+                w['de.bmw.infotainment.resetlogic.ResetLogic'].bcDataAll(mkRlData(110, 4, 0));
+                fakeT += 1000;
+                w['de.bmw.infotainment.resetlogic.ResetLogic'].averageConsumption({
+                    combustionUnit: 1, consumptionCombustionCurrentDigit: 75,
+                    electricUnit: 1, consumptionElectricCurrentDigit: 150,
+                });
+                const sFuel = h.snapshot(fakeT);
+                assert.strictEqual(sFuel.avgFuelL100, 7.5, 'T098 fuel: same-period fuel average must appear immediately');
+                assert(Math.abs((100 / sFuel.avgEvKmPerKwh) - 15.0) < 0.05);
+            }
+            // (n4) T098 timing + cache: participating SrcA expiry reconciles on boundary; steady snapshots avoid per-frame reconcile
+            {
+                const { h, w } = mkFreshHub();
+                w['de.bmw.infotainment.KombiIF'].statusBordcomputerElectricData({
+                    consumptionAverageElectricBC1: 150, statusUnitOfMeasurementConsumptionElectricBC: 1, commaPositionValueBC: 1,
+                });
+                fakeT += 110000;
+                w['de.bmw.infotainment.resetlogic.ResetLogic3'].bcDataAll(multiRl);
+                fakeT += 10001;
+                const sBefore = h.snapshot(fakeT);
+                w['de.bmw.infotainment.KombiIF'].statusConsumptionAverageElectricVehicle({
+                    consumptionAverageElectricVehicleBC1: 0, unitOfMeasurementConsumptionElectricVehicleBC: 1,
+                });
+                const sAfter = h.snapshot(fakeT);
+                assert.strictEqual(sBefore.bcResetOption, sAfter.bcResetOption, 'T098 timing: expired A must already have reconciled before unrelated B=0');
+                assert.strictEqual(sBefore.bcEdriveKm, sAfter.bcEdriveKm);
+            }
+            {
+                const { h, w } = mkFreshHub();
+                w['de.bmw.infotainment.resetlogic.ResetLogic3'].bcDataAll(multiRl);
+                let recCalls = 0;
+                const origRec = h._reconcileResetLogic.bind(h);
+                h._reconcileResetLogic = (ts) => { recCalls++; return origRec(ts); };
+                for (let ci = 0; ci < 1200; ci++) { fakeT += 100; h.snapshot(fakeT); }
+                assert.strictEqual(recCalls, 0, 'T098 cache: steady snapshots must not re-decode per frame');
+                fakeT += 1;
+                h.snapshot(fakeT);
+                assert.strictEqual(recCalls, 1, 'T098 cache: must reconcile exactly once at expiry boundary');
+            }
+            // (n5) T100 missing / empty / present / other-source repeat / sides: CH3-missing table must not suppress fresh target-period averageConsumption
+            for (const mode of ['missing', 'empty', 'present']) {
+                const { h, w } = mkFreshHub();
+                w['de.bmw.infotainment.ConsumptionHistory3'].resetOption(4);
+                const rows = mkRlData(110, 4, 0);
+                if (mode === 'present') rows.bcData3.push(mkRlData(420, 3, 0).bcData3[0]);
+                if (mode !== 'empty') w['de.bmw.infotainment.resetlogic.ResetLogic'].bcDataAll(rows);
+                fakeT += 1000;
+                w['de.bmw.infotainment.resetlogic.ResetLogic'].averageConsumption({
+                    consumptionElectricCurrentDigit: 150, electricUnit: 1,
+                    consumptionCombustionCurrentDigit: 75, combustionUnit: 1,
+                });
+                fakeT += 1000;
+                w['de.bmw.infotainment.ConsumptionHistory3'].resetOption(3);
+                const sClr = h.snapshot(fakeT);
+                assert.strictEqual(sClr.bcResetOption, 'charge');
+                assert.strictEqual(sClr.avgEvKmPerKwh, null, 'T100 ' + mode + ': old trip EV must clear on charge switch');
+                assert.strictEqual(sClr.avgFuelL100, null, 'T100 ' + mode + ': old trip fuel must clear on charge switch');
+                fakeT += 1000;
+                w['de.bmw.infotainment.resetlogic.ResetLogic'].averageConsumption({
+                    consumptionElectricCurrentDigit: 220, electricUnit: 1,
+                    consumptionCombustionCurrentDigit: 61, combustionUnit: 1,
+                });
+                const sNew = h.snapshot(fakeT);
+                assert(Math.abs((100 / sNew.avgEvKmPerKwh) - 22.0) < 0.05, 'T100 ' + mode + ': new charge EV must appear immediately');
+                assert(Math.abs(sNew.avgFuelL100 - 6.1) < 0.01, 'T100 ' + mode + ': new charge fuel must appear immediately');
+                assert.strictEqual(sNew.bcEdriveKm, mode === 'present' ? 42 : null);
+                if (mode === 'missing') assert.strictEqual(sNew.rlSelectionConfirmed, false, 'T100 missing: must not confirm distance from mean');
+            }
+            {
+                const { h, w } = mkFreshHub();
+                w['de.bmw.infotainment.ConsumptionHistory3'].resetOption(4);
+                w['de.bmw.infotainment.resetlogic.ResetLogic3'].bcDataAll(mkRlData(110, 4, 150));
+                fakeT += 2000;
+                w['de.bmw.infotainment.ConsumptionHistory3'].resetOption(3);
+                fakeT += 1000;
+                w['de.bmw.infotainment.resetlogic.ResetLogic'].averageConsumption({
+                    consumptionElectricCurrentDigit: 220, electricUnit: 1,
+                    consumptionCombustionCurrentDigit: 61, combustionUnit: 1,
+                });
+                for (let ri = 0; ri < 3; ri++) {
+                    fakeT += 60000;
+                    w['de.bmw.infotainment.resetlogic.ResetLogic3'].bcDataAll(mkRlData(110, 4, 150));
+                    fakeT += 1;
+                    w['de.bmw.infotainment.resetlogic.ResetLogic'].averageConsumption({
+                        consumptionElectricCurrentDigit: 220, electricUnit: 1,
+                        consumptionCombustionCurrentDigit: 61, combustionUnit: 1,
+                    });
+                    const sRep = h.snapshot(fakeT);
+                    assert.strictEqual(sRep.bcEvMeta.source, 'rl1', 'T100 other-source: source must stay real sender rl1');
+                    assert(Math.abs((100 / sRep.avgEvKmPerKwh) - 22.0) < 0.05);
+                    assert(Math.abs(sRep.avgFuelL100 - 6.1) < 0.01);
+                    assert.strictEqual(sRep.bcEdriveKm, null);
+                }
+            }
+            {
+                const { h, w } = mkFreshHub();
+                w['de.bmw.infotainment.ConsumptionHistory3'].resetOption(4);
+                w['de.bmw.infotainment.resetlogic.ResetLogic'].bcDataAll(mkRlData(110, 4, 180));
+                fakeT += 1;
+                w['de.bmw.infotainment.resetlogic.ResetLogic'].averageConsumption({
+                    consumptionElectricCurrentDigit: 150, electricUnit: 1,
+                    consumptionCombustionCurrentDigit: 75, combustionUnit: 1,
+                });
+                const sSide1 = h.snapshot(fakeT);
+                assert(Math.abs((100 / sSide1.avgEvKmPerKwh) - 18.0) < 0.05 && Math.abs(sSide1.avgFuelL100 - 7.5) < 0.01, 'T100 sides: keep native EV and fill fuel');
+            }
+        } finally {
+            Date.now = origDateNow;
+        }
+        // (l) Missing speedKmh or hvKw recovery first frame must anchor (no cross-gap integration); power-only outage keeps distance; valid speedKmh=0 integrates
+        const baseGap = { vehicleType: 'phev', engineOn: false, rpm: 0, rpmValid: true, engineStateValid: true, speedKmh: 72, hvKw: 18, tripDistSource: 'kombi', tripDistKm: 6 };
+        const eSpdNull = new EfficiencyTracker();
+        eSpdNull.update(Object.assign({}, baseGap, { speedKmh: null }), 1000);
+        const rSpdNull = eSpdNull.update(baseGap, 5000);
+        assert.strictEqual(rSpdNull.tripEvNetKwh, 0, 'missing speedKmh recovery first frame must not integrate energy');
+        assert.strictEqual(rSpdNull.estEdriveDistKm, 0, 'missing speedKmh recovery first frame must not integrate distance');
+        const ePwrNull = new EfficiencyTracker();
+        ePwrNull.update(Object.assign({}, baseGap, { hvKw: null }), 1000);
+        const rPwrNull = ePwrNull.update(baseGap, 5000);
+        assert.strictEqual(rPwrNull.tripEvNetKwh, 0, 'missing hvKw recovery first frame must not integrate energy');
+        assert(Math.abs(rPwrNull.estEdriveDistKm - 0.08) < 0.005, 'power-only outage must preserve valid EV distance');
+        const eZeroSpd = new EfficiencyTracker();
+        eZeroSpd.update(Object.assign({}, baseGap, { speedKmh: 0 }), 1000);
+        const rZeroSpd = eZeroSpd.update(baseGap, 5000);
+        assert(rZeroSpd.tripEvNetKwh > 0 && rZeroSpd.estEdriveDistKm > 0, 'valid stationary speedKmh=0 -> 72 km/h must integrate normally');
+
+        // 7. Changing ONLY estEdriveDistKm updates rw_trip rwKey and repaints
+        const rTrip = new OverlayRenderer({ allowPanel: true });
+        const sTrip = { enabled: true, displayTarget: 'cluster', mapHostMode: 'fullview_dials', widgetTrip: true, widgetMedia: false };
+        const mTrip = {
+            telemetry: { speedKmh: 40, rpm: 0, erangeKm: 40, frangeKm: 300, tripDistKm: 10, bcEdriveKm: null, bcResetOption: 'start', bcResetLabel: 'Since Start', media: { active: false }, hudNav: { routeActive: false } },
+            profile: { vehicleType: 'phev', effectiveType: 'phev', vehicleConfirmed: true, confirmedIce: true, isEv: true, mode: 'ev_drive', engineOn: false },
+            units: unitsMod.METRIC_PRESET,
+            efficiency: { evKmPerKwh: 5.0, estEdriveDistKm: 1.2, tripAvgEvState: 'ok', tripAvgEvKmPerKwh: 5.0 },
+        };
+        rTrip.render(mTrip, sTrip, 1000);
+        const k1 = rTrip._rwPageKeys.rw_trip;
+        mTrip.efficiency.estEdriveDistKm = 2.8;
+        rTrip.render(mTrip, sTrip, 2000);
+        const k2 = rTrip._rwPageKeys.rw_trip;
+        assert.notStrictEqual(k1, k2, 'changing only estEdriveDistKm must update rw_trip key and refresh card');
+        rTrip.close();
+        hub.stop();
+    });
+
+    /* 96. C059 Batch C (T089 + T090 #1): 2-effect GPU backdrop, 2-phase commit, rw_alert, static-centered GPU marquee, trip_hero & diag */
+    await test('v0.10.11 C059 Batch C (#96): 2-effect GPU backdrop, cold/reconnect solid, backpressure reversal, rw_alert, bilinear fallback, marquee & diag', () => {
+        const { buildWingMaskR8, buildUnclippedBlurArt } = require(path.join(APP_DIR, 'image_decode'));
+        const { DiagRecorder } = require(path.join(APP_DIR, 'diag_recorder'));
+
+        // Helper mock ClusterRender supporting asset/effect/bind/uniform/pixels/set/drop/font/text/sock.cork
+        function makeMockCr() {
+            let nextRef = 1;
+            const calls = [];
+            const layers = new Map();
+            let corkDepth = 0;
+            const cr = {
+                connected: true,
+                ready: true,
+                blocked: false,
+                renderState: true,
+                texts: true,
+                layers,
+                calls,
+                sock: {
+                    cork() { corkDepth++; calls.push({ op: 'cork' }); },
+                    uncork() { corkDepth--; calls.push({ op: 'uncork' }); },
+                    on() {},
+                    removeListener() {},
+                },
+                on() {},
+                connect() {},
+                close() {},
+                image(opts) {
+                    const ref = nextRef++;
+                    layers.set(ref, { kind: 'image', opts: Object.assign({}, opts), visible: Boolean(opts.visible), have: false, whole: false, dirty: [], pendingShow: false });
+                    calls.push({ op: 'image', ref, opts: Object.assign({}, opts) });
+                    return ref;
+                },
+                asset(opts) {
+                    const ref = nextRef++;
+                    layers.set(ref, { kind: 'asset', opts: Object.assign({}, opts), have: false, whole: false, dirty: [] });
+                    calls.push({ op: 'asset', ref, opts: Object.assign({}, opts) });
+                    return ref;
+                },
+                effect(opts) {
+                    if (cr._refuseEffect) return 0;
+                    const ref = nextRef++;
+                    layers.set(ref, { kind: 'effect', opts: Object.assign({}, opts), visible: Boolean(opts.visible), binds: {}, uniforms: {} });
+                    calls.push({ op: 'effect', ref, opts: Object.assign({}, opts) });
+                    return ref;
+                },
+                bind(effRef, name, assetRef) {
+                    const e = layers.get(effRef);
+                    if (e) e.binds[name] = assetRef;
+                    calls.push({ op: 'bind', effRef, name, assetRef });
+                },
+                uniform(effRef, name, vals) {
+                    const e = layers.get(effRef);
+                    if (e) e.uniforms[name] = vals.slice();
+                    calls.push({ op: 'uniform', effRef, name, vals: vals.slice() });
+                },
+                pixels(ref, rects, buf) {
+                    const l = layers.get(ref);
+                    if (l) { l.have = true; l.whole = Boolean(cr._queuePixels); }
+                    calls.push({ op: 'pixels', ref, bytes: buf ? buf.length : 0 });
+                    return true;
+                },
+                set(ref, opts) {
+                    const l = layers.get(ref);
+                    if (l && opts.visible !== undefined) l.visible = Boolean(opts.visible);
+                    calls.push({ op: 'set', ref, opts: Object.assign({}, opts) });
+                },
+                drop(ref) {
+                    layers.delete(ref);
+                    calls.push({ op: 'drop', ref });
+                },
+                font(opts) {
+                    const ref = nextRef++;
+                    layers.set(ref, { kind: 'font', opts: Object.assign({}, opts) });
+                    calls.push({ op: 'font', ref });
+                    return ref;
+                },
+                text(opts) {
+                    const ref = nextRef++;
+                    layers.set(ref, { kind: 'text', opts: Object.assign({}, opts), visible: Boolean(opts.visible) });
+                    calls.push({ op: 'text', ref, opts: Object.assign({}, opts) });
+                    return ref;
+                },
+                setText(ref, txt) {
+                    calls.push({ op: 'setText', ref, txt });
+                },
+                _refuseEffect: false,
+                _queuePixels: false,
+            };
+            return cr;
+        }
+
+        // 1. Mask & art builders exact byte sizes
+        const mBuf = buildWingMaskR8(536, 520, {});
+        assert.strictEqual(mBuf.length, 536 * 520, 'rw_bg_mask r8 must be exactly 278,720 B');
+        const aBuf = buildUnclippedBlurArt(null, 134, 130, { isIce: false, hasMedia: true });
+        assert.strictEqual(aBuf.length, 134 * 130 * 4, 'rw_bg_art rgba8 must be exactly 69,680 B');
+
+        // 2. Cold start with NO cover directly into M Bracket solid page -> RW_BACKDROP_SOLID_FS (u_mask ONLY, 0 B art!)
+        const cr1 = makeMockCr();
+        const r1 = new OverlayRenderer({ allowPanel: true });
+        r1.cr = cr1; r1.ready = true; r1.connected = true; r1.crRenderState = true; r1.crTexts = true;
+        const sM = { enabled: true, displayTarget: 'cluster', mapHostMode: 'fullview_dials', mClusterMode: true, mClusterSportPolicy: 'bracket_sport', widgetMedia: true, widgetTrip: true, mediaBackdrop: true };
+        const mTripM = {
+            telemetry: { speedKmh: 80, rpm: 2200, driveMode: 'sport', driveModeRaw: 1, erangeKm: 40, frangeKm: 300, tripDistKm: 12, media: { active: false }, hudNav: { routeActive: false } },
+            profile: { vehicleType: 'phev', effectiveType: 'phev', vehicleConfirmed: true, confirmedIce: true, isEv: false, mode: 'gas_warm', engineOn: true },
+            units: unitsMod.METRIC_PRESET,
+            efficiency: { fuelLPer100km: 7.4 },
+        };
+        // Force trip page on cold start
+        r1.render(mTripM, Object.assign({}, sM, { widgetMedia: false }), 1000);
+        assert(r1._rwBgGpu && r1._rwBgGpu.solidEffectRef > 0, 'M Bracket solid cold start must create RW_BACKDROP_SOLID_FS');
+        assert.strictEqual(r1._rwBgGpu.artAssetRef, 0, 'solid cold start must NOT allocate or bind rw_bg_art (0 B art)');
+        assert.strictEqual(r1._rwBgGpu.solidVisible, true, 'solid backdrop must commit visible immediately without hanging');
+        assert.strictEqual(r1.rwBgGpuStats.maskBytes, 536 * 520, 'first solid upload must account for 278,720 B mask');
+        assert.strictEqual(r1.rwBgGpuStats.artBytes, 0);
+        // Steady-state reuse on same geomId: 0 B additional mask upload
+        r1.render(mTripM, Object.assign({}, sM, { widgetMedia: false }), 2000);
+        assert.strictEqual(r1.rwBgGpuStats.maskBytes, 536 * 520, 'steady-state same geomId must reuse mask with 0 B extra upload');
+        assert(r1.rwBgGpuStats.steadyReuse >= 1);
+
+        // 3. Reconnect directly into M Bracket solid page -> commits cleanly with 0 B art and no hang
+        r1._dropRwBackdropGpu();
+        r1._crConnEpoch++;
+        r1._rwDeliveredPage = '';
+        r1.render(mTripM, Object.assign({}, sM, { widgetMedia: false }), 3000);
+        assert(r1._rwBgGpu && r1._rwBgGpu.solidVisible === true && r1._rwBgGpu.artAssetRef === 0, 'reconnect solid M page must commit immediately');
+
+        // 4. Media -> Solid -> Media rapid reversal under backpressure:
+        //    Phase 1 must NOT mutate visible Media layer or active art texture/uniforms; final visible layer stays Media
+        const fakeCover = { id: 'cov1', w: 176, h: 176, d: Buffer.alloc(176 * 176 * 4, 140) };
+        const mMediaM = {
+            telemetry: {
+                speedKmh: 60, rpm: 0, driveMode: 'sport', driveModeRaw: 1,
+                media: { active: true, playing: true, title: 'Short Lyric', artist: 'Artist', cover: fakeCover, coverRev: 1, elapsedSec: 10, totalSec: 200, frac: 0.05 },
+                hudNav: { routeActive: false },
+            },
+            profile: { vehicleType: 'phev', effectiveType: 'phev', vehicleConfirmed: true, confirmedIce: true, isEv: true, mode: 'ev_drive', engineOn: false },
+            units: unitsMod.METRIC_PRESET,
+            efficiency: { evKmPerKwh: 5.0 },
+        };
+        r1.render(mMediaM, sM, 4000);
+        assert.strictEqual(r1._rwDeliveredPage, 'media');
+        assert.strictEqual(r1._rwBgGpu.artVisible, true, 'Media page must show art backdrop');
+        assert.strictEqual(r1.rwBgGpuStats.artBytes, 134 * 130 * 4, 'first art upload must account for 69,680 B');
+        const callsBeforeBlock = cr1.calls.length;
+        // Backpressure kicks in; user rapidly toggles Media -> Trip (Solid) -> Media
+        cr1.blocked = true;
+        r1.render(mTripM, Object.assign({}, sM, { widgetMedia: false }), 4100);
+        assert.strictEqual(r1.layers.rw_media.visible, true, 'while backpressured, visible old Media layer must stay visible');
+        assert.strictEqual(r1._rwBgGpu.artVisible, true, 'while backpressured, visible old art backdrop must stay untouched');
+        assert.strictEqual(cr1.calls.slice(callsBeforeBlock).filter((c) => c.op === 'pixels' || c.op === 'uniform').length, 0, 'backpressured Phase 1 must NOT mutate active textures or uniforms');
+        // Reverse back to Media before drain, then unblock
+        r1.render(mMediaM, sM, 4200);
+        cr1.blocked = false;
+        r1.render(mMediaM, sM, 4300);
+        assert.strictEqual(r1._rwDeliveredPage, 'media');
+        assert.strictEqual(r1._rwPendingCommit, null, 'no dangling pending commit after reversal');
+        assert.strictEqual(r1.layers.rw_media.visible, true);
+
+        // 4b. Queued-pixels 2-phase commit: Phase 1 keeps old page + ALL Media GPU sub-layers visible and Trip sub-layers hidden; Phase 2 corks show-new + hide-old
+        cr1._queuePixels = true;
+        mTripM.telemetry.tripDistKm = 19; // force pixel upload on rw_trip
+        r1.render(mTripM, Object.assign({}, sM, { widgetMedia: false }), 4350);
+        assert(r1._rwPendingCommit && r1._rwPendingCommit.targetLayerName === 'rw_trip', 'queued pixels must hold _rwPendingCommit in Phase 1');
+        assert.strictEqual(r1.layers.rw_media.visible, true, 'Phase 1 queued switch must keep old Media visible');
+        assert.strictEqual(r1.layers.rw_trip.visible, false, 'Phase 1 queued switch must NOT reveal queued Trip yet');
+        assert(r1._marqueeGpu && r1._marqueeGpu.visible === true, 'Phase 1 queued switch must keep media_marquee visible');
+        assert(!r1._tripBoomerangGpu || r1._tripBoomerangGpu.visible === false, 'Phase 1 queued switch must NOT leak trip_boomerang on top of Media');
+        assert(!r1._gpuTexts.trip_hero || r1._gpuTexts.trip_hero.visible === false, 'Phase 1 queued switch must NOT leak trip_hero on top of Media');
+        // Drain queued pixels and re-render -> Phase 2 commits with cork/uncork
+        cr1._queuePixels = false;
+        cr1.layers.forEach((l) => { l.whole = false; l.dirty = []; });
+        const corksBefore = cr1.calls.filter((c) => c.op === 'cork').length;
+        r1.render(mTripM, Object.assign({}, sM, { widgetMedia: false }), 4360);
+        assert.strictEqual(r1._rwPendingCommit, null, 'Phase 2 drain must clear _rwPendingCommit');
+        assert.strictEqual(r1.layers.rw_trip.visible, true, 'Phase 2 drain must reveal Trip');
+        assert.strictEqual(r1.layers.rw_media.visible, false, 'Phase 2 drain must hide old Media');
+        assert(r1._marqueeGpu && r1._marqueeGpu.visible === false, 'Phase 2 drain must hide media_marquee');
+        assert(r1._tripBoomerangGpu && r1._tripBoomerangGpu.visible === true, 'Phase 2 drain must reveal trip_boomerang');
+        assert(cr1.calls.filter((c) => c.op === 'cork').length > corksBefore, 'Phase 2 visibility commit must use sock.cork()');
+        // Restore Media for step 5
+        r1.render(mMediaM, sM, 4380);
+
+        // 5. Synced-lyric short <-> long line transitions keep media_marquee GPU active without toggling rw_media CPU redraws
+        assert(r1._marqueeGpu && r1._marqueeGpu.visible === true, 'short lyric line must stay on GPU media_marquee in centered static mode');
+        const uScrollShort = cr1.layers.get(r1._marqueeGpu.effectRef).uniforms.u_scroll;
+        assert(uScrollShort && uScrollShort[0] < 0, 'short lyric centered static mode must use negative u_scroll.x centering offset');
+        const mediaUploadsBefore = cr1.calls.filter((c) => c.op === 'pixels' && c.ref === r1.layers.rw_media.ref).length;
+        mMediaM.telemetry.media.title = 'A Very Long Synchronized Lyric Line That Scrolls Across The Right Wing Widget Smoothly';
+        mMediaM.telemetry.media.titleSinceMs = 4400;
+        r1.render(mMediaM, sM, 4500);
+        mMediaM.telemetry.media.title = 'Short Again';
+        mMediaM.telemetry.media.titleSinceMs = 4600;
+        r1.render(mMediaM, sM, 4700);
+        assert(r1._marqueeGpu && r1._marqueeGpu.visible === true, 'returning to short lyric must keep GPU media_marquee active');
+
+        // 6. Charging (rw_aux 536x520) <-> Alert (rw_alert 432x408) separate fixed-size layers + blocked/queued rw_tpms -> rw_alert + 60s idle reclaim
+        const mTpmsOk = {
+            telemetry: { speedKmh: 40, rpm: 1500, tpms: { FL: { pressureBar: 2.3, targetBar: 2.3 } }, media: { active: false }, hudNav: { routeActive: false } },
+            profile: { vehicleType: 'ice', effectiveType: 'ice', vehicleConfirmed: true, confirmedIce: true, isEv: false, mode: 'gas_warm', engineOn: true, alert: null },
+            units: unitsMod.METRIC_PRESET,
+            efficiency: {},
+        };
+        const mAlert = {
+            telemetry: { speedKmh: 40, rpm: 1500, tpms: { FL: { pressureBar: 1.4, targetBar: 2.3 } }, media: { active: false }, hudNav: { routeActive: false } },
+            profile: { vehicleType: 'ice', effectiveType: 'ice', vehicleConfirmed: true, confirmedIce: true, isEv: false, mode: 'gas_warm', engineOn: true, alert: { id: 'tpms', severity: 'red', corner: 'FL', title: 'LOW TIRE', detail: 'FL 1.4 bar' } },
+            units: unitsMod.METRIC_PRESET,
+            efficiency: {},
+        };
+        const sTpmsOnly = { enabled: true, displayTarget: 'cluster', mapHostMode: 'fullview_dials', widgetTrip: false, widgetMedia: false, widgetTpms: true };
+        r1.render(mTpmsOk, sTpmsOnly, 4900);
+        assert(r1.layers.rw_tpms && r1.layers.rw_tpms.visible === true, 'normal TPMS must be visible on rw_tpms');
+        // Blocked rw_tpms -> rw_alert must treat targetLayerName change as real page switch and hold rw_tpms visible!
+        cr1.blocked = true;
+        r1.render(mAlert, sTpmsOnly, 4950);
+        assert.strictEqual(r1.layers.rw_tpms.visible, true, 'blocked rw_tpms -> rw_alert must keep rw_tpms visible');
+        assert(!r1.layers.rw_alert || !r1.layers.rw_alert.visible, 'blocked rw_tpms -> rw_alert must not show rw_alert yet');
+        cr1.blocked = false;
+        r1.render(mAlert, sTpmsOnly, 5000);
+        assert(r1.layers.rw_alert && r1.layers.rw_alert.visible === true && r1.layers.rw_alert.rect.w === 432 && r1.layers.rw_alert.rect.h === 408, 'alert must commit on dedicated 432x408 rw_alert layer');
+        assert(!r1.layers.rw_aux || !r1.layers.rw_aux.visible, 'rw_alert must not use rw_aux');
+        // 6b. Real ClusterRender verification: queued Media->Trip & blocked rw_tpms->rw_alert
+        {
+            const crReal = new ClusterRender('c059-r2-real');
+            let stallWrite = false;
+            crReal.sock = {
+                write() { return !stallWrite; },
+                cork() {},
+                uncork() {},
+                on() {},
+                once() {},
+                removeListener() {},
+                destroy() {},
+            };
+            crReal.ready = true;
+            crReal.connected = true;
+            crReal.renderState = true;
+            crReal.texts = true;
+            const rReal = new OverlayRenderer({ allowPanel: true });
+            rReal.cr = crReal;
+            rReal.ready = true;
+            rReal.connected = true;
+            rReal.crRenderState = true;
+            rReal.crTexts = true;
+            rReal.render(mMediaM, sM, 1000);
+            assert.strictEqual(rReal.layers.rw_media.visible, true, 'real CR: Media must be visible');
+            assert(rReal._marqueeGpu && rReal._marqueeGpu.visible === true, 'real CR: media_marquee must be visible');
+            // Stall writes so rw_trip pixels stay queued in real ClusterRender
+            stallWrite = true;
+            rReal.render(mTripM, Object.assign({}, sM, { widgetMedia: false }), 1100);
+            assert.strictEqual(rReal.layers.rw_media.visible, true, 'real CR queued: Media must remain visible');
+            assert(rReal._marqueeGpu && rReal._marqueeGpu.visible === true, 'real CR queued: media_marquee must remain visible');
+            assert(!rReal.layers.rw_trip || rReal.layers.rw_trip.visible === false, 'real CR queued: Trip must remain hidden');
+            assert(!rReal._tripBoomerangGpu || rReal._tripBoomerangGpu.visible === false, 'real CR queued: trip_boomerang must remain hidden');
+            assert(!rReal._gpuTexts.trip_hero || rReal._gpuTexts.trip_hero.visible === false, 'real CR queued: trip_hero must remain hidden');
+            // Drain real ClusterRender and re-render -> Trip commits cleanly
+            stallWrite = false;
+            crReal.blocked = false;
+            crReal._pump();
+            rReal.render(mTripM, Object.assign({}, sM, { widgetMedia: false }), 1200);
+            assert.strictEqual(rReal.layers.rw_trip.visible, true, 'real CR drained: Trip must commit visible');
+            assert.strictEqual(rReal.layers.rw_media.visible, false, 'real CR drained: Media must hide');
+            assert(rReal._marqueeGpu && rReal._marqueeGpu.visible === false, 'real CR drained: media_marquee must hide');
+            assert(rReal._tripBoomerangGpu && rReal._tripBoomerangGpu.visible === true, 'real CR drained: trip_boomerang must reveal');
+            // Real CR blocked rw_tpms -> rw_alert
+            rReal.render(mTpmsOk, sTpmsOnly, 1300);
+            assert.strictEqual(rReal.layers.rw_tpms.visible, true, 'real CR: rw_tpms must be visible');
+            crReal.blocked = true;
+            rReal.render(mAlert, sTpmsOnly, 1400);
+            assert.strictEqual(rReal.layers.rw_tpms.visible, true, 'real CR blocked: rw_tpms must remain visible');
+            const alertLayerReal = rReal.layers.rw_alert && crReal.layers.get(rReal.layers.rw_alert.ref);
+            assert(!alertLayerReal || !alertLayerReal.pendingShow, 'real CR blocked: rw_alert must not set pendingShow');
+            crReal.blocked = false;
+            crReal._pump();
+            rReal.render(mAlert, sTpmsOnly, 1500);
+            assert(rReal.layers.rw_alert && rReal.layers.rw_alert.visible === true, 'real CR unblocked: rw_alert must commit visible');
+            assert.strictEqual(rReal.layers.rw_tpms.visible, false, 'real CR unblocked: rw_tpms must hide');
+            rReal.close();
+        }
+        // 6c. C059-T094 P1-1: Trip -> Media mid-send backpressure on rw_media fg or media_marquee asset must NOT reveal blank-title rw_media
+        for (const stallKind of ['fg', 'title']) {
+            const crRev = new ClusterRender('c059-t094-' + stallKind);
+            crRev.ready = true;
+            crRev.connected = true;
+            crRev.renderState = true;
+            crRev.texts = true;
+            let blockNext = false;
+            crRev.sock = {
+                write() { if (blockNext) { blockNext = false; return false; } return true; },
+                cork() {},
+                uncork() {},
+                on() {},
+                once() {},
+                removeListener() {},
+                destroy() {},
+            };
+            const rRev = new OverlayRenderer({ allowPanel: true });
+            rRev.cr = crRev;
+            rRev.ready = true;
+            rRev.connected = true;
+            rRev.crRenderState = true;
+            rRev.crTexts = true;
+            const origPx = crRev.pixels.bind(crRev);
+            let onTrip = true;
+            crRev.pixels = (ref, rects, buf) => {
+                if (!onTrip && stallKind === 'fg' && rRev.layers.rw_media && ref === rRev.layers.rw_media.ref) blockNext = true;
+                if (!onTrip && stallKind === 'title' && rRev._marqueeGpu && ref === rRev._marqueeGpu.assetRef) crRev.blocked = true;
+                return origPx(ref, rects, buf);
+            };
+            rRev.render(mTripM, Object.assign({}, sM, { widgetMedia: false }), 3100);
+            onTrip = false;
+            let lastMediaOpts = null;
+            const origPaintM = rRev._paintRightMedia.bind(rRev);
+            rRev._paintRightMedia = function () { lastMediaOpts = arguments[6]; return origPaintM.apply(rRev, arguments); };
+            rRev.render(mMediaM, sM, 4000);
+            assert.strictEqual(rRev._rwDeliveredPage, 'trip', 'T094 ' + stallKind + ': stalled Trip->Media must keep delivered=trip');
+            assert(Boolean(rRev._rwPendingCommit), 'T094 ' + stallKind + ': stalled Trip->Media must hold _rwPendingCommit');
+            assert.strictEqual(rRev.layers.rw_media.visible, false, 'T094 ' + stallKind + ': must not reveal rw_media while sub-layers unready');
+            assert.strictEqual(rRev.layers.rw_trip.visible, true, 'T094 ' + stallKind + ': must keep rw_trip visible');
+            // Unblock, drain, and render -> Media commits cleanly with visible GPU marquee & progress bar
+            crRev.blocked = false;
+            crRev._pump();
+            rRev.render(mMediaM, sM, 4300);
+            assert.strictEqual(rRev._rwDeliveredPage, 'media', 'T094 ' + stallKind + ': after drain must commit delivered=media');
+            assert.strictEqual(rRev._rwPendingCommit, null, 'T094 ' + stallKind + ': after drain must clear _rwPendingCommit');
+            assert.strictEqual(rRev.layers.rw_media.visible, true, 'T094 ' + stallKind + ': after drain rw_media must be visible');
+            assert(lastMediaOpts && lastMediaOpts.skipTitle === true && rRev._marqueeGpu && rRev._marqueeGpu.visible === true, 'T094 ' + stallKind + ': GPU marquee must be visible when CPU title skipped');
+            assert(rRev._mediaProgGpu && rRev._mediaProgGpu.visible === true, 'T094 ' + stallKind + ': GPU progress bar must be visible');
+            rRev.close();
+        }
+        // Switch away to Media and advance 65s -> rw_alert reclaimed!
+        r1.render(mMediaM, sM, 6000);
+        r1.layers.rw_alert._hiddenSinceMs = 6000;
+        r1._lastPrevBufReclaimAt = 0;
+        r1._reclaimHiddenPrevBufs(70000);
+        assert.strictEqual(r1.layers.rw_alert, undefined, 'rw_alert must be reclaimed after 60s hidden');
+
+        // 7. Effect refusal fallback -> CPU cr.image rw_backdrop MUST pass sampling: 'bilinear'
+        const crFb = makeMockCr();
+        crFb._refuseEffect = true;
+        const rFb = new OverlayRenderer({ allowPanel: true });
+        rFb.cr = crFb; rFb.ready = true; rFb.connected = true; rFb.crRenderState = true;
+        rFb.render(mTripM, Object.assign({}, sM, { widgetMedia: false }), 1000);
+        const bgImgCall = crFb.calls.find((c) => c.op === 'image' && c.opts && c.opts.iw === 134 && c.opts.ih === 130);
+        assert(bgImgCall && bgImgCall.opts.sampling === 'bilinear', 'CPU fallback rw_backdrop cr.image MUST pass sampling=bilinear');
+        rFb.close();
+
+        // 8. trip_hero GPU text + 8-font cap fallback invalidates rw_trip rwKey cleanly
+        const crT = makeMockCr();
+        const rT = new OverlayRenderer({ allowPanel: true });
+        rT.cr = crT; rT.ready = true; rT.connected = true; rT.crRenderState = true; rT.crTexts = true;
+        rT.render(mTripM, Object.assign({}, sM, { widgetMedia: false }), 1000);
+        assert(rT._rwPageKeys.rw_trip.indexOf('|H1|') >= 0, 'trip_hero GPU text must record H1 in rw_trip key');
+        // Simulate refusal on trip_hero -> invalidates rw_trip and falls back to H0
+        const thRef = rT._gpuTexts.trip_hero && rT._gpuTexts.trip_hero.textRef;
+        assert(thRef > 0, 'trip_hero GPU text layer must be allocated');
+        rT._handleGpuFailure(thRef, 'refused:text');
+        rT.render(mTripM, Object.assign({}, sM, { widgetMedia: false }), 2000);
+        assert(rT._rwPageKeys.rw_trip.indexOf('|H0|') >= 0, 'trip_hero refusal must invalidate rw_trip key and fall back to H0 CPU');
+        rT.close();
+
+        // 9. Recording-only slow-window (>200ms) & memory composition (>=175MB / drop>=25MB) diag snapshots
+        const tmpDiag = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-c059-diag-'));
+        try {
+            const dr = new DiagRecorder({
+                log: { info: () => {}, warn: () => {}, error: () => {} },
+                dataDir: tmpDiag,
+                getMemComposition: () => r1.getMemComposition(),
+            });
+            // Recording OFF -> zero events
+            assert.strictEqual(dr.recordSlowWindow({ winStartMs: 1000, winEndMs: 1350, rwMs: 220 }, 1350), false);
+            dr.start(2000);
+            assert.strictEqual(dr.recordSlowWindow({ winStartMs: 2000, winEndMs: 2150, rwMs: 50 }, 2150), false, '<=200ms window must not emit');
+            assert.strictEqual(dr.recordSlowWindow({ winStartMs: 3000, winEndMs: 3280, trigger: 'tick', layer: 'rw_trip', modelMs: 10, menuMs: 40, settingsWriteMs: null, rwMs: 120, clusterMs: 60, hudMs: 15, coverMs: null, ipcMs: null, diagMs: 10 }, 3280), true, '>200ms window must emit');
+            // 5 slow windows spaced 300ms apart: only the first emits (2s rate limit), ring records all and caps at 16
+            for (let si = 1; si <= 4; si++) {
+                assert.strictEqual(dr.recordSlowWindow({ winStartMs: 3000 + si * 300, winEndMs: 3280 + si * 300, rwMs: 210 }, 3280 + si * 300), false, '2s rate-limit must suppress burst slow_window #' + si);
+            }
+            const parsedQ = dr._queue.map((s) => { try { return JSON.parse(s); } catch (e) { return null; } }).filter(Boolean);
+            const swEvs = parsedQ.filter((e) => e.k === 'slow_window');
+            assert.strictEqual(swEvs.length, 1, 'burst of 5 slow windows within 1.5s must emit only 1 trace event');
+            const swEv = swEvs[0];
+            assert(swEv && swEv.d && swEv.d.rwMs === 120 && swEv.d.menuMs === 40 && swEv.d.otherMs === 25, 'slow_window must include exact phase breakdown');
+            assert.strictEqual(swEv.d.settingsWriteMs, null, 'unmeasured settingsWriteMs must stay null (never fake 0)');
+            assert.strictEqual(swEv.d.coverMs, null, 'unmeasured coverMs must stay null');
+            assert.strictEqual(swEv.d.ipcMs, null, 'unmeasured ipcMs must stay null');
+            assert.strictEqual(swEv.d.trigger, 'tick');
+            assert.strictEqual(swEv.d.layer, 'rw_trip');
+            for (let ri = 0; ri < 20; ri++) {
+                dr.recordSlowWindow({ winStartMs: 10000 + ri * 2500, winEndMs: 10250 + ri * 2500, rwMs: 210 }, 10250 + ri * 2500);
+            }
+            assert.strictEqual(dr._slowWinRing.length, 16, '_slowWinRing must cap at 16 entries');
+            const mc = r1.getMemComposition();
+            assert(typeof mc.layerCount === 'number' && typeof mc.prevBufBytes === 'number' && typeof mc.gpuFontSlots === 'number');
+            dr.stop('test', 4000);
+        } finally {
+            try { fs.rmSync(tmpDiag, { recursive: true, force: true }); } catch (e) {}
+        }
+        r1.close();
     });
 
     console.log('\nAll ' + passed + ' tests passed.');

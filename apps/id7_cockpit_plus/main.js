@@ -448,6 +448,12 @@ function createBackgroundRuntime(bg) {
         appVersion: (bg && bg.spec && bg.spec.version) || '',
         getIpcDiag: () => renderer.getIpcDiag(),
         getRwDiag: () => (renderer.lastSummary && renderer.lastSummary.rwDiag) ? renderer.lastSummary.rwDiag : null,
+        getMemComposition: () => {
+            const rc = typeof renderer.getMemComposition === 'function' ? renderer.getMemComposition() : null;
+            const stImg = ui && ui._img && ui._img.STUDIO_GFX;
+            const studioLastPx = stImg && stImg.lastPx ? (stImg.lastPx.length || 0) : 0;
+            return Object.assign({}, rc || {}, { studioLastPx });
+        },
         getMediaDiag: () => {
             const mt = hub && hub.mediaTracker;
             if (!mt) return null;
@@ -573,14 +579,24 @@ function isStationaryForDemo(tel) {
             const telemetry = hub.snapshot(now);
             const units = hub.resolvedUnits();
             const profile = profileEval.evaluate(telemetry, settings.values, units, now);
+            const sleepingEarly = Boolean(telemetry && (telemetry.carLocked || telemetry.huPowerOff));
             const efficiency = effTracker.update({
                 speedKmh: telemetry.speedKmh,
                 rpm: telemetry.rpm,
+                rpmValid: Boolean(telemetry.rpmValid),
+                engineStateValid: Boolean(telemetry.engineStateValid),
                 engineOn: profile.engineOn,
                 hvKw: telemetry.hvKw,
                 dmeFuelLh: telemetry.dmeFuelLh,
                 injVolumeRaw: telemetry.injVolumeRaw,
                 bcFuelLPer100km: telemetry.bcFuelLPer100km,
+                chargingActive: Boolean(telemetry.charging && telemetry.charging.active),
+                sleeping: sleepingEarly,
+                isConfirmedBev: Boolean(profile && profile.effectiveType === 'bev' && profile.vehicleConfirmed && !profile.confirmedIce),
+                tripDistKm: telemetry.tripDistKm,
+                bcResetOption: telemetry.bcResetOption || null,
+                tripDistSource: telemetry.tripDistSource || null,
+                vehicleType: profile ? profile.vehicleType : null,
             }, now);
             let previewAlert = null;
             let alertPreviewRemSec = 0;
@@ -700,7 +716,10 @@ function isStationaryForDemo(tel) {
         },
         tick(nowMs, forceUi) {
             const now = typeof nowMs === 'number' ? nowMs : Date.now();
+            const recSlow = Boolean(diagRecorder && diagRecorder.active);
+            const winStartMs = recSlow ? Date.now() : 0;
             const model = state.computeModel(now);
+            const afterModelMs = recSlow ? Date.now() : 0;
             state.lastModel = model;
             const huOff = Boolean(model.telemetry && model.telemetry.huPowerOff);
             if (state.updateStudio) state.updateStudio(model);
@@ -715,8 +734,11 @@ function isStationaryForDemo(tel) {
                 return model;
             }
             state._huPowerOffSent = false;
+            const beforeRenderMs = recSlow ? Date.now() : 0;
             renderer.render(model, settings.values, now);
+            const afterRenderMs = recSlow ? Date.now() : 0;
             try { diagRecorder.tick(model, renderer.lastSummary, now); } catch (e) { /* non-fatal */ }
+            const afterDiagMs = recSlow ? Date.now() : 0;
             const animating = Boolean(
                 model.telemetry && model.telemetry.hudNav && model.telemetry.hudNav.laneAnimating &&
                 !(renderer.lastSummary && renderer.lastSummary.wocHudCoexist) &&
@@ -726,6 +748,32 @@ function isStationaryForDemo(tel) {
             syncMediaMarqueeTimer(Boolean(renderer.mediaMarqueeActive), Boolean(renderer.mediaMarqueeGpuActive));
             if (typeof state.onUiTick === 'function') {
                 state.onUiTick(model, now, Boolean(forceUi));
+            }
+            if (recSlow) {
+                const winEndMs = Date.now();
+                if (winEndMs - winStartMs > 200) {
+                    const rp = renderer._lastRenderPhases || null;
+                    const renderMs = Math.max(0, afterRenderMs - beforeRenderMs);
+                    const rwMs = (rp && typeof rp.rwMs === 'number') ? rp.rwMs : (renderer._rwLastDrawMs || 0);
+                    const hudMs = (rp && typeof rp.hudMs === 'number') ? rp.hudMs : null;
+                    const clusterMs = (rp && typeof rp.clusterMs === 'number') ? rp.clusterMs : null;
+                    diagRecorder.recordSlowWindow({
+                        winStartMs,
+                        winEndMs,
+                        trigger: forceUi ? 'ui_tick' : 'tick',
+                        layer: (rp && rp.rwTargetLayer) || '',
+                        modelMs: Math.max(0, afterModelMs - winStartMs),
+                        renderMs,
+                        menuMs: Math.max(0, winEndMs - afterDiagMs),
+                        settingsWriteMs: null,
+                        rwMs,
+                        hudMs,
+                        clusterMs,
+                        coverMs: null,
+                        ipcMs: null,
+                        diagMs: Math.max(0, afterDiagMs - afterRenderMs),
+                    }, winEndMs);
+                }
             }
             return model;
         },

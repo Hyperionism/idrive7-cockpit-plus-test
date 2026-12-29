@@ -40,7 +40,7 @@ const {
 const { drawArrow } = require('./redline_hud_nav');
 const { metres } = require('./redline_nav');
 const {
-    buildStockBackdrop, buildSolidWingBacking, clearBackdropModuleCache,
+    buildStockBackdrop, buildSolidWingBacking, buildWingMaskR8, buildUnclippedBlurArt, clearBackdropModuleCache,
     DEFAULT_WING_GEOM, M_NORMAL_WING_GEOM, M_BRACKET_WING_GEOM, M_BRACKET_DEFAULT_OFFSET,
 } = require('./image_decode');
 const { getCarTopSchematic } = require('./car_schematic');
@@ -472,11 +472,12 @@ const RW_FG_W = 432;
 const RW_FG_H = 408;
 const RW_BG_TEX_W = 134;
 const RW_BG_TEX_H = 130;
-const RW_FG_LAYERS = ['rw_media', 'rw_trip', 'rw_tpms', 'rw_aux'];
-const RW_ALL_LAYERS = ['rw_backdrop', 'rw_media', 'rw_trip', 'rw_tpms', 'rw_aux'];
-const RW_LAYER_SET = { rw_backdrop: true, rw_media: true, rw_trip: true, rw_tpms: true, rw_aux: true };
+const RW_FG_LAYERS = ['rw_media', 'rw_trip', 'rw_tpms', 'rw_alert', 'rw_aux'];
+const RW_ALL_LAYERS = ['rw_backdrop', 'rw_media', 'rw_trip', 'rw_tpms', 'rw_alert', 'rw_aux'];
+const RW_LAYER_SET = { rw_backdrop: true, rw_media: true, rw_trip: true, rw_tpms: true, rw_alert: true, rw_aux: true };
 
 const RECLAIMABLE_CANVAS_LAYERS = {
+    rw_alert: true,
     rw_aux: true,
     hud_junction: true,
     hud_calib: true,
@@ -520,7 +521,7 @@ const MAP_ETA_PILL_BASE = { x: 364, y: 422, w: 360, h: 44 };
 const CLUSTER_LAYER_NAMES = ['below_speed', 'gear_d', 'brake_rail', 'corner_left', 'corner_right'];
 const PANEL_ALL_LAYERS = [
     'below_speed', 'gear_d', 'gear_badge', 'cabin_temp', 'brake_rail', 'corner_left', 'corner_right',
-    'hv_soc_gauge', 'rw_backdrop', 'rw_media', 'rw_trip', 'rw_tpms', 'rw_aux',
+    'hv_soc_gauge', 'rw_backdrop', 'rw_media', 'rw_trip', 'rw_tpms', 'rw_alert', 'rw_aux',
     'speed', 'guidance_turn_card', 'eta_pill', 'cluster_cid_lane',
     'fullview_anchor',
 ];
@@ -1480,6 +1481,46 @@ function matchesAlbum(j,cover) {
     return high-low>=54 && diff<=144*3*14;
 }
 
+const RW_BACKDROP_SOLID_FS = [
+    '#version 100',
+    'precision mediump float;',
+    'varying vec2 v_uv;',
+    'uniform sampler2D u_mask;',
+    'uniform vec4 u_bg0;',
+    'void main() {',
+    '    float mVal = texture2D(u_mask, v_uv).r;',
+    '    if (mVal <= 0.004) { gl_FragColor = vec4(0.0); return; }',
+    '    gl_FragColor = vec4(u_bg0.rgb, u_bg0.a * mVal);',
+    '}',
+].join('\n');
+
+const RW_BACKDROP_ART_FS = [
+    '#version 100',
+    'precision mediump float;',
+    'varying vec2 v_uv;',
+    'uniform sampler2D u_mask;',
+    'uniform sampler2D u_art;',
+    'uniform vec4 u_bg0;',
+    'uniform vec4 u_vig;',
+    'void main() {',
+    '    float mVal = texture2D(u_mask, v_uv).r;',
+    '    vec4 aCol = texture2D(u_art, v_uv);',
+    '    float artA = aCol.a * mVal;',
+    '    vec2 vd = (v_uv - u_vig.xy) / u_vig.zw;',
+    '    float vDist = length(vd);',
+    '    float vigF = (u_bg0.z < 0.5 && vDist < 1.0 && v_uv.x >= u_bg0.w) ? smoothstep(1.0, 0.25, vDist) : 0.0;',
+    '    float baseA = u_bg0.y * mVal;',
+    '    if (artA <= 0.002 && vigF <= 0.005 && baseA <= 0.004) { gl_FragColor = vec4(0.0); return; }',
+    '    float dArtA = artA * (1.0 - 0.72 * vigF);',
+    '    float darkA = max(0.46 * vigF, baseA);',
+    '    float outA = darkA + dArtA * (1.0 - darkA);',
+    '    if (outA <= 0.002) { gl_FragColor = vec4(0.0); return; }',
+    '    vec3 darkRgb = vec3(7.0 / 255.0, 12.0 / 255.0, 20.0 / 255.0);',
+    '    vec3 rgbOut = (darkRgb * darkA + aCol.rgb * dArtA * (1.0 - darkA)) / outA;',
+    '    gl_FragColor = vec4(rgbOut, clamp(outA, 0.0, 1.0));',
+    '}',
+].join('\n');
+
 const MARQUEE_ASSET_W = 2048;
 const MARQUEE_ASSET_H = 56;
 const MEDIA_MARQUEE_FS = [
@@ -1657,7 +1698,12 @@ class OverlayRenderer {
         this._mediaFooterBgBuf = null;
         this.layerBytes = Object.create(null);
         this.marqueeStats = { gpu: false, texUploads: 0, uniformShifts: 0, cpuFallbacks: 0 };
-        this.effectStats = { progFallbacks: 0, brakeFallbacks: 0, tripFallbacks: 0, preloadActivations: 0, preloadRevocations: 0 };
+        this.effectStats = { progFallbacks: 0, brakeFallbacks: 0, tripFallbacks: 0, bgFallbacks: 0, preloadActivations: 0, preloadRevocations: 0 };
+        this._rwBgGpu = null;
+        this._rwBgGpuFailed = false;
+        this.rwBgGpuStats = { firstUploads: 0, steadyReuse: 0, geomRebuilds: 0, maskBytes: 0, artBytes: 0 };
+        this._rwPendingCommit = null;
+        this._rwMediaRedrawDiag = { reason: '', textW: 0, scrolling: false };
         this._mediaProgGpu = null;
         this._mediaProgGpuFailed = false;
         this._brakeGpu = null;
@@ -1673,7 +1719,11 @@ class OverlayRenderer {
         this._bsSmooth = { l1At: 0, l2At: 0, l1Mode: '', l2Mode: '', hero: null, subText: '' };
         this._lastPrevBufReclaimAt = 0;
         this._rwTargetPage = '';
+        this._rwTargetId = '';
         this._rwDeliveredPage = '';
+        this._rwDeliveredId = '';
+        this._rwDeliveredLayer = '';
+        this._lastRenderPhases = null;
         this._rwSeq = 0;
         this._rwBlockedPending = false;
         this._rwLastDrawMs = 0;
@@ -2175,6 +2225,7 @@ class OverlayRenderer {
                 this._setVisible(RW_ALL_LAYERS[i], false);
             }
         }
+        this._hideRwBackdropGpu();
     }
 
     _ensureLayer(name, opts) {
@@ -2205,7 +2256,7 @@ class OverlayRenderer {
             }
         }
         if (!this.cr) return null;
-        const ref = this.cr.image({
+        const imgOpts = {
             showAfterPixels: Boolean(RW_LAYER_SET[name]),
             target: opts.target,
             klass: opts.klass || 'overlay',
@@ -2218,7 +2269,9 @@ class OverlayRenderer {
             ih,
             visible: opts.visible !== false,
             contend: opts.contend !== undefined ? opts.contend : false,
-        });
+        };
+        if (opts.sampling) imgOpts.sampling = opts.sampling;
+        const ref = this.cr.image(imgOpts);
         if (!ref) return null;
         const entry = {
             ref,
@@ -2298,9 +2351,9 @@ class OverlayRenderer {
             const name = keys[i];
             const l = this.layers[name];
             if (!l || l.visible || this._isLayerQueued(l)) continue;
-            if (name === 'rw_aux') {
-                this._dropLayer('rw_aux');
-                delete this._rwPageKeys.rw_aux;
+            if (name === 'rw_aux' || name === 'rw_alert') {
+                this._dropLayer(name);
+                delete this._rwPageKeys[name];
                 cleared++;
                 continue;
             }
@@ -2351,9 +2404,9 @@ class OverlayRenderer {
             const hiddenMs = t - hiddenSince;
             if (hiddenMs < 30000) continue;
             if (this._isLayerQueued(l)) continue;
-            if (name === 'rw_aux' && hiddenMs >= 60000) {
-                this._dropLayer('rw_aux');
-                delete this._rwPageKeys.rw_aux;
+            if ((name === 'rw_aux' || name === 'rw_alert') && hiddenMs >= 60000) {
+                this._dropLayer(name);
+                delete this._rwPageKeys[name];
                 reclaimed++;
                 continue;
             }
@@ -2558,7 +2611,8 @@ class OverlayRenderer {
         return false;
     }
 
-    _syncMarqueeGpu(rect, titleInfo, titleTexKey, lRw) {
+    _syncMarqueeGpu(rect, titleInfo, titleTexKey, lRw, opts) {
+        const deferReveal = Boolean(opts && opts.deferReveal);
         const effRect = (this._mClusterModeActive && rect && (rect.y + rect.h) > M_SAFE_BOTTOM)
             ? Object.assign({}, rect, { y: Math.max(0, M_SAFE_BOTTOM - rect.h) })
             : rect;
@@ -2569,7 +2623,8 @@ class OverlayRenderer {
             this.cr.set(g.effectRef, { x: effRect.x, y: effRect.y, w: effRect.w, h: effRect.h });
             g.lastScrollKey = '';
         }
-        const activeW = Math.min(MARQUEE_ASSET_W, Math.max(rect.w, Math.ceil(titleInfo.textW || rect.w) + 12));
+        const contentW = Math.min(MARQUEE_ASSET_W, Math.max(1, Math.ceil(titleInfo.textW || 0) + 12));
+        const activeW = titleInfo.scrolling ? Math.max(rect.w, contentW) : contentW;
         if (titleTexKey !== g.titleTexKey) {
             if (g.visible) {
                 g.visible = false;
@@ -2600,18 +2655,25 @@ class OverlayRenderer {
             this.mediaMarqueeGpuActive = true;
             return true;
         }
-        const fadeLeft = titleInfo.offsetPx > 2 ? 1 : 0;
-        const fadeRight = titleInfo.offsetPx < (titleInfo.overflow - 2) ? 1 : 0;
-        const scrollKey = titleInfo.offsetPx + '|' + rect.w + '|' + g.activeW;
+        const isStaticCentered = !titleInfo.scrolling && g.activeW < rect.w;
+        const scrollX = isStaticCentered ? -((rect.w - g.activeW) * 0.5) : titleInfo.offsetPx;
+        const fadeLeft = isStaticCentered ? 0 : (titleInfo.offsetPx > 2 ? 1 : 0);
+        const fadeRight = isStaticCentered ? 0 : (titleInfo.offsetPx < (titleInfo.overflow - 2) ? 1 : 0);
+        const scrollKey = scrollX + '|' + rect.w + '|' + g.activeW;
         const fadeKey = fadeLeft + '|' + fadeRight;
         if (scrollKey !== g.lastScrollKey) {
-            this.cr.uniform(g.effectRef, 'u_scroll', [titleInfo.offsetPx, rect.w, MARQUEE_ASSET_W, g.activeW]);
+            this.cr.uniform(g.effectRef, 'u_scroll', [scrollX, rect.w, MARQUEE_ASSET_W, g.activeW]);
             g.lastScrollKey = scrollKey;
             this.marqueeStats.uniformShifts++;
         }
         if (fadeKey !== g.lastFadeKey) {
             this.cr.uniform(g.effectRef, 'u_fade', [fadeLeft, fadeRight, 14, 1]);
             g.lastFadeKey = fadeKey;
+        }
+        if (deferReveal) {
+            g.pendingReveal = true;
+            this.mediaMarqueeGpuActive = true;
+            return true;
         }
         if (!g.visible || g.pendingReveal) {
             g.visible = true;
@@ -2620,6 +2682,17 @@ class OverlayRenderer {
         }
         this.mediaMarqueeGpuActive = true;
         return true;
+    }
+
+    _revealMarqueeGpu() {
+        const g = this._marqueeGpu;
+        if (!g || !this.cr) return;
+        if (!g.visible && g.pendingReveal && !this._isMarqueeAssetQueued(g, null)) {
+            g.visible = true;
+            g.pendingReveal = false;
+            this.cr.set(g.effectRef, { visible: true });
+            this.mediaMarqueeGpuActive = true;
+        }
     }
 
     _canUseEffectGpu() {
@@ -2634,8 +2707,9 @@ class OverlayRenderer {
         return Object.assign({}, rect, { y: Math.max(0, M_SAFE_BOTTOM - rect.h) });
     }
 
-    _syncMediaProgGpu(rect, frac, paused, isIce) {
+    _syncMediaProgGpu(rect, frac, paused, isIce, opts) {
         if (this._mediaProgGpuFailed || !this._canUseEffectGpu()) return false;
+        const deferReveal = Boolean(opts && opts.deferReveal);
         const r = this._clampEffectRect(rect);
         if (!this._mediaProgGpu) {
             const ref = this.cr.effect({
@@ -2661,11 +2735,19 @@ class OverlayRenderer {
             this.cr.uniform(g.ref, 'u_prog', [qFrac, paused ? 1 : 0, isIce ? 1 : 0, 1]);
             g.lastKey = uKey;
         }
-        if (!g.visible) {
+        if (!deferReveal && !g.visible) {
             g.visible = true;
             this.cr.set(g.ref, { visible: true });
         }
         return true;
+    }
+
+    _revealMediaProgGpu() {
+        const g = this._mediaProgGpu;
+        if (g && !g.visible && this.cr) {
+            g.visible = true;
+            this.cr.set(g.ref, { visible: true });
+        }
     }
 
     _hideMediaProgGpu() {
@@ -2735,8 +2817,9 @@ class OverlayRenderer {
         }
     }
 
-    _syncTripBoomerangGpu(rwRect, fillFrac, regenFrac, themeName, hasInst) {
+    _syncTripBoomerangGpu(rwRect, fillFrac, regenFrac, themeName, hasInst, opts) {
         if (this._tripBoomerangGpuFailed || !this._canUseEffectGpu()) return false;
+        const deferReveal = Boolean(opts && opts.deferReveal);
         const boxLeft = 186;
         const boxTop = 98;
         const boxW = 160;
@@ -2774,11 +2857,19 @@ class OverlayRenderer {
             this.cr.uniform(g.ref, 'u_trip', [qFill, qRegen, tIdx, hInst]);
             g.lastKey = uKey;
         }
-        if (!g.visible) {
+        if (!deferReveal && !g.visible) {
             g.visible = true;
             this.cr.set(g.ref, { visible: true });
         }
         return true;
+    }
+
+    _revealTripBoomerangGpu() {
+        const g = this._tripBoomerangGpu;
+        if (g && !g.visible && this.cr) {
+            g.visible = true;
+            this.cr.set(g.ref, { visible: true });
+        }
     }
 
     _hideTripBoomerangGpu() {
@@ -2828,6 +2919,9 @@ class OverlayRenderer {
             this.lastRightWidgetKey = '';
             delete this._rwPageKeys.rw_media;
             this._lastMediaFooterKey = '';
+        } else if (slotKey === 'trip_hero') {
+            this.lastRightWidgetKey = '';
+            delete this._rwPageKeys.rw_trip;
             this._lastMediaStaticKey = '';
             if (this.layers.rw_media) this.layers.rw_media._renderedKey = '';
             return;
@@ -2979,7 +3073,18 @@ class OverlayRenderer {
         }
     }
 
+    _revealGpuText(slotKey) {
+        const t = this._gpuTexts[slotKey];
+        if (!t || t.visible) return;
+        t.visible = true;
+        if (this.cr && typeof this.cr.set === 'function') {
+            if (t.shadowRef) this.cr.set(t.shadowRef, { visible: true });
+            if (t.textRef) this.cr.set(t.textRef, { visible: true });
+        }
+    }
+
     _syncGpuText(slotKey, opts) {
+        const deferReveal = Boolean(opts && opts.deferReveal);
         if (this._gpuTextFailedSlots[slotKey] || !this._canUseGpuText()) {
             this._hideGpuText(slotKey);
             return false;
@@ -3023,14 +3128,14 @@ class OverlayRenderer {
                 x: r.x + 1, y: r.y + 2, w: r.w, h: r.h,
                 font: f.shadowFontRef, max: maxChars, align,
                 size: f.atlas.line, color: [0, 0, 0, 0.94],
-                visible: true, contend: false, text: txt,
+                visible: !deferReveal, contend: false, text: txt,
             });
             const textRef = this.cr.text({
                 target: opts.target, klass: 'overlay', z: zBase + 1,
                 x: r.x, y: r.y, w: r.w, h: r.h,
                 font: f.fontRef, max: maxChars, align,
                 size: f.atlas.line, color: col,
-                visible: true, contend: false, text: txt,
+                visible: !deferReveal, contend: false, text: txt,
             });
             if (!shadowRef || !textRef) {
                 if (textRef && typeof this.cr.drop === 'function') this.cr.drop(textRef);
@@ -3043,7 +3148,7 @@ class OverlayRenderer {
                 target: opts.target, fontKey: f.key, align,
                 shadowRef, textRef,
                 rect: { x: r.x, y: r.y, w: r.w, h: r.h },
-                colorKey: colKey, text: txt, visible: true,
+                colorKey: colKey, text: txt, visible: !deferReveal,
             };
             return true;
         }
@@ -3056,7 +3161,7 @@ class OverlayRenderer {
             cur.colorKey = colKey;
             this.cr.set(cur.textRef, { color: col });
         }
-        if (!cur.visible) {
+        if (!deferReveal && !cur.visible) {
             cur.visible = true;
             this.cr.set(cur.shadowRef, { visible: true });
             this.cr.set(cur.textRef, { visible: true });
@@ -3122,6 +3227,17 @@ class OverlayRenderer {
     }
 
     _handleGpuFailure(ref, why) {
+        if (this._rwBgGpu) {
+            const bg = this._rwBgGpu;
+            if (ref === bg.maskAssetRef || ref === bg.artAssetRef || ref === bg.solidEffectRef || ref === bg.artEffectRef) {
+                this._rwBgGpuFailed = true;
+                this.effectStats.bgFallbacks++;
+                this._dropRwBackdropGpu();
+                this._rwBackdropKey = '';
+                this._rwPendingCommit = null;
+                return true;
+            }
+        }
         if (this._marqueeGpu && (ref === this._marqueeGpu.assetRef || ref === this._marqueeGpu.effectRef)) {
             this._failoverMarqueeGpu(why);
             return true;
@@ -3469,6 +3585,8 @@ class OverlayRenderer {
             this._mediaProgGpuFailed = false;
             this._brakeGpuFailed = false;
             this._tripBoomerangGpuFailed = false;
+            this._rwBgGpuFailed = false;
+            this._rwPendingCommit = null;
             this._speedGpuFailed = false;
             this._gpuFontFailedKeys = Object.create(null);
             this._gpuTextFailedSlots = Object.create(null);
@@ -3563,9 +3681,14 @@ class OverlayRenderer {
             // Forget the previous peer's host before reconnect negotiates capabilities.
             if (typeof cr.unhost === 'function') cr.unhost('map');
             this._revokePanelPreload();
+            this._dropRwBackdropGpu();
+            this._rwPendingCommit = null;
             this._hideMediaProgGpu();
             this._hideBrakeGpu();
+            this._hideGpuText('trip_hero');
             this._rwDeliveredPage = '';
+            this._rwDeliveredId = '';
+            this._rwDeliveredLayer = '';
             this._rwBlockedPending = false;
             this._lastMediaCtx = null;
             if (this._marqueeGpu) {
@@ -3629,6 +3752,8 @@ class OverlayRenderer {
     }
 
     _renderBody(model, settingsObj, nowMs) {
+        const _tRender0 = Date.now();
+        let _tRwMs = 0;
         const now = typeof nowMs === 'number' && isFinite(nowMs) ? nowMs : Date.now();
         const s = settingsObj || {};
         if (this._lastSlotCheck === 0 || (now - this._lastSlotCheck >= 15000)) {
@@ -4897,56 +5022,60 @@ class OverlayRenderer {
                     : (rightWidgetPage === 'trip'
                         ? 'rw_trip'
                         : (rightWidgetPage === 'tpms'
-                            ? (rawAlert ? 'rw_aux' : 'rw_tpms')
+                            ? (rawAlert ? 'rw_alert' : 'rw_tpms')
                             : 'rw_aux'));
                 const isAuxLayer = targetLayerName === 'rw_aux';
+                const isAlertLayer = targetLayerName === 'rw_alert';
                 const rwFgRect = isAuxLayer
                     ? rwRect
                     : { x: rwRect.x + RW_FG_OX, y: rwRect.y + RW_FG_OY, w: RW_FG_W, h: RW_FG_H };
-                const lRw = this._ensureOrLocal(
-                    targetLayerName,
-                    Object.assign({ target: 'panel', visible: false, z: 11, sharedCanvas: !isAuxLayer }, rwFgRect)
-                );
-                this._ensureLayerCanvas(lRw);
-                const targetChanged = rightWidgetPage !== this._rwTargetPage;
+                const rwTargetId = rightWidgetPage + ':' + targetLayerName;
+                const targetChanged = rwTargetId !== this._rwTargetId;
                 if (targetChanged) {
                     this._rwSeq++;
                     this._rwTargetPage = rightWidgetPage;
+                    this._rwTargetId = rwTargetId;
                     this._lastMediaCtx = null;
                     this._marqueeDeferred = null;
+                    if (this._rwPendingCommit && this._rwPendingCommit.targetLayerName !== targetLayerName) {
+                        this._rwPendingCommit = null;
+                    }
                 }
-                const isRealPageSwitch = rightWidgetPage !== this._rwDeliveredPage;
+                const isRealPageSwitch = rwTargetId !== this._rwDeliveredId;
                 if (this.cr && this.cr.blocked && (isRealPageSwitch || this._rwBlockedPending)) {
-                    // Coalesce rapid page switches before drawing while socket is backpressured;
-                    // existing main-loop render() will deliver only the latest page once unblocked.
+                    // Coalesce rapid page switches BEFORE allocating/drawing layers while socket is backpressured;
+                    // Phase 1 never mutates the visible old page, active shared textures, active uniforms, or visible rw_aux.
                     this._attachCrSockDrain();
                     if (!this._rwBlockedPending) this._rwSawDrainSinceBlock = false;
                     this._rwBlockedPending = true;
-                    if (rightWidgetPage !== 'media') {
-                        this.mediaMarqueeActive = false;
-                        this._marqueeDeferred = null;
-                        this._hideMarqueeGpu();
-                        this._hideMediaProgGpu();
-                        this._hideGpuText('media_remain');
-                    }
-                    if (rightWidgetPage !== 'trip') {
-                        this._hideTripBoomerangGpu();
-                    }
+                    this._rwPendingCommit = null;
                     if (targetChanged) this._recordRwHistory(now, 'coalesced_blocked', { reentrant: this._renderDepth > 1 });
                 } else {
+                const lRw = this._ensureOrLocal(
+                    targetLayerName,
+                    Object.assign({ target: 'panel', visible: false, z: 11, sharedCanvas: !isAuxLayer && !isAlertLayer }, rwFgRect)
+                );
+                this._ensureLayerCanvas(lRw);
                 const tRw0 = Date.now();
                 let rwUploaded = false;
                 let upRes = null;
                 let bgBytes = 0;
                 let bgCommitOk = true;
+                let bgTargetKind = 'none';
+                let bgUsedGpu = false;
+                let bgDeferReveal = Boolean(isRealPageSwitch && this.cr);
                 let switchMode = 'first_paint';
+                let rwCommitSub = null;
+                let rwSubNotReady = false;
                 const fgHasResidentPixels = Boolean(lRw._hasPixels && lRw._connEpoch === this._crConnEpoch);
 
                 if (rightWidgetPage === 'junction3d' && bcJuncObj) {
                     this.mediaMarqueeActive = false;
                     this._marqueeDeferred = null;
-                    this._hideMarqueeGpu();
-                    this._hideGpuText('media_remain');
+                    if (!isRealPageSwitch) {
+                        this._hideMarqueeGpu();
+                        this._hideGpuText('media_remain');
+                    }
                     this._clearMediaCaches(true);
                     const rwKey = 'J|' + rwRect.x + ',' + rwRect.y + '|' + (bcJuncObj.hash || '') + '|' + (turnDistMeters || '');
                     const canHotFlip = Boolean(rwKey === this._rwPageKeys[targetLayerName] && fgHasResidentPixels);
@@ -4962,14 +5091,18 @@ class OverlayRenderer {
                             this.lastRightWidgetKey = rwKey;
                         }
                     }
-                    const bgRes = this._syncRwBackdrop(false, null, rwRect);
+                    const bgRes = this._syncRwBackdrop(false, null, rwRect, { deferReveal: bgDeferReveal });
                     bgBytes = bgRes.bytes;
                     bgCommitOk = bgRes.ok;
+                    bgUsedGpu = Boolean(bgRes.usedGpu);
+                    bgTargetKind = 'none';
                 } else if (rightWidgetPage === 'charging') {
                     this.mediaMarqueeActive = false;
                     this._marqueeDeferred = null;
-                    this._hideMarqueeGpu();
-                    this._hideGpuText('media_remain');
+                    if (!isRealPageSwitch) {
+                        this._hideMarqueeGpu();
+                        this._hideGpuText('media_remain');
+                    }
                     this._clearMediaCaches(true);
                     const hvVKey = (typeof t.hvVolts === 'number' && isFinite(t.hvVolts)) ? Math.round(t.hvVolts) : -1;
                     const battTKey = (typeof t.battTempC === 'number' && isFinite(t.battTempC)) ? Math.round(t.battTempC) : -99;
@@ -4995,9 +5128,11 @@ class OverlayRenderer {
                             this.lastRightWidgetKey = rwKey;
                         }
                     }
-                    const bgRes = this._syncRwBackdrop(false, null, rwRect);
+                    const bgRes = this._syncRwBackdrop(false, null, rwRect, { deferReveal: bgDeferReveal });
                     bgBytes = bgRes.bytes;
                     bgCommitOk = bgRes.ok;
+                    bgUsedGpu = Boolean(bgRes.usedGpu);
+                    bgTargetKind = 'none';
                 } else if (rightWidgetPage === 'media') {
                     const hasAlbumLine = Boolean(showMediaAlbum && media && media.active && media.title && media.album);
                     const dispMedia = this._resolveMediaDisplayTitle(media, now);
@@ -5014,10 +5149,10 @@ class OverlayRenderer {
                         w: titleMaxW + 8,
                         h: MARQUEE_ASSET_H,
                     };
-                    const wantGpuMarquee = Boolean(titleInfo && titleInfo.scrolling && this._canUseMarqueeGpu() && (Math.ceil(titleInfo.textW || 0) + 12) <= MARQUEE_ASSET_W);
+                    const wantGpuMarquee = Boolean(titleInfo && this._canUseMarqueeGpu() && (Math.ceil(titleInfo.textW || 0) + 12) <= MARQUEE_ASSET_W);
                     const titleTexKeyPre = titleInfo ? (getLanguage() + '|' + titleInfo.size + '|' + titleInfo.text) : '';
                     const needMarqueeTexUpload = Boolean(!this._marqueeGpu || this._marqueeGpu.titleTexKey !== titleTexKeyPre);
-                    const deferMarqueeFrame1 = Boolean(isRealPageSwitch && this._rwDeliveredPage && wantGpuMarquee && needMarqueeTexUpload);
+                    const deferMarqueeFrame1 = Boolean(titleInfo && titleInfo.scrolling && isRealPageSwitch && this._rwDeliveredPage && wantGpuMarquee && needMarqueeTexUpload);
                     const deferHold = Boolean(deferMarqueeFrame1 || (this._marqueeDeferred && (this._isLayerQueued(lRw) || (this.cr && this.cr.blocked))));
                     const useGpuMarquee = Boolean(wantGpuMarquee && !deferHold && this._ensureMarqueeGpu(titleRect));
                     const hasTimedMedia = Boolean(dispMedia && dispMedia.active && dispMedia.title && typeof dispMedia.totalSec === 'number' && dispMedia.totalSec > 0 && typeof dispMedia.elapsedSec === 'number');
@@ -5040,9 +5175,11 @@ class OverlayRenderer {
                         solidBaseAlpha: wingSolidAlpha,
                         artCenterX: wingArtCx,
                     };
-                    const bgRes = this._syncRwBackdrop(showMediaBackdrop || wantSolidBracketBg, bgSpec, rwRect);
+                    const bgRes = this._syncRwBackdrop(showMediaBackdrop || wantSolidBracketBg, bgSpec, rwRect, { deferReveal: bgDeferReveal });
                     bgBytes = bgRes.bytes;
                     bgCommitOk = bgRes.ok;
+                    bgUsedGpu = Boolean(bgRes.usedGpu);
+                    bgTargetKind = (showMediaBackdrop || wantSolidBracketBg) ? bgSpec.kind : 'none';
 
                     const canHotFlip = Boolean(mKeys.rwKey === this._rwPageKeys.rw_media && fgHasResidentPixels);
                     if (canHotFlip) {
@@ -5058,6 +5195,13 @@ class OverlayRenderer {
                             }
                         }
                         if (!rwUploaded) {
+                            const redrawReason = !fgHasResidentPixels ? 'cold'
+                                : (mKeys.mediaStaticKey !== this._lastMediaStaticKey ? 'static_change' : 'footer_or_title');
+                            this._rwMediaRedrawDiag = {
+                                reason: redrawReason,
+                                textW: titleInfo ? Math.round(titleInfo.textW || 0) : 0,
+                                scrolling: Boolean(titleInfo && titleInfo.scrolling),
+                            };
                             this._paintRightMedia(lRw.cv, dispMedia, titleInfo, rwRect.x, rwRect.y, showMediaBackdrop, {
                                 isIce: isIceCar, showAlbum: hasAlbumLine, staticKey: mKeys.mediaStaticKey,
                                 skipTitle: useGpuMarquee, skipProgBar: planGpuProg, skipRemainText: planGpuRemain,
@@ -5078,83 +5222,76 @@ class OverlayRenderer {
                         }
                     }
                     const rwCommitOk = Boolean(!this.cr || !upRes || upRes.ok !== false);
-                    const rwReadyForSub = Boolean(rwCommitOk && (!isRealPageSwitch || (!this._isLayerQueued(lRw) && !(this.cr && this.cr.blocked))));
-                    if (!rwCommitOk) {
+                    const mediaQueued = Boolean(isRealPageSwitch && (this._isLayerQueued(lRw) || this._isRwBgQueued(bgTargetKind) || (this.cr && this.cr.blocked)));
+                    const rwReadyForSub = Boolean(rwCommitOk && bgCommitOk && !mediaQueued);
+                    let actGpuProg = false;
+                    let actGpuRemain = false;
+                    let actGpuMarquee = false;
+                    if (!rwCommitOk || !bgCommitOk) {
                         this._rwPageKeys.rw_media = '';
                         this.lastRightWidgetKey = '';
                         this._lastMediaStaticKey = '';
-                        this._hideMarqueeGpu();
-                        this._hideMediaProgGpu();
-                        this._hideGpuText('media_remain');
-                    } else {
-                        this._hideOtherRwFgLayers('rw_media');
-                        this._setVisible('rw_media', true);
-                        let actGpuProg = false;
-                        let actGpuRemain = false;
-                        if (rwReadyForSub) {
-                            actGpuProg = Boolean(planGpuProg && this._syncMediaProgGpu(progRect, dispMedia.frac || 0, dispMedia.playing === false, isIceCar));
-                            if (!actGpuProg) this._hideMediaProgGpu();
-                            actGpuRemain = Boolean(planGpuRemain && this._trySyncMediaRemainGpu(dispMedia, rwRect, hasAlbumLine));
-                            if (!actGpuRemain) this._hideGpuText('media_remain');
-                            if ((planGpuProg && !actGpuProg) || (planGpuRemain && !actGpuRemain)) {
-                                const mKeysSubFb = this._buildMediaKeys(dispMedia, rwRect, showMediaBackdrop, isIceCar, hasAlbumLine, titleInfo, useGpuMarquee, actGpuProg, actGpuRemain);
-                                this._paintRightMedia(lRw.cv, dispMedia, titleInfo, rwRect.x, rwRect.y, showMediaBackdrop, {
-                                    isIce: isIceCar, showAlbum: hasAlbumLine, staticKey: mKeysSubFb.mediaStaticKey,
-                                    skipTitle: useGpuMarquee, skipProgBar: actGpuProg, skipRemainText: actGpuRemain,
-                                    offX: RW_FG_OX, offY: RW_FG_OY,
-                                });
-                                this._rwSharedCvOwner = 'rw_media';
-                                const subFbUp = this._upload('rw_media');
-                                if (subFbUp && subFbUp.ok === false) {
-                                    this._rwPageKeys.rw_media = '';
-                                    this.lastRightWidgetKey = '';
-                                    this._lastMediaStaticKey = '';
-                                } else {
-                                    this._rwPageKeys.rw_media = mKeysSubFb.rwKey;
-                                    this.lastRightWidgetKey = mKeysSubFb.rwKey;
-                                    this._lastMediaStaticKey = mKeysSubFb.mediaStaticKey;
-                                    this._lastMediaFooterKey = mKeysSubFb.footerKey;
-                                    this._lastMediaOffKey = mKeysSubFb.offKey;
-                                }
-                            }
-                            if (deferMarqueeFrame1) {
-                                this._hideMarqueeGpu();
-                                this._marqueeDeferred = {
-                                    page: 'media',
-                                    trackKey: dispMedia.trackBoundaryKey || '',
-                                    titleTexKey: mKeys.titleTexKey,
-                                    titleRect,
-                                };
-                            } else if (deferHold) {
-                                this._hideMarqueeGpu();
-                            } else if (useGpuMarquee) {
-                                this._marqueeDeferred = null;
-                                const mgOk = this._syncMarqueeGpu(titleRect, titleInfo, mKeys.titleTexKey, lRw);
-                                if (!mgOk) {
-                                    const mKeysFb = this._buildMediaKeys(dispMedia, rwRect, showMediaBackdrop, isIceCar, hasAlbumLine, titleInfo, false, actGpuProg, actGpuRemain);
-                                    this._paintRightMedia(lRw.cv, dispMedia, titleInfo, rwRect.x, rwRect.y, showMediaBackdrop, {
-                                        isIce: isIceCar, showAlbum: hasAlbumLine, staticKey: mKeysFb.mediaStaticKey,
-                                        skipTitle: false, skipProgBar: actGpuProg, skipRemainText: actGpuRemain,
-                                        offX: RW_FG_OX, offY: RW_FG_OY,
-                                    });
-                                    this._rwSharedCvOwner = 'rw_media';
-                                    const fbUp = this._upload('rw_media');
-                                    if (fbUp && fbUp.ok === false) {
-                                        this._rwPageKeys.rw_media = '';
-                                        this.lastRightWidgetKey = '';
-                                        this._lastMediaStaticKey = '';
-                                    } else {
-                                        this._rwPageKeys.rw_media = mKeysFb.rwKey;
-                                        this.lastRightWidgetKey = mKeysFb.rwKey;
-                                        this._lastMediaStaticKey = mKeysFb.mediaStaticKey;
-                                        this._lastMediaFooterKey = mKeysFb.footerKey;
-                                        this._lastMediaOffKey = mKeysFb.offKey;
-                                    }
-                                }
+                        if (!isRealPageSwitch) {
+                            this._hideMarqueeGpu();
+                            this._hideMediaProgGpu();
+                            this._hideGpuText('media_remain');
+                        }
+                    } else if (rwReadyForSub) {
+                        actGpuProg = Boolean(planGpuProg && this._syncMediaProgGpu(progRect, dispMedia.frac || 0, dispMedia.playing === false, isIceCar, { deferReveal: isRealPageSwitch }));
+                        if (!actGpuProg && !isRealPageSwitch) this._hideMediaProgGpu();
+                        actGpuRemain = Boolean(planGpuRemain && this._trySyncMediaRemainGpu(dispMedia, rwRect, hasAlbumLine, { deferReveal: isRealPageSwitch }));
+                        if (!actGpuRemain && !isRealPageSwitch) this._hideGpuText('media_remain');
+                        let wantMarqueeNow = false;
+                        if (deferMarqueeFrame1) {
+                            if (!isRealPageSwitch) this._hideMarqueeGpu();
+                            this._marqueeDeferred = {
+                                page: 'media',
+                                trackKey: dispMedia.trackBoundaryKey || '',
+                                titleTexKey: mKeys.titleTexKey,
+                                titleRect,
+                            };
+                        } else if (deferHold) {
+                            if (!isRealPageSwitch) this._hideMarqueeGpu();
+                        } else if (useGpuMarquee) {
+                            wantMarqueeNow = true;
+                            this._marqueeDeferred = null;
+                            const mgOk = this._syncMarqueeGpu(titleRect, titleInfo, mKeys.titleTexKey, lRw, { deferReveal: isRealPageSwitch });
+                            actGpuMarquee = Boolean(mgOk);
+                        } else {
+                            this._marqueeDeferred = null;
+                            if (!isRealPageSwitch) this._hideMarqueeGpu();
+                        }
+                        const marqueeStillQueued = Boolean(wantMarqueeNow && this._marqueeGpu && this._isMarqueeAssetQueued(this._marqueeGpu, lRw));
+                        const midSubBlocked = Boolean(isRealPageSwitch && (marqueeStillQueued || (this.cr && this.cr.blocked)));
+                        if (midSubBlocked) {
+                            rwSubNotReady = true;
+                        } else if ((planGpuProg && !actGpuProg) || (planGpuRemain && !actGpuRemain) || (wantMarqueeNow && !actGpuMarquee)) {
+                            const mKeysFb = this._buildMediaKeys(dispMedia, rwRect, showMediaBackdrop, isIceCar, hasAlbumLine, titleInfo, actGpuMarquee, actGpuProg, actGpuRemain);
+                            this._paintRightMedia(lRw.cv, dispMedia, titleInfo, rwRect.x, rwRect.y, showMediaBackdrop, {
+                                isIce: isIceCar, showAlbum: hasAlbumLine, staticKey: mKeysFb.mediaStaticKey,
+                                skipTitle: actGpuMarquee, skipProgBar: actGpuProg, skipRemainText: actGpuRemain,
+                                offX: RW_FG_OX, offY: RW_FG_OY,
+                            });
+                            this._rwSharedCvOwner = 'rw_media';
+                            upRes = this._upload('rw_media');
+                            if (upRes && upRes.ok === false) {
+                                this._rwPageKeys.rw_media = '';
+                                this.lastRightWidgetKey = '';
+                                this._lastMediaStaticKey = '';
                             } else {
-                                this._marqueeDeferred = null;
-                                this._hideMarqueeGpu();
+                                this._rwPageKeys.rw_media = mKeysFb.rwKey;
+                                this.lastRightWidgetKey = mKeysFb.rwKey;
+                                this._lastMediaStaticKey = mKeysFb.mediaStaticKey;
+                                this._lastMediaFooterKey = mKeysFb.footerKey;
+                                this._lastMediaOffKey = mKeysFb.offKey;
                             }
+                            if (isRealPageSwitch && (this._isLayerQueued(lRw) || (this.cr && this.cr.blocked))) {
+                                rwSubNotReady = true;
+                            }
+                        }
+                    } else {
+                        if (isRealPageSwitch) {
+                            rwSubNotReady = true;
                         } else {
                             this._hideMarqueeGpu();
                             this._hideMediaProgGpu();
@@ -5166,6 +5303,7 @@ class OverlayRenderer {
                             }
                         }
                     }
+                    rwCommitSub = { prog: actGpuProg, remain: actGpuRemain, marquee: actGpuMarquee };
                     this._lastMediaCtx = {
                         rwRect, showMediaBackdrop, showMediaAlbum, isIce: isIceCar,
                         page: rightWidgetPage, panelAllowed: true,
@@ -5174,8 +5312,10 @@ class OverlayRenderer {
                 } else if (rightWidgetPage === 'tpms') {
                     this.mediaMarqueeActive = false;
                     this._marqueeDeferred = null;
-                    this._hideMarqueeGpu();
-                    this._hideGpuText('media_remain');
+                    if (!isRealPageSwitch) {
+                        this._hideMarqueeGpu();
+                        this._hideGpuText('media_remain');
+                    }
                     this._clearMediaCaches(true);
                     const tp = (rawAlert && rawAlert.previewTpms) || t.tpms || {};
                     const cKey = ['FL', 'FR', 'RL', 'RR'].map((c) => {
@@ -5206,8 +5346,10 @@ class OverlayRenderer {
                             offX: isAuxLayer ? 0 : RW_FG_OX,
                             offY: isAuxLayer ? 0 : RW_FG_OY,
                         });
-                        if (!isAuxLayer) this._rwSharedCvOwner = targetLayerName;
-                        const needWholeTpms = isAuxLayer ? Boolean(!fgHasResidentPixels || !lRw.prevBuf || isRealPageSwitch) : (!fgHasResidentPixels || !lRw.prevBuf);
+                        if (!isAuxLayer && !isAlertLayer) this._rwSharedCvOwner = targetLayerName;
+                        const needWholeTpms = (isAuxLayer || isAlertLayer)
+                            ? Boolean(!fgHasResidentPixels || !lRw.prevBuf || isRealPageSwitch)
+                            : (!fgHasResidentPixels || !lRw.prevBuf);
                         upRes = this._upload(targetLayerName, needWholeTpms);
                         rwUploaded = true;
                         if (!needWholeTpms && upRes && !upRes.whole) switchMode = 'dirty_diff';
@@ -5216,16 +5358,20 @@ class OverlayRenderer {
                             this.lastRightWidgetKey = rwKey;
                         }
                     }
+                    const wantTpmsBg = wantSolidBracketBg && !isAuxLayer;
                     const bgRes = this._syncRwBackdrop(
-                        wantSolidBracketBg && !isAuxLayer,
-                        wantSolidBracketBg && !isAuxLayer ? { kind: 'solid', geom: wingGeom, geomId: wingGeomId, solidBaseAlpha: wingSolidAlpha } : null,
-                        rwRect
+                        wantTpmsBg,
+                        wantTpmsBg ? { kind: 'solid', geom: wingGeom, geomId: wingGeomId, solidBaseAlpha: wingSolidAlpha } : null,
+                        rwRect,
+                        { deferReveal: bgDeferReveal }
                     );
                     bgBytes = bgRes.bytes;
                     bgCommitOk = bgRes.ok;
+                    bgUsedGpu = Boolean(bgRes.usedGpu);
+                    bgTargetKind = wantTpmsBg ? 'solid' : 'none';
                 } else {
                     this.mediaMarqueeActive = false;
-                    this._hideMarqueeGpu();
+                    if (!isRealPageSwitch) this._hideMarqueeGpu();
                     this._clearMediaCaches(true);
                     const isEvNow = Boolean(profile && profile.isEv);
                     const dispEff = this._smoothTripEfficiency(eff, profile, now);
@@ -5279,25 +5425,35 @@ class OverlayRenderer {
                     const tripRegenFrac = isRegenNow
                         ? (typeof t.hvKw === 'number' && isFinite(t.hvKw) && t.hvKw < -0.3 ? clamp(Math.abs(t.hvKw) / 35, 0.35, 1) : 0.74)
                         : 0;
-                    const useGpuTrip = this._syncTripBoomerangGpu(rwRect, tripFillFrac, tripRegenFrac, resolvedTripTheme, tripHasInst);
+                    const useGpuTrip = this._syncTripBoomerangGpu(rwRect, tripFillFrac, tripRegenFrac, resolvedTripTheme, tripHasInst, { deferReveal: isRealPageSwitch });
                     if (!useGpuTrip) this._hideTripBoomerangGpu();
-                    const rwKey = 'T|' + (useGpuTrip ? 'G' : 'C') + '|' + getLanguage() + '|' + (profile ? profile.vehicleType : '') + '|' + tripArcTheme + '|' + [
+                    const useGpuTripHero = this._canUseTripHeroGpu(dispHero.value);
+                    const tripEdriveNative = (typeof t.bcEdriveKm === 'number' && isFinite(t.bcEdriveKm) && t.bcEdriveKm >= 0) ? t.bcEdriveKm : null;
+                    const tripEdriveEst = (dispEff && typeof dispEff.estEdriveDistKm === 'number' && isFinite(dispEff.estEdriveDistKm) && dispEff.estEdriveDistKm > 0) ? dispEff.estEdriveDistKm : null;
+                    const tripEdriveSrc = tripEdriveNative !== null ? 'native' : (tripEdriveEst !== null ? 'est' : 'none');
+                    const tripEdriveVal = tripEdriveNative !== null ? tripEdriveNative : tripEdriveEst;
+                    const rwKey = 'T|' + (useGpuTrip ? 'G' : 'C') + '|' + (useGpuTripHero ? 'H1' : 'H0') + '|' + getLanguage() + '|' + (profile ? profile.vehicleType : '') + '|' +
+                        (profile && profile.vehicleConfirmed === false ? '0' : '1') + '|' + tripArcTheme + '|' + [
                         isEvNow ? 'E' : 'F', isRegenNow ? 1 : 0, t.sailing ? 1 : 0, t.iceStartReason || '',
                         typeof t.regenRecoveryPct === 'number' ? t.regenRecoveryPct : '-',
                         units.system, units.tempUnit, units.distUnit, units.speedUnit, units.evEffUnit, units.fuelEffUnit,
-                        Math.round(t.erangeKm || -1), Math.round(t.frangeKm || -1),
-                        Math.round((t.tripDistKm || -1) * 10), t.tripMinutes || -1,
-                        typeof t.bcEdriveKm === 'number' ? t.bcEdriveKm.toFixed(1) : '-',
+                        (typeof t.erangeKm === 'number' && isFinite(t.erangeKm)) ? Math.round(t.erangeKm) : 'null',
+                        (typeof t.frangeKm === 'number' && isFinite(t.frangeKm)) ? Math.round(t.frangeKm) : 'null',
+                        (typeof t.tripDistKm === 'number' && isFinite(t.tripDistKm)) ? Math.round(t.tripDistKm * 10) : 'null',
+                        (typeof t.tripMinutes === 'number' && isFinite(t.tripMinutes)) ? t.tripMinutes : 'null',
+                        tripEdriveSrc + ':' + (tripEdriveVal !== null ? tripEdriveVal.toFixed(1) : '-'),
                         typeof t.bcCoastingKm === 'number' ? t.bcCoastingKm.toFixed(1) : '-',
                         typeof t.bcAvgSpeedKmh === 'number' ? Math.round(t.bcAvgSpeedKmh) : '-',
-                        t.bcResetLabel || '',
+                        (t.bcResetOption || '') + ':' + (t.bcResetLabel || ''),
                         Math.round(tripAvgL100 * 10),
                         typeof t.avgEvKmPerKwh === 'number' ? t.avgEvKmPerKwh.toFixed(2) : '-',
+                        (dispEff && dispEff.tripAvgEvState) || '',
+                        (dispEff && typeof dispEff.tripAvgEvKmPerKwh === 'number') ? dispEff.tripAvgEvKmPerKwh.toFixed(2) : '-',
                         isRegenNow && typeof t.hvKw === 'number' ? Math.round(t.hvKw) : 0,
                         useGpuTrip ? 'gpu' : (isEvNow
                             ? (typeof dispEff.evBarKmPerKwh === 'number' ? Math.round(dispEff.evBarKmPerKwh * 4) : '-')
                             : (typeof dispEff.fuelBarLPer100km === 'number' ? Math.round(dispEff.fuelBarLPer100km * 4) : '-')),
-                        dispHero.value, dispHero.unit,
+                        useGpuTripHero ? 'gpu' : dispHero.value, dispHero.unit,
                     ].join('|');
                     const canHotFlip = Boolean(rwKey === this._rwPageKeys.rw_trip && fgHasResidentPixels);
                     if (canHotFlip) {
@@ -5306,6 +5462,7 @@ class OverlayRenderer {
                     } else {
                         this._paintRightTrip(lRw.cv, t, dispHero, profile, units, dispEff, tripArcTheme, {
                             skipBoomerang: useGpuTrip,
+                            skipHero: useGpuTripHero,
                             offX: RW_FG_OX,
                             offY: RW_FG_OY,
                         });
@@ -5319,34 +5476,60 @@ class OverlayRenderer {
                             this.lastRightWidgetKey = rwKey;
                         }
                     }
+                    const tripHeroOk = Boolean(useGpuTripHero && this._trySyncTripHeroGpu(dispHero.value, isRegenNow, rwRect, { deferReveal: isRealPageSwitch }));
+                    if (!tripHeroOk) {
+                        this._hideGpuText('trip_hero');
+                        if (useGpuTripHero) {
+                            this._rwPageKeys.rw_trip = '';
+                            this.lastRightWidgetKey = '';
+                        }
+                    }
+                    rwCommitSub = { boomerang: useGpuTrip, tripHero: tripHeroOk };
                     const bgRes = this._syncRwBackdrop(
                         wantSolidBracketBg,
                         wantSolidBracketBg ? { kind: 'solid', geom: wingGeom, geomId: wingGeomId, solidBaseAlpha: wingSolidAlpha } : null,
-                        rwRect
+                        rwRect,
+                        { deferReveal: bgDeferReveal }
                     );
                     bgBytes = bgRes.bytes;
                     bgCommitOk = bgRes.ok;
+                    bgUsedGpu = Boolean(bgRes.usedGpu);
+                    bgTargetKind = wantSolidBracketBg ? 'solid' : 'none';
                 }
                 const fgOk = Boolean(!this.cr || !upRes || upRes.ok !== false);
+                const targetQueued = Boolean(isRealPageSwitch && (this._isLayerQueued(lRw) || this._isRwBgQueued(bgTargetKind) || (this.cr && this.cr.blocked) || rwSubNotReady));
                 if (fgOk && bgCommitOk) {
-                    if (rightWidgetPage !== 'media') {
-                        this._hideOtherRwFgLayers(targetLayerName);
-                        this._setVisible(targetLayerName, true);
+                    if (!targetQueued) {
+                        this._commitRwVisibility(targetLayerName, bgTargetKind, bgUsedGpu, rwCommitSub);
+                    } else {
+                        this._rwPendingCommit = {
+                            switchGen: this._rwSeq,
+                            connEpoch: this._crConnEpoch,
+                            targetPage: rightWidgetPage,
+                            targetLayerName,
+                            bgTargetKind,
+                            bgUsedGpu,
+                            contentKey: this._rwPageKeys[targetLayerName] || '',
+                        };
+                        if (this.cr && this.cr.blocked) {
+                            this._attachCrSockDrain();
+                            if (!this._rwBlockedPending) this._rwSawDrainSinceBlock = false;
+                            this._rwBlockedPending = true;
+                        }
                     }
                 }
-                if (rightWidgetPage !== 'media') {
-                    this._hideMediaProgGpu();
-                    this._hideGpuText('media_remain');
-                }
-                if (rightWidgetPage !== 'trip') this._hideTripBoomerangGpu();
                 this._rwLastDrawMs = Math.max(0, Date.now() - tRw0);
+                _tRwMs = this._rwLastDrawMs;
                 this._rwLastDiffMs = (upRes && typeof upRes.diffMs === 'number') ? upRes.diffMs : 0;
-                if (fgOk && bgCommitOk) {
+                if (fgOk && bgCommitOk && !targetQueued) {
+                    this._rwPendingCommit = null;
                     const wasPending = this._rwBlockedPending;
                     const viaDrain = Boolean(wasPending && this._rwSawDrainSinceBlock);
                     const unblockObs = wasPending ? (viaDrain ? 'drain' : (this._crDrainSock ? 'observed' : 'unknown')) : '';
                     const fgBytes = upRes ? (upRes.bytes || 0) : 0;
                     this._rwDeliveredPage = rightWidgetPage;
+                    this._rwDeliveredId = rwTargetId;
+                    this._rwDeliveredLayer = targetLayerName;
                     this._rwBlockedPending = false;
                     this._rwSawDrainSinceBlock = false;
                     if (isRealPageSwitch || wasPending) {
@@ -5367,6 +5550,7 @@ class OverlayRenderer {
                 }
             } else {
                 this._rwBlockedPending = false;
+                this._rwPendingCommit = null;
                 this._lastMediaCtx = null;
                 this._marqueeDeferred = null;
                 this.mediaMarqueeActive = false;
@@ -5374,12 +5558,16 @@ class OverlayRenderer {
                 this._hideMediaProgGpu();
                 this._hideGpuText('media_remain');
                 this._hideTripBoomerangGpu();
+                this._hideGpuText('trip_hero');
                 this._clearMediaCaches(false);
                 this._hideAllRwLayers();
                 if (this._rwTargetPage !== 'off') {
                     this._rwSeq++;
                     this._rwTargetPage = 'off';
+                    this._rwTargetId = 'off';
                     this._rwDeliveredPage = 'off';
+                    this._rwDeliveredId = 'off';
+                    this._rwDeliveredLayer = '';
                     this._recordRwHistory(now, 'hide', { switchMode: 'hide', reentrant: this._renderDepth > 1 });
                 }
             }
@@ -5474,7 +5662,10 @@ class OverlayRenderer {
             if (this._rwTargetPage && this._rwTargetPage !== 'off') {
                 this._rwSeq++;
                 this._rwTargetPage = 'off';
+                this._rwTargetId = 'off';
                 this._rwDeliveredPage = 'off';
+                this._rwDeliveredId = 'off';
+                this._rwDeliveredLayer = '';
                 this._recordRwHistory(now, 'hide', {});
             }
             this._clearMediaCaches(false);
@@ -5504,6 +5695,8 @@ class OverlayRenderer {
         this.lastSummary.marqueeStats = Object.assign({}, this.marqueeStats, { gpu: Boolean(this.mediaMarqueeGpuActive) });
 
         // 2a. HUD GEOMETRY PRE-COMPUTATION (0-pixel overlap, unified optical bottom y=394, rigid junction size & zero lane jump)
+        const _tHud0 = Date.now();
+        const _tClusterMs = Math.max(0, _tHud0 - _tRender0 - _tRwMs);
         const hudTopY = clamp(HUD_BASE.y + hy, 100, 102);
         const lCfg = (visionLayout && visionLayout.hudLane) || HUD_CID_LANE_BASE;
         const hudLaneW = clamp(Math.round(lCfg.w) & ~3, 140, 320);
@@ -5909,6 +6102,14 @@ class OverlayRenderer {
         }
         if (preview) this._drawStudio(samples, s, units);
         else this.clearStudio();
+        const _tRenderEnd = Date.now();
+        this._lastRenderPhases = {
+            renderMs: Math.max(0, _tRenderEnd - _tRender0),
+            clusterMs: _tClusterMs,
+            rwMs: _tRwMs,
+            hudMs: Math.max(0, _tRenderEnd - _tHud0),
+            rwTargetLayer: this._rwDeliveredLayer || this._rwTargetId || '',
+        };
     }
 
     clearStudio() {
@@ -6323,17 +6524,389 @@ class OverlayRenderer {
         }
     }
 
-    _syncRwBackdrop(wantBg, spec, rwRect) {
-        if (!wantBg || !spec) {
-            this._setVisible('rw_backdrop', false);
-            return { ok: true, bytes: 0, visible: false };
+    _canUseRwBackdropGpu() {
+        return Boolean(
+            this.cr && this.ready && !this._rwBgGpuFailed &&
+            typeof this.cr.asset === 'function' &&
+            typeof this.cr.effect === 'function' &&
+            typeof this.cr.bind === 'function' &&
+            typeof this.cr.uniform === 'function' &&
+            typeof this.cr.pixels === 'function' &&
+            typeof this.cr.set === 'function'
+        );
+    }
+
+    _hideRwBackdropGpu() {
+        const g = this._rwBgGpu;
+        if (!g || !this.cr) return;
+        if (g.solidVisible && g.solidEffectRef) {
+            g.solidVisible = false;
+            this.cr.set(g.solidEffectRef, { visible: false });
         }
+        if (g.artVisible && g.artEffectRef) {
+            g.artVisible = false;
+            this.cr.set(g.artEffectRef, { visible: false });
+        }
+    }
+
+    _dropRwBackdropGpu() {
+        const g = this._rwBgGpu;
+        this._rwBgGpu = null;
+        if (!g || !this.cr) return;
+        if (typeof this.cr.set === 'function') {
+            if (g.solidVisible && g.solidEffectRef) this.cr.set(g.solidEffectRef, { visible: false });
+            if (g.artVisible && g.artEffectRef) this.cr.set(g.artEffectRef, { visible: false });
+        }
+        if (typeof this.cr.drop === 'function') {
+            if (g.solidEffectRef) this.cr.drop(g.solidEffectRef);
+            if (g.artEffectRef) this.cr.drop(g.artEffectRef);
+            if (g.artAssetRef) this.cr.drop(g.artAssetRef);
+            if (g.maskAssetRef) this.cr.drop(g.maskAssetRef);
+        }
+    }
+
+    _isRwBgQueued(bgTargetKind) {
+        if (!this.cr || !this.cr.layers || typeof this.cr.layers.get !== 'function') return false;
+        if (bgTargetKind === 'none') return false;
+        const g = this._rwBgGpu;
+        if (g && g.lastUsedGpu) {
+            const ml = g.maskAssetRef ? this.cr.layers.get(g.maskAssetRef) : null;
+            if (ml && (ml.whole || (ml.dirty && ml.dirty.length > 0))) return true;
+            if (bgTargetKind !== 'solid' && g.artAssetRef) {
+                const al = this.cr.layers.get(g.artAssetRef);
+                if (al && (al.whole || (al.dirty && al.dirty.length > 0))) return true;
+            }
+            return false;
+        }
+        return this._isLayerQueued(this.layers.rw_backdrop);
+    }
+
+    _commitRwVisibility(targetLayerName, bgTargetKind, bgUsedGpu, commitSub) {
+        const sock = this.cr && this.cr.sock;
+        const canCork = Boolean(sock && typeof sock.cork === 'function' && typeof sock.uncork === 'function');
+        const sub = commitSub || null;
+        if (canCork) sock.cork();
+        try {
+            if (bgTargetKind === 'none') {
+                this._setVisible('rw_backdrop', false);
+                this._hideRwBackdropGpu();
+            } else if (bgUsedGpu && this._rwBgGpu) {
+                const g = this._rwBgGpu;
+                this._setVisible('rw_backdrop', false);
+                if (bgTargetKind === 'solid') {
+                    if (g.artVisible && g.artEffectRef) {
+                        g.artVisible = false;
+                        this.cr.set(g.artEffectRef, { visible: false });
+                    }
+                    if (!g.solidVisible && g.solidEffectRef) {
+                        g.solidVisible = true;
+                        this.cr.set(g.solidEffectRef, { visible: true });
+                    }
+                } else {
+                    if (g.solidVisible && g.solidEffectRef) {
+                        g.solidVisible = false;
+                        this.cr.set(g.solidEffectRef, { visible: false });
+                    }
+                    if (!g.artVisible && g.artEffectRef) {
+                        g.artVisible = true;
+                        this.cr.set(g.artEffectRef, { visible: true });
+                    }
+                }
+            } else {
+                this._hideRwBackdropGpu();
+                this._setVisible('rw_backdrop', true);
+            }
+            this._setVisible(targetLayerName, true);
+            this._hideOtherRwFgLayers(targetLayerName);
+            if (targetLayerName === 'rw_media') {
+                this._hideTripBoomerangGpu();
+                this._hideGpuText('trip_hero');
+                if (sub) {
+                    if (sub.prog) this._revealMediaProgGpu();
+                    else this._hideMediaProgGpu();
+                    if (sub.remain) this._revealGpuText('media_remain');
+                    else this._hideGpuText('media_remain');
+                    if (sub.marquee) this._revealMarqueeGpu();
+                    else this._hideMarqueeGpu();
+                }
+            } else if (targetLayerName === 'rw_trip') {
+                this._hideMarqueeGpu();
+                this._hideMediaProgGpu();
+                this._hideGpuText('media_remain');
+                if (sub) {
+                    if (sub.boomerang) this._revealTripBoomerangGpu();
+                    else this._hideTripBoomerangGpu();
+                    if (sub.tripHero) this._revealGpuText('trip_hero');
+                    else this._hideGpuText('trip_hero');
+                }
+            } else {
+                this._hideMarqueeGpu();
+                this._hideMediaProgGpu();
+                this._hideGpuText('media_remain');
+                this._hideTripBoomerangGpu();
+                this._hideGpuText('trip_hero');
+            }
+        } finally {
+            if (canCork) sock.uncork();
+        }
+    }
+
+    _syncRwBackdropGpu(wantBg, spec, rwRect, opts) {
+        const o = opts || {};
+        const deferReveal = Boolean(o.deferReveal);
+        if (!wantBg || !spec) {
+            if (!deferReveal) this._hideRwBackdropGpu();
+            if (this._rwBgGpu) this._rwBgGpu.lastUsedGpu = false;
+            return { ok: true, bytes: 0, visible: false, usedGpu: true };
+        }
+        if (!this._canUseRwBackdropGpu()) return null;
+        if (!this._rwBgGpu) {
+            const maskAssetRef = this.cr.asset({
+                target: 'panel', format: 'r8', w: rwRect.w, h: rwRect.h,
+                sampling: 'nearest', wrap: 'clamp',
+            });
+            if (!maskAssetRef) {
+                this._rwBgGpuFailed = true;
+                this.effectStats.bgFallbacks++;
+                return null;
+            }
+            this._rwBgGpu = {
+                maskAssetRef,
+                artAssetRef: 0,
+                solidEffectRef: 0,
+                artEffectRef: 0,
+                maskGeomKey: '',
+                artKey: '',
+                maskUploaded: false,
+                artUploaded: false,
+                solidVisible: false,
+                artVisible: false,
+                lastUsedGpu: true,
+                rect: { x: rwRect.x, y: rwRect.y, w: rwRect.w, h: rwRect.h },
+            };
+        }
+        const g = this._rwBgGpu;
+        g.lastUsedGpu = true;
+        const geom = spec.geom || DEFAULT_WING_GEOM;
+        const geomId = spec.geomId || 'standard';
+        const solidBaseAlpha = typeof spec.solidBaseAlpha === 'number' ? spec.solidBaseAlpha : 0;
+        const maskGeomKey = geomId + '|' + rwRect.x + ',' + rwRect.y + '|' + rwRect.w + 'x' + rwRect.h;
+        let bytes = 0;
+
+        const maskResident = Boolean(g.maskUploaded && g.maskGeomKey === maskGeomKey);
+        if (!maskResident) {
+            const maskBuf = buildWingMaskR8(rwRect.w, rwRect.h, {
+                ox: rwRect.x, oy: rwRect.y, dispW: rwRect.w, dispH: rwRect.h, geom, geomId,
+            });
+            const mOk = this.cr.pixels(g.maskAssetRef, [{ x: 0, y: 0, w: rwRect.w, h: rwRect.h }], maskBuf) !== false;
+            if (!mOk) return { ok: false, bytes: 0, visible: false, usedGpu: true };
+            bytes += maskBuf.length;
+            this.rwBgGpuStats.maskBytes += maskBuf.length;
+            if (g.maskUploaded) this.rwBgGpuStats.geomRebuilds++;
+            else this.rwBgGpuStats.firstUploads++;
+            g.maskUploaded = true;
+            g.maskGeomKey = maskGeomKey;
+            this._recordLayerBytes('rw_backdrop', maskBuf.length);
+        } else {
+            this.rwBgGpuStats.steadyReuse++;
+        }
+
+        const isSolid = spec.kind === 'solid';
+        if (isSolid) {
+            if (!g.solidEffectRef) {
+                const effOpts = {
+                    target: 'panel', klass: 'overlay', z: 10,
+                    x: rwRect.x, y: rwRect.y, w: rwRect.w, h: rwRect.h,
+                    visible: false, contend: false, fs: RW_BACKDROP_SOLID_FS,
+                };
+                if (this.crRenderState) effOpts.blend = 'alpha';
+                const ref = this.cr.effect(effOpts);
+                if (!ref) {
+                    this._rwBgGpuFailed = true;
+                    this.effectStats.bgFallbacks++;
+                    this._dropRwBackdropGpu();
+                    return null;
+                }
+                this.cr.bind(ref, 'u_mask', g.maskAssetRef);
+                g.solidEffectRef = ref;
+            } else if (g.rect.x !== rwRect.x || g.rect.y !== rwRect.y) {
+                this.cr.set(g.solidEffectRef, { x: rwRect.x, y: rwRect.y, w: rwRect.w, h: rwRect.h });
+            }
+            const alphaNorm = clamp((solidBaseAlpha || 240) / 255, 0, 1);
+            this.cr.uniform(g.solidEffectRef, 'u_bg0', [7 / 255, 12 / 255, 20 / 255, alphaNorm]);
+            g.rect = { x: rwRect.x, y: rwRect.y, w: rwRect.w, h: rwRect.h };
+            if (!deferReveal) {
+                if (g.artVisible && g.artEffectRef) {
+                    g.artVisible = false;
+                    this.cr.set(g.artEffectRef, { visible: false });
+                }
+                if (!g.solidVisible) {
+                    g.solidVisible = true;
+                    this.cr.set(g.solidEffectRef, { visible: true });
+                }
+            }
+            return { ok: true, bytes, visible: !deferReveal, usedGpu: true };
+        }
+
+        if (!g.artAssetRef) {
+            const artRef = this.cr.asset({
+                target: 'panel', format: 'rgba8', w: RW_BG_TEX_W, h: RW_BG_TEX_H,
+                sampling: 'bilinear', wrap: 'clamp',
+            });
+            if (!artRef) {
+                this._rwBgGpuFailed = true;
+                this.effectStats.bgFallbacks++;
+                this._dropRwBackdropGpu();
+                return null;
+            }
+            g.artAssetRef = artRef;
+        }
+        if (!g.artEffectRef) {
+            const effOpts = {
+                target: 'panel', klass: 'overlay', z: 10,
+                x: rwRect.x, y: rwRect.y, w: rwRect.w, h: rwRect.h,
+                visible: false, contend: false, fs: RW_BACKDROP_ART_FS,
+            };
+            if (this.crRenderState) effOpts.blend = 'alpha';
+            const ref = this.cr.effect(effOpts);
+            if (!ref) {
+                this._rwBgGpuFailed = true;
+                this.effectStats.bgFallbacks++;
+                this._dropRwBackdropGpu();
+                return null;
+            }
+            this.cr.bind(ref, 'u_mask', g.maskAssetRef);
+            this.cr.bind(ref, 'u_art', g.artAssetRef);
+            g.artEffectRef = ref;
+        } else if (g.rect.x !== rwRect.x || g.rect.y !== rwRect.y) {
+            this.cr.set(g.artEffectRef, { x: rwRect.x, y: rwRect.y, w: rwRect.w, h: rwRect.h });
+        }
+
+        const cover = spec.cover && spec.cover.d && spec.cover.w === COVER_SIDE && spec.cover.h === COVER_SIDE ? spec.cover : null;
+        const artKey = cover
+            ? ('M|' + (cover.id !== undefined ? cover.id : '') + '|' + (spec.coverRev || 0) + '|' + (spec.artCenterX || '') + '|' + rwRect.x + ',' + rwRect.y)
+            : ('G|' + (spec.isIce ? 1 : 0) + '|' + (spec.hasMedia ? 1 : 0) + '|' + rwRect.x + ',' + rwRect.y);
+        if ((!g.artUploaded || g.artKey !== artKey) && !(deferReveal && g.artVisible)) {
+            const artBuf = buildUnclippedBlurArt(cover, RW_BG_TEX_W, RW_BG_TEX_H, {
+                ox: rwRect.x, oy: rwRect.y, dispW: rwRect.w, dispH: rwRect.h,
+                artCenterX: typeof spec.artCenterX === 'number' ? spec.artCenterX : undefined,
+                artCenterY: typeof spec.artCenterY === 'number' ? spec.artCenterY : undefined,
+                isIce: Boolean(spec.isIce),
+                hasMedia: Boolean(spec.hasMedia),
+            });
+            const aOk = this.cr.pixels(g.artAssetRef, [{ x: 0, y: 0, w: RW_BG_TEX_W, h: RW_BG_TEX_H }], artBuf) !== false;
+            if (!aOk) return { ok: false, bytes, visible: false, usedGpu: true };
+            bytes += artBuf.length;
+            this.rwBgGpuStats.artBytes += artBuf.length;
+            g.artUploaded = true;
+            g.artKey = artKey;
+            this._recordLayerBytes('rw_backdrop', artBuf.length);
+        }
+        if (!(deferReveal && g.artVisible)) {
+            const baseNorm = clamp(solidBaseAlpha / 255, 0, 1);
+            const vigMinU = clamp((1276 - rwRect.x) / rwRect.w, 0, 1);
+            this.cr.uniform(g.artEffectRef, 'u_bg0', [1.0, baseNorm, cover ? 0.0 : 1.0, vigMinU]);
+            this.cr.uniform(g.artEffectRef, 'u_vig', [220 / rwRect.w, 274 / rwRect.h, 124 / rwRect.w, 148 / rwRect.h]);
+        }
+        g.rect = { x: rwRect.x, y: rwRect.y, w: rwRect.w, h: rwRect.h };
+        if (!deferReveal) {
+            if (g.solidVisible && g.solidEffectRef) {
+                g.solidVisible = false;
+                this.cr.set(g.solidEffectRef, { visible: false });
+            }
+            if (!g.artVisible) {
+                g.artVisible = true;
+                this.cr.set(g.artEffectRef, { visible: true });
+            }
+        }
+        return { ok: true, bytes, visible: !deferReveal, usedGpu: true };
+    }
+
+    _canUseTripHeroGpu(instText) {
+        if (!this._canUseGpuText() || this._gpuTextFailedSlots.trip_hero) return false;
+        const txt = String(instText || '');
+        if (!txt || txt.length > 8 || !isGpuAsciiText(txt)) return false;
+        const sz = txt.length >= 4 ? 48 : 54;
+        const fk = 'panel|num|' + sz + '|1';
+        if (this._gpuFontFailedKeys[fk]) return false;
+        if (this._gpuFonts[fk]) return true;
+        this._reclaimUnusedGpuFonts(false, 1);
+        if (this._activeGpuFontCount() + 1 > 8) return false;
+        return Boolean(this._ensureGpuFont('panel', 'num', sz, true));
+    }
+
+    _trySyncTripHeroGpu(instText, isRegen, rwRect, opts) {
+        const deferReveal = Boolean(opts && opts.deferReveal);
+        if (!this._canUseTripHeroGpu(instText)) {
+            this._hideGpuText('trip_hero');
+            return false;
+        }
+        const txt = String(instText || '');
+        const sz = txt.length >= 4 ? 48 : 54;
+        const ok = this._syncGpuText('trip_hero', {
+            target: 'panel', family: 'num', size: sz, singleFont: true,
+            text: txt,
+            rect: { x: rwRect.x + 26, y: rwRect.y + 156, w: 188, h: 66 },
+            baselineY: rwRect.y + 210,
+            align: 'right',
+            color: this._rgbaNormOf(isRegen ? COL.cyan : COL.white),
+            z: 12, max: 10, deferReveal,
+        });
+        if (!ok) this._hideGpuText('trip_hero');
+        return ok;
+    }
+
+    getMemComposition() {
+        const keys = Object.keys(this.layers);
+        let canvasCount = 0;
+        let prevBufBytes = 0;
+        let layerBytesTotal = 0;
+        const seenCv = [];
+        for (let i = 0; i < keys.length; i++) {
+            const l = this.layers[keys[i]];
+            if (!l) continue;
+            if (l.cv && seenCv.indexOf(l.cv) < 0) {
+                seenCv.push(l.cv);
+                canvasCount++;
+            }
+            if (l.prevBuf && l.prevBuf.length) prevBufBytes += l.prevBuf.length;
+        }
+        const lbKeys = Object.keys(this.layerBytes || {});
+        for (let i = 0; i < lbKeys.length; i++) layerBytesTotal += (this.layerBytes[lbKeys[i]] || 0);
+        return {
+            layerCount: keys.length,
+            layerBytesTotal,
+            canvasCount,
+            prevBufBytes,
+            gpuFontSlots: this._activeGpuFontCount(),
+            rwBgGpuStats: Object.assign({}, this.rwBgGpuStats),
+        };
+    }
+
+    _syncRwBackdrop(wantBg, spec, rwRect, opts) {
+        const o = opts || {};
+        const deferReveal = Boolean(o.deferReveal);
+        if (!wantBg || !spec) {
+            if (!deferReveal) {
+                this._setVisible('rw_backdrop', false);
+                this._hideRwBackdropGpu();
+            }
+            if (this._rwBgGpu) this._rwBgGpu.lastUsedGpu = false;
+            return { ok: true, bytes: 0, visible: false, usedGpu: false };
+        }
+        const gpuRes = this._syncRwBackdropGpu(wantBg, spec, rwRect, o);
+        if (gpuRes) {
+            if (!deferReveal) this._setVisible('rw_backdrop', false);
+            return gpuRes;
+        }
+        if (this._rwBgGpu) this._rwBgGpu.lastUsedGpu = false;
         const lBg = this._ensureOrLocal('rw_backdrop', Object.assign({
             target: 'panel',
             visible: false,
             z: 10,
             iw: RW_BG_TEX_W,
             ih: RW_BG_TEX_H,
+            sampling: 'bilinear',
         }, rwRect));
         this._ensureLayerCanvas(lBg);
         const geom = spec.geom || DEFAULT_WING_GEOM;
@@ -6354,13 +6927,13 @@ class OverlayRenderer {
         }
         const bgResident = Boolean(lBg._hasPixels && lBg._connEpoch === this._crConnEpoch);
         if (bgKey === this._rwBackdropKey && bgResident) {
-            this._setVisible('rw_backdrop', true);
-            return { ok: true, bytes: 0, visible: true };
+            if (!deferReveal) this._setVisible('rw_backdrop', true);
+            return { ok: true, bytes: 0, visible: !deferReveal, usedGpu: false };
         }
         if (spec.kind === 'solid') {
             const buf = buildSolidWingBacking(RW_BG_TEX_W, RW_BG_TEX_H, {
                 ox: rwRect.x, oy: rwRect.y, dispW: rwRect.w, dispH: rwRect.h,
-                geom, geomId, alpha: solidBaseAlpha || 240,
+                geom, geomId, solidBaseAlpha: solidBaseAlpha || 240,
             });
             if (buf && buf.length === lBg.cv.d.length) buf.copy(lBg.cv.d);
             else lBg.cv.clear(COL.clear);
@@ -6394,7 +6967,7 @@ class OverlayRenderer {
             if (solidBaseAlpha > 0) {
                 const buf = buildSolidWingBacking(RW_BG_TEX_W, RW_BG_TEX_H, {
                     ox: rwRect.x, oy: rwRect.y, dispW: rwRect.w, dispH: rwRect.h,
-                    geom, geomId, alpha: solidBaseAlpha,
+                    geom, geomId, solidBaseAlpha,
                 });
                 if (buf && buf.length === lBg.cv.d.length) buf.copy(lBg.cv.d);
                 else lBg.cv.clear(COL.clear);
@@ -6416,9 +6989,9 @@ class OverlayRenderer {
         const ok = Boolean(!this.cr || !up || up.ok !== false);
         if (ok) {
             this._rwBackdropKey = bgKey;
-            this._setVisible('rw_backdrop', true);
+            if (!deferReveal) this._setVisible('rw_backdrop', true);
         }
-        return { ok, bytes: up ? (up.bytes || 0) : 0, visible: ok };
+        return { ok, bytes: up ? (up.bytes || 0) : 0, visible: ok && !deferReveal, usedGpu: false };
     }
 
     _paintRightMedia(cv, media, titleInfoPre, ox, oy, showBackdropOpt, opts) {
@@ -6634,16 +7207,17 @@ class OverlayRenderer {
         return Boolean(this._ensureGpuFont('panel', 'label', sz, true));
     }
 
-    _trySyncMediaRemainGpu(media, rwRect, showAlbum) {
+    _trySyncMediaRemainGpu(media, rwRect, showAlbum, opts) {
+        const deferReveal = Boolean(opts && opts.deferReveal);
         const hasTimed = Boolean(media && media.active && media.title && typeof media.totalSec === 'number' && media.totalSec > 0 && typeof media.elapsedSec === 'number');
         if (!hasTimed || media.playing === false || !this._canUseGpuText()) {
-            this._hideGpuText('media_remain');
+            if (!deferReveal) this._hideGpuText('media_remain');
             return false;
         }
         const rem = typeof media.remainSec === 'number' ? Math.max(0, media.remainSec) : Math.max(0, media.totalSec - media.elapsedSec);
         const remLabel = '-' + formatDuration(rem);
         if (!isGpuAsciiText(remLabel) || remLabel.length > 10) {
-            this._hideGpuText('media_remain');
+            if (!deferReveal) this._hideGpuText('media_remain');
             return false;
         }
         const sz = showAlbum ? 20 : 21;
@@ -6652,9 +7226,9 @@ class OverlayRenderer {
             text: remLabel,
             rect: { x: rwRect.x + 258, y: rwRect.y + 390, w: 140, h: 28 },
             baselineY: rwRect.y + 412,
-            align: 'right', color: this._rgbaNormOf('#e4eaf2'), z: 12, max: 12,
+            align: 'right', color: this._rgbaNormOf('#e4eaf2'), z: 12, max: 12, deferReveal,
         });
-        if (!ok) this._hideGpuText('media_remain');
+        if (!ok && !deferReveal) this._hideGpuText('media_remain');
         return ok;
     }
 
@@ -6811,7 +7385,7 @@ class OverlayRenderer {
             w: titleMaxW + 8,
             h: MARQUEE_ASSET_H,
         };
-        const wantGpuMarquee = Boolean(titleInfo && titleInfo.scrolling && this._canUseMarqueeGpu() && (Math.ceil(titleInfo.textW || 0) + 12) <= MARQUEE_ASSET_W);
+        const wantGpuMarquee = Boolean(titleInfo && this._canUseMarqueeGpu() && (Math.ceil(titleInfo.textW || 0) + 12) <= MARQUEE_ASSET_W);
         const deferHold = Boolean(this._marqueeDeferred && (this._isLayerQueued(lRw) || (this.cr && this.cr.blocked)));
         const useGpuMarquee = Boolean(wantGpuMarquee && !deferHold && this._ensureMarqueeGpu(titleRect));
         const hasTimedFast = Boolean(media && media.active && media.title && typeof media.totalSec === 'number' && media.totalSec > 0 && typeof media.elapsedSec === 'number');
@@ -7303,8 +7877,10 @@ class OverlayRenderer {
 
         const heroX = 214 - offX;
         const heroCol = isRegen ? COL.cyan : COL.white;
-        const heroFit = fitTextLine(cv, instText, 188, instText.length >= 4 ? [48, 44, 38] : [54, 48, 42], 'num');
-        drawTextOutline(cv, heroFit.text, heroX, 210 - offY, heroFit.size, heroCol, { font: 'num', align: 'right' });
+        if (!(opts && opts.skipHero)) {
+            const heroFit = fitTextLine(cv, instText, 188, instText.length >= 4 ? [48, 44, 38] : [54, 48, 42], 'num');
+            drawTextOutline(cv, heroFit.text, heroX, 210 - offY, heroFit.size, heroCol, { font: 'num', align: 'right' });
+        }
         const unitFit = fitTextLine(cv, scale.unit, 188, [21, 19, 17], 'bold');
         drawTextOutline(cv, unitFit.text, heroX, 242 - offY, unitFit.size, isEv ? COL.softBlue : '#d6e0ec', { font: 'bold', align: 'right' });
         const pwrTag = isEv ? (isRegen ? tr('EV REGEN') : tr('EV DRIVE')) : (isDfco ? tr('COASTING') : tr('GAS ENGINE'));
@@ -7344,16 +7920,33 @@ class OverlayRenderer {
         const tripVal = (typeof tel.tripDistKm === 'number' && isFinite(tel.tripDistKm) && tel.tripDistKm >= 0)
             ? fmtDist(tel.tripDistKm) : fmtTime(tel.tripMinutes);
 
+        const isUnconfirmedAuto = Boolean(profile && profile.vehicleConfirmed === false);
+        const isConfirmedBev = Boolean(isBev && !isUnconfirmedAuto);
+        const hasNativeEdrive = typeof tel.bcEdriveKm === 'number' && isFinite(tel.bcEdriveKm) && tel.bcEdriveKm >= 0;
+        const estEdriveVal = (eff && typeof eff.estEdriveDistKm === 'number' && isFinite(eff.estEdriveDistKm) && eff.estEdriveDistKm > 0)
+            ? eff.estEdriveDistKm : null;
+
         let cols;
-        if (isPhev) {
+        if (isUnconfirmedAuto) {
+            const neutralTripLbl = tr('TRIP_SHORT') === 'TRIP_SHORT' ? 'TRIP' : tr('TRIP_SHORT');
             cols = [
-                { lbl: tr('eDRIVE'), val: fmtDist(tel.bcEdriveKm), col: COL.cyan },
+                hasCoast
+                    ? { lbl: tr('COAST'), val: fmtDist(tel.bcCoastingKm), col: COL.white }
+                    : { lbl: tr('TIME'), val: fmtTime(tel.tripMinutes), col: COL.white },
+                { lbl: tr('AVG SPD'), val: avgSpdStr, col: COL.white },
+                { lbl: neutralTripLbl, val: tripVal, col: COL.white },
+            ];
+        } else if (isPhev) {
+            const edriveLbl = hasNativeEdrive ? tr('eDRIVE') : (estEdriveVal !== null ? tr('EV EST') : tr('eDRIVE'));
+            const edriveShow = hasNativeEdrive ? fmtDist(tel.bcEdriveKm) : (estEdriveVal !== null ? fmtDist(estEdriveVal) : '--');
+            cols = [
+                { lbl: edriveLbl, val: edriveShow, col: COL.cyan },
                 hasCoast
                     ? { lbl: tr('COAST'), val: fmtDist(tel.bcCoastingKm), col: COL.white }
                     : { lbl: tr('AVG SPD'), val: avgSpdStr, col: COL.white },
                 { lbl: tr('TRIP'), val: tripVal, col: COL.white },
             ];
-        } else if (isBev) {
+        } else if (isConfirmedBev) {
             const evRStr = (typeof tel.erangeKm === 'number' && isFinite(tel.erangeKm))
                 ? (Math.round(tel.erangeKm * dScale) + dUnit) : ('--' + dUnit);
             cols = [
@@ -7361,7 +7954,7 @@ class OverlayRenderer {
                     ? { lbl: tr('COAST'), val: fmtDist(tel.bcCoastingKm), col: COL.cyan }
                     : { lbl: tr('EV RANGE'), val: evRStr, col: COL.cyan },
                 { lbl: tr('AVG SPD'), val: avgSpdStr, col: COL.white },
-                { lbl: tr('TRIP'), val: tripVal, col: COL.white },
+                { lbl: tr('ELECTRIC'), val: fmtDist(tel.tripDistKm), col: COL.cyan },
             ];
         } else {
             cols = [
@@ -7383,10 +7976,12 @@ class OverlayRenderer {
 
     _paintRightAlertBanner(cv, alertObj, opts) {
         const o = opts || {};
-        const midX = 212;
-        const bannerX0 = 26;
+        const offX = typeof o.offX === 'number' ? o.offX : 0;
+        const offY = typeof o.offY === 'number' ? o.offY : 0;
+        const midX = 212 - offX;
+        const bannerX0 = 26 - offX;
         const bannerW = 372;
-        const baselineY = typeof o.baselineY === 'number' ? o.baselineY : 242;
+        const baselineY = (typeof o.baselineY === 'number' ? o.baselineY : 242) - offY;
         const isRed = alertObj && alertObj.severity === 'red';
         const bannerFill = isRed ? [92, 16, 22, 232] : [80, 48, 10, 232];
         const bannerRim = isRed ? [239, 68, 68, 245] : [255, 179, 71, 245];
@@ -7627,21 +8222,21 @@ class OverlayRenderer {
                 severityFn: cornerSeverity,
                 isTempOnlyFn,
             });
-            this._paintRightAlertBanner(cv, alertObj, { baselineY: 366 });
+            this._paintRightAlertBanner(cv, alertObj, { baselineY: 366, offX, offY });
             if (alertObj.detail) {
                 const dFit = fitTextLine(cv, tr(alertObj.detail), 372, [22, 20, 18], 'bold');
-                drawTextOutline(cv, dFit.text, midX, 412, dFit.size, COL.white, { font: 'bold', align: 'center' });
+                drawTextOutline(cv, dFit.text, midX, 412 - offY, dFit.size, COL.white, { font: 'bold', align: 'center' });
             }
-            drawTextOutline(cv, tr('Press BC to dismiss'), midX, 447, 17, COL.tagGray, { font: 'label', align: 'center' });
+            drawTextOutline(cv, tr('Press BC to dismiss'), midX, 447 - offY, 17, COL.tagGray, { font: 'label', align: 'center' });
             return;
         }
 
         // Non-TPMS Detailed Alert (Gearbox Oil Hot/Critical, 12V Battery Low/Critical)
-        paintWingContrastBackdrop(cv, midX, 255, isRed ? [239, 68, 68] : [255, 179, 71], 44);
-        this._paintRightAlertBanner(cv, alertObj, { baselineY: 118 });
+        paintWingContrastBackdrop(cv, midX, 255 - offY, isRed ? [239, 68, 68] : [255, 179, 71], 44);
+        this._paintRightAlertBanner(cv, alertObj, { baselineY: 118, offX, offY });
         const heroTxt = alertObj.heroVal || tr(alertObj.label) || '--';
         const heroFit = fitTextLine(cv, heroTxt, 340, [82, 70, 58], 'num');
-        drawTextOutline(cv, heroFit.text, midX, 224, heroFit.size, aCol, { font: 'num', align: 'center' });
+        drawTextOutline(cv, heroFit.text, midX, 224 - offY, heroFit.size, aCol, { font: 'num', align: 'center' });
 
         if (alertObj.detail) {
             const dFit = fitTextLine(cv, tr(alertObj.detail), 360, [22, 20, 18], 'bold');
@@ -8385,7 +8980,10 @@ class OverlayRenderer {
         this._dropTripBoomerangGpu();
         this._dropAllGpuTextResources();
         this._rwTargetPage = '';
+        this._rwTargetId = '';
         this._rwDeliveredPage = '';
+        this._rwDeliveredId = '';
+        this._rwDeliveredLayer = '';
         this._rwBlockedPending = false;
         this._lastMediaCtx = null;
         this._wocLaneHold = null;

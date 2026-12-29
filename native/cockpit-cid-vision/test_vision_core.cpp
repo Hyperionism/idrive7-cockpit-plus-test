@@ -1728,6 +1728,49 @@ int main() {
                     std::printf("  [PASS] %s\n", label);
                 }
             }
+
+            // 26a. C059 A1: 24 dark split-screen tinted glass x alpha 0.25/0.32/0.40 x LHD/RHD + 8 colored POI
+            for (auto tint : std::vector<std::vector<int>>{{12, 31, 84}, {85, 25, 12}, {12, 80, 35}, {74, 15, 85}}) {
+                for (float alpha : {0.25f, 0.32f, 0.40f}) {
+                    auto img = makeDashFrame(rhd, tint[0], tint[1], tint[2], 8, 14, 22, 220, 218, 214, false, 0, 0, 0);
+                    drawUpArrowAlpha(img, 1920, 720, tile + 320, 276, 245, 245, 248, 1.0f, 0.0f);
+                    drawRightArrowAlpha(img, 1920, 720, tile + 400, 276, 245, 245, 248, alpha, 0.0f);
+                    std::snprintf(label, sizeof(label), "26a_%s_%d_%d_%d_a%.2f", sd, tint[0], tint[1], tint[2], (double)alpha);
+                    runCheck(label, img, {true, false}, g24Fails);
+                }
+                auto neg = makeDashFrame(rhd, tint[0], tint[1], tint[2], 8, 14, 22, 220, 218, 214, false, 0, 0, 0);
+                drawUpArrowAlpha(neg, 1920, 720, tile + 320, 276, 245, 245, 248, 1.0f, 0.0f);
+                drawRightArrowAlpha(neg, 1920, 720, tile + 400, 276, 245, 160, 50, 1.0f, 0.0f);
+                VisionPipeline pipe; VisionConfig cfg; LaneResult l; JunctionResult j; int side = 0;
+                for (int k = 0; k < 3; ++k) pipe.processFrame(neg.data(), 1920, 720, PixelFormat::BGRA32, cfg, true, true, &l, &j, &side);
+                if (l.active) {
+                    ++g24Fails;
+                    std::printf("  [FAIL] 26b_%s_orange_poi_accepted\n", sd);
+                }
+            }
+
+            // 26c. C059 A1 T089 bright-spot dark-card anti-cases: step background + single-blend AND double-blended stroke overlap
+            for (int bg : {135, 145, 152, 155}) {
+                for (float alpha : {0.25f, 0.32f, 0.40f}) {
+                    for (int doubleBlend : {0, 1}) {
+                        auto img = makeDashFrame(rhd, 100, 133, 174, 8, 14, 22, 220, 218, 214, false, 0, 0, 0);
+                        fillRectBgra(img, 1920, 720, tile + 365, 252, tile + 470, 354,
+                                     (uint8_t)(bg - 28), (uint8_t)(bg + 5), (uint8_t)(bg + 51));
+                        drawUpArrowAlpha(img, 1920, 720, tile + 320, 276, 245, 245, 248, 1.0f, 0.0f);
+                        if (doubleBlend) {
+                            drawRightArrowAlpha(img, 1920, 720, tile + 400, 276, 245, 245, 248, alpha, 0.0f);
+                        } else {
+                            auto mask = img;
+                            drawRightArrowAlpha(mask, 1920, 720, tile + 400, 276, 245, 245, 248, 1.0f, 0.0f);
+                            for (size_t v = 0; v < img.size(); ++v) {
+                                if (img[v] != mask[v]) img[v] = (uint8_t)(img[v] * (1.0f - alpha) + mask[v] * alpha + 0.5f);
+                            }
+                        }
+                        std::snprintf(label, sizeof(label), "26c_%s_step_bg%d_a%.2f_db%d", sd, bg, (double)alpha, doubleBlend);
+                        runCheck(label, img, {true, false}, g24Fails);
+                    }
+                }
+            }
         }
         std::printf("Group 24 summary: %d failures\n", g24Fails);
         std::fflush(stdout);
@@ -1842,6 +1885,98 @@ int main() {
                 assert(resUturn.size() == 1 && resUturn[0].hi && resUturn[0].follows.size() == 1 && resUturn[0].follows[0] == "UTURN_RIGHT");
             }
         }
+    }
+
+    // Group 26d: C059 Batch A2 (expressway 2-tile service-area/exit banners + sequence)
+    {
+        int g26Fails = 0;
+        const int fw = 1920, fh = 720;
+        for (bool rhd : {false, true}) {
+            const char *sd = rhd ? "RHD" : "LHD";
+
+            // 26d. Expressway 2-tile service-area (green, L-bright) & exit (blue, R-bright) banners:
+            //      direct isExpresswayTwoTileBanner == true, full pipeline rejects without clearing lanes,
+            //      and real_junction -> banner -> real_junction clears immediately and re-enters cleanly.
+            for (int isBlue : {0, 1}) {
+                std::vector<uint8_t> img((size_t)fw * fh * 4, 255);
+                fillRectBgra(img, fw, fh, 0, 0, fw, fh, 18, 34, 46);
+                const int dx0 = rhd ? fw - 144 : 0;
+                const int dx1 = rhd ? fw : 144;
+                const int cx0 = rhd ? (fw - 796) : 158;
+                const int cx1 = rhd ? (fw - 158) : 796;
+                fillRectBgra(img, fw, fh, dx0, 0, dx1, fh, 42, 46, 52);
+                // Top turn card (2..30%)
+                fillRectBgra(img, fw, fh, cx0, 14, cx1, 214, 10, 16, 26);
+                fillRectBgra(img, fw, fh, cx0 + 40, 42, cx0 + 96, 120, 245, 245, 245);
+                fillRectBgra(img, fw, fh, cx0 + 130, 56, cx0 + 360, 98, 245, 245, 245);
+                // 2-tile expressway banner at y=58..75% (418..540), divider at 58.4% (green) or 41.3% (blue)
+                const int bw = cx1 - cx0;
+                const int divX = cx0 + (isBlue ? (bw * 413 / 1000) : (bw * 584 / 1000));
+                const uint8_t hiR = isBlue ? 32 : 28, hiG = isBlue ? 128 : 168, hiB = isBlue ? 220 : 88;
+                const uint8_t loR = isBlue ? 16 : 16, loG = isBlue ? 64 : 88, loB = isBlue ? 120 : 48;
+                const bool leftBright = !isBlue;
+                fillRectBgra(img, fw, fh, cx0, 418, divX, 540, leftBright ? hiR : loR, leftBright ? hiG : loG, leftBright ? hiB : loB);
+                fillRectBgra(img, fw, fh, divX, 418, cx1, 540, leftBright ? loR : hiR, leftBright ? loG : hiG, leftBright ? loB : hiB);
+                // Bright white selected outline & vertical divider
+                const int selX0 = leftBright ? cx0 : divX;
+                const int selX1 = leftBright ? divX : cx1;
+                fillRectBgra(img, fw, fh, selX0, 418, selX1, 422, 245, 250, 252);
+                fillRectBgra(img, fw, fh, selX0, 536, selX1, 540, 245, 250, 252);
+                fillRectBgra(img, fw, fh, divX - 2, 418, divX + 2, 540, 245, 250, 252);
+                // White text/icon strokes inside both tiles
+                for (int tx = cx0 + 30; tx < cx1 - 40; tx += 48) {
+                    fillRectBgra(img, fw, fh, tx, 452, tx + 22, 464, 245, 248, 250);
+                    fillRectBgra(img, fw, fh, tx, 492, tx + 26, 504, 238, 242, 246);
+                }
+                // Lower ETA card (75..97%, light frosted for green, dark frosted for blue)
+                if (isBlue) fillRectBgra(img, fw, fh, cx0, 544, cx1, 696, 36, 44, 56);
+                else fillRectBgra(img, fw, fh, cx0, 544, cx1, 696, 214, 218, 222);
+
+                CardBox card = detectGuidanceCard(img.data(), fw, fh, PixelFormat::BGRA32);
+                RoiPct cand{(float)cx0 * 100.0f / fw, 30.5f, (float)bw * 100.0f / fw, 62.4f};
+                if (!isExpresswayTwoTileBanner(img.data(), fw, fh, PixelFormat::BGRA32, cand, card.valid ? &card : nullptr)) {
+                    ++g26Fails;
+                    std::printf("  [FAIL] 26d_%s_%s_banner_not_detected\n", sd, isBlue ? "blue" : "green");
+                }
+                // Sequence test: real junction -> banner (immediate clear) -> real junction (re-enters)
+                auto realJ = rhd ? makeRhdSchematicAmapBgra() : makeNightAmapBgra(false, true);
+                VisionPipeline pipe; VisionConfig cfg; LaneResult l; JunctionResult j; int side = 0;
+                pipe.processFrame(realJ.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &l, &j, &side);
+                pipe.processFrame(realJ.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &l, &j, &side);
+                const bool entered1 = j.active;
+                pipe.processFrame(img.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &l, &j, &side);
+                pipe.processFrame(img.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &l, &j, &side);
+                const bool cleared = !j.active;
+                pipe.processFrame(realJ.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &l, &j, &side);
+                pipe.processFrame(realJ.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &l, &j, &side);
+                const bool entered2 = j.active;
+                if (!entered1 || !cleared || !entered2) {
+                    ++g26Fails;
+                    std::printf("  [FAIL] 26d_%s_%s_seq e1=%d clr=%d e2=%d\n", sd, isBlue ? "blue" : "green", (int)entered1, (int)cleared, (int)entered2);
+                }
+            }
+
+            // 26d negative guard: real 3D/schematic junction adjacent to frosted ETA card must NOT be rejected
+            {
+                auto realEta = rhd ? makeRhdSchematicAmapBgra() : makeNightAmapBgra(false, true);
+                const int cx0 = rhd ? (fw - 796) : 158;
+                const int cx1 = rhd ? (fw - 158) : 796;
+                fillRectBgra(realEta, fw, fh, cx0, 592, cx1, 644, 48, 72, 96);
+                CardBox card = detectGuidanceCard(realEta.data(), fw, fh, PixelFormat::BGRA32);
+                RoiPct cand{(float)cx0 * 100.0f / fw, 30.5f, (float)(cx1 - cx0) * 100.0f / fw, 62.4f};
+                const bool falsePos = isExpresswayTwoTileBanner(realEta.data(), fw, fh, PixelFormat::BGRA32, cand, card.valid ? &card : nullptr);
+                VisionPipeline pipe; VisionConfig cfg; LaneResult l; JunctionResult j; int side = 0;
+                pipe.processFrame(realEta.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &l, &j, &side);
+                pipe.processFrame(realEta.data(), fw, fh, PixelFormat::BGRA32, cfg, true, true, &l, &j, &side);
+                if (falsePos || !j.active) {
+                    ++g26Fails;
+                    std::printf("  [FAIL] 26d_%s_real_junction_eta_guard fp=%d active=%d\n", sd, (int)falsePos, (int)j.active);
+                }
+            }
+        }
+        std::printf("Group 26 summary: %d failures\n", g26Fails);
+        std::fflush(stdout);
+        assert(g26Fails == 0);
     }
 
     std::printf("cockpit-cid-vision BGRA32 & Amap/Baidu LHD/RHD tests: ALL PASSED\n");
