@@ -6,7 +6,7 @@
 
 **Bring CarPlay / Android Auto maps, junction views, and key vehicle telemetry to the stock KOMBI4 cluster and HUD**
 
-[![Version](https://img.shields.io/badge/version-v0.10.11-2b7fff?style=flat-square)](docs/releases/v0.10.11.md)
+[![Version](https://img.shields.io/badge/version-v0.10.12-2b7fff?style=flat-square)](docs/releases/v0.10.12.md)
 [![Platform](https://img.shields.io/badge/BMW%20iDrive%207-MGU%20%7C%20KOMBI4%20%7C%20HUD-1e293b?style=flat-square)](#compatibility)
 [![Steering](https://img.shields.io/badge/Vehicles-LHD%20%26%20RHD-1e293b?style=flat-square)](#compatibility)
 [![License](https://img.shields.io/badge/license-GPL--3.0-475569?style=flat-square)](LICENSE)
@@ -40,7 +40,7 @@
 - **Cluster navigation widgets**: Top-center turn card (distance, road name, and exit badge), bottom-center lane guidance directly above the ETA pill (`312×72` default redrawn base), and bottom ETA pill. Sizes, backdrop plates, and positions are independently adjustable.
 - **Low-latency digital speedometer**: Available in FullView mode with Sport or OEM font styles, 4 size scales, and optional speed display offset compensation.
 - **Right-side BC widget**: Split into a lightweight backdrop layer and per-page foreground layers for instant `0 B` hot switching and dirty-rect updates; displays media artwork and multi-language lyrics, trip/efficiency (including BEV/PHEV support), 4-wheel TPMS alerts, and PHEV charging finish estimate. Stalk detection responds strictly to the true BC button signal to prevent false triggers from high-beam flash or turn signals.
-- **Outer vehicle vitals & M-cluster adaptation**: Auto-detects BEV, PHEV, or ICE drivetrains and common cluster variants for oil/coolant temperatures, cabin temperature, brake/regen bar, and 12V/HV battery readouts. Built-in M-cluster adaptation (`mClusterMode`) offers a 3-choice Sport/M policy with normal and bracket wing contours (plus optional Comfort+ trigger for aftermarket modules). Non-M bottom gear digits are baseline-aligned and remain off by default.
+- **Vehicle data and M clusters**. M adaptation adjusts the media background and moves overlays away from the gear display. Choose which driving modes should return the cluster to BMW. HUD settings stay independent.
 - **HUD guidance overlay**: Adds HUD Live Map projection (`1.0–1.5×` zoom, default `1.33×`) with Visual Purity Filter v5.1 (day/night hysteresis, 2D green-road retention, night sky dimming) alongside OEM-turn + lane-coexist mode, road name and exit badge, 3-line telemetry, lead-vehicle headway, and junction views. Yields automatically to stock BMW junction mini-maps.
 - **Graphical in-car menu & phone tools**: Opens into the graphical menu by default, featuring widget position adjustment, HUD calibration, live sensor detail pages, and QR-based diagnostic log export.
 
@@ -94,7 +94,7 @@
 
 - **Supported head unit**: BMW iDrive 7 (MGU + KOMBI4 digital cluster), both LHD and RHD vehicles.
 - **Prerequisites**: **MGU Store** with **`mgu-deploy >= 0.7.0`** installed and working on the head unit.
-- **Document baseline**: Written for the latest test candidate **`v0.10.11`**; primary feed points to the official repository below.
+- **Document baseline**: Written for the latest test candidate **`v0.10.12`**; primary feed points to the official repository below.
 
 ---
 
@@ -124,8 +124,8 @@
 
 - **Never uninstall `mgu-store` or `mgu-deploy`**: Removing these base components removes the store interface and requires recovery over SSH or USB.
 - **Avoid competing overlay plugins**: Do not install other cluster/HUD map overlay or card enhancement plugins alongside Cockpit+. Multiple tools sharing the same display slot can cause ghost artifacts, flicker, or layout conflicts.
-- **Keep component versions matched**: Do not mix builds across releases. `v0.10.11` expects `cockpit-fullview 1.2.25`, `waze-on-cluster 2.9.19`, and `cluster-render 2.9.14`.
-- **Upgrading from `v0.9.x`**: Ensure **`mgu-deploy >= 0.7.0`** is installed, keep only one feed carrying these components, update all four packages together (`cluster-render 2.9.14`, `waze-on-cluster 2.9.19`, `cockpit-fullview 1.2.25`, `id7_cockpit_plus 0.10.11`) while parked, and reboot iDrive once by holding the volume knob for ~**30 seconds**. `gearDisplay` and `brakeIndicator` remain off by default.
+- **Keep component versions matched**: Do not mix builds across releases. `v0.10.12` expects `cockpit-fullview 1.2.25`, `waze-on-cluster 2.9.19`, and `cluster-render 2.9.14`.
+- **Upgrading from `v0.9.x`**: Ensure **`mgu-deploy >= 0.7.0`** is installed, keep only one feed carrying these components, update all four packages together (`cluster-render 2.9.14`, `waze-on-cluster 2.9.19`, `cockpit-fullview 1.2.25`, `id7_cockpit_plus 0.10.12`) while parked, and reboot iDrive once by holding the volume knob for ~**30 seconds**. `gearDisplay` and `brakeIndicator` remain off by default.
 - **Parked adjustment**: Adjust map modes, widget positions, HUD calibration, and log exports only while parked.
 - **Free & open source / third-party notice**: Cockpit+ is 100% free and open source, and voluntary donations never restrict features. Any third-party fees or installation services are handled solely by the seller; the author offers no commercial warranty or after-sales commitment.
 
@@ -133,13 +133,13 @@
 
 ## Known Issues & Verification Status
 
-Status below reflects **`v0.10.11`** (with `cockpit-fullview 1.2.25`, `waze-on-cluster 2.9.19`, `cluster-render 2.9.14`), clearly separating local simulation from real-vehicle confirmation. See [v0.10.11 release notes](docs/releases/v0.10.11.md) for details.
+Status below reflects **`v0.10.12`** (with `cockpit-fullview 1.2.25`, `waze-on-cluster 2.9.19`, `cluster-render 2.9.14`), clearly separating local simulation from real-vehicle confirmation. See [v0.10.12 release notes](docs/releases/v0.10.12.md) for details.
 
 | Item | Status | Details & Workaround |
 | :--- | :--- | :--- |
 | **Fast right-wing BC switching & GPU offload** | `Single-car road-tested / ongoing` | `v0.10.10` isolates BC persistence (`bc_last_page.json`) and splits backdrop/foreground layers, cutting same-sequence upload bytes by ~69.3% with `0 B` hot flips and zero re-entrancy; cold TPMS first-draw (~300–370 ms) and intermittent >500 ms main-thread stalls under menu/load are scheduled for targeted profiling next release. |
 | **HUD Live Map projection & Visual Purity v5.1** | `Local/WSL verified / ongoing road test` | Supports `1.0–1.5×` HUD map zoom (default `1.33×`), millisecond day/night hysteresis suppressing daytime 3D white flashes, Amap 2D green-road vs. park separation, and Night 3D sky dimming; real-car feedback across phone/map themes and bright sunlight remains welcome. |
-| **M-cluster / coded M-skin / bracket layout** | `Built-in 3-choice mode / contour tuning ongoing` | `v0.10.10` adds built-in **M-cluster adaptation** (`bracket_sport` default, `bracket_comfort_plus`, or `yield_panel`) with normal and bracket wing contours plus live `cockpit_layout.json` overrides; see **FAQ #3** if any bottom black box still appears. |
+| **M clusters and coded M layouts** | Vehicle verification pending | Select the modes that show brackets under **Map & guidance → Pause cluster projection**. See FAQ #3. |
 | **BEV / PHEV auto-detection & trip consumption** | `Known boundary (planned next release)` | Manual vehicle selection (BEV / PHEV / ICE) works reliably; auto-detection on some BEVs can still be pulled toward PHEV by single-speed `gear=1`, placeholder `0°C` oil temp, or generic range signals, and trip eDrive/average-consumption sources when stock ResetLogic period is missing are scheduled for refactoring next release. |
 | **Dark CarPlay split-screen arrows & expressway banner false junctions** | `Known boundary (planned next release)` | Very low-opacity gray lane arrows over dark CarPlay wallpapers can occasionally trip the color cutout guard, and two-tile Amap expressway exit/service-area strips can occasionally trigger false junction candidates; both are reproduced locally and queued for next release's vision update. |
 | **Amap OEM 3D lane injection** | `Experimental` | CarPlay sends periodic ~1 Hz empty lane clears. Rate-limited re-assertion and fallback are active, but flicker may still occur. Keep the default **Redrawn lanes** mode for daily driving. |
@@ -173,13 +173,12 @@ This affected earlier test releases (`v0.9.37–v0.9.38`) due to dynamic linker 
 <summary><b>3. Black box or ghost text/images appear at the bottom of the cluster</b></summary>
 
 1. Confirm no other cluster/HUD map overlay or card enhancement plugins are installed; remove conflicting plugins and reboot.
-2. **Built-in M-cluster / coded M-skin / bracket-module guide (`v0.10.10`)**:
-   - Open **Cockpit+ → Cluster**: enable **M-cluster adaptation** (`mClusterMode`) to automatically lift bottom widgets clear of the `y >= 646` safety band, and pick the matching policy:
-     - **Bracket adapt (Sport/M)** *(default)*: shifts right-wing widgets and adds high-opacity backing to fit M Sport/bracket gauges;
-     - **Bracket adapt (+Comfort+)**: for aftermarket modules that also activate bracket gauges in Comfort+ (never affects standard Comfort);
-     - **Yield panel in Sport/M**: yields the right-side panel in Sport/M on firmware sensitive to bracket-area pixels while HUD keeps running.
-   - Keep **Gear display** set to **Off** on M clusters (on standard non-M clusters, `v0.10.10` aligns the bottom gear digit baseline with stock `D`).
-   - **Clearing an already-latched black box**: Once KOMBI4 latches a safety black box, toggling settings alone will not clear it immediately—after changing the options above, **park, switch off ignition, and open a door** (or let the cluster redraw) to clear it.
+2. **M clusters and coded M layouts**
+   - Under **Map & guidance**, enable **M cluster adaptation** for a regular M dial layout. Leave it off for standard non-M dials.
+   - Under **Pause cluster projection**, select only the modes that show brackets on your car (SPORT, SPORT+, COMFORT+, ECO PRO). Leave all four off if you never see brackets. The setting works independently of M adaptation.
+   - The selected modes pause the projected cluster map and all Cockpit+ cluster overlays, including BC, ETA and temperatures. The HUD follows its own settings. Switching to an unselected mode restores the previous BC page after a short delay.
+   - Upgrading from the old Sport pause enables SPORT and SPORT+. Existing Sport/M panel-only yield stays separate. Retired bracket layouts switch to regular M. Review your selections after upgrading.
+   - The cluster may change before the driving-mode signal arrives. If a black box persists, record the transition and export logs when parked.
 3. Temporarily switch to Center Small Map or Pure Stock and export full diagnostic logs (with cluster photos) if the issue persists.
 </details>
 
@@ -212,11 +211,11 @@ Not necessarily. On some MGU firmware builds, installed OAP apps share an ~**1 G
 <details>
 <summary><b>Expand component versions, runtime notes, and local build commands</b></summary>
 
-### Components (`v0.10.11`)
+### Components (`v0.10.12`)
 
 | Component | Kind | Version | Purpose |
 | :--- | :--- | :--- | :--- |
-| **`id7_cockpit_plus`** | App | `0.10.11` | Main app: cluster & HUD rendering, graphical menu, media/nav/vitals trackers, `zh-CN`/`zh-TW`/`en`, QR UI |
+| **`id7_cockpit_plus`** | App | `0.10.12` | Main app: cluster & HUD rendering, graphical menu, media/nav/vitals trackers, `zh-CN`/`zh-TW`/`en`, QR UI |
 | **`cockpit-fullview`** | Tool | `1.2.25` | Slot configuration maintenance plus on-demand C++ CID vision daemon (`cockpit-cid-vision` with `stb_image` cover-decode offload), Amap OEM lane injector, calibration web UI, and log export service |
 | **`waze-on-cluster`** | Tool | `2.9.19` | FullView CarPlay / Android Auto decoder (`1632×720`, centered `0x100` zoom crop, HUD v2 adjustable `1.0–1.5×` crop & Visual Purity v5.1) |
 | **`cluster-render`** | Tool | `2.9.14` | RAMSES 19 + Dcsm2 compositor with `host_layers`, native GPU text layers, transparency-feathered bezel mask, and moving-map stay-packed fix (`UW-017`) |

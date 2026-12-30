@@ -63,6 +63,28 @@ const names = {
     up: ['Up', '上移', '上移'], down: ['Down', '下移', '下移'],
     reset: ['Reset this item', '恢复默认位置', '還原預設位置'],
     clusterPreview: ['Cluster preview', '仪表预览', '儀表預覽'],
+    clusterPause: ['Pause cluster projection', '暂停仪表投屏', '暫停儀表投影'],
+    pauseScope: ['Pauses the cluster map and all overlays, including BC and ETA.',
+        '所选模式下暂停仪表地图和全部自绘内容，包括 BC、水温和 ETA。',
+        '所選模式下暫停儀表地圖和全部自繪內容，包括 BC、水溫和 ETA。'],
+    pauseResume: ['Other modes restore the display. HUD settings stay independent.',
+        '切换到未选模式后自动恢复。HUD 仍按原设置显示。',
+        '切換到未選模式後自動恢復。HUD 仍按原設定顯示。'],
+    mClusterGearHint: [
+        'Moves overlays away from the gear display to reduce black boxes.',
+        '开启后，自绘内容避开原厂挡位显示区，降低黑块出现的风险。',
+        '開啟後，自繪內容避開原廠檔位顯示區，降低黑塊出現的風險。'
+    ],
+    mClusterMediaHint: [
+        'The media background follows the standard M dial outline.',
+        '普通 M 仪表的媒体背景会按表盘轮廓调整。',
+        '一般 M 儀表的媒體背景會依錶盤輪廓調整。'
+    ],
+    mClusterBracketHint: [
+        'In "Pause cluster projection", select modes that show brackets.',
+        '建议在「暂停仪表投屏」中勾选会触发大括号的驾驶模式。',
+        '建議在「暫停儀表投影」中勾選會觸發大括號的駕駛模式。'
+    ],
     hudPreview: ['HUD preview', '抬头显示预览', '抬頭顯示預覽'],
     parked: ['Stop to adjust', '请停车后调整', '請停車後調整'],
     road: ['Park Avenue', '芙蓉西路', '芙蓉西路'],
@@ -193,7 +215,8 @@ const pages = {
         'widgetMedia mediaBackdrop mediaShowAlbum widgetTrip tripArcTheme widgetTpms bcDefaultPage ' +
         'gearDisplay brakeIndicator cabinTempDisplay hvSocGauge iceChargeBar cornerLeftDisplay cornerRightDisplay ' +
         'belowSpeedLine1 belowSpeedLine2 belowSpeedPlate',
-    nav: 'mapHostMode mClusterMode mClusterSportPolicy nativeMapZoom mapBezelFeather mapBezelFeatherCustomPx clusterPauseInSport ' +
+    clusterPause: 'clusterPauseInSport clusterPauseSportPlus clusterPauseComfortPlus clusterPauseEcoPro',
+    nav: 'mapHostMode mClusterMode clusterPause mClusterSportPolicy nativeMapZoom mapBezelFeather mapBezelFeatherCustomPx ' +
         'clusterTurnCard turnCardTriggerM turnCardAlign turnCardScale turnCardPlate ' +
         'clusterEtaPill etaPillScale etaPillPlate cidJunctionCluster amapLaneOutput clusterCidLaneScale callsHudOnly',
     hud: 'scene hudNavMode hudMapMode hudMapSize hudMapZoom hudMapPureFilter hudMapNavOverlay hudLayoutProfile hudCalib hudShowRoad hudShowTurn hudJunctionMode hudJunctionTriggerM ' +
@@ -468,7 +491,7 @@ function createMenu(ctx, actions) {
                 const ex = actions.recording().exportState;
                 return ex && (ex.active || ex.busy);
             }
-            if (page === 'nav' && (k === 'mClusterYieldSM' || k === 'mClusterSportPolicy') && !settings.get('mClusterMode')) return false;
+            if (k === 'mClusterSportPolicy' && (!settings.get('mClusterMode') || settings.get(k) !== 'yield_panel')) return false;
             if (page === 'hud') {
                 const hMode = settings.get('hudNavMode') || 'own_nav_minimap';
                 if (hMode !== 'map_projection' && /^(hudMapMode|hudMapSize|hudMapZoom|hudMapPureFilter|hudMapNavOverlay)$/.test(k)) return false;
@@ -602,7 +625,10 @@ function createMenu(ctx, actions) {
         if (selected >= 0) index = selected;
         if (key === 'back' && page === 'home') return ui.close('STUDIO');
         if (key === 'back') {
-            if (page === 'hudCalib') {
+            if (page === 'clusterPause') {
+                page = 'nav';
+                index = keys().indexOf('clusterPause');
+            } else if (page === 'hudCalib') {
                 page = 'hud';
                 const hi = keys().indexOf('hudCalib');
                 index = hi >= 0 ? hi : 0;
@@ -751,6 +777,10 @@ function createMenu(ctx, actions) {
                 };
             }
             if (key === 'calibPhoneQr') return { key, toggle: true, toggleOn: data.phoneActive, label: word('calibPhoneQr'), value: data.phoneActive ? word('calibRunning') : word('off'), selected: sel };
+            if (key === 'clusterPause') {
+                const modes = pages.clusterPause.split(' ').filter(k => settings.get(k));
+                return { key, label: word(key), value: modes.length ? modes.length + ' / 4' : word('off'), selected: sel };
+            }
             const item = settings.item(key);
             const value = key === 'scene' ? word(scenes[scene]) : !item ? '' :
                 item.type === 'bool' ? word(settings.get(key) ? 'on' : 'off') :
@@ -761,7 +791,7 @@ function createMenu(ctx, actions) {
                 key,
                 toggle: item && item.type === 'bool',
                 toggleOn: item && item.type === 'bool' ? !!settings.get(key) : false,
-                label: item ? t(item.label) : word(key === 'record' && data.active ? 'stop' : key),
+                label: page === 'clusterPause' && item ? item.label.slice('Pause cluster projection in '.length) : item ? t(item.label) : word(key === 'record' && data.active ? 'stop' : key),
                 value,
                 selected: sel,
             };
@@ -1623,6 +1653,19 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
                 text('D4', x, y + 8, 20, aqua, 'center');
             }, false);
         }
+    }
+
+    if (page === 'clusterPause' || (page === 'nav' && focusedKey === 'clusterPause')) {
+        cv.roundRect(572, 340, 676, 70, 10, '#0c1828');
+        text(word('pauseScope'), 586, 366, 19, '#d6e3f2', 'left', 648);
+        text(word('pauseResume'), 586, 394, 19, aqua, 'left', 648);
+    }
+    if (page === 'nav' && focusedKey === 'mClusterMode') {
+        cv.roundRect(572, 335, 676, 78, 10, '#0c1828');
+        cv.strokeRoundRect(572, 335, 676, 78, 10, 1.1, '#223a54');
+        text(word('mClusterGearHint'), 586, 356, 20, '#d6e3f2', 'left', 648);
+        text(word('mClusterMediaHint'), 586, 380, 20, '#d6e3f2', 'left', 648);
+        text(word('mClusterBracketHint'), 586, 404, 20, aqua, 'left', 648);
     }
 
     // Minimal footer ONLY for Position Editor D-pad controls

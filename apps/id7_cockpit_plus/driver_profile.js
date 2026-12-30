@@ -61,6 +61,16 @@ function migrateLaneSettings(values, opts) {
         values._mClusterPolicyV = 1;
         if (!o.freshInstall) changed = true;
     }
+    // Old SPORT included SPORT+. Never overwrite an explicit split selection.
+    if (values.clusterPauseInSport !== undefined &&
+        (o.splitSportMissing || values.clusterPauseSportPlus === undefined)) {
+        values.clusterPauseSportPlus = values.clusterPauseInSport === true;
+        changed = true;
+    }
+    if (values.mClusterSportPolicy === 'bracket_sport' || values.mClusterSportPolicy === 'bracket_comfort_plus') {
+        values.mClusterSportPolicy = 'normal';
+        changed = true;
+    }
     if (values.hudNavMode==='yield_lanes' || values.hudNavMode==='oem_nav_vision') {
         values.hudNavMode='yield_route';
         changed = true;
@@ -202,6 +212,13 @@ class DriverProfileStore {
         if (!this.settings || !this.settings.values) return;
         const vals = sourceValues && typeof sourceValues === 'object' ? sourceValues : {};
         migrateLaneSettings(vals);
+        // A pre-upgrade profile must not inherit another driver's pause choices.
+        for (const key of ['clusterPauseInSport', 'clusterPauseSportPlus', 'clusterPauseComfortPlus', 'clusterPauseEcoPro']) {
+            if (vals[key] === undefined && this.settings.values[key] !== undefined) vals[key] = false;
+        }
+        if (vals.mClusterSportPolicy === undefined && this.settings.values.mClusterSportPolicy !== undefined) {
+            vals.mClusterSportPolicy = 'normal';
+        }
         this._applying = true;
         try {
             const schema = Array.isArray(this.settings.schema) ? this.settings.schema : [];
@@ -387,6 +404,7 @@ function migrateBootSettings(settings, fsMod) {
     if (!settings || !settings.values) return false;
     const f = fsMod || fs;
     const sf = settings.file;
+    let splitSportMissing = false;
     let rawHasMClusterPolicy = false;
     let freshInstall = false;
     let readError = false;
@@ -397,6 +415,7 @@ function migrateBootSettings(settings, fsMod) {
         } else {
             const rawSaved = JSON.parse(f.readFileSync(sf, 'utf8'));
             if (rawSaved && typeof rawSaved === 'object') {
+                splitSportMissing = rawSaved.clusterPauseInSport !== undefined && rawSaved.clusterPauseSportPlus === undefined;
                 rawHasMClusterPolicy = Object.prototype.hasOwnProperty.call(rawSaved, 'mClusterSportPolicy');
             } else {
                 readError = true;
@@ -407,10 +426,10 @@ function migrateBootSettings(settings, fsMod) {
         readError = true;
         rawHasMClusterPolicy = true;
     }
-    if (settings.values.mClusterSportPolicy && settings.values.mClusterSportPolicy !== 'bracket_sport') {
+    if (settings.values.mClusterSportPolicy === 'yield_panel') {
         rawHasMClusterPolicy = true;
     }
-    const changed = migrateLaneSettings(settings.values, { rawHasMClusterPolicy, freshInstall });
+    const changed = migrateLaneSettings(settings.values, { rawHasMClusterPolicy, freshInstall, splitSportMissing });
     if (changed && !readError && typeof settings.set === 'function') {
         settings.set('hudShowLanes', settings.values.hudShowLanes !== false);
         return true;

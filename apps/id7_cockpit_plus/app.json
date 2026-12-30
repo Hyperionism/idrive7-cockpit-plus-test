@@ -2,7 +2,7 @@
   "id": "id7_cockpit_plus",
   "title": "Cockpit+",
   "description": "Cockpit+ for BMW iDrive 7 (KOMBI4 + HUD): calibrated KOMBI4 bezel SDF FullView with 340/7 halo & custom fade width, symmetric Center Small Map (0x203), Pure Stock 0x100+0x200 mode, smooth BC card cycling, camera-clearance turn card & ETA pill, and bold HUD navigation",
-  "version": "0.10.11",
+  "version": "0.10.12",
   "autostart": true,
   "license": "GPL-3.0-only",
   "vendor": "idrive7-cockpit-plus",
@@ -648,8 +648,11 @@
       "settings": [
         "mapHostMode",
         "mClusterMode",
-        "mClusterSportPolicy",
         "clusterPauseInSport",
+        "clusterPauseSportPlus",
+        "clusterPauseComfortPlus",
+        "clusterPauseEcoPro",
+        "mClusterSportPolicy",
         "callsHudOnly",
         "nativeMapZoom",
         "mapBezelFeather",
@@ -1920,22 +1923,12 @@
     },
     {
       "key": "mClusterSportPolicy",
-      "label": "M cluster Sport / bracket policy",
+      "label": "M cluster panel (legacy)",
       "type": "choice",
-      "default": "bracket_sport",
+      "default": "normal",
       "options": [
-        [
-          "bracket_sport",
-          "Bracket adapt (Sport/M)"
-        ],
-        [
-          "bracket_comfort_plus",
-          "Bracket adapt (+Comfort+)"
-        ],
-        [
-          "yield_panel",
-          "Yield panel in Sport/M"
-        ]
+        ["normal", "Standard M layout"],
+        ["yield_panel", "Yield panel in Sport/M"]
       ]
     },
     {
@@ -1946,7 +1939,25 @@
     },
     {
       "key": "clusterPauseInSport",
-      "label": "Pause cluster map in Sport",
+      "label": "Pause cluster projection in SPORT",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "clusterPauseSportPlus",
+      "label": "Pause cluster projection in SPORT+",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "clusterPauseComfortPlus",
+      "label": "Pause cluster projection in COMFORT+",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "clusterPauseEcoPro",
+      "label": "Pause cluster projection in ECO PRO",
       "type": "bool",
       "default": false
     },

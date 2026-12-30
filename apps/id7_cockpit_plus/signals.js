@@ -252,6 +252,21 @@ function isMSportBracketDriveMode(raw) {
     return /^(SPORT_?EXPERT|SPORT_?PLUS|PHEV_SPORT_PLUS|M_?SPORT|M_?TRACK|TRACK|M1|M2|MDM|BOOST)/.test(u);
 }
 
+// Keep the existing coarse driveMode for HUD and powertrain. Only the cluster
+// uses the actual FES detail. A manual gear or MDrive flag is not a mode change.
+function clusterPauseMode(t, s) {
+    if (!t || !s || s.enabled === false || t.huPowerOff || t.carLocked) return '';
+    if (!(s.clusterPauseInSport || s.clusterPauseSportPlus || s.clusterPauseComfortPlus || s.clusterPauseEcoPro)) return '';
+    const raw = String(t.driveModeRaw == null ? '' : t.driveModeRaw).trim().toUpperCase().replace(/[ -]+/g, '_');
+    if (isComfortPlusDriveMode(raw)) return s.clusterPauseComfortPlus ? 'comfort_plus' : '';
+    if (raw === '7' || raw === 'ECO_PRO' || raw === 'ECOPRO') return s.clusterPauseEcoPro ? 'eco_pro' : '';
+    if (/^(2|23|SPORT_EXPERT|(?:PHEV_)?SPORT_?PLUS|SPORT\+)$/.test(raw)) {
+        const plus = s.clusterPauseSportPlus === undefined ? s.clusterPauseInSport : s.clusterPauseSportPlus;
+        return plus ? 'sport_plus' : '';
+    }
+    return t.driveMode === 'sport' && s.clusterPauseInSport ? 'sport' : '';
+}
+
 function isComfortPlusDriveMode(raw) {
     let v = raw;
     if (typeof v === 'string' && /^\d+$/.test(v.trim())) v = Number(v.trim());
@@ -2263,10 +2278,14 @@ class SignalHub {
                 const rawMode = v && v.actualValueModeDrivingExperience;
                 const m = driveModeOf(rawMode);
                 if (m) {
+                    const modeChanged = this.live.driveModeRaw !== rawMode;
                     this.live.driveMode = m;
                     this.live.driveModeRaw = rawMode;
                     this.live.mSportBracketActive = isMSportBracketDriveMode(rawMode);
                     markReal();
+                    if (modeChanged && typeof this.onDriveModeChange === 'function') {
+                        this.onDriveModeChange(this.live);
+                    }
                 }
             },
             statusSwitchDriveDynamicSport2: (v) => {
@@ -4484,5 +4503,5 @@ module.exports = {
     calcCarClockOffsetMin, calcFullLocalDateOffsetMin, calcAutoTimeOffsetMin, calcKombiShowTimeOffsetMin, parseHmiTimeZoneOffsetMin,
     computeFrictionBrake, computeChargingState, computeIceBatteryCharge, decodeIceStartReason,
     decodeDscPressure, decodeDscPedal, decodeDscRegen, bcToL100, bcEvToKmPerKwh, decodeResetOption, decodeResetLogicData,
-    flagActive, gearOf, stageOf, selectionOf, programOf, driveModeOf, isMSportBracketDriveMode, isComfortPlusDriveMode,
+    flagActive, gearOf, stageOf, selectionOf, programOf, driveModeOf, isMSportBracketDriveMode, isComfortPlusDriveMode, clusterPauseMode,
 };

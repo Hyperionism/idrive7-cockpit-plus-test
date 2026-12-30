@@ -4254,6 +4254,8 @@ function inBox(x, y, box) {
         assert(!rClean.lastSummary.panelAllowed && rClean.lastSummary.sportPaused);
         assert(!rClean.lastSummary.hudPauseInSport && fs.existsSync(rClean.nativeZoomPath + '-sport'));
         rClean.render(withMode('comfort'), sportCfg, 6300);
+        assert(rClean.lastSummary.sportPaused && fs.existsSync(rClean.nativeZoomPath + '-sport'));
+        rClean.render(withMode('comfort'), sportCfg, 6700);
         assert(rClean.lastSummary.panelAllowed && !fs.existsSync(rClean.nativeZoomPath + '-sport'));
         fs.rmSync(leaseDir, { recursive: true, force: true });
         const activeCallModel = Object.assign({}, baseModel, {
@@ -8686,10 +8688,10 @@ function inBox(x, y, box) {
         assert.strictEqual(mg.visible, true, 'offline-changed GPU marquee must reveal once drained');
         rReal.close();
 
-        // 8. app.json must keep default 192 MB budget (no memoryKB override), brakeIndicator default 'off', and synced 0.10.11 / 1.2.25 / 2.9.19 / 2.9.14 versions
+        // 8. app.json must keep default 192 MB budget (no memoryKB override), brakeIndicator default 'off', and synced 0.10.12 / 1.2.25 / 2.9.19 / 2.9.14 versions
         const appSpec2 = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'app.json'), 'utf8'));
         assert.strictEqual(appSpec2.memoryKB, undefined, 'app.json must NOT set memoryKB override');
-        assert.strictEqual(appSpec2.version, '0.10.11', 'app.json version must be 0.10.11');
+        assert.strictEqual(appSpec2.version, '0.10.12', 'app.json version must be 0.10.12');
         assert.strictEqual(appSpec2.requires['cockpit-fullview'], '1.2.25', 'app.json must require cockpit-fullview 1.2.25');
         assert.strictEqual(appSpec2.requires['waze-on-cluster'], '2.9.19', 'app.json must require waze-on-cluster 2.9.19');
         assert.strictEqual(appSpec2.requires['cluster-render'], '2.9.14', 'app.json must require cluster-render 2.9.14');
@@ -10621,6 +10623,33 @@ function inBox(x, y, box) {
         assert.ok(anc && anc.visible && anc.rect.w === 4 && anc.rect.h === 4, 'anchor must be 4x4 visible');
         assert.ok(anc.rect.x >= 144 && anc.rect.x + 4 <= 144 + 1632 && anc.rect.y >= 76 && anc.rect.y + 4 <= 76 + 540, 'anchor must intersect _fullviewHostRect');
         assert.ok(anc.cv.d.every((b) => b === 0), 'anchor RGBA must be all-zero transparent');
+        assert.deepStrictEqual(anc.rect, { x: 960, y: 340, w: 4, h: 4 });
+
+        // An M car can change its dial layout before Sport/S/M telemetry catches up.
+        // Check the reused layer on entry, mode changes, leaving FullView and return.
+        const mSettings = Object.assign({}, pureSettings, {
+            mClusterMode: true, mClusterSportPolicy: 'bracket_comfort_plus', clusterPauseInSport: false,
+        });
+        const host = r._fullviewHostRect();
+        let anchorTime = 10000;
+        for (const [mode, raw, layout] of [
+            ['comfort', 4, 'm_normal'], ['sport', 1, 'm_bracket'], ['comfort', 5, 'm_bracket'],
+        ]) {
+            const telemetry = Object.assign({}, pureModel.telemetry, { driveMode: mode, driveModeRaw: raw });
+            r.render(Object.assign({}, pureModel, { telemetry }), mSettings, anchorTime += 100);
+            assert.strictEqual(r.lastSummary.mLayoutMode, layout);
+            assert.strictEqual(r.layers.fullview_anchor, anc);
+            assert.ok(anc.visible && r.lastSummary.fullviewAnchorActive);
+            const { x, y, w, h } = anc.rect;
+            assert.ok(x >= host.x && x + w <= host.x + host.w && y >= host.y && y + h <= host.y + host.h);
+            assert.ok(y >= 140 && y + h <= 250, 'M anchor must stay below the badge and above the central gear windows');
+            assert.ok(w === 4 && h === 4 && anc.cv.d.every((b) => b === 0));
+        }
+        r.render(pureModel, Object.assign({}, mSettings, { mapHostMode: 'center_panel' }), 10700);
+        assert.ok(!anc.visible && !r.lastSummary.fullviewAnchorActive);
+        r.render(pureModel, pureSettings, 10800);
+        assert.ok(anc.visible && r.lastSummary.fullviewAnchorActive);
+        assert.deepStrictEqual(anc.rect, { x: 960, y: 340, w: 4, h: 4 });
 
         // Enabling any panel widget immediately hides 4x4 anchor; stepping BC persists stable page only
         r.render(pureModel, Object.assign({}, pureSettings, { widgetMedia: true, widgetTrip: true }), 11000);
@@ -11098,6 +11127,8 @@ function inBox(x, y, box) {
 
             // P1-2: Exact BMW 12218 FES 4->11->15->17->20->4->23 mapping & revocation
             const modes = [];
+            const notified = [];
+            sh.onDriveModeChange = t => notified.push(t.driveModeRaw);
             const brackets = [];
             [4, 11, 15, 17, 20, 4, 23].forEach((code) => {
                 shHandlers.fes({ actualValueModeDrivingExperience: code });
@@ -11106,6 +11137,8 @@ function inBox(x, y, box) {
             });
             assert.deepStrictEqual(modes, ['comfort', 'offroad', 'sport', 'comfort', 'comfort', 'comfort', 'sport']);
             assert.deepStrictEqual(brackets, [false, false, false, false, false, false, true]);
+            shHandlers.fes({ actualValueModeDrivingExperience: 23 });
+            assert.deepStrictEqual(notified, [4, 11, 15, 17, 20, 4, 23]);
             assert.strictEqual(driveModeOf('OFFROAD_ICE'), 'offroad');
             shHandlers.fes({ actualValueModeDrivingExperience: 'OFFROAD_ICE' });
             assert.strictEqual(sh.live.driveMode, 'offroad');
@@ -13392,7 +13425,8 @@ function inBox(x, y, box) {
             r.render(mkM('comfort', 4, 0), sBase, 1000);
             assert.strictEqual(r.lastSummary.mLayoutMode, 'm_normal');
             assert.strictEqual(r.lastSummary.driveModeRaw, 4);
-            assert.strictEqual(r.layers.rw_backdrop.rect.x, 1244);
+            assert.strictEqual(r.layers.rw_backdrop.rect.x, 1152);
+            assert.strictEqual(r.layers.rw_backdrop.rect.w, 592);
             assert.strictEqual(r.layers.rw_media.rect.x, 1252);
 
             // Sport (1) with default bracket_sport -> m_bracket, shifted by +M_BRACKET_DEFAULT_OFFSET.dx, clamped <= 1900 & <= 644
@@ -13563,22 +13597,24 @@ function inBox(x, y, box) {
                 return { values, setCalls, exists: fs.existsSync(fpath) };
             };
             const freshBoot = runBoot('fresh', null);
-            assert.strictEqual(freshBoot.values.mClusterSportPolicy, 'bracket_sport', 'fresh install must default to bracket_sport');
+            assert.strictEqual(freshBoot.values.mClusterSportPolicy, 'normal', 'fresh install must not infer brackets from Sport');
             assert.strictEqual(freshBoot.setCalls, 0, 'fresh install must do 0 settings writes');
+            assert.strictEqual(runBoot('legacyPause', { clusterPauseInSport: true }).values.clusterPauseSportPlus, true);
+            assert.strictEqual(runBoot('splitPause', { clusterPauseInSport: true, clusterPauseSportPlus: false }).values.clusterPauseSportPlus, false);
             const upgTrue = runBoot('upg_true', { mClusterMode: true, mClusterYieldSM: true });
             assert.strictEqual(upgTrue.values.mClusterSportPolicy, 'yield_panel', 'upgrade from legacy mClusterYieldSM=true must become yield_panel');
             assert.strictEqual(upgTrue.values._mClusterPolicyV, 1);
             const upgFalse = runBoot('upg_false', { mClusterMode: true, mClusterYieldSM: false });
-            assert.strictEqual(upgFalse.values.mClusterSportPolicy, 'bracket_sport', 'upgrade from legacy mClusterYieldSM=false must stay bracket_sport');
+            assert.strictEqual(upgFalse.values.mClusterSportPolicy, 'normal', 'old disabled panel yield must stay disabled');
             // Explicit bracket_comfort_plus WITHOUT _mClusterPolicyV + legacy mClusterYieldSM=true must NOT be clobbered!
             const explicitNoVer = runBoot('explicit_nover', { mClusterMode: true, mClusterYieldSM: true, mClusterSportPolicy: 'bracket_comfort_plus' });
-            assert.strictEqual(explicitNoVer.values.mClusterSportPolicy, 'bracket_comfort_plus', 'explicit bracket_comfort_plus without _mClusterPolicyV must be preserved');
+            assert.strictEqual(explicitNoVer.values.mClusterSportPolicy, 'normal', 'retired bracket option must not restore stale panel yield');
             // Explicit re-selection to bracket_sport + restart must NEVER revert to yield_panel
             const reselected = runBoot('reselected', Object.assign({}, upgTrue.values, { mClusterSportPolicy: 'bracket_sport' }));
-            assert.strictEqual(reselected.values.mClusterSportPolicy, 'bracket_sport', 'explicit re-selection + restart must persist bracket_sport');
+            assert.strictEqual(reselected.values.mClusterSportPolicy, 'normal', 'a retired policy must upgrade to the regular layout');
             // Corrupt file must not overwrite or crash
             const corruptBoot = runBoot('corrupt', '{bad json');
-            assert.strictEqual(corruptBoot.values.mClusterSportPolicy, 'bracket_sport');
+            assert.strictEqual(corruptBoot.values.mClusterSportPolicy, 'normal');
             assert.strictEqual(corruptBoot.setCalls, 0);
         } finally {
             try { fs.readdirSync(tmpSetDir).forEach((f) => fs.unlinkSync(path.join(tmpSetDir, f))); } catch (e) {}
@@ -14357,6 +14393,98 @@ function inBox(x, y, box) {
             };
             return cr;
         }
+
+        // Switching away from a live panel must cancel GPU and fast updates
+        // immediately, even if the next regular render is delayed.
+        const { clusterPauseMode, driveModeOf } = require(path.join(APP_DIR, 'signals'));
+        const keys = ['clusterPauseInSport', 'clusterPauseSportPlus', 'clusterPauseComfortPlus', 'clusterPauseEcoPro'];
+        const tel = raw => ({driveModeRaw: raw, driveMode: driveModeOf(raw), stage: 'M', mdriveActive: true});
+        for (let i = 0; i < keys.length; i++) {
+            const cfg = { clusterPauseSportPlus: false, [keys[i]]: true };
+            for (const [raw, expected] of [[1,0],[2,1],[3,0],[4,-1],[5,2],[6,-1],[7,3],[8,-1],[9,-1],[23,1],
+                ['SPORT_EXPERT',1], ['SPORT+',1], ['COMFORT+',2], ['ECO_PRO',3], ['ROAD',-1]]) {
+                assert.strictEqual(!!clusterPauseMode(tel(raw), cfg), i === expected, keys[i] + ' raw=' + raw);
+            }
+        }
+        const pauseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-pause-'));
+        try {
+            for (const mapHostMode of ['fullview_dials', 'center_panel', 'native']) {
+                const cr = makeMockCr();
+                const r = new OverlayRenderer({allowPanel:true, nativeZoomPath:path.join(pauseDir, 'zoom')});
+                r.cr=cr; r.ready=r.connected=r.crRenderState=r.crTexts=r.crHostLayers=r.crHostMask=true;
+                cr.host=()=>{}; cr.unhost=()=>{};
+                const cfg={enabled:true,displayTarget:'both',mapHostMode,mClusterMode:true,clusterPauseSportPlus:true,
+                    clusterPauseComfortPlus:true,clusterPauseEcoPro:true,widgetMedia:true,widgetTrip:true,mediaBackdrop:true};
+                const sample=(raw,step)=>({
+                    units:unitsMod.METRIC_PRESET,profile:{vehicleType:'ice',mode:'gas_warm'},efficiency:{fuelLPer100km:8},
+                    telemetry:Object.assign(tel(raw), {speedKmh:60,rpm:2000,gear:4,oilTempC:96,coolantTempC:88,iatC:20,
+                        media:{active:true,playing:true,title:'Test',artist:'Artist',bcStep:step},
+                        hudNav:{routeActive:true,turnDistMeters:110,show:{dist:'110',unit:'m',road:'Road',icon:3},
+                            eta:{text:'10:30',remainSec:600,remainMeters:2000}}})
+                });
+                r.hostingState='live';
+                r.render(sample(1,0),cfg,1000);
+                assert.strictEqual(r.lastSummary.mLayoutMode,'m_normal');
+                if (mapHostMode !== 'native') {
+                    assert(r._rwBgGpu.artVisible);
+                    assert.strictEqual(r._rwBgGpu.rect.w,592);
+                    assert.strictEqual(r.layers.rw_media.rect.x,1252);
+                    assert.strictEqual(r.layers.corner_left.rect.x,584);
+                    assert.strictEqual(r.lastSummary.rwBackground,'gpu_art');
+                } else assert(r.lastSummary.showNativeMapEtaPill || r.lastSummary.showNativeMapTurnCard);
+                const lease = r.nativeZoomPath+'-sport';
+                assert(r.onDriveModeChange(tel(2),cfg,1010));
+                assert(fs.existsSync(lease));
+                assert(!r._rwBgGpu || (!r._rwBgGpu.artVisible && !r._rwBgGpu.solidVisible));
+                assert(!r.renderMediaFast(sample(2,0).telemetry.media,cfg,1020));
+                for(const name of Object.keys(r.layers)) {
+                    const l=r.layers[name];
+                    if(l.target==='panel'||l.target==='map') assert(!l.visible, name + ' still visible after FES');
+                }
+                for(const [raw,ms] of [[2,1100],[5,1200],[4,1300],[7,1400],[4,1500],[4,1899]]) {
+                    r.render(sample(raw,1),cfg,ms);
+                    assert(!r.lastSummary.panelAllowed && r.lastSummary.sportPaused && r.lastSummary.showHud);
+                    assert.strictEqual(r.lastSummary.rightWidgetPage,'off');
+                    assert(fs.existsSync(lease));
+                }
+                r.render(sample(4,1),cfg,1900);
+                assert(!r.lastSummary.sportPaused && !fs.existsSync(lease));
+                if(mapHostMode!=='native'){
+                    assert.strictEqual(r.lastSummary.rightWidgetPage,'media');
+                    r.render(sample(4,2),cfg,2000);
+                    assert.strictEqual(r.lastSummary.rightWidgetPage,'trip');
+                    r.render(sample(4,0),cfg,2100);
+                    r.render(sample(4,0),Object.assign({},cfg,{mapHostMode:'native'}),2200);
+                    assert(!r._rwBgGpu.artVisible && !r._rwBgGpu.solidVisible);
+                }
+                r.render(sample(2,0),cfg,2400);
+                const locked=sample(2,0); locked.telemetry.carLocked=true;
+                r.render(locked,cfg,2500);
+                assert(!fs.existsSync(lease));
+                assert.strictEqual(r.lastSummary.panelAllowed, false);
+            }
+            const cpu = new OverlayRenderer({allowPanel:true, nativeZoomPath:path.join(pauseDir, 'zoom')});
+            const regularM = {enabled:true,displayTarget:'cluster',mapHostMode:'center_panel',mClusterMode:true,
+                cornerLeftDisplay:'oil_cool',cornerRightDisplay:'iat',cabinTempDisplay:true,clusterEtaPill:true};
+            cpu.hostingState='live';
+            const mIce = {units:unitsMod.METRIC_PRESET,profile:{vehicleType:'ice',mode:'gas_warm'},efficiency:{},
+                telemetry:{driveMode:'sport',driveModeRaw:1,speedKmh:50,stage:'D',gear:4,oilTempC:90,
+                    coolantTempC:91,cabinTempC:20,iatC:23,hudNav:{routeActive:true,eta:{text:'10:02',remainSec:310,remainMeters:1000}}}};
+            cpu.render(mIce,regularM,4000);
+            for (const k of ['corner_left','corner_right','cabin_temp']) {
+                assert(cpu.layers[k].visible, k);
+                const rect = cpu.layers[k].rect;
+                assert(rect.y + rect.h <= 644);
+                for (const name of ['BRAKE_ABS_DSC','AUTO_HOLD_PARK','STEERING_FAULT','MIDDLE_RIGHT_ICONS',
+                    'FUEL_GAUGE_LOWER_LEFT','SOC_GAUGE_LOWER_RIGHT','TRAFFIC_LIGHT_SIGN','GEAR_WIN','MASTER_WARN_TRIANGLE']) {
+                    assert(!visible.overlaps(rect, visible[name]), k + ' vs ' + name);
+                }
+            }
+            cpu.render(mIce,Object.assign({},regularM,{etaPillNudgeX:-170}),4250);
+            assert(cpu.layers.eta_pill.visible && !cpu.layers.corner_left.visible,'custom ETA takes priority');
+            cpu.render(mIce,regularM,4500);
+            assert(cpu.layers.corner_left.visible);
+        } finally { fs.rmSync(pauseDir,{recursive:true,force:true}); }
 
         // 1. Mask & art builders exact byte sizes
         const mBuf = buildWingMaskR8(536, 520, {});

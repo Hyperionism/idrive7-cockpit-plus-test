@@ -685,24 +685,15 @@ const DEFAULT_WING_GEOM = {
 };
 
 // M Cluster Normal Mode right-wing circular tachometer pocket (1920x720 world coordinates;
-// calibrated against real-car M Normal cluster photo: clears outer 8..0 tach arc & inner map bezel, bottom <= 592).
+// bottom at 581).
+// Approximate photo-derived contour. Only the background extends to the
+// inner tip; the cover and BC text retain their original world positions.
 const M_NORMAL_WING_GEOM = {
-    top: [
-        [1270, 114], [1330, 110], [1400, 112], [1468, 122], [1525, 138],
-    ],
-    handleBottom: [
-        [1270, 114], [1276, 126], [1310, 134], [1364, 144], [1388, 156],
-    ],
-    outer: [
-        [138, 1525], [160, 1572], [190, 1618], [225, 1656], [265, 1690],
-        [305, 1716], [348, 1732], [385, 1734], [425, 1722], [465, 1700],
-        [505, 1672], [545, 1638], [575, 1606], [592, 1574],
-    ],
-    inner: [
-        [156, 1388], [185, 1408], [225, 1438], [268, 1468], [312, 1494],
-        [356, 1508], [398, 1496], [448, 1476], [500, 1452], [550, 1430], [592, 1412],
-    ],
-    bottomY: 592,
+    top: [[1168,99], [1246,106], [1422,125], [1528,150]],
+    handleBottom: [[1168,99], [1174,113], [1183,118], [1250,128], [1273,135]],
+    inner: [[135,1273], [148,1288], [182,1315], [211,1336], [274,1380], [340,1405], [370,1406], [440,1388], [510,1360], [546,1344], [581,1329]],
+    outer: [[150,1528], [214,1618], [275,1680], [339,1721], [370,1725], [410,1720], [463,1705], [505,1660], [549,1606], [571,1580], [581,1556]],
+    bottomY: 581,
 };
 
 // M Cluster Sport/Track Bracket Mode right info pocket (1920x720 world coordinates;
@@ -831,7 +822,7 @@ function buildStockBackdrop(cover, cw, ch, opts) {
     const artCenterX = (typeof o.artCenterX === 'number' && isFinite(o.artCenterX)) ? o.artCenterX : 1552;
     const artCenterY = (typeof o.artCenterY === 'number' && isFinite(o.artCenterY)) ? o.artCenterY : 344;
     const noVignette = Boolean(o.noVignette);
-    const cacheKey = [cw, ch, dispW, dispH, ox, oy, vx, vy, peakArtAlpha, solidBaseAlpha, artCenterX, artCenterY, noVignette ? 1 : 0, geomId].join(':');
+    const cacheKey = [cw, ch, dispW, dispH, ox, oy, vx, vy, peakArtAlpha, solidBaseAlpha, artCenterX, artCenterY, o.artWidth || 524, noVignette ? 1 : 0, geomId].join(':');
     if (_lastBackdropCache.coverRef === cover && _lastBackdropCache.key === cacheKey && _lastBackdropCache.buf) {
         return _lastBackdropCache.buf;
     }
@@ -868,7 +859,7 @@ function buildStockBackdrop(cover, cw, ch, opts) {
     }
 
     const out = Buffer.alloc(cw * ch * 4);
-    const artW = 524;
+    const artW = o.artWidth || 524;
     const artH = 524;
     const artX0World = artCenterX - Math.round(artW / 2);
     const artY0World = artCenterY - Math.round(artH / 2);
@@ -1169,7 +1160,7 @@ function buildUnclippedBlurArt(cover, cw, ch, opts) {
         }
         const artCenterX = (typeof o.artCenterX === 'number' && isFinite(o.artCenterX)) ? o.artCenterX : 1552;
         const artCenterY = (typeof o.artCenterY === 'number' && isFinite(o.artCenterY)) ? o.artCenterY : 344;
-        const artW = 524;
+        const artW = o.artWidth || 524;
         const artH = 524;
         const artX0World = artCenterX - Math.round(artW / 2);
         const artY0World = artCenterY - Math.round(artH / 2);

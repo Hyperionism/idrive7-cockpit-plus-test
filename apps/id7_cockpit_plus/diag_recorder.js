@@ -1485,12 +1485,15 @@ class DiagRecorder {
         const hudJunction = sum && sum.hudCidJuncActive ? 'cid' :
             (sum && sum.hudCarplayJuncActive ? 'carplay_requested' : 'none');
         const hud = sum || {};
+        const fes = typeof hud.driveModeRaw === 'number' ? hud.driveModeRaw :
+            (typeof hud.driveModeRaw === 'string' ? hud.driveModeRaw.slice(0, 40) : undefined);
         if (!hn.junctionTrigger || this._junctionEpoch !== hn.laneEpoch) {
             this._junctionStart = 0;
             this._junctionEpoch = hn.laneEpoch;
         }
         if (hn.junctionTrigger && !this._junctionStart) this._junctionStart=now;
         const navSig = [
+            fes, hud.clusterPauseReason, hud.mLayoutMode, hud.panelAllowed, hud.mPanelYield, hud.rwBackground,
             hud.hudJunctionMode, hud.hudNavMode, hud.coverRejected,
             hudSlots, hud.hudLayoutProfile, hud.hudYieldReason, hud.hudLaneSource, hudJunction,
             hud.showHudMain, hud.showOwnHudNav, hud.turnCardReason, hud.mapHeld, hud.mapSlotLocked,
@@ -1545,6 +1548,8 @@ class DiagRecorder {
                 screenOwner: cv.screenOwner, captureStats: cv.captureStats,
                 laneHeld: cv.laneHeld || undefined, laneGrid: hud.laneGrid || undefined,
                 laneEpoch: hn.laneEpoch, sportPaused: hud.sportPaused,
+                fes, clusterPause: hud.clusterPauseReason || undefined, clusterLayout: hud.mLayoutMode,
+                panelAllowed: hud.panelAllowed, mPanelYield: hud.mPanelYield || undefined, rwBackground: hud.rwBackground,
                 imagePoolKB: cv.imagePoolKB, callYield: hud.phoneCallYield,
                 oem: cv.oemLane || null,
                 err: cv.lastError || '',

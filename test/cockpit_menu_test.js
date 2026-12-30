@@ -30,7 +30,7 @@ module.exports = async function testMenu(save) {
         },
         onChange:f=>changes.push(f),
     };
-    ['cluster','nav','hud'].forEach(p=>pages[p].split(' ').forEach(k=>assert(k==='scene'||k==='hudCalib'||settings.item(k),k)));
+    ['cluster','nav','hud'].forEach(p=>pages[p].split(' ').forEach(k=>assert(k==='scene'||k==='hudCalib'||k==='clusterPause'||settings.item(k),k)));
     const ctx = {
         settings, log:{warn:e=>{error=e;}}, display:{active:()=>gpu},
         onTab:f=>{tab=f;},
@@ -120,6 +120,14 @@ module.exports = async function testMenu(save) {
         await tap('cluster-option1'); assert.notStrictEqual(values.clusterSpeedOverlay,'auto');
         await tap('cluster-page1'); await tap('cluster-widgetMedia'); assert.strictEqual(values.widgetMedia,false);
         await tap('cluster-back'); await tap('home-nav'); snapshot('nav');
+        await tap('nav-clusterPause');
+        const pauseKeys = pages.clusterPause.split(' ');
+        assert.strictEqual(pauseKeys.length, 4);
+        for (const key of pauseKeys) await tap('clusterPause-' + key);
+        assert(pauseKeys.every(k => values[k] === true));
+        for (const key of pauseKeys) await tap('clusterPause-' + key);
+        assert(pauseKeys.every(k => values[k] === false));
+        await tap('clusterPause-back');
         await tap('nav-page1'); await tap('nav-clusterTurnCard'); assert.strictEqual(values.clusterTurnCard,false);
         await tap('nav-back'); await tap('home-hud'); await tap('hud-scene'); await tap('hud-option1'); snapshot('hud');
         await tap('hud-hudCalib'); await tap('hudCalib-calibBox'); assert(calibBoxOn);
@@ -393,6 +401,25 @@ module.exports = async function testMenu(save) {
             try {
                 for (const lc of ['en', 'zh-CN', 'zh-TW']) {
                     lang.setLanguage(lc);
+                    live.visible(false);
+                    live.visible(true); await wait();
+                    display.pageTargets.find(x => x.key === 'home-nav').run(); await wait();
+                    const hints = {
+                        en: ['gear display', 'media background', '"Pause cluster projection", select modes that show brackets'],
+                        'zh-CN': ['原厂挡位', '媒体背景', '「暂停仪表投屏」中勾选会触发大括号的驾驶模式'],
+                        'zh-TW': ['原廠檔位', '媒體背景', '「暫停儀表投影」中勾選會觸發大括號的駕駛模式']
+                    }[lc];
+                    for (const on of [true, false]) {
+                        texts = [];
+                        display.pageTargets.find(x => x.key === 'nav-mClusterMode').run(); await wait();
+                        assert.strictEqual(values.mClusterMode, on);
+                        const lines = hints.map(part => texts.find(line => line.includes(part)));
+                        assert(lines.every(line => line && !line.includes('...')), 'M hints must fit in ' + lc + ': ' + JSON.stringify(lines));
+                        assertNoBakedMissing(lines, 'M cluster ' + lc);
+                    }
+                    texts = [];
+                    display.pageTargets.find(x => x.key === 'nav-back').run(); await wait();
+                    assert(!texts.some(line => hints.some(part => line.includes(part))), 'M hints must clear on exit');
                     for (const extraVal of [0, 47]) {
                         live.visible(false);
                         live.visible(true); await wait();

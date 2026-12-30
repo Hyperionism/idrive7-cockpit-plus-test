@@ -45,7 +45,7 @@ const {
 } = require('./image_decode');
 const { getCarTopSchematic } = require('./car_schematic');
 const { COVER_SIDE, computeTitleMarquee, resolveRightWidgetPage } = require('./media_tracker');
-const { computeIceBatteryCharge, isComfortPlusDriveMode } = require('./signals');
+const { computeIceBatteryCharge, isComfortPlusDriveMode, clusterPauseMode } = require('./signals');
 const { LayoutStore, resolveWidgetRect } = require('./layout_config');
 
 const DEFAULT_CONF_DIR = '/var/opt/cluster-render';
@@ -396,6 +396,10 @@ const BELOW_SPEED_BASE = { x: 392, y: 445, w: 214, h: 84 };
 // Strictly x >= 1461 so we NEVER overlap KOMBI4's GEAR_WIN (1380..1460), which both clips digits
 // and latches BMW's safety BLACK_BOX over the Right Wing (1406..1597, 342..419).
 const M_SAFE_BOTTOM = 644;
+// Keep the transparent host anchor above both reported M gear windows (y >= 250)
+// even before a change of dial layout is reflected in the driving-mode signals.
+const M_FULLVIEW_ANCHOR = { x: 816, y: 180 };
+const STANDARD_FULLVIEW_ANCHOR = { x: 960, y: 340 };
 const GEAR_D_BASE = { x: 1461, y: 650, w: 26, h: 56 };
 // Compact stacked OEM 'CABIN' micro-header + HVAC-colored interior temp between gear_d (1461..1487) and stock ambient (+57°F at 1540+)
 const CABIN_TEMP_BASE = { x: 1488, y: 654, w: 51, h: 50 };
@@ -408,6 +412,10 @@ const HV_SOC_GAUGE_BASE = { x: 1796, y: 452, w: 92, h: 56 };
 // Right-Wing Gauge & Widget pocket (1244..1780, 88..608): full-wing calibrated gauge-face artwork backdrop
 // (including pointed top-left eyebrow handle & full outer-right bezel curve down to y=601) with cover top-left at world (1376, 164)
 const RIGHT_WIDGET_BASE = { x: 1244, y: 88, w: 536, h: 520 };
+// Fixed to the dial, independent of foreground nudges. Expand only the R8
+// mask, keeping the low-resolution artwork and all BC foreground sizes.
+const M_WING_RECT = { x: 1152, y: 88, w: 592, h: 520 };
+const M_WING_CENTER = RIGHT_WIDGET_BASE.x + 220 - M_WING_RECT.x;
 // Frameless motorsport speedometer digits + right-aligned OEM-style unit
 const SPEED_BASE = { x: 334, y: 318, w: 296, h: 108 };
 // Freely movable gear badge when gearDisplay='below_speed' is nudged or lines 1&2 are off
@@ -562,6 +570,10 @@ function resolvePlateStyle(val, defStyle) {
     if (val === 'glass' || val === 'glass_light' || val === 'glass_frost' || val === 'outline_only') return val;
     if (val === true) return defStyle || 'glass_light';
     return defStyle || 'glass_light';
+}
+
+function rectOverlap(a, b) {
+    return !!(a && b && a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y);
 }
 
 function scaleFactorOf(v) {
@@ -1843,6 +1855,52 @@ class OverlayRenderer {
         };
     }
 
+    // FES can arrive between render ticks. Keep the old map lease, and
+    // withdraw our own layers before any new model or artwork is built.
+    onDriveModeChange(t, s, now) {
+        const mode = clusterPauseMode(t, s);
+        if (!mode && !this._pauseReason) return false;
+        this._updateClusterPause(t, s, now);
+        return true;
+    }
+
+    _withdrawCluster(now) {
+        this._lastMediaCtx = null;
+        this._rwPendingCommit = null;
+        this._rwBlockedPending = false;
+        this._marqueeDeferred = null;
+        if (this._lastSpeedCtx) this._lastSpeedCtx.show = false;
+        this._syncPanelPreload(false, now);
+        PANEL_ALL_LAYERS.concat(MAP_LAYER_NAMES, MAP_NAV_LAYER_NAMES).forEach(name => this._setVisible(name, false));
+        this._hideRwBackdropGpu();
+        this._hideMarqueeGpu();
+        this._hideMediaProgGpu();
+        this._hideBrakeGpu();
+        this._hideTripBoomerangGpu();
+        this._hideAllPanelGpuTexts();
+        this._setSpeedGpuVisible(false);
+        this._syncMapHost('native', 'standard', false, false, 0, now, false);
+    }
+
+    _updateClusterPause(t, s, now) {
+        let reason = clusterPauseMode(t, s);
+        const wasPaused = !!this._pauseReason;
+        const canWait = t && !t.carLocked && !t.huPowerOff && s.enabled !== false &&
+            (s.clusterPauseInSport || s.clusterPauseSportPlus || s.clusterPauseComfortPlus || s.clusterPauseEcoPro);
+        // A short intermediate COMFORT report must not flash either slot back on.
+        // No timers while asleep. Restore on the first regular tick after 400 ms.
+        if (!reason && wasPaused && canWait) {
+            if (!this._resumeSince || now < this._resumeSince) this._resumeSince = now;
+            if (now - this._resumeSince < 400) reason = 'settling';
+        } else {
+            this._resumeSince = 0;
+        }
+        this._pauseReason = reason;
+        this._syncSportPause(!!reason, now);
+        if (reason && !wasPaused) this._withdrawCluster(now);
+        return !!reason;
+    }
+
     // Expiring lease releases the projection even in native 0x100 mode.
     _syncSportPause(on, now) {
         if (!on && !this._sportLeaseAt) return;
@@ -1852,7 +1910,11 @@ class OverlayRenderer {
             if (on) fs.writeFileSync(p, '1');
             else if (fs.existsSync(p)) fs.unlinkSync(p);
             this._sportLeaseAt = on ? now : 0;
-        } catch (e) { this._sportLeaseAt = on ? now : 0; }
+        } catch (e) {
+            // Retry a failed transition on the next tick. A failed release
+            // also has the native lease timeout as a backstop.
+            if (on) this._sportLeaseAt = 0;
+        }
     }
 
     _syncNativeMapZoom(rawVal) {
@@ -3765,16 +3827,8 @@ class OverlayRenderer {
         const wantHud = enabled && (targetPref === 'both' || targetPref === 'hud');
         const mClusterMode = Boolean(s.mClusterMode === true);
         this._mClusterModeActive = mClusterMode;
-        const mClusterSportPolicy = s.mClusterSportPolicy === 'yield_panel'
-            ? 'yield_panel'
-            : (s.mClusterSportPolicy === 'bracket_comfort_plus'
-                ? 'bracket_comfort_plus'
-                : (s.mClusterSportPolicy === 'bracket_sport'
-                    ? 'bracket_sport'
-                    : (s.mClusterYieldSM === true ? 'yield_panel' : 'bracket_sport')));
-        const sportPaused = Boolean(enabled && s.clusterPauseInSport && model.telemetry &&
-            model.telemetry.driveMode === 'sport' && !model.telemetry.huPowerOff && !model.telemetry.carLocked);
-        this._syncSportPause(sportPaused, now);
+        const mClusterSportPolicy = s.mClusterSportPolicy || (s.mClusterYieldSM ? 'yield_panel' : 'normal');
+        const sportPaused = this._updateClusterPause(model.telemetry, s, now);
         const mSportTrigger = Boolean(
             model.telemetry && (model.telemetry.driveMode === 'sport' || model.telemetry.mSportBracketActive || model.telemetry.mdriveActive)
         );
@@ -3787,11 +3841,12 @@ class OverlayRenderer {
         );
         const mLayoutMode = !mClusterMode
             ? 'standard'
-            : ((!mPanelYield && (mSportTrigger || (mClusterSportPolicy === 'bracket_comfort_plus' && comfortPlusActive)))
+            : ((!mPanelYield && (mClusterSportPolicy === 'bracket_sport' || mClusterSportPolicy === 'bracket_comfort_plus') &&
+                (mSportTrigger || (mClusterSportPolicy === 'bracket_comfort_plus' && comfortPlusActive)))
                 ? 'm_bracket'
                 : 'm_normal');
         this._mLayoutMode = mLayoutMode;
-        const wantCluster = enabled && !sportPaused && (targetPref === 'both' || targetPref === 'cluster');
+        const wantCluster = enabled && !sportPaused && !(model.telemetry && (model.telemetry.carLocked || model.telemetry.huPowerOff)) && (targetPref === 'both' || targetPref === 'cluster');
         const wazeOn = this._readWazeStatus(now);
 
         const units = model.units;
@@ -4089,6 +4144,16 @@ class OverlayRenderer {
         const media = t.media || null;
         const curBcStep = (media && typeof media.bcStep === 'number') ? media.bcStep
             : (media && typeof media.bcClicks === 'number' ? media.bcClicks : 0);
+        // During suspension BC belongs to KOMBI. Keep the relative index,
+        // including the last step received between the final two renders.
+        if ((sportPaused || this._bcWasPaused) && !this._bcReanchorOnNextRender) {
+            this._bcBase += curBcStep - (this._bcPreviousStep === undefined ? 0 : this._bcPreviousStep);
+            this._lastStableBcStep = curBcStep;
+            this._junctionBcBase = curBcStep;
+            this._alertBcBase = curBcStep;
+        }
+        this._bcWasPaused = sportPaused;
+        this._bcPreviousStep = curBcStep;
         if (this._bcReanchorOnNextRender) {
             this._bcReanchorOnNextRender = false;
             this._bcBase = curBcStep;
@@ -4362,6 +4427,7 @@ class OverlayRenderer {
             belowSpeedLine1, belowSpeedLine2, showBelowSpeed,
             iceChargeActive, iceChargeKw, iceChargeLit,
             panelAllowed, phoneCallYield, hudCallYield, sportPaused, mClusterMode, mPanelYield,
+            clusterPauseReason: this._pauseReason,
             mLayoutMode, mClusterSportPolicy,
             driveModeRaw: t.driveModeRaw !== undefined ? t.driveModeRaw : null,
             slot0x220Status: this.slot0x220Status !== undefined ? this.slot0x220Status : null,
@@ -4832,11 +4898,20 @@ class OverlayRenderer {
                 this._setVisible('gear_badge', false);
             }
 
+            // Keep the M readouts above the bottom band and inboard of both
+            // auxiliary gauges. Never move them into the outer telltale columns.
+            const mPockets = mClusterMode && isIceCar && mLayoutMode === 'm_normal';
+            const mReadoutBlocked = rect => mPockets && (
+                rectOverlap(rect, resolvedEpRect) || rectOverlap(rect, resolvedClRect) ||
+                (showPanelTurnCard && this.layers.guidance_turn_card && rectOverlap(rect, this.layers.guidance_turn_card.rect)));
+            const mCabin = mPockets && !layoutState.customKeys.cabin_temp;
+            const cabinPocket = { x: 1604, y: 594, w: CABIN_TEMP_BASE.w, h: CABIN_TEMP_BASE.h };
+            if (mCabin && mReadoutBlocked(cabinPocket)) this.lastSummary.showCabinTemp = false;
             // 1b2. Stacked 'CABIN' Interior Temperature (HVAC-mode colored):
             //   - ICE cars: x=1712..1763 (empty black pocket right of stock ambient +14.5°C [1510..1674] & left of 12V [1816+])
             //   - Metric / autoSafeBottom PHEV / BEV cars: x=1170..1221 (left of COMFORT [1230+], clear of ETA pill, +14.5°C & EV_RANGE)
             //   - US PHEV cars: x=1488..1539 (between gear_d [1461..1487] and shorter stock +57°F [1540+])
-            if (showCabinTemp) {
+            if (this.lastSummary.showCabinTemp) {
                 const isMetricTemp = Boolean(units && units.tempUnit === 'C');
                 const defaultCabinX = autoSafeBottom
                     ? ((isPhevCar || isBevCar) ? 1170 : 1712)
@@ -4853,6 +4928,7 @@ class OverlayRenderer {
                         w: CABIN_TEMP_BASE.w,
                         h: CABIN_TEMP_BASE.h,
                     };
+                if (mCabin) Object.assign(ctRect, cabinPocket);
                 if (mClusterMode) clampPanelM(ctRect, 40);
                 const lCt = this._ensureOrLocal('cabin_temp', Object.assign({ target: 'panel', visible: true, z: 14 }, ctRect));
                 this._paintCabinTemp(lCt.cv, t.cabinTempC, units, t.cabinHvacMode);
@@ -4908,8 +4984,10 @@ class OverlayRenderer {
             const clRect = clampPanelM(resolveWidgetRect(layoutState, 'corner_left', CORNER_LEFT_BASE, cx, cy, {
                 minX: 6, maxX: 9, minY: 643, maxY: 648,
             }), 40);
-            const lCl = this._ensureOrLocal('corner_left', Object.assign({ target: 'panel', visible: cornerLeftMode !== 'off', z: 12 }, clRect));
-            if (cornerLeftMode !== 'off') {
+            if (mPockets && !layoutState.customKeys.corner_left) clRect.x = 584;
+            const showCl = cornerLeftMode !== 'off' && !mReadoutBlocked(clRect);
+            const lCl = this._ensureOrLocal('corner_left', Object.assign({ target: 'panel', visible: showCl, z: 12 }, clRect));
+            if (showCl) {
                 this._paintCornerLeft(lCl.cv, t, units, cornerLeftMode, tempThresh, isBevCar);
                 this._setVisible('corner_left', true);
                 this._upload('corner_left');
@@ -4921,8 +4999,10 @@ class OverlayRenderer {
             const crRect = clampPanelM(resolveWidgetRect(layoutState, 'corner_right', CORNER_RIGHT_BASE, cx, cy, {
                 minX: 1815, maxX: 1820, minY: 644, maxY: 651,
             }), 40);
+            if (mPockets && !layoutState.customKeys.corner_right) crRect.x = 1676;
+            const showCr = cornerRightMode !== 'off' && !mReadoutBlocked(crRect);
             let crGpuOn = false;
-            if (cornerRightMode !== 'off' && this._canUseGpuText()) {
+            if (showCr && this._canUseGpuText()) {
                 const crMetric = formatCornerRightMetric(t, units, cornerRightMode, tempThresh);
                 if (crMetric && isGpuAsciiText(crMetric.tag) && isGpuAsciiText(crMetric.valText)) {
                     const valSz = crMetric.valText.length <= 4 ? 22 : (crMetric.valText.length <= 5 ? 18 : 16);
@@ -4959,7 +5039,7 @@ class OverlayRenderer {
                 this._hideGpuText('corner_right_tag');
             }
             if (!crGpuOn) {
-                if (cornerRightMode !== 'off') {
+                if (showCr) {
                     const lCr = this._ensureOrLocal('corner_right', Object.assign({ target: 'panel', visible: true, z: 12 }, crRect));
                     this._ensureLayerCanvas(lCr);
                     this._paintCornerRight(lCr.cv, t, units, cornerRightMode, tempThresh);
@@ -4996,7 +5076,7 @@ class OverlayRenderer {
                 let rwY = clamp(RIGHT_WIDGET_BASE.y + cy, 86, 96);
                 if (mLayoutMode === 'm_bracket') {
                     rwX = clamp(rwX + mBracketDx, 1200, 1900 - RIGHT_WIDGET_BASE.w);
-                    rwY = clamp(rwY + mBracketDy, 60, M_SAFE_BOTTOM - (RW_FG_OY + RW_FG_H));
+                    rwY = clamp(rwY + mBracketDy, 60, M_SAFE_BOTTOM - RIGHT_WIDGET_BASE.h);
                 }
                 const rwRect = {
                     x: rwX,
@@ -5634,8 +5714,9 @@ class OverlayRenderer {
             }
             const wantFullviewAnchor = Boolean(this.hostModeActive === 'fullview_dials' && !anyIntersectingPanelVisible);
             if (wantFullviewAnchor) {
+                const anchor = mClusterMode ? M_FULLVIEW_ANCHOR : STANDARD_FULLVIEW_ANCHOR;
                 const lAnc = this._ensureOrLocal('fullview_anchor', {
-                    target: 'panel', visible: true, z: 1, x: 960, y: 340, w: 4, h: 4,
+                    target: 'panel', visible: true, z: 1, x: anchor.x, y: anchor.y, w: 4, h: 4,
                 });
                 if (lAnc) {
                     if (!lAnc._anchorCleared) {
@@ -5657,6 +5738,9 @@ class OverlayRenderer {
             this._hideBrakeGpu();
             this._hideTripBoomerangGpu();
             this._hideAllPanelGpuTexts();
+            this._hideRwBackdropGpu();
+            this._rwPendingCommit = null;
+            this._marqueeDeferred = null;
             this._rwBlockedPending = false;
             this._lastMediaCtx = null;
             if (this._rwTargetPage && this._rwTargetPage !== 'off') {
@@ -5680,6 +5764,9 @@ class OverlayRenderer {
         }
         this._reclaimHiddenPrevBufs(now);
         this.lastSummary.effectStats = Object.assign({}, this.effectStats, { preloadActive: this._panelPreloadActive });
+        this.lastSummary.rwBackground = this._rwBgGpu && this._rwBgGpu.artVisible ? 'gpu_art'
+            : this._rwBgGpu && this._rwBgGpu.solidVisible ? 'gpu_solid'
+                : this.layers.rw_backdrop && this.layers.rw_backdrop.visible ? 'cpu' : 'off';
         this.lastSummary.rwDiag = {
             seq: this._rwSeq,
             target: this._rwTargetPage || 'off',
@@ -6660,6 +6747,10 @@ class OverlayRenderer {
             return { ok: true, bytes: 0, visible: false, usedGpu: true };
         }
         if (!this._canUseRwBackdropGpu()) return null;
+        const prev = this._rwBgGpu;
+        if (prev && (prev.rect.w !== rwRect.w || prev.rect.h !== rwRect.h)) {
+            this._dropRwBackdropGpu();
+        }
         if (!this._rwBgGpu) {
             const maskAssetRef = this.cr.asset({
                 target: 'panel', format: 'r8', w: rwRect.w, h: rwRect.h,
@@ -6729,12 +6820,12 @@ class OverlayRenderer {
                 }
                 this.cr.bind(ref, 'u_mask', g.maskAssetRef);
                 g.solidEffectRef = ref;
-            } else if (g.rect.x !== rwRect.x || g.rect.y !== rwRect.y) {
+            } else if (!g.solidPos || g.solidPos.x !== rwRect.x || g.solidPos.y !== rwRect.y) {
                 this.cr.set(g.solidEffectRef, { x: rwRect.x, y: rwRect.y, w: rwRect.w, h: rwRect.h });
             }
             const alphaNorm = clamp((solidBaseAlpha || 240) / 255, 0, 1);
             this.cr.uniform(g.solidEffectRef, 'u_bg0', [7 / 255, 12 / 255, 20 / 255, alphaNorm]);
-            g.rect = { x: rwRect.x, y: rwRect.y, w: rwRect.w, h: rwRect.h };
+            g.solidPos = { x: rwRect.x, y: rwRect.y };
             if (!deferReveal) {
                 if (g.artVisible && g.artEffectRef) {
                     g.artVisible = false;
@@ -6778,7 +6869,7 @@ class OverlayRenderer {
             this.cr.bind(ref, 'u_mask', g.maskAssetRef);
             this.cr.bind(ref, 'u_art', g.artAssetRef);
             g.artEffectRef = ref;
-        } else if (g.rect.x !== rwRect.x || g.rect.y !== rwRect.y) {
+        } else if (!g.artPos || g.artPos.x !== rwRect.x || g.artPos.y !== rwRect.y) {
             this.cr.set(g.artEffectRef, { x: rwRect.x, y: rwRect.y, w: rwRect.w, h: rwRect.h });
         }
 
@@ -6791,6 +6882,7 @@ class OverlayRenderer {
                 ox: rwRect.x, oy: rwRect.y, dispW: rwRect.w, dispH: rwRect.h,
                 artCenterX: typeof spec.artCenterX === 'number' ? spec.artCenterX : undefined,
                 artCenterY: typeof spec.artCenterY === 'number' ? spec.artCenterY : undefined,
+                artWidth: spec.artWidth, glowCx: spec.centerX,
                 isIce: Boolean(spec.isIce),
                 hasMedia: Boolean(spec.hasMedia),
             });
@@ -6806,9 +6898,9 @@ class OverlayRenderer {
             const baseNorm = clamp(solidBaseAlpha / 255, 0, 1);
             const vigMinU = clamp((1276 - rwRect.x) / rwRect.w, 0, 1);
             this.cr.uniform(g.artEffectRef, 'u_bg0', [1.0, baseNorm, cover ? 0.0 : 1.0, vigMinU]);
-            this.cr.uniform(g.artEffectRef, 'u_vig', [220 / rwRect.w, 274 / rwRect.h, 124 / rwRect.w, 148 / rwRect.h]);
+            this.cr.uniform(g.artEffectRef, 'u_vig', [(spec.centerX || 220) / rwRect.w, 274 / rwRect.h, 124 / rwRect.w, 148 / rwRect.h]);
         }
-        g.rect = { x: rwRect.x, y: rwRect.y, w: rwRect.w, h: rwRect.h };
+        g.artPos = { x: rwRect.x, y: rwRect.y };
         if (!deferReveal) {
             if (g.solidVisible && g.solidEffectRef) {
                 g.solidVisible = false;
@@ -6894,6 +6986,12 @@ class OverlayRenderer {
             if (this._rwBgGpu) this._rwBgGpu.lastUsedGpu = false;
             return { ok: true, bytes: 0, visible: false, usedGpu: false };
         }
+        if (spec.geom === M_NORMAL_WING_GEOM) {
+            rwRect = M_WING_RECT;
+            spec = Object.assign({}, spec, {
+                artCenterX: rwRect.x + rwRect.w / 2, artWidth: rwRect.w, centerX: M_WING_CENTER,
+            });
+        }
         const gpuRes = this._syncRwBackdropGpu(wantBg, spec, rwRect, o);
         if (gpuRes) {
             if (!deferReveal) this._setVisible('rw_backdrop', false);
@@ -6949,7 +7047,8 @@ class OverlayRenderer {
                     oy: rwRect.y,
                     dispW: rwRect.w,
                     dispH: rwRect.h,
-                    vx: 220,
+                    artWidth: spec.artWidth,
+                    vx: spec.centerX || 220,
                     vy: 274,
                     geom,
                     geomId,
@@ -6978,7 +7077,7 @@ class OverlayRenderer {
             const sy = RW_BG_TEX_H / rwRect.h;
             paintRadialGlow(
                 lBg.cv,
-                Math.round(220 * sx),
+                Math.round((spec.centerX || 220) * sx),
                 Math.round((98 + Math.round(COVER_SIDE / 2)) * sy),
                 Math.round(138 * sx),
                 spec.isIce ? [255, 130, 38] : [56, 178, 246],
@@ -8973,6 +9072,8 @@ class OverlayRenderer {
 
     close() {
         this._detachCrSockDrain();
+        this._resumeSince = 0;
+        this._pauseReason = '';
         this._syncSportPause(false, Date.now());
         this._revokePanelPreload();
         this._dropMediaProgGpu();

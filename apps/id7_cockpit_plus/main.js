@@ -917,6 +917,15 @@ function isStationaryForDemo(tel) {
     };
 
     let callRecoverTimer = null;
+    // FES can change between two 250 ms ticks. Revoke the cluster before
+    // computing the next model, without touching HUD settings or the UI.
+    hub.onDriveModeChange = live => {
+        if (hub.isDemoActive() || live.carLocked || live.huPowerOff) return;
+        try {
+            const now = Date.now();
+            if (renderer.onDriveModeChange(live, settings.values, now)) state.tick(now, false);
+        } catch (e) { log.warn('cluster mode change: ' + (e.message || e)); }
+    };
     hub.onCallStateChange = (st, prev) => {
         if (callRecoverTimer) {
             clearTimeout(callRecoverTimer);
