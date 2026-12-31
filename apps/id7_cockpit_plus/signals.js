@@ -1019,7 +1019,7 @@ function resolveEvUnitKind(unitVal, isResetLogic) {
     if (typeof unitVal === 'string') {
         const u = unitVal.trim().toUpperCase();
         if (!u || /UNGUELTIG|UNBEFUELLT|INVALID|DEFAULT/.test(u)) return null;
-        if (/KWH_?_?(?:PER_?)?100M[IL]/.test(u)) return 'kwh_100mi';
+        if (/KWH_?_?(?:S_?_?|PER_?)?100M[IL]/.test(u)) return 'kwh_100mi';
         if (/WH_?_?(?:S_?_?|PER_?)?MI/.test(u)) return 'wh_mi';
         if (/WH_?_?(?:S_?_?|PER_?)?KM|^WH$/.test(u)) return 'wh_km';
         if (/MI_?_?(?:S_?_?|PER_?)?KWH|^MI$/.test(u)) return 'mi_kwh';
@@ -2627,14 +2627,17 @@ class SignalHub {
                 const rawEv = v.consumptionAverageElectricBC1;
                 if (isValidU12(rawEv) && rawEv > 0) {
                     this.live.bcEvRaw = rawEv;
+                    const fbEvUnit = this.resolvedUnits().evEffUnit;
+                    const evKind = resolveEvUnitKind(v.statusUnitOfMeasurementConsumptionElectricBC, false) || fbEvUnit || 'kwh_100km';
                     const kmKwh = bcEvToKmPerKwh(
                         rawEv,
                         v.statusUnitOfMeasurementConsumptionElectricBC,
                         v.commaPositionValueBC,
                         false,
-                        this.resolvedUnits().evEffUnit
+                        fbEvUnit
                     );
-                    if (kmKwh !== null) {
+                    const offsetQuarantined = Boolean(kmKwh !== null && evKind === 'kwh_100km' && (100 / kmKwh) >= 100);
+                    if (kmKwh !== null && !offsetQuarantined) {
                         this._bcEvSeq = (this._bcEvSeq || 0) + 1;
                         this._bcEvSrcA = {
                             val: kmKwh,
@@ -2644,6 +2647,7 @@ class SignalHub {
                             period: this.live.bcResetOption || null,
                             seq: this._bcEvSeq,
                             src: 'SrcA',
+                            quarantined: null,
                             atMs: ts,
                         };
                         this._syncBcEvLive(ts);
@@ -2656,12 +2660,23 @@ class SignalHub {
                             period: this.live.bcResetOption || null,
                             seq: 0,
                             src: 'SrcA',
+                            quarantined: offsetQuarantined ? 'offset_ge_100' : null,
                             atMs: ts,
                         };
                         this._syncBcEvLive(ts);
                     }
                 } else if (typeof rawEv === 'number' && (rawEv >= 4090 || rawEv === 0)) {
-                    this._bcEvSrcA = { val: null, raw: rawEv, period: this.live.bcResetOption || null, seq: 0, src: 'SrcA', atMs: ts };
+                    this._bcEvSrcA = {
+                        val: null,
+                        raw: rawEv,
+                        unit: v.statusUnitOfMeasurementConsumptionElectricBC,
+                        comma: v.commaPositionValueBC,
+                        period: this.live.bcResetOption || null,
+                        seq: 0,
+                        src: 'SrcA',
+                        quarantined: null,
+                        atMs: ts,
+                    };
                     this._syncBcEvLive(ts);
                 }
             },
@@ -2704,7 +2719,16 @@ class SignalHub {
                         this._syncBcEvLive(ts);
                     }
                 } else if (typeof rawEv === 'number' && (rawEv >= 4090 || rawEv === 0)) {
-                    this._bcEvSrcB = { val: null, raw: rawEv, period: this.live.bcResetOption || null, seq: 0, src: 'SrcB', atMs: ts };
+                    this._bcEvSrcB = {
+                        val: null,
+                        raw: rawEv,
+                        unit: v.unitOfMeasurementConsumptionElectricVehicleBC,
+                        comma: null,
+                        period: this.live.bcResetOption || null,
+                        seq: 0,
+                        src: 'SrcB',
+                        atMs: ts,
+                    };
                     this._syncBcEvLive(ts);
                 }
             },
@@ -3963,15 +3987,32 @@ class SignalHub {
             (now - (s.atMs || 0)) <= 120000 &&
             (!filterPeriod || !s.period || s.period === filterPeriod)
         );
-        if (ok(this._bcEvSrcA)) return this._bcEvSrcA;
         if (ok(this._bcEvSrcB)) return this._bcEvSrcB;
+        if (ok(this._bcEvSrcA)) return this._bcEvSrcA;
         return null;
+    }
+
+    _bcEvSourcesDiag() {
+        const fmt = (s) => (s ? {
+            raw: s.raw !== undefined ? s.raw : null,
+            unit: s.unit !== undefined ? s.unit : null,
+            comma: s.comma !== undefined ? s.comma : null,
+            period: s.period || null,
+            valid: s.val !== null,
+            quarantined: s.quarantined || null,
+            updatedMs: s.atMs || 0,
+        } : null);
+        return {
+            srcA: fmt(this._bcEvSrcA),
+            srcB: fmt(this._bcEvSrcB),
+        };
     }
 
     _syncBcEvFieldsOnly(nowMs) {
         const now = typeof nowMs === 'number' && isFinite(nowMs) ? nowMs : Date.now();
         const curPeriod = this.live.bcResetOption || null;
         const pickObj = this._selectFreshBcEv(now, curPeriod);
+        const sources = this._bcEvSourcesDiag();
         if (pickObj) {
             this.live.bcEvKmPerKwh = pickObj.val;
             this.live.bcEvMeta = {
@@ -3982,6 +4023,7 @@ class SignalHub {
                 comma: pickObj.comma,
                 valid: true,
                 updatedMs: pickObj.atMs || now,
+                sources,
             };
         } else {
             delete this.live.bcEvKmPerKwh;
@@ -3990,6 +4032,7 @@ class SignalHub {
                 period: curPeriod,
                 valid: false,
                 updatedMs: now,
+                sources,
             };
         }
     }
@@ -4152,6 +4195,7 @@ class SignalHub {
         const now = typeof nowMs === 'number' && isFinite(nowMs) ? nowMs : Date.now();
         const curPeriod = this.live.bcResetOption || null;
         const periodOk = (s) => !curPeriod || !s.period || s.period === curPeriod;
+        const sources = this._bcEvSourcesDiag();
         const rl = this._rlEvSrc;
         if (rl && rl.val !== null && (now - (rl.atMs || 0)) <= 120000 && periodOk(rl)) {
             return {
@@ -4161,6 +4205,7 @@ class SignalHub {
                     period: rl.period || null,
                     valid: true,
                     updatedMs: rl.atMs || now,
+                    sources,
                 },
             };
         }
@@ -4176,6 +4221,7 @@ class SignalHub {
                     comma: bcPick.comma,
                     valid: true,
                     updatedMs: bcPick.atMs || now,
+                    sources,
                 },
             };
         }
@@ -4187,6 +4233,7 @@ class SignalHub {
                     period: this.live.rlPeriod || null,
                     valid: true,
                     updatedMs: now,
+                    sources,
                 },
             };
         }
@@ -4197,6 +4244,7 @@ class SignalHub {
                 period: curPeriod,
                 valid: false,
                 updatedMs: now,
+                sources,
             },
         };
     }
@@ -4340,8 +4388,11 @@ class SignalHub {
         const frangeKmVal = ipcHasFrange ? this.ipc.frange : (l.frangeKm !== undefined ? l.frangeKm : null);
         const frangeSourceVal = ipcHasFrange ? 'fuel_dedicated' : (l.frangeKm !== undefined ? (l.frangeSource || 'combined_or_generic') : null);
         const measuredGearVal = (typeof l.gear === 'number' && isFinite(l.gear)) ? l.gear : null;
-        const rpmFresh = Boolean(l.rpmValid && (!l.rpmUpdatedMs || (now - l.rpmUpdatedMs) <= 120000));
-        const engineStateFresh = Boolean((l.engineStateValid && (!l.rpmUpdatedMs || (now - l.rpmUpdatedMs) <= 120000)) || rpmFresh);
+        const rpmAwake = !l.carLocked && !l.huPowerOff;
+        const rpmWithinWindow = !l.rpmUpdatedMs || (now - l.rpmUpdatedMs) <= 120000;
+        const rpmZeroSteady = rpmVal === 0 && rpmAwake;
+        const rpmFresh = Boolean(l.rpmValid && (rpmZeroSteady || rpmWithinWindow));
+        const engineStateFresh = Boolean((l.engineStateValid && (rpmZeroSteady || rpmWithinWindow)) || rpmFresh);
         const evResolved = this._resolveAvgEv(now);
         const tripDistSourceVal = l.bcTripDistKm !== undefined ? 'rl' : (l.tripDistKm !== undefined ? 'kombi' : null);
 

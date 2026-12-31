@@ -14329,7 +14329,7 @@ function inBox(x, y, box) {
         assert.strictEqual(sZeroWay.tripDistKm, 0, 'wayPassed=0 must be accepted as 0 km');
         assert.strictEqual(sZeroWay.rawWayPassed, 0);
 
-        // 5. SrcA > SrcB priority + ResetLogic period clear, 0xFFFFFF & edrive>trip+0.5 reject, selectionConfirmed=false nulls distances
+        // 5. SrcB > SrcA priority + dual-source meta + ResetLogic period clear, 0xFFFFFF & edrive>trip+0.5 reject, selectionConfirmed=false nulls distances
         watches['de.bmw.infotainment.KombiIF'].statusBordcomputerElectricData({
             consumptionAverageElectricBC1: 150, statusUnitOfMeasurementConsumptionElectricBC: 1, commaPositionValueBC: 1,
         });
@@ -14337,7 +14337,10 @@ function inBox(x, y, box) {
             consumptionAverageElectricVehicleBC1: 220, unitOfMeasurementConsumptionElectricVehicleBC: 1,
         });
         const sEvSrc = hub.snapshot(Date.now());
-        assert.strictEqual(sEvSrc.bcEvMeta && sEvSrc.bcEvMeta.source, 'SrcA', 'SrcA must take priority over SrcB');
+        assert.strictEqual(sEvSrc.bcEvMeta && sEvSrc.bcEvMeta.source, 'SrcB', 'SrcB must take priority over SrcA');
+        assert(Math.abs((100 / sEvSrc.avgEvKmPerKwh) - 22.0) < 0.05, 'SrcB value must be selected over SrcA');
+        assert.strictEqual(sEvSrc.bcEvMeta.sources && sEvSrc.bcEvMeta.sources.srcA && sEvSrc.bcEvMeta.sources.srcA.raw, 150);
+        assert.strictEqual(sEvSrc.bcEvMeta.sources && sEvSrc.bcEvMeta.sources.srcB && sEvSrc.bcEvMeta.sources.srcB.raw, 220);
         const decBad = decodeResetLogicData({
             activeResetLogic: 4,
             bcUnits: { averageConsumptionElectric: 1, tachoDigital: 1 },
@@ -14415,21 +14418,27 @@ function inBox(x, y, box) {
         assert.strictEqual(pN0.vehicleType, 'bev');
         assert.strictEqual(pN1.vehicleType, 'bev', '1 rpm noise must not flip BEV to PHEV');
         assert.strictEqual(pN2.confirmedIce, false, '1 rpm noise must not latch confirmedIce');
-        // (c) 180s stale rpmValid expires to false; 180s stale SrcA yields to fresh SrcB
+        // (c) Awake steady rpm=0 stays valid >120s (PHEV pure-EV); nonzero rpm expires after 120s; stale SrcB yields to fresh SrcA
         const tBase = Date.now();
+        watches['de.bmw.infrastructure.VehicleCondition'].VehicleCondition({ statusConditionVehicle: 'FAHREN' });
         watches['de.bmw.infotainment.vehicle.CDS'].statusEngineSpeed2({ actualValueRPMEngineCrankshaft: 0 });
         assert.strictEqual(hub.snapshot(tBase).rpmValid, true);
-        assert.strictEqual(hub.snapshot(tBase + 180000).rpmValid, false, 'rpmValid must expire after 120s silence');
+        assert.strictEqual(hub.snapshot(tBase + 180000).rpmValid, true, 'steady awake rpm=0 must remain valid past 120s');
+        assert.strictEqual(hub.snapshot(tBase + 180000).engineStateValid, true, 'steady awake rpm=0 must keep engineStateValid');
+        watches['de.bmw.infotainment.vehicle.CDS'].statusEngineSpeed2({ actualValueRPMEngineCrankshaft: 1800 });
+        assert.strictEqual(hub.snapshot(tBase).rpmValid, true);
+        assert.strictEqual(hub.snapshot(tBase + 180000).rpmValid, false, 'nonzero rpmValid must expire after 120s silence');
         watches['de.bmw.infotainment.KombiIF'].statusBordcomputerElectricData({
             consumptionAverageElectricBC1: 150, statusUnitOfMeasurementConsumptionElectricBC: 1, commaPositionValueBC: 1,
         });
-        hub._bcEvSrcA.atMs = tBase - 180000; // stale SrcA (180s old)
         watches['de.bmw.infotainment.KombiIF'].statusConsumptionAverageElectricVehicle({
             consumptionAverageElectricVehicleBC1: 220, unitOfMeasurementConsumptionElectricVehicleBC: 1,
         });
+        assert.strictEqual(hub.snapshot(tBase).bcEvMeta.source, 'SrcB', 'fresh SrcB must beat fresh SrcA');
+        hub._bcEvSrcB.atMs = tBase - 180000; // stale SrcB (180s old)
         const snapStale = hub.snapshot(tBase);
-        assert.strictEqual(snapStale.bcEvMeta.source, 'SrcB', 'stale SrcA must yield to fresh SrcB');
-        assert(Math.abs((100 / snapStale.avgEvKmPerKwh) - 22.0) < 0.05, 'fresh SrcB value must be selected');
+        assert.strictEqual(snapStale.bcEvMeta.source, 'SrcA', 'stale SrcB must yield to fresh SrcA');
+        assert(Math.abs((100 / snapStale.avgEvKmPerKwh) - 15.0) < 0.05, 'fresh SrcA fallback must be selected when SrcB is stale');
         // (d) 0xFFFFF0..0xFFFFF9 24-bit sentinels decode to null
         for (const sent of [0xFFFFF0, 0xFFFFF9, 0xFFFFFA]) {
             const decS = decodeResetLogicData({
@@ -14526,18 +14535,22 @@ function inBox(x, y, box) {
         watches['de.bmw.infotainment.resetlogic.ResetLogic'].bcDataAll(mkRlData(420, 3, 0));
         const snapChg = hub.snapshot(Date.now());
         assert(snapChg.avgEvKmPerKwh === null || snapChg.bcEvMeta.period === 'charge', 'trip SrcA=15 must not leak into charge period');
-        // (j) Explicit comma=3 SIGNAL_UNBEFUELLT revokes old SrcA so fresh SrcB takes over
+        // (j) SrcB > SrcA, invalid SrcB yields to plausible SrcA, explicit comma=3 SIGNAL_UNBEFUELLT revokes SrcA
         watches['de.bmw.infotainment.KombiIF'].statusBordcomputerElectricData({
             consumptionAverageElectricBC1: 190, statusUnitOfMeasurementConsumptionElectricBC: 1, commaPositionValueBC: 1,
         });
         watches['de.bmw.infotainment.KombiIF'].statusConsumptionAverageElectricVehicle({
             consumptionAverageElectricVehicleBC1: 220, unitOfMeasurementConsumptionElectricVehicleBC: 1,
         });
-        assert.strictEqual(hub.snapshot(Date.now()).bcEvMeta.source, 'SrcA');
+        assert.strictEqual(hub.snapshot(Date.now()).bcEvMeta.source, 'SrcB');
+        watches['de.bmw.infotainment.KombiIF'].statusConsumptionAverageElectricVehicle({
+            consumptionAverageElectricVehicleBC1: 4095, unitOfMeasurementConsumptionElectricVehicleBC: 1,
+        });
+        assert.strictEqual(hub.snapshot(Date.now()).bcEvMeta.source, 'SrcA', 'invalid SrcB=4095 must yield to plausible SrcA');
         watches['de.bmw.infotainment.KombiIF'].statusBordcomputerElectricData({
             consumptionAverageElectricBC1: 190, statusUnitOfMeasurementConsumptionElectricBC: 1, commaPositionValueBC: 3,
         });
-        assert.strictEqual(hub.snapshot(Date.now()).bcEvMeta.source, 'SrcB', 'explicit comma=3 must revoke old SrcA and yield to SrcB');
+        assert.strictEqual(hub.snapshot(Date.now()).avgEvKmPerKwh, null, 'explicit comma=3 must revoke old SrcA');
         // (k) Isolated fresh hub: assert RL3=18 active first, advance +130s to expire, then SrcA=18.1 takes over without reviving RL3
         const mkFreshHub = () => {
             const w = {};
@@ -14807,6 +14820,55 @@ function inBox(x, y, box) {
                 });
                 const sSide1 = h.snapshot(fakeT);
                 assert(Math.abs((100 / sSide1.avgEvKmPerKwh) - 18.0) < 0.05 && Math.abs(sSide1.avgFuelL100 - 7.5) < 0.01, 'T100 sides: keep native EV and fill fuel');
+            }
+            // (n6) C108 PHEV real-car regression: VERBRAUCH_IN_KWH_S_100KM, SrcA>=100 quarantine, SrcB>SrcA + dual sources, awake rpm=0 >13min eDRIVE
+            {
+                const kwhS100Km = bcEvToKmPerKwh(228, 'VERBRAUCH_IN_KWH_S_100KM', null, false, 'mi_kwh');
+                assert(kwhS100Km !== null && Math.abs((100 / kwhS100Km) - 22.8) < 0.05, 'C108: VERBRAUCH_IN_KWH_S_100KM must decode as kWh/100km even with mi_kwh fallback');
+                const kwhS100Mi = bcEvToKmPerKwh(320, 'VERBRAUCH_IN_KWH_S_100MI', null, false, 'mi_kwh');
+                assert(kwhS100Mi !== null && Math.abs((160.9344 / kwhS100Mi) - 32.0) < 0.05, 'C108: VERBRAUCH_IN_KWH_S_100MI must decode as kWh/100mi');
+
+                const { h, w } = mkFreshHub();
+                w['de.bmw.infotainment.resetlogic.ResetLogic'].bcDataAll({
+                    activeResetLogic: 0, availableResetLogic: 0,
+                    bcUnits: { consumption: 'DEFAULT', electricConsumption: 'DEFAULT' },
+                    bcData: [{ resetOption: 0, consumptionAverage: 0, consumptionElectricAverage: 0 }],
+                });
+                w['de.bmw.infotainment.KombiIF'].statusBordcomputerElectricData({
+                    consumptionAverageElectricBC1: 1227,
+                    statusUnitOfMeasurementConsumptionElectricBC: 'KWH_100KM',
+                    commaPositionValueBC: 'KOMMAPOS_AUF_POS_1',
+                });
+                const sQuar = h.snapshot(fakeT);
+                assert.strictEqual(sQuar.avgEvKmPerKwh, null, 'C108: SrcA raw=1227 (122.7 kWh/100km) must be quarantined instead of displayed');
+                assert.strictEqual(sQuar.bcEvMeta.sources.srcA.raw, 1227);
+                assert.strictEqual(sQuar.bcEvMeta.sources.srcA.quarantined, 'offset_ge_100');
+
+                w['de.bmw.infotainment.KombiIF'].statusConsumptionAverageElectricVehicle({
+                    consumptionAverageElectricVehicleBC1: 228,
+                    unitOfMeasurementConsumptionElectricVehicleBC: 'VERBRAUCH_IN_KWH_S_100KM',
+                });
+                const sSrcB = h.snapshot(fakeT);
+                assert.strictEqual(sSrcB.bcEvMeta.source, 'SrcB', 'C108: SrcB must win with VERBRAUCH_IN_KWH_S_100KM');
+                assert(Math.abs((100 / sSrcB.avgEvKmPerKwh) - 22.8) < 0.05, 'C108: SrcB raw=228 must decode to 22.8 kWh/100km');
+                assert.strictEqual(sSrcB.bcEvMeta.sources.srcA.raw, 1227);
+                assert.strictEqual(sSrcB.bcEvMeta.sources.srcA.quarantined, 'offset_ge_100');
+                assert.strictEqual(sSrcB.bcEvMeta.sources.srcB.raw, 228);
+                assert.strictEqual(sSrcB.bcEvMeta.sources.srcB.valid, true);
+
+                w['de.bmw.infotainment.vehicle.CDS'].statusEngineSpeed2({ actualValueRPMEngineCrankshaft: 0 });
+                fakeT += 780000; // +13 minutes pure-EV standstill/driving without RPM re-notify
+                const sDrive1 = h.snapshot(fakeT);
+                assert.strictEqual(sDrive1.rpmValid, true, 'C108: awake rpm=0 must stay valid after 13 min');
+                assert.strictEqual(sDrive1.engineStateValid, true);
+                const effPhev = new EfficiencyTracker();
+                effPhev.update({ speedKmh: 60, rpm: 0, rpmValid: sDrive1.rpmValid, engineStateValid: sDrive1.engineStateValid, engineOn: false, hvKw: 12, tripDistKm: 1.0, vehicleType: 'phev' }, fakeT);
+                fakeT += 4000;
+                const sDrive2 = h.snapshot(fakeT);
+                const rDrive2 = effPhev.update({ speedKmh: 60, rpm: 0, rpmValid: sDrive2.rpmValid, engineStateValid: sDrive2.engineStateValid, engineOn: false, hvKw: 12, tripDistKm: 1.1, vehicleType: 'phev' }, fakeT);
+                assert(rDrive2.estEdriveDistKm > 0.05, 'C108: PHEV pure-EV drive after 13 min steady rpm=0 must accumulate estEdriveDistKm');
+                w['de.bmw.infrastructure.VehicleCondition'].VehicleCondition({ statusConditionVehicle: 'PARKEN_BN_IO' });
+                assert.strictEqual(h.snapshot(fakeT).rpmValid, false, 'C108: locking vehicle must immediately revoke rpmValid');
             }
         } finally {
             Date.now = origDateNow;
