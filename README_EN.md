@@ -6,7 +6,7 @@
 
 **Bring CarPlay / Android Auto maps, junction views, and key vehicle telemetry to the stock KOMBI4 cluster and HUD**
 
-[![Version](https://img.shields.io/badge/version-v0.10.12-2b7fff?style=flat-square)](docs/releases/v0.10.12.md)
+[![Version](https://img.shields.io/badge/version-v0.10.13-2b7fff?style=flat-square)](docs/releases/v0.10.13.md)
 [![Platform](https://img.shields.io/badge/BMW%20iDrive%207-MGU%20%7C%20KOMBI4%20%7C%20HUD-1e293b?style=flat-square)](#compatibility)
 [![Steering](https://img.shields.io/badge/Vehicles-LHD%20%26%20RHD-1e293b?style=flat-square)](#compatibility)
 [![License](https://img.shields.io/badge/license-GPL--3.0-475569?style=flat-square)](LICENSE)
@@ -94,7 +94,7 @@
 
 - **Supported head unit**: BMW iDrive 7 (MGU + KOMBI4 digital cluster), both LHD and RHD vehicles.
 - **Prerequisites**: **MGU Store** with **`mgu-deploy >= 0.7.0`** installed and working on the head unit.
-- **Document baseline**: Written for the latest test candidate **`v0.10.12`**; primary feed points to the official repository below.
+- **Document baseline**: Written for the latest test candidate **`v0.10.13`**; primary feed points to the official repository below.
 
 ---
 
@@ -111,7 +111,7 @@
    Hyperionism/idrive7-cockpit-plus
    ```
    > Test feed note: To try upcoming test candidates and help with road-test feedback, use `Hyperionism/idrive7-cockpit-plus-test` instead (do not keep both feeds enabled at the same time).
-4. Refresh and install **`Cockpit+` (`id7_cockpit_plus`)** (auto-resolves `cluster-render`, `waze-on-cluster`, and `cockpit-fullview`), then install **`Maps on cluster` (`robertn_waze_cluster`)**.
+4. Refresh and install **`Cockpit+` (`id7_cockpit_plus`)** (auto-resolves `cluster-render`, `waze-on-cluster`, and `cockpit-fullview`), then install **`Maps on cluster` (`robertn_waze_cluster`)** from **the same source**. Check this app's source and matching version separately when updating.
 5. Hold the center volume knob for approximately **30 seconds** to perform a full iDrive restart.
 
 ### First-Time Setup (While Parked)
@@ -124,8 +124,8 @@
 
 - **Never uninstall `mgu-store` or `mgu-deploy`**: Removing these base components removes the store interface and requires recovery over SSH or USB.
 - **Avoid competing overlay plugins**: Do not install other cluster/HUD map overlay or card enhancement plugins alongside Cockpit+. Multiple tools sharing the same display slot can cause ghost artifacts, flicker, or layout conflicts.
-- **Keep component versions matched**: Do not mix builds across releases. `v0.10.12` expects `cockpit-fullview 1.2.25`, `waze-on-cluster 2.9.19`, and `cluster-render 2.9.14`.
-- **Upgrading from `v0.9.x`**: Ensure **`mgu-deploy >= 0.7.0`** is installed, keep only one feed carrying these components, update all four packages together (`cluster-render 2.9.14`, `waze-on-cluster 2.9.19`, `cockpit-fullview 1.2.25`, `id7_cockpit_plus 0.10.12`) while parked, and reboot iDrive once by holding the volume knob for ~**30 seconds**. `gearDisplay` and `brakeIndicator` remain off by default.
+- **Keep component versions matched**: Do not mix builds across releases. `v0.10.13` expects `cockpit-fullview 1.2.26`, `waze-on-cluster 2.9.20`, and `cluster-render 2.9.14`.
+- **Upgrading from `v0.9.x`**: Ensure **`mgu-deploy >= 0.7.0`** is installed, keep only one feed carrying these components, update all four packages together (`cluster-render 2.9.14`, `waze-on-cluster 2.9.20`, `cockpit-fullview 1.2.26`, `id7_cockpit_plus 0.10.13`) while parked, and reboot iDrive once by holding the volume knob for ~**30 seconds**. `gearDisplay` and `brakeIndicator` remain off by default.
 - **Parked adjustment**: Adjust map modes, widget positions, HUD calibration, and log exports only while parked.
 - **Free & open source / third-party notice**: Cockpit+ is 100% free and open source, and voluntary donations never restrict features. Any third-party fees or installation services are handled solely by the seller; the author offers no commercial warranty or after-sales commitment.
 
@@ -133,7 +133,7 @@
 
 ## Known Issues & Verification Status
 
-Status below reflects **`v0.10.12`** (with `cockpit-fullview 1.2.25`, `waze-on-cluster 2.9.19`, `cluster-render 2.9.14`), clearly separating local simulation from real-vehicle confirmation. See [v0.10.12 release notes](docs/releases/v0.10.12.md) for details.
+Status below reflects **`v0.10.13`** (with `cockpit-fullview 1.2.26`, `waze-on-cluster 2.9.20`, `cluster-render 2.9.14`), clearly separating local simulation from real-vehicle confirmation. See [v0.10.13 release notes](docs/releases/v0.10.13.md) for details.
 
 | Item | Status | Details & Workaround |
 | :--- | :--- | :--- |
@@ -177,7 +177,7 @@ This affected earlier test releases (`v0.9.37–v0.9.38`) due to dynamic linker 
    - Under **Map & guidance**, enable **M cluster adaptation** for a regular M dial layout. Leave it off for standard non-M dials.
    - Under **Pause cluster projection**, select only the modes that show brackets on your car (SPORT, SPORT+, COMFORT+, ECO PRO). Leave all four off if you never see brackets. The setting works independently of M adaptation.
    - The selected modes pause the projected cluster map and all Cockpit+ cluster overlays, including BC, ETA and temperatures. The HUD follows its own settings. Switching to an unselected mode restores the previous BC page after a short delay.
-   - Upgrading from the old Sport pause enables SPORT and SPORT+. Existing Sport/M panel-only yield stays separate. Retired bracket layouts switch to regular M. Review your selections after upgrading.
+   - Upgrading from the old Sport pause enables SPORT and SPORT+. Existing Sport/M panel-only yield stays separate. Saved M toggles are retained. A legacy layout flag alone leaves M adaptation off. Check each driver profile.
    - The cluster may change before the driving-mode signal arrives. If a black box persists, record the transition and export logs when parked.
 3. Temporarily switch to Center Small Map or Pure Stock and export full diagnostic logs (with cluster photos) if the issue persists.
 </details>
@@ -211,15 +211,15 @@ Not necessarily. On some MGU firmware builds, installed OAP apps share an ~**1 G
 <details>
 <summary><b>Expand component versions, runtime notes, and local build commands</b></summary>
 
-### Components (`v0.10.12`)
+### Components (`v0.10.13`)
 
 | Component | Kind | Version | Purpose |
 | :--- | :--- | :--- | :--- |
-| **`id7_cockpit_plus`** | App | `0.10.12` | Main app: cluster & HUD rendering, graphical menu, media/nav/vitals trackers, `zh-CN`/`zh-TW`/`en`, QR UI |
-| **`cockpit-fullview`** | Tool | `1.2.25` | Slot configuration maintenance plus on-demand C++ CID vision daemon (`cockpit-cid-vision` with `stb_image` cover-decode offload), Amap OEM lane injector, calibration web UI, and log export service |
-| **`waze-on-cluster`** | Tool | `2.9.19` | FullView CarPlay / Android Auto decoder (`1632×720`, centered `0x100` zoom crop, HUD v2 adjustable `1.0–1.5×` crop & Visual Purity v5.1) |
+| **`id7_cockpit_plus`** | App | `0.10.13` | Main app: cluster & HUD rendering, graphical menu, media/nav/vitals trackers, `zh-CN`/`zh-TW`/`en`, QR UI |
+| **`cockpit-fullview`** | Tool | `1.2.26` | Slot configuration maintenance plus on-demand C++ CID vision daemon (`cockpit-cid-vision` with `stb_image` cover-decode offload), Amap OEM lane injector, calibration web UI, and log export service |
+| **`waze-on-cluster`** | Tool | `2.9.20` | FullView CarPlay / Android Auto decoder (`1632×720`, centered `0x100` zoom crop, HUD v2 adjustable `1.0–1.5×` crop & Visual Purity v5.1) |
 | **`cluster-render`** | Tool | `2.9.14` | RAMSES 19 + Dcsm2 compositor with `host_layers`, native GPU text layers, transparency-feathered bezel mask, and moving-map stay-packed fix (`UW-017`) |
-| **`robertn_waze_cluster`** | App | `0.7.1` | *Maps on cluster* UI recognizing `1632×720` FullView patching |
+| **`robertn_waze_cluster`** | App | `2.9.0` | *Maps on cluster* UI recognizing `1632×720` FullView patching |
 
 ### Runtime Constraints
 

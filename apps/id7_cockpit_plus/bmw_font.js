@@ -1118,14 +1118,16 @@ function loadSystemFallbackTtfs(log) {
 }
 
 const SPORT_FONT_B64 = 'nZbLqiQ3DIZfJdRah1hXy/0qRS8GAgmEQDZZDfPuQb5INZyBkNl9NCr716+L++v1z/XC1hpcXw78dr0+OOD36/X1atfr7jzgvm9EBTUEfMONOEBHgxZsAkZj8eDJEWNDikkAyRfjgLHCtSvYOkXFAiNAdNEb7psbgbLO30kcUBcL9+KBO+b9fsOF1+tmt5BMqudQSwod2pYWbSCjV8DKjtnAeJwDaXqAcaA4l5zxkOYMoivXUYjYwXgLcCtmB/IlgXgUE2ZW6pRspBDWTm5pFLZMqtsxUui4K5aeOwH7+l4MN8/kOJJrOpMjBW7LDefEYSCNtuterD3T74WjVdGtWH2kGHXNBpCWDYBUeR2KtjlVbrx56pbrddtoszGp5z0czbOZBIFs/+4jWVhBx86iUenlh95e8aZaLATYZcWYFWtqZivsFRH+bBTP81AGWMustMbtuw43AibLUm5EaqC7LTw86I/B2+yYpflullxBCHedHkz+6LqfGNqwMXt12LNkVnNk/TlHUtwHyBkS9eLW/3/Tz+k7tY3pmxxbhcyAc6u0x1Z5sOqOmeJ79Bv5FN+0PKWRwiTrLlhOcwVHrU9C6Jvn6R7WSPu0ZmeBz5rV+UWu2XPS0OJnxaj95JqNXXaGvD849920sLfcEN8v5gfbiZlJjln/tWqkxqu3mgZ6bI/nJsHx6MTaHr22h+T2qDKEjJSV2yPEj/5oOQK2PZjGxd6fr8rH9bpFpvjYniTbFEpUB5b9bWub57d/Ru+0+SJx1N1lG91Amu0vFGTvJENLZunAeNLxXCyS80CKgL5z4R+4gGRg24Zxbp+6/oqCrB3a4yX0fX90176SykxziGf1vLjJktE0avPxyAgKVw8jf1Y4HESXJ923jCnw1/mUz6HjuGaniX3AnpBo4kXUxg6Yn/4RnnP/5PmoPHX0Yh4/8JaHlnJvxf/lM8a+KqP/DjE213q0dF7qCLgXdTw4iLSa2Rjc84Hs54GsKW6Sntcfm1D1gZq6kjHuVN7K8Dgcc49UScVjJX0nTslCfcfMXH6Zzdzgfr+/ffsX';
-let sportTtf = null;
-let sportTried = false;
+// Original upright M Performance digits and dash, packed as quadratic contours.
+const M_PERF_FONT_B64 = 'tZdNjiQpDIWvMoo1JRljDJFXCeVipJHmBLNq9d1HNv4h1N01yqns3VeUIYH3bBzfjn+ORwWAcvzp8Nfx+GgCfx+Pbwccj2swlOu6GhaapT6LEBR4lmtCgTUyoXxU0kGO0YHTAoVssmAnTD4hpgn7cgzkvxHDGNGCusizXBcCF+K1pPJkDcIGyjLed+4UMco2V7jiTLYtyFzhamsGA0eMss59Pp/lqMfjoklybzi4VJsw2C4ET78kauzUwf4rZFMEe+dkuwCqHPeCk5IHRwzyLH2eay7FMk1WXLsWJPBROilw2s+Qoq7MGw+OEGWOk+PNMZXvjqHp3qj4U5fYBMGZhvFblllx+/iJEnXGOGLGIFkMLq5qPAyW3/IY5TP3+EbTLoQIcDMSb36lT/ya443Tr01u1+Y2T7cZ2DAiBAFdsnZPcrxLNsiTfIxXkhwpA5DR9IOCo697P7GgaawanH0tffrmVnyrPdZpOOOnWn9BmzFCm0G/1Ga+W5uNiTdt2GoJJtcZMcoNYxz7THYHt3StrBncKWKUMcfrzlHbKLKIOLBhRDQsel1qFVKrsFiFTowidbpZOng14+4JzuxVT8imKMLGbqyxeKm5sbipuoIQdVoYIWPkjsDmolUBWTOYOWKUMcc7b+wuorQLAd6yPbzDVPqwq8CC3QoOFWymKBWs4KO1zUA7kljPL3Ni8okZcnrtkzdPomhgRMnfHkV2DmFsGePnpjHjPtRHzpj3h3gWqZKme7+XiDCJZT5HiZivlIgGWe1bR5uGymtzlFwzRpkzKfwilOPxx0jSARvXbBCEPdWVBya7Ac4ZonOi2cLeyG6ZTlT0uTck96JipmqWbA9Zqbq1Hl9PVf4trVsD2iSDTTKzN24MHDHKdkurX9vYJUN+XTKGHyWbvOVpe7WVvDcMvrWpvDTEZNWQNw33css/0XBvYOYnrWSk3kgd6+zFXsOqz7KE19MLbYvuqkXJlZfPS2jFQj0fUxocCnfYHlBOif2Sxlb6+i+vcWzNTWA8oDMfzbo9oJji9nrqruzk87c4+L/7Etr6Etr6Enp/X/Jiz+hrC9pP9twJc26Qc98cx+l5SvGwHV7tDLcEyG+p7Jjn1m/gJ/3G/i315QSIr7uMymqxGWor9j92ZLnTe7fMsaPownAmS8Xy9NfqFd84ZxqTxBRe8L/WML/bLDjj40v0hfU14PbvbWMVEf5X09hTQ8oIInuJ3i7g3lLTJiBtAtImIG0CRmX5yM9zTYTMCWprTVLUUzVI7hmibDOFG25MY8U0UK5rSceWEc0n6r7+OB5XE2M9n9+//ws=';
+const speedVectors = Object.create(null);
 
-function loadSportVectorTtf() {
-    if (sportTried) return sportTtf;
-    sportTried = true;
+function loadSpeedVectorTtf(family) {
+    if (speedVectors[family] !== undefined) return speedVectors[family];
+    speedVectors[family] = null;
     try {
-        const raw = zlib.inflateRawSync(Buffer.from(SPORT_FONT_B64, 'base64')).toString('utf8');
+        const packed = family === 'm_perf' ? M_PERF_FONT_B64 : SPORT_FONT_B64;
+        const raw = zlib.inflateRawSync(Buffer.from(packed, 'base64')).toString('utf8');
         const obj = JSON.parse(raw);
         if (!obj || !obj.g) return null;
         const map = Object.create(null);
@@ -1139,7 +1141,7 @@ function loadSportVectorTtf() {
             const contours = rawCs.map((c) => c.map((p) => ({ x: p[0], y: p[1], on: Boolean(p[2]) })));
             map[cp] = { adv, contours };
         }
-        sportTtf = {
+        speedVectors[family] = {
             unitsPerEm: Number(obj.u) || 1000,
             numGlyphs: keys.length,
             ascent: Number(obj.a) || 1000,
@@ -1155,9 +1157,9 @@ function loadSportVectorTtf() {
             },
         };
     } catch (e) {
-        sportTtf = null;
+        return null;
     }
-    return sportTtf;
+    return speedVectors[family];
 }
 
 function getOrRasterizeGlyph(ttf, fontTag, pxSize, emb, cp, skewRatio, xStretch) {
@@ -1233,11 +1235,11 @@ function getDynamicHandle(familyName, pxSize) {
     const key = canonFam + ':' + sz;
     if (dynHandleCache[key]) return dynHandleCache[key];
 
-    const isSport = canonFam === 'sport';
+    const isSport = canonFam === 'sport' || canonFam === 'm_perf';
     const isLight = canonFam === 'light';
     const isCjk = canonFam === 'cjk';
     const ttf = isSport
-        ? loadSportVectorTtf()
+        ? loadSpeedVectorTtf(canonFam)
         : (isCjk ? loadCjkVectorTtf(null) : (isLight ? (bmwTtfLg || bmwTtfRg) : bmwTtfRg));
     if (!ttf) return null;
 
@@ -1281,8 +1283,8 @@ function ensureFontsHooked(fontsMod, log) {
         if (name === 'cyrillic' || name === 'gear') {
             return origGetFn.call(fontsMod, name, size, text);
         }
-        if (name === 'sport' || name === 'sport_italic' || name === 'sport_bold') {
-            const sh = getDynamicHandle('sport', size);
+        if (name === 'm_perf' || name === 'sport' || name === 'sport_italic' || name === 'sport_bold') {
+            const sh = getDynamicHandle(name, size);
             if (sh) return sh;
         }
         if (name === 'cjk') {
@@ -1312,7 +1314,7 @@ function ensureFontsHooked(fontsMod, log) {
             if (plain && ttf.cmapLookup(plain) !== 0) {
                 return getOrRasterizeGlyph(ttf, primaryFont._vec, sz, primaryFont._emb, plain, primaryFont._skew, primaryFont._xStretch);
             }
-            if (primaryFont._vec === 'sport' && bmwTtfRg && bmwTtfRg.cmapLookup(cp) !== 0) {
+            if ((primaryFont._vec === 'sport' || primaryFont._vec === 'm_perf') && bmwTtfRg && bmwTtfRg.cmapLookup(cp) !== 0) {
                 return getOrRasterizeGlyph(bmwTtfRg, 'num', sz, 0.008, cp, 0, 1);
             }
             if (cp > 0x7e) {

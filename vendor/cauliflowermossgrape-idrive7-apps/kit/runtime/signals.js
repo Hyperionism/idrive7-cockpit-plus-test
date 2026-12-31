@@ -80,9 +80,15 @@ async function watch(iface, instance, handlers, log, opts) {
         res.proxy = p;
         res.shutdown = () => Promise.resolve().then(() => p.shutdown && p.shutdown()).catch(() => {});
         const fields = Object.keys(handlers || {});
+        const canFetch = () => !opts || !opts.fetchAllowed || opts.fetchAllowed();
+        const fetchEpoch = () => opts && opts.fetchEpoch ? opts.fetchEpoch() : 0;
         const fetchAll = () => fields.forEach((f) => {
+            if (!canFetch()) return;
+            const epoch = fetchEpoch();
             if (cfg.fields && cfg.fields[f] && cfg.fields[f].getter) {
-                p.getValue(f, 3000).then((v) => handlers[f](v)).catch(() => {});
+                p.getValue(f, 3000).then((v) => {
+                    if (canFetch() && fetchEpoch() === epoch) handlers[f](v);
+                }).catch(() => {});
             }
         });
         await nativeTick(() => {
@@ -95,8 +101,13 @@ async function watch(iface, instance, handlers, log, opts) {
                 if (log) log.warn('subscribe ' + iface + '.' + f + ': ' + e);
             }
         }
+        if (opts && opts.fetchAllowed) res.refreshFields = fetchAll;
         if (p.isAvailable && p.isAvailable()) { res.available = true; fetchAll(); }
-        if (opts && opts.pollMs) setInterval(() => { if (res.available) setImmediate(fetchAll); }, opts.pollMs);
+        if (opts && opts.pollMs) {
+            const timer = setInterval(() => { if (res.available && canFetch()) setImmediate(fetchAll); }, opts.pollMs);
+            const shutdown = res.shutdown;
+            res.shutdown = () => { clearInterval(timer); return shutdown(); };
+        }
     } catch (e) {
         res.error = String(e);
         if (log) log.warn('signals ' + iface + ': ' + e);

@@ -1,9 +1,12 @@
 'use strict';
 /**
- * bench/server.js - Local desktop preview server for idrive7-cluster-plus (Cluster+).
- * Emulates the cluster-render Unix socket protocol and streams RGBA layers to bench/ui.html over SSE.
+ * bench/server.js - Local desktop preview server for idrive7-cockpit-plus (Cockpit+).
+ * Emulates the cluster-render IPC socket protocol and streams RGBA layers,
+ * interactive CID Studio menu frames, Codex preview artwork, and canonical
+ * multi-tab control state to bench/ui.html over SSE.
  *
- *   node bench/server.js
+ * Language switching UX inspired by PR #52 (scottminor-pt):
+ *   BENCH_LANG=zh-CN node bench/server.js   (PowerShell: $env:BENCH_LANG='zh-CN'; node bench/server.js)
  *   PORT=18078 node bench/server.js
  */
 
@@ -17,9 +20,16 @@ const { execFileSync, fork } = require('child_process');
 const ROOT_DIR = path.resolve(__dirname, '..');
 const BUILD_SCRIPT = path.join(ROOT_DIR, 'vendor', 'cauliflowermossgrape-idrive7-apps', 'kit', 'tools', 'build.py');
 const visible = require(path.join(ROOT_DIR, 'shared', 'visible'));
+const imageDecode = require(path.join(ROOT_DIR, 'apps', 'id7_cockpit_plus', 'image_decode'));
+const WING_GEOMS = {
+    standard: imageDecode.DEFAULT_WING_GEOM,
+    m_normal: imageDecode.M_NORMAL_WING_GEOM,
+    m_bracket: imageDecode.M_BRACKET_WING_GEOM,
+};
 
 const APP_ID = 'id7_cockpit_plus';
 const HTTP_PORT = Number(process.env.PORT || 8078);
+const BENCH_LANG_DEFAULT = (process.env.BENCH_LANG === 'en' || process.env.BENCH_LANG === 'zh-TW') ? process.env.BENCH_LANG : 'zh-CN';
 const IPC_SOCK = process.env.BENCH_SOCK || (
     process.platform === 'win32'
         ? ('\\\\.\\pipe\\id7-cockpit-plus-bench-' + process.pid)
@@ -34,15 +44,80 @@ const DISPLAY_TARGETS = {
 };
 
 const activeLayers = new Map();
+const activeAssets = new Map();
 const eventStreams = new Set();
+const studioPngCache = new Map();
+const HD_ASSETS_DIR = path.resolve(ROOT_DIR, '..', 'Cockpit-Sync', 'attachments', 'C060', 'T095-v2');
+const HD_ASSET_MAP = {
+    'base-fullview': path.join('layers', 'base-fullview.png'),
+    'base-center': path.join('layers', 'base-center.png'),
+    'base-native': path.join('layers', 'base-native.png'),
+    'rim-260': path.join('layers', 'rim-260.png'),
+    'rim-330': path.join('layers', 'rim-330.png'),
+    'slot-100-mask': path.join('layers', 'slot-100-mask.png'),
+};
+const hasHdAssets = fs.existsSync(path.join(HD_ASSETS_DIR, HD_ASSET_MAP['rim-260']));
+const hasPhotoAssets = fs.existsSync(path.join(__dirname, 'assets', 'cluster_530e_media.jpg'));
+let hdGeometryCache = null;
+function getHdGeometry() {
+    if (hdGeometryCache !== null) return hdGeometryCache;
+    try {
+        hdGeometryCache = JSON.parse(fs.readFileSync(path.join(HD_ASSETS_DIR, 'source', 'geometry.json'), 'utf8'));
+    } catch (e) {
+        hdGeometryCache = false;
+    }
+    return hdGeometryCache;
+}
 let connCounter = 1;
 let workerProc = null;
 let latestStatusText = '';
 let latestSettings = null;
 let latestTelemetry = null;
+let latestStudio = null;
 let activeHost = null;
 let bezelFeatherPx = 168;
 let rpcErrorCount = 0;
+
+// Canonical multi-tab control state (C070 §1: single-field patches, server broadcasts snapshots)
+// Start in realistic city_nav manual preset so all cluster zones (oil/coolant/TPMS/nav/lanes/HUD) populate immediately.
+const controlState = {
+    t: 'controls',
+    lang: BENCH_LANG_DEFAULT,
+    mode: 'manual',
+    preset: 'city_nav',
+    vehicleKind: 'ice',
+    driveMode: 'comfort',
+    callState: 0,
+    junctionDemo: false,
+    values: {
+        speed: 62, rpm: 1850, gear: 5, stage: 'D', program: 'D',
+        oil: 92, coolant: 90, boost: 0.24, gLong: 0.02, pedalPct: 20,
+        driverBraking: false, absActive: false, tyreFlBar: 2.4, navActive: true,
+        soc: 68, hvKw: 0,
+    },
+};
+const NUMERIC_KEYS = new Set(['speed', 'rpm', 'gear', 'oil', 'coolant', 'boost', 'gLong', 'pedalPct', 'tyreFlBar', 'soc', 'hvKw']);
+
+function updateControls(body) {
+    const patch = {};
+    const incoming = (body && body.values && typeof body.values === 'object') ? body.values : {};
+    Object.keys(incoming).forEach((key) => {
+        const value = incoming[key];
+        if ((NUMERIC_KEYS.has(key) && typeof value === 'number' && isFinite(value)) ||
+            ((key === 'absActive' || key === 'driverBraking' || key === 'navActive') && typeof value === 'boolean') ||
+            (key === 'stage' && ['D', 'P', 'R', 'N'].indexOf(value) >= 0) ||
+            (key === 'program' && ['D', 'S', 'M'].indexOf(value) >= 0)) {
+            patch[key] = value;
+        }
+    });
+    controlState.mode = body && body.mode === 'manual' ? 'manual' : 'demo';
+    controlState.preset = controlState.mode === 'demo' ? 'demo' : ((body && body.preset) || 'custom');
+    Object.assign(controlState.values, patch);
+    if (workerProc) {
+        workerProc.send({ t: 'signals', mode: controlState.mode, values: patch });
+    }
+    pushSse(controlState);
+}
 
 function emitLog(level, message) {
     console.log('[bench] ' + (level !== 'info' ? level.toUpperCase() + ' ' : '') + message);
@@ -116,7 +191,17 @@ const ipcServer = net.createServer((socket) => {
         try { cmd = JSON.parse(payload.toString('utf8')); } catch (e) { rpcErrorCount++; return; }
 
         if (cmd.op === 'hello') {
-            sendSocketEvent(socket, { ev: 'hello', backend: 'bench', targets: 'hud panel map', host_layers: 1, proto: 1 });
+            // PC browser simulator composites the dial bezel cutout & 0x100 aperture in Canvas 2D;
+            // advertise host_mask: 1 ONLY as a PC preview mask so FullView overlays render live.
+            // UI explicitly labels this as "PC simulated mask (not device GPU)".
+            sendSocketEvent(socket, {
+                ev: 'hello',
+                backend: 'bench',
+                targets: 'hud panel map',
+                host_layers: 1,
+                host_mask: 1,
+                proto: 1,
+            });
         } else if (cmd.op === 'layer') {
             let ownedCount = 0;
             activeLayers.forEach((l) => { if (l.connId === connId) ownedCount++; });
@@ -152,6 +237,11 @@ const ipcServer = net.createServer((socket) => {
             activeLayers.set(id, entry);
             sendSocketEvent(socket, { ev: 'layer', ref: cmd.ref, state: entry.visible ? 'shown' : 'hidden' });
             pushSse({ t: 'scene', layers: serializeScene(), pixels: allocatedBytes() });
+        } else if (cmd.op === 'asset') {
+            const id = connId + ':' + cmd.ref;
+            activeAssets.set(id, { connId, ref: cmd.ref, target: cmd.target || 'panel', w: cmd.w || 0, h: cmd.h || 0, format: cmd.format || 'rgba8' });
+        } else if (cmd.op === 'bind') {
+            // Accepted for compatibility with client bindings (GPU shaders are disabled on PC bench).
         } else if (cmd.op === 'host') {
             activeHost = {
                 into: cmd.into || 'panel',
@@ -176,8 +266,6 @@ const ipcServer = net.createServer((socket) => {
                     pushSse({ t: 'host', host: activeHost, feather: bezelFeatherPx });
                 }
             }
-        } else if (cmd.op === 'bind') {
-            // Accepted cleanly by bench simulator
         } else if (cmd.op === 'set') {
             const entry = activeLayers.get(connId + ':' + cmd.ref);
             if (!entry) return sendError('set', cmd.ref, 'unknown layer');
@@ -191,6 +279,7 @@ const ipcServer = net.createServer((socket) => {
             pushSse({ t: 'scene', layers: serializeScene(), pixels: allocatedBytes() });
         } else if (cmd.op === 'drop') {
             activeLayers.delete(connId + ':' + cmd.ref);
+            activeAssets.delete(connId + ':' + cmd.ref);
             pushSse({ t: 'scene', layers: serializeScene(), pixels: allocatedBytes() });
         } else if (cmd.op === 'status') {
             sendSocketEvent(socket, { ev: 'status', text: 'bench: ' + activeLayers.size + ' layers, ' + allocatedBytes() + ' bytes' });
@@ -201,8 +290,13 @@ const ipcServer = net.createServer((socket) => {
         if (payload.length < 14) return;
         const ref = payload.readUInt32LE(0);
         const rectCount = payload.readUInt16LE(12);
-        const entry = activeLayers.get(connId + ':' + ref);
-        if (!entry) return sendError('frame', ref, 'unknown layer');
+        const key = connId + ':' + ref;
+        const entry = activeLayers.get(key);
+        if (!entry) {
+            // Silently ignore pixel uploads targeting registered GPU texture assets (not drawn on PC CPU bench).
+            if (activeAssets.has(key)) return;
+            return sendError('frame', ref, 'unknown layer');
+        }
         const rgba = payload.slice(14 + rectCount * 8);
         if (rectCount === 0) {
             if (rgba.length !== entry.pixels.length) return sendError('frame', ref, 'buffer size mismatch');
@@ -256,6 +350,9 @@ const ipcServer = net.createServer((socket) => {
                 changed = true;
             }
         });
+        Array.from(activeAssets.keys()).forEach((k) => {
+            if (activeAssets.get(k).connId === connId) activeAssets.delete(k);
+        });
         if (changed) pushSse({ t: 'scene', layers: serializeScene(), pixels: allocatedBytes() });
     });
 });
@@ -278,15 +375,41 @@ function findPython() {
     throw new Error('Python 3 not found on PATH; install Python 3 to run bench');
 }
 
+function getStudioAssetPng(name) {
+    const allowed = ['full260', 'center260', 'kombi', 'hud', 'junc'];
+    if (allowed.indexOf(name) < 0) return null;
+    if (studioPngCache.has(name)) return studioPngCache.get(name);
+    try {
+        const jsDir = path.join(ROOT_DIR, 'dist', APP_ID, 'source', 'javascript');
+        const sa = require(path.join(jsDir, 'studio_assets.js'));
+        const { Canvas } = require(path.join(jsDir, 'kit', 'canvas.js'));
+        const asset = sa.getAsset(name);
+        if (!asset || !asset.data) return null;
+        const cv = new Canvas(asset.w, asset.h);
+        cv.d.set(asset.data);
+        const png = cv.png(2);
+        studioPngCache.set(name, png);
+        return png;
+    } catch (e) {
+        emitLog('warn', 'studio asset load failed (' + name + '): ' + (e.message || e));
+        return null;
+    }
+}
+
 function launchWorker() {
-    const pyBin = findPython();
-    const benchLang = process.env.BENCH_LANG || 'zh-CN';
-    const buildOut = execFileSync(pyBin, [BUILD_SCRIPT, '--app-root', ROOT_DIR, '--language', benchLang, '--stub-sdk', APP_ID], {
-        cwd: ROOT_DIR,
-        env: Object.assign({}, process.env, { OAP_STUB_SDK: '1' }),
-        stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    String(buildOut).split('\n').filter(Boolean).forEach((line) => emitLog('info', 'build: ' + line.trim()));
+    const skipBuild = process.env.BENCH_SKIP_BUILD === '1' &&
+        fs.existsSync(path.join(ROOT_DIR, 'dist', APP_ID, 'source', 'javascript', 'kit', 'app-spec.json'));
+    if (!skipBuild) {
+        const pyBin = findPython();
+        const buildOut = execFileSync(pyBin, [BUILD_SCRIPT, '--app-root', ROOT_DIR, '--language', BENCH_LANG_DEFAULT, '--stub-sdk', APP_ID], {
+            cwd: ROOT_DIR,
+            env: Object.assign({}, process.env, { OAP_STUB_SDK: '1' }),
+            stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        String(buildOut).split('\n').filter(Boolean).forEach((line) => emitLog('info', 'build: ' + line.trim()));
+    } else {
+        emitLog('info', 'reusing existing dist/' + APP_ID + ' (BENCH_SKIP_BUILD=1)');
+    }
 
     workerProc = fork(path.join(__dirname, 'run-app.js'), [path.join(ROOT_DIR, 'dist', APP_ID), path.join(ROOT_DIR, 'bench', '.data', APP_ID)], {
         env: Object.assign({}, process.env, {
@@ -302,11 +425,13 @@ function launchWorker() {
         if (msg.t === 'status') { latestStatusText = msg.s; pushSse({ t: 'status', s: latestStatusText }); }
         else if (msg.t === 'settings') { latestSettings = msg; pushSse(msg); }
         else if (msg.t === 'telemetry') { latestTelemetry = msg.v; pushSse(msg); }
+        else if (msg.t === 'studio') { latestStudio = msg; pushSse(msg); }
         else if (msg.t === 'log') { emitLog(msg.level || 'info', msg.s); }
     });
     workerProc.on('exit', (code) => {
         emitLog(code ? 'error' : 'info', 'worker exited with code ' + code);
         workerProc = null;
+        pushSse({ t: 'worker', running: false, code });
     });
 }
 
@@ -339,6 +464,35 @@ const httpServer = http.createServer(async (req, res) => {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
         return fs.createReadStream(path.join(__dirname, 'ui.html')).pipe(res);
     }
+    if (req.method === 'GET' && route === '/hd-geometry') {
+        const g = getHdGeometry();
+        if (!g) { res.writeHead(404); return res.end(); }
+        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'public, max-age=300' });
+        return res.end(JSON.stringify(g));
+    }
+    if (req.method === 'GET' && route.indexOf('/hd-asset/') === 0) {
+        const fileName = path.basename(route.slice('/hd-asset/'.length));
+        const m = /^([a-z0-9-]+)\.png$/.exec(fileName);
+        const rel = m ? HD_ASSET_MAP[m[1]] : null;
+        const fullPath = rel ? path.join(HD_ASSETS_DIR, rel) : null;
+        if (fullPath && fs.existsSync(fullPath)) {
+            res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'public, max-age=300' });
+            return fs.createReadStream(fullPath).pipe(res);
+        }
+        res.writeHead(404);
+        return res.end();
+    }
+    if (req.method === 'GET' && route.indexOf('/studio-asset/') === 0) {
+        const fileName = path.basename(route.slice('/studio-asset/'.length));
+        const m = /^([a-z0-9]+)\.png$/.exec(fileName);
+        const png = m ? getStudioAssetPng(m[1]) : null;
+        if (png) {
+            res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'public, max-age=300' });
+            return res.end(png);
+        }
+        res.writeHead(404);
+        return res.end();
+    }
     if (req.method === 'GET' && route.indexOf('/assets/') === 0) {
         const fileName = path.basename(route.slice(8));
         const fullPath = path.join(__dirname, 'assets', fileName);
@@ -356,13 +510,19 @@ const httpServer = http.createServer(async (req, res) => {
         res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
         return res.end(JSON.stringify({
             running: Boolean(workerProc),
+            hdAssets: hasHdAssets,
+            photoAssets: hasPhotoAssets,
             status: latestStatusText,
+            controls: controlState,
             telemetry: latestTelemetry,
             protocolErrors: rpcErrorCount,
+            assetCount: activeAssets.size,
             layerCount: activeLayers.size,
             pixelBytes: allocatedBytes(),
             layers: serializeScene(),
+            studioOpen: Boolean(latestStudio && latestStudio.open),
             geometry: visible,
+            wingGeoms: WING_GEOMS,
         }));
     }
     if (req.method === 'GET' && route === '/px') {
@@ -385,24 +545,78 @@ const httpServer = http.createServer(async (req, res) => {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
         eventStreams.add(res);
         req.on('close', () => eventStreams.delete(res));
-        pushSse({ t: 'hello', targets: DISPLAY_TARGETS, geometry: visible }, res);
+        pushSse({ t: 'hello', targets: DISPLAY_TARGETS, geometry: visible, wingGeoms: WING_GEOMS, backend: 'pc_sim_mask', hostMask: 1, hdAssets: hasHdAssets, photoAssets: hasPhotoAssets }, res);
+        pushSse(controlState, res);
         pushSse({ t: 'scene', layers: serializeScene(), pixels: allocatedBytes() }, res);
         pushSse({ t: 'host', host: activeHost, feather: bezelFeatherPx }, res);
         activeLayers.forEach((l) => pushSse({ t: 'px', key: l.key, iw: l.iw, ih: l.ih, x: 0, y: 0, w: l.iw, h: l.ih }, res));
         if (latestSettings) pushSse(latestSettings, res);
         if (latestStatusText) pushSse({ t: 'status', s: latestStatusText }, res);
         if (latestTelemetry) pushSse({ t: 'telemetry', v: latestTelemetry }, res);
+        if (latestStudio) pushSse(latestStudio, res);
         return;
     }
     if (req.method === 'POST' && route === '/signals') {
         const body = await parseJsonBody(req);
-        if (workerProc) workerProc.send({ t: 'signals', mode: body.mode, values: body.values || {} });
+        updateControls(body);
         res.writeHead(204);
         return res.end();
     }
     if (req.method === 'POST' && route === '/setting') {
         const body = await parseJsonBody(req);
-        if (workerProc) workerProc.send({ t: 'set', key: body.key, value: body.value });
+        if (workerProc && body.key) {
+            workerProc.send({ t: 'set', key: body.key, value: body.value });
+        }
+        res.writeHead(204);
+        return res.end();
+    }
+    if (req.method === 'POST' && route === '/lang') {
+        const body = await parseJsonBody(req);
+        const lang = (body.lang === 'en' || body.lang === 'zh-TW') ? body.lang : 'zh-CN';
+        controlState.lang = lang;
+        if (workerProc) workerProc.send({ t: 'set', key: 'uiLanguage', value: lang });
+        pushSse(controlState);
+        res.writeHead(204);
+        return res.end();
+    }
+    if (req.method === 'POST' && route === '/action') {
+        const body = await parseJsonBody(req);
+        if (!workerProc) { res.writeHead(503); return res.end(); }
+        if (body.type === 'bc') {
+            workerProc.send({ t: 'bc' });
+        } else if (body.type === 'call') {
+            controlState.callState = Number(body.state) || 0;
+            workerProc.send({ t: 'call', state: controlState.callState });
+            pushSse(controlState);
+        } else if (body.type === 'driveMode') {
+            controlState.driveMode = String(body.mode || 'comfort');
+            controlState.values.program = (controlState.driveMode === 'sport' || controlState.driveMode === 'sport_plus') ? 'S' : 'D';
+            workerProc.send({ t: 'driveMode', mode: controlState.driveMode });
+            pushSse(controlState);
+        } else if (body.type === 'vehicle') {
+            if (body.kind === 'ice' || body.kind === 'phev' || body.kind === 'bev') {
+                controlState.vehicleKind = body.kind;
+                workerProc.send({ t: 'vehicle', kind: body.kind });
+                pushSse(controlState);
+            }
+        } else if (body.type === 'junction') {
+            controlState.junctionDemo = Boolean(body.active);
+            workerProc.send({ t: 'junction', active: controlState.junctionDemo });
+            pushSse(controlState);
+        } else if (body.type === 'replay') {
+            workerProc.send({ t: 'replay', action: body.action });
+            if (body.action === 'start') {
+                controlState.mode = 'manual';
+                controlState.preset = 'fuel_replay';
+                pushSse(controlState);
+            }
+        }
+        res.writeHead(204);
+        return res.end();
+    }
+    if (req.method === 'POST' && route === '/studio') {
+        const body = await parseJsonBody(req);
+        if (workerProc) workerProc.send(Object.assign({ t: 'studio' }, body));
         res.writeHead(204);
         return res.end();
     }

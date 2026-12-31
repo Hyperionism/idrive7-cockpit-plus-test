@@ -50,6 +50,10 @@ function diagScheme(uriStr) {
     return 'other';
 }
 
+function queryErrorKind(err) {
+    return err && (err.code === 'ETIMEDOUT' || /timed?\s*out/i.test(String(err.message || ''))) ? 'timeout' : 'rpc_error';
+}
+
 function diagMagic(buf) {
     if (!Buffer.isBuffer(buf) || buf.length < 4) return 'none';
     if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'jpeg';
@@ -93,12 +97,12 @@ function sourceLabelForInstance(inst) {
     if (/androidauto|android|aap|projected/i.test(s)) return 'Android Auto';
     if (/bt|bluetooth|a2dp/i.test(s)) return 'Bluetooth';
     if (/usb|ipod|mtp/i.test(s)) return 'USB';
+    if (/online|qq[_ -]?music/i.test(s)) return 'Online';
     if (/music|internal|hdd/i.test(s)) return 'Music';
-    if (/online/i.test(s)) return 'Online';
     return 'Media';
 }
 
-function discoverMediaPlayerInstances(signalsApi) {
+function discoverMediaPlayerInstances(signalsApi, stats) {
     const list = [];
     if (signalsApi && typeof signalsApi.loadConfig === 'function') {
         try {
@@ -120,6 +124,7 @@ function discoverMediaPlayerInstances(signalsApi) {
             }
         } catch (e) { /* fallback below */ }
     }
+    if (stats) stats.found = list.length;
     if (!list.length) return ['CarPlayMedia'];
     const rank = (x) => {
         if (/carplay/i.test(x)) return 0;
@@ -130,6 +135,22 @@ function discoverMediaPlayerInstances(signalsApi) {
         return 5;
     };
     list.sort((a, b) => rank(a) - rank(b));
+    if (list.length > 10) {
+        // Reserve a representative of each known family before filling sibling
+        // slots. Keep the original order for arbitration among selected players.
+        const chosen = [];
+        const families = [];
+        list.forEach(name => {
+            const label = sourceLabelForInstance(name);
+            if (label === 'Media' || families.indexOf(label) >= 0) return;
+            families.push(label);
+            chosen.push(name);
+        });
+        for (let i = 0; i < list.length && chosen.length < 10; i++) {
+            if (chosen.indexOf(list[i]) < 0) chosen.push(list[i]);
+        }
+        return list.filter(name => chosen.indexOf(name) >= 0);
+    }
     return list.slice(0, 10);
 }
 
@@ -1404,6 +1425,22 @@ class MediaTracker {
         }
     }
 
+    getCoverRouteDiag() {
+        const discovery = this._mpDiscovery || {};
+        const requested = discovery.requested || [];
+        const found = discovery.found || 0;
+        const active = this._mpInstances[this._activeMpInst];
+        return {
+            found, omitted: Math.max(0, found - requested.length),
+            requested, ready: this._mpSubs.filter(e => e.sub && e.sub.proxy).map(e => sourceLabelForInstance(e.inst)),
+            hmiReady: Boolean(this._hmiSub && this._hmiSub.proxy),
+            hmiShape: diagRawShape(this.hmiMeta), mpShape: diagRawShape(active && active.meta),
+            active: active ? diagSource(active.source) : 'unknown',
+            epoch: this._sourceEpoch || 0, gen: this._trackGen || 0,
+            rev: this.coverRev || 0, hasCover: Boolean(this.cover),
+        };
+    }
+
     _emitCoverDiag(fields) {
         const f = fields || {};
         if (this.coverQueryStats && (f.ev === 'query' || f.ev === 'refetch_skip' || f.ev === 'file')) {
@@ -1415,11 +1452,13 @@ class MediaTracker {
         if (!_coverDiagProbe) return;
         const instKeys = Object.keys(this._mpInstances || {});
         const mpInsts = [];
-        for (let i = 0; i < instKeys.length && i < 8; i++) mpInsts.push(diagInst(instKeys[i]));
+        for (let i = 0; i < instKeys.length && i < 10; i++) mpInsts.push(diagInst(instKeys[i]));
         const meta = this.hmiMeta || this.mpMeta;
         const payload = {
             ev: String(f.ev || 'query').slice(0, 24),
             mpInsts,
+            epoch: this._sourceEpoch || 0, gen: this._trackGen || 0,
+            family: f.ownerInst ? sourceLabelForInstance(f.ownerInst) : 'none',
             source: diagSource(f.source || this.source),
             ownerInst: diagInst(f.ownerInst !== undefined ? f.ownerInst : this._coverOwnerInst),
             rawShape: f.rawShape || diagRawShape(meta),
@@ -1602,6 +1641,8 @@ class MediaTracker {
         if (/^(BT|BLUETOOTH|A2DP)/.test(hk)) return src === 'BLUETOOTH';
         if (/^(USB|IPOD|MTP)/.test(hk)) return src === 'USB';
         if (/^(ANDROID|AAP|PROJECTED)/.test(hk)) return src === 'ANDROID AUTO';
+        if (/^(ONLINE_MUSIC|ONLINEMUSIC|QQ_MUSIC|QQMUSIC)$/.test(hk)) return src === 'ONLINE';
+        if (/^(INTERNAL_MUSIC|INTERNALMUSIC|HDD)$/.test(hk)) return src === 'MUSIC';
         if (/^(FM|AM|DAB|TUNER|RADIO|HD_RADIO|FM_DAB|SDARS|SXM)/.test(hk)) return false;
         return null;
     }
@@ -1668,17 +1709,7 @@ class MediaTracker {
         const slot = this._pickActiveMp();
         if (!slot || slot.playing !== true || !slot.meta) return false;
         if (!slot.meta.coverFile && !slot.meta.coverKey) return false;
-        const hk = this._hmiSourceKind || '';
-        const src = String(slot.source || '').toUpperCase();
-        if (hk) {
-            // Do not trust a lagging CarPlay/BT MP slot when HMI menu explicitly selected a different source.
-            if (/CARPLAY/.test(hk) && src !== 'CARPLAY') return false;
-            if (/^(BT|BLUETOOTH|A2DP)/.test(hk) && src !== 'BLUETOOTH') return false;
-            if (/^(USB|IPOD|MTP)/.test(hk) && src !== 'USB') return false;
-            if (/^(ANDROID|AAP|PROJECTED)/.test(hk) && src !== 'ANDROID AUTO') return false;
-            if (/^(FM|AM|DAB|TUNER|RADIO|HD_RADIO|FM_DAB|SDARS|SXM)/.test(hk)) return false;
-        }
-        return true;
+        return this._slotMatchesHmiSourceKind(slot) !== false;
     }
 
     _markTrackChanged(reason) {
@@ -2262,9 +2293,9 @@ class MediaTracker {
                     }
                     this._emitCoverDiag({ ev: 'query', ownerInst: '', stage: stageName, result: ok ? 'ok' : 'empty', ms });
                     settleStageChannel(ok ? 'ok' : 'empty');
-                }).catch(() => {
+                }).catch((err) => {
                     this._hmiQueryInFlight = false;
-                    this._emitCoverDiag({ ev: 'query', ownerInst: '', stage: stageName, result: 'err', ms: Date.now() - h0 });
+                    this._emitCoverDiag({ ev: 'query', ownerInst: '', stage: stageName, result: 'err', rejectReason: queryErrorKind(err), ms: Date.now() - h0 });
                     settleStageChannel('incomplete');
                 });
             }
@@ -2351,9 +2382,9 @@ class MediaTracker {
                             });
                             settleStageChannel('empty');
                         }
-                    }).catch(() => {
+                    }).catch((err) => {
                         this._mpQueryInFlight[reqInst] = false;
-                        this._emitCoverDiag({ ev: 'query', ownerInst: reqInst, stage: stageName, result: 'err', ms: Date.now() - m0 });
+                        this._emitCoverDiag({ ev: 'query', ownerInst: reqInst, stage: stageName, result: 'err', rejectReason: queryErrorKind(err), ms: Date.now() - m0 });
                         settleStageChannel('incomplete');
                     });
                 }
@@ -2793,6 +2824,7 @@ class MediaTracker {
                 this._clearNextDecode('stale_gen');
             }
         }
+        if (_coverDiagProbe && nextKind !== prevKind) this._emitCoverDiag({ ev: 'source_change' });
         if (this._isTunerSource() && this._tunerCoverBuf && !this.mpPlaying) {
             this._applyCoverBytes('tuner:' + this._tunerCoverKey, this._tunerCoverBuf, false);
         }
@@ -3366,6 +3398,11 @@ class MediaTracker {
         const now = typeof nowMs === 'number' ? nowMs : Date.now();
         const parsed = parseMediaPlayerMetadata(v);
         const slot = this._getMpSlot(instName);
+        if (_coverDiagProbe) this._emitCoverDiag({
+            ev: 'mp_input', ownerInst: slot.inst, source: slot.source, rawShape: diagRawShape(parsed),
+            scheme: diagScheme(parsed && parsed.coverFile), magic: diagMagic(parsed && parsed.coverBytes),
+            hasBuf: Boolean(parsed && parsed.coverBytes && parsed.coverBytes.length),
+        });
         if (!parsed) {
             this._cancelPendingDecodeForInst(slot.inst);
             slot.meta = null;
@@ -3559,6 +3596,7 @@ class MediaTracker {
         if (!this._bcDiag) this._bcDiag = [];
         this._bcDiag.push(entry);
         if (this._bcDiag.length > 40) this._bcDiag.shift();
+        if (this.onBcEvent) this.onBcEvent(entry);
     }
 
     getBcDiag() {
@@ -3997,7 +4035,9 @@ class MediaTracker {
             });
         } catch (e) { /* optional */ }
 
-        const mpInsts = discoverMediaPlayerInstances(ctx.signals);
+        this._mpDiscovery = {};
+        const mpInsts = discoverMediaPlayerInstances(ctx.signals, this._mpDiscovery);
+        this._mpDiscovery.requested = mpInsts.map(sourceLabelForInstance);
         for (let i = 0; i < mpInsts.length; i++) {
             const inst = mpInsts[i];
             try {

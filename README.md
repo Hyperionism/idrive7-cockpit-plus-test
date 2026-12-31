@@ -6,7 +6,7 @@
 
 **将 CarPlay / Android Auto 导航地图、实景路口与常用车况信息整合到原车全液晶仪表与抬头显示**
 
-[![Version](https://img.shields.io/badge/version-v0.10.12-2b7fff?style=flat-square)](docs/releases/v0.10.12.md)
+[![Version](https://img.shields.io/badge/version-v0.10.13-2b7fff?style=flat-square)](docs/releases/v0.10.13.md)
 [![Platform](https://img.shields.io/badge/BMW%20iDrive%207-MGU%20%7C%20KOMBI4%20%7C%20HUD-1e293b?style=flat-square)](#适用范围与前提)
 [![Steering](https://img.shields.io/badge/车型-左舵%20%2F%20右舵通用-1e293b?style=flat-square)](#适用范围与前提)
 [![License](https://img.shields.io/badge/license-GPL--3.0-475569?style=flat-square)](LICENSE)
@@ -94,7 +94,7 @@
 
 - **适用车机**：BMW iDrive 7（MGU 主机，KOMBI4 全液晶仪表），左舵与右舵车型通用。
 - **前置环境**：车机已安装并可正常打开 **MGU Store**（需 **`mgu-deploy >= 0.7.0`**）。
-- **版本说明**：本说明按最新测试候选版 **`v0.10.12`** 编写；主软件源为正式仓，测试仓说明见下方提示。
+- **版本说明**：本说明按最新测试候选版 **`v0.10.13`** 编写；主软件源为正式仓，测试仓说明见下方提示。
 
 ---
 
@@ -111,7 +111,7 @@
    Hyperionism/idrive7-cockpit-plus
    ```
    > 测试版说明：如希望抢先体验后续测试候选版并愿意协助反馈实车日志，可在 Sources 中改用测试仓库源 `Hyperionism/idrive7-cockpit-plus-test`（请勿与正式源同时启用）。
-4. 刷新列表后安装 **`Cockpit+`（`id7_cockpit_plus`）**（会自动按依赖安装 `cluster-render`、`waze-on-cluster` 与 `cockpit-fullview`），随后安装 **`地图仪表盘显示`（`robertn_waze_cluster`）**。
+4. 刷新列表后安装 **`Cockpit+`（`id7_cockpit_plus`）**（会自动按依赖安装 `cluster-render`、`waze-on-cluster` 与 `cockpit-fullview`），随后安装**同一软件源**的 **`地图仪表盘显示`（`robertn_waze_cluster`）**。更新时也请单独核对这个应用的来源和配套版本。
 5. 长按中控音量旋钮约 **30 秒**，等待 iDrive 主机完成一次完整重启。
 
 ### 首次配置（请在停车状态下操作）
@@ -124,8 +124,8 @@
 
 - **切勿卸载 `mgu-store` 和 `mgu-deploy`**：这是车机应用商店与安装器的基础组件，卸载后将失去商店入口，需要通过电脑 SSH 或 USB 重新恢复。
 - **避免与同类增强插件同时使用**：请勿同时安装其他仪表或 HUD 地图覆盖、卡片增强类插件。多个工具共用同一显示槽位时，可能引起画面残影、闪烁或显示冲突。
-- **不要混装跨版本组件**：更新应用时请同步更新配套组件。当前 `v0.10.12` 对应的版本为 `cockpit-fullview 1.2.25`、`waze-on-cluster 2.9.19`、`cluster-render 2.9.14`。
-- **旧版（`v0.9.x`）升级提示**：请确认车机已安装 **`mgu-deploy >= 0.7.0`**，仅保留单一包含同名组件的软件源，停车状态下同步更新四件套（`cluster-render 2.9.14`、`waze-on-cluster 2.9.19`、`cockpit-fullview 1.2.25`、`id7_cockpit_plus 0.10.12`），完成后长按中控音量旋钮约 **30 秒**重启主机；档位数字显示（`gearDisplay`）与刹车提示（`brakeIndicator`）默认保持关闭。
+- **不要混装跨版本组件**：更新应用时请同步更新配套组件。当前 `v0.10.13` 对应的版本为 `cockpit-fullview 1.2.26`、`waze-on-cluster 2.9.20`、`cluster-render 2.9.14`。
+- **旧版（`v0.9.x`）升级提示**：请确认车机已安装 **`mgu-deploy >= 0.7.0`**，仅保留单一包含同名组件的软件源，停车状态下同步更新四件套（`cluster-render 2.9.14`、`waze-on-cluster 2.9.20`、`cockpit-fullview 1.2.26`、`id7_cockpit_plus 0.10.13`），完成后长按中控音量旋钮约 **30 秒**重启主机；档位数字显示（`gearDisplay`）与刹车提示（`brakeIndicator`）默认保持关闭。
 - **行车安全**：涉及地图模式切换、组件位置微调、HUD 标定与日志导出等操作，请在停车状态下进行。
 - **更新前做好备份**：如自定义了大量坐标或阈值，建议在升级前记录或备份配置。
 - **开源免费与第三方交易提示**：本项目完全免费开源，自愿捐赠不影响任何功能；如通过第三方商家付费购买或安装，相关费用及售后由其自行处理，作者不提供额外商业售后承诺。
@@ -134,7 +134,7 @@
 
 ## 当前版本已知问题与验证状态
 
-以下内容基于 **`v0.10.12`**（配套 `cockpit-fullview 1.2.25`、`waze-on-cluster 2.9.19`、`cluster-render 2.9.14`）的实际记录整理，明确区分本地模拟与实车确认状态。详细变更记录见 [v0.10.12 发布说明](docs/releases/v0.10.12.md)。
+以下内容基于 **`v0.10.13`**（配套 `cockpit-fullview 1.2.26`、`waze-on-cluster 2.9.20`、`cluster-render 2.9.14`）的候选代码及历史测试记录整理，明确区分本地模拟与实车确认状态。详细变更记录见 [v0.10.13 发布说明](docs/releases/v0.10.13.md)。
 
 | 项目 | 状态 | 说明与建议 |
 | :--- | :--- | :--- |
@@ -178,7 +178,7 @@
    - 在「地图与导航」开启「M 仪表盘适配」。普通非 M 表盘保持关闭即可。
    - 进入「暂停仪表投屏」，只勾选本车会出现大括号的驾驶模式（SPORT、SPORT+、COMFORT+、ECO PRO）。从不出现大括号可以全部不选。此设置独立于 M 适配。
    - 进入所选模式后，仪表地图和全部自绘内容暂停，包括 BC、水温、ETA。HUD 按自身设置运行。切到未选模式后稍候片刻，原自绘 BC 页面会恢复。
-   - 旧版运动暂停开启时，升级保留 SPORT 和 SPORT+。旧版仅让出面板的设置另行保留。原大括号布局改用普通 M，升级后请按实际需要勾选暂停模式。
+   - 旧版运动暂停开启时，升级保留 SPORT 和 SPORT+。旧版仅让出面板的设置另行保留。升级保留已保存的 M 开关。只有旧布局标记时默认关闭，请逐个驾驶员核对。
    - 仪表可能先于驾驶模式信号切换。若仍有黑块，请在停车后记录切换前后的模式、拍照并导出诊断日志。
 3. 若问题依旧，可临时在菜单中切换为「中央小地图」或「原厂地图」模式并导出全量诊断日志（附仪表照片）反馈。
 </details>
@@ -212,15 +212,15 @@
 <details>
 <summary><b>展开查看组件版本、技术结构与本地构建命令</b></summary>
 
-### 配套组件与版本（`v0.10.12`）
+### 配套组件与版本（`v0.10.13`）
 
 | 组件名 | 类型 | 版本 | 职责 |
 | :--- | :--- | :--- | :--- |
-| **`id7_cockpit_plus`** | 应用 | `0.10.12` | 主程序：仪表与 HUD 渲染、图形化菜单、媒体/导航/车况逻辑、中繁英三语与扫码入口 |
-| **`cockpit-fullview`** | 工具 | `1.2.25` | 槽位配置维护，内含按需 C++ 中控视觉服务（`cockpit-cid-vision`，含 `stb_image` 封面解码卸载）、高德原厂车道注入（`cockpit-lane-inject`）、手机标定页面与日志导出服务 |
-| **`waze-on-cluster`** | 工具 | `2.9.19` | FullView CarPlay / Android Auto 视频解码（`1632×720`、`0x100` 原生小地图适度放大裁切、HUD v2 可调缩放 `1.0–1.5×` 与视觉纯净度 v5.1） |
+| **`id7_cockpit_plus`** | 应用 | `0.10.13` | 主程序：仪表与 HUD 渲染、图形化菜单、媒体/导航/车况逻辑、中繁英三语与扫码入口 |
+| **`cockpit-fullview`** | 工具 | `1.2.26` | 槽位配置维护，内含按需 C++ 中控视觉服务（`cockpit-cid-vision`，含 `stb_image` 封面解码卸载）、高德原厂车道注入（`cockpit-lane-inject`）、手机标定页面与日志导出服务 |
+| **`waze-on-cluster`** | 工具 | `2.9.20` | FullView CarPlay / Android Auto 视频解码（`1632×720`、`0x100` 原生小地图适度放大裁切、HUD v2 可调缩放 `1.0–1.5×` 与视觉纯净度 v5.1） |
 | **`cluster-render`** | 工具 | `2.9.14` | RAMSES 19 + Dcsm2 仪表/HUD 合成器，支持 `host_layers`、原生 GPU 文本层、透明度羽化遮罩与移动地图打包优化（`UW-017`） |
-| **`robertn_waze_cluster`** | 应用 | `0.7.1` | 地图仪表盘显示（*Maps on cluster*）车机控制界面（识别 `1632×720` 全屏补丁状态） |
+| **`robertn_waze_cluster`** | 应用 | `2.9.0` | 地图仪表盘显示（*Maps on cluster*）车机控制界面（识别 `1632×720` 全屏补丁状态） |
 
 ### 运行约束
 

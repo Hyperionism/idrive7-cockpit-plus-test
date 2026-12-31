@@ -29,11 +29,22 @@ function extractProfileId(v) {
     return PROFILE_ID_RE.test(s) ? s : null;
 }
 
+// The retired layout hint was never proof of an explicit M switch choice.
+// Snapshots do not get the schema defaults that Settings gets at boot.
+function migrateMClusterMode(values) {
+    if (!values || typeof values !== 'object' || Array.isArray(values)) return false;
+    const legacy = Object.prototype.hasOwnProperty.call(values, 'clusterProfile');
+    if (legacy) delete values.clusterProfile;
+    if (typeof values.mClusterMode === 'boolean') return legacy;
+    values.mClusterMode = false;
+    return true;
+}
+
 // Driver profiles are applied after boot and can still contain v0.9.49 keys.
 function migrateLaneSettings(values, opts) {
     if (!values || typeof values !== 'object') return false;
     const o = opts || {};
-    let changed = false;
+    let changed = migrateMClusterMode(values);
     const mode=values.cidLaneMode;
     const legacy=mode!==undefined || values.hudNativeLaneStyle!==undefined;
     if (mode==='hud' || mode==='off') values.amapLaneOutput='off';
@@ -41,11 +52,6 @@ function migrateLaneSettings(values, opts) {
     delete values.cidLaneMode;
     delete values.hudNativeLaneStyle;
     if (legacy) changed = true;
-    // Migrate explicit legacy clusterProfile='m_compat' to explicit mClusterMode toggle (never infer from BEV).
-    if (values.clusterProfile === 'm_compat' && values.mClusterMode === undefined) {
-        values.mClusterMode = true;
-        changed = true;
-    }
     // One-time migration from legacy mClusterYieldSM=true to mClusterSportPolicy='yield_panel'.
     // Note: Settings constructor pre-fills schema defaults before Object.assign(rawFile), so callers
     // loading settings.json pass opts.rawHasMClusterPolicy to distinguish real upgrades from explicit choices.
@@ -132,6 +138,8 @@ class DriverProfileStore {
         this._loadDisk();
         if (!this.store.shared && this.settings && this.settings.values) {
             this.store.shared = clonePlainSettings(this.settings.values);
+            // settings.json may be the last driver's private snapshot.
+            if (this.settings.values.driverProfileOwn === true) this.store.shared.mClusterMode = false;
         }
     }
 
@@ -145,6 +153,13 @@ class DriverProfileStore {
                     shared: (raw.shared && typeof raw.shared === 'object') ? raw.shared : null,
                     profiles: (raw.profiles && typeof raw.profiles === 'object') ? raw.profiles : {},
                 };
+                // Clean inactive drivers too, using the existing debounced atomic save.
+                let changed = migrateMClusterMode(this.store.shared);
+                for (const id of Object.keys(this.store.profiles)) {
+                    const rec = this.store.profiles[id];
+                    if (rec && migrateMClusterMode(rec.values)) changed = true;
+                }
+                if (changed) this._scheduleSaveDisk();
             }
         } catch (e) { /* ignore corrupt or missing file */ }
     }
@@ -221,6 +236,7 @@ class DriverProfileStore {
         }
         this._applying = true;
         try {
+            delete this.settings.values.clusterProfile;
             const schema = Array.isArray(this.settings.schema) ? this.settings.schema : [];
             const keys = schema.length ? schema.map((it) => it.key) : Object.keys(vals);
             for (let i = 0; i < keys.length; i++) {

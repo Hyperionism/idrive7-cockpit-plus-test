@@ -1,211 +1,1133 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>Cockpit+ (idrive7-cockpit-plus) bench simulator</title>
+<title>Cockpit+ PC Simulator</title>
 <style>
   :root {
-    --bg: #0a0d14;
-    --panel: #111824;
-    --border: #233146;
-    --text: #dce5f2;
-    --muted: #8496ad;
+    --bg: #080c13;
+    --panel: #0f1622;
+    --panel2: #0b111b;
+    --border: #213044;
+    --border-hi: #355070;
+    --text: #e2ebf6;
+    --muted: #8aa0ba;
     --cyan: #38c7ff;
     --amber: #f59e0b;
     --green: #2ee68a;
+    --red: #f87171;
   }
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    padding: 14px 18px 28px;
+    padding: 12px 16px 28px;
     background: var(--bg);
     color: var(--text);
-    font: 13px/1.42 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font: 12.5px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", Roboto, sans-serif;
   }
-  h1 { margin: 0 0 4px; font-size: 16px; font-weight: 600; letter-spacing: 0.2px; }
-  .sub { color: var(--muted); font-size: 12px; margin-bottom: 12px; }
+  .wrap { max-width: 1480px; margin: 0 auto; display: flex; flex-direction: column; gap: 10px; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; }
+  h1 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: 0.2px; }
+  .sub { color: var(--muted); font-size: 11.5px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 9px; border-radius: 99px; font-size: 11px;
+    border: 1px solid var(--border-hi); background: #0c1420; color: var(--cyan);
+    white-space: nowrap;
+  }
+  .pill.warn { color: var(--amber); border-color: #6b4c14; }
+  .pill.ok { color: var(--green); border-color: #1c5b3b; }
+  .pill.err { color: var(--red); border-color: #6b2525; }
   .toolbar {
-    display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center;
+    display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center;
     background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
-    padding: 9px 12px; margin-bottom: 12px;
+    padding: 8px 12px;
   }
   .toolbar label { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--text); cursor: pointer; }
-  select, input[type="number"] {
-    background: #0b111b; color: var(--text); border: 1px solid var(--border);
+  select, input[type="search"], input[type="number"] {
+    background: #0a1019; color: var(--text); border: 1px solid var(--border-hi);
     border-radius: 6px; padding: 3px 7px; font-size: 12px;
   }
-  .presets { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
   button {
-    background: #172132; color: var(--text); border: 1px solid #2b3c55;
-    border-radius: 7px; padding: 5px 10px; font-size: 12px; cursor: pointer;
+    background: #162235; color: var(--text); border: 1px solid #2b3f5c;
+    border-radius: 7px; padding: 4px 10px; font-size: 12px; cursor: pointer;
     transition: background .12s, border-color .12s;
   }
-  button:hover { background: #1f2e45; border-color: #46628a; }
-  button.active { background: #12314a; border-color: var(--cyan); color: #fff; }
-  .grid { display: grid; grid-template-columns: 1fr; gap: 12px; max-width: 1120px; }
+  button:hover { background: #20314b; border-color: #4a6b96; }
+  button.active { background: #103552; border-color: var(--cyan); color: #fff; }
+  button.primary { background: #0e3a59; border-color: #2f8ec7; color: #e8f7ff; }
+  .seg { display: inline-flex; border: 1px solid var(--border-hi); border-radius: 7px; overflow: hidden; }
+  .seg button { border: 0; border-radius: 0; border-right: 1px solid var(--border); padding: 4px 9px; }
+  .seg button:last-child { border-right: 0; }
   .card {
     background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
   }
-  .card-hd { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; font-size: 12px; color: var(--muted); }
-  .card-hd strong { color: var(--text); font-size: 13px; }
-  .canvas-wrap { background: #04070c; border-radius: 8px; overflow: hidden; border: 1px solid #1a2434; }
-  canvas#panel { display: block; width: 100%; max-width: 960px; aspect-ratio: 1920 / 720; height: auto; }
-  canvas#hud { display: block; width: 100%; max-width: 480px; aspect-ratio: 800 / 480; height: auto; }
-  .two-col { display: grid; grid-template-columns: minmax(320px, 480px) 1fr; gap: 12px; align-items: start; }
-  @media (max-width: 900px) { .two-col { grid-template-columns: 1fr; } }
-  .controls-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 7px 10px; }
-  .ctrl { display: flex; flex-direction: column; gap: 2px; font-size: 11px; color: var(--muted); }
-  .ctrl-row { display: flex; align-items: center; gap: 6px; }
-  .ctrl input[type="range"] { width: 100%; margin: 0; accent-color: var(--cyan); }
-  .pill { display: inline-block; padding: 1px 7px; border-radius: 99px; font-size: 11px; border: 1px solid var(--border); background: #0c131e; color: var(--cyan); }
-  .settings-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; }
-  .setting-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px; background: #0c121c; border: 1px solid #1b2638; border-radius: 7px; padding: 5px 8px; }
-  pre#log {
-    margin: 0; max-height: 150px; overflow: auto; background: #06090f; border-radius: 6px;
-    padding: 8px; font: 11px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace; color: #9cb0c9;
+  .card-hd {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px;
+    margin-bottom: 8px; font-size: 12px; color: var(--muted);
   }
+  .card-hd strong { color: var(--text); font-size: 13px; }
+  .canvas-wrap {
+    background: #04070c; border-radius: 8px; overflow: hidden; border: 1px solid #1a2638;
+    position: relative;
+  }
+  canvas#panel { display: block; width: 100%; aspect-ratio: 1920 / 720; height: auto; }
+  canvas#hud { display: block; width: 100%; aspect-ratio: 800 / 480; height: auto; }
+  canvas#cid { display: block; width: 100%; aspect-ratio: 1600 / 520; height: auto; cursor: pointer; outline: none; }
+  canvas#cid:focus { box-shadow: inset 0 0 0 2px var(--cyan); }
+  .two-col { display: grid; grid-template-columns: minmax(340px, 500px) 1fr; gap: 10px; align-items: stretch; }
+  @media (max-width: 1080px) { .two-col { grid-template-columns: 1fr; } }
+  .cid-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; margin-top: 8px; }
+  .cid-knob { display: flex; flex-wrap: wrap; gap: 5px; }
+  .hud-opts { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 7px; font-size: 11.5px; color: var(--muted); }
+  .hud-opts label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; color: var(--text); }
+  .row-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .replay-bar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    background: var(--panel2); border: 1px solid #1b283b; border-radius: 8px;
+    padding: 7px 10px; margin-top: 8px;
+  }
+  .replay-prog { flex: 1; min-width: 120px; height: 6px; border-radius: 99px; background: #182334; overflow: hidden; }
+  .replay-prog > i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, #38c7ff, #f59e0b); transition: width .12s linear; }
+  .controls-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); gap: 7px 12px; }
+  .ctrl { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; color: var(--muted); }
+  .ctrl strong { color: var(--text); }
+  .ctrl input[type="range"] { width: 100%; margin: 0; accent-color: var(--cyan); }
+  .ctrl-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .settings-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(235px, 1fr)); gap: 7px; max-height: 360px; overflow: auto; }
+  .setting-item {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    font-size: 11.5px; background: var(--panel2); border: 1px solid #1b2638;
+    border-radius: 7px; padding: 5px 8px;
+  }
+  .setting-item select { max-width: 132px; }
+  .layer-table { width: 100%; border-collapse: collapse; font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; margin-bottom: 8px; }
+  .layer-table th, .layer-table td { text-align: left; padding: 3px 6px; border-bottom: 1px solid #192536; }
+  .layer-table th { color: var(--muted); font-weight: 600; }
+  pre#log {
+    margin: 0; max-height: 160px; overflow: auto; background: #06090f; border-radius: 6px;
+    padding: 8px; font: 11px/1.38 ui-monospace, SFMono-Regular, Menlo, monospace; color: #9cb0c9;
+    border: 1px solid #172233;
+  }
+  details > summary { cursor: pointer; font-weight: 600; color: var(--text); font-size: 12.5px; user-select: none; }
+  details[open] > summary { margin-bottom: 8px; }
 </style>
 </head>
 <body>
-  <h1>Cockpit+ · BMW G20 330i (KOMBI4 + HUD) 本地实时预览台</h1>
-  <div class="sub">1920&times;720 G20 330i B48 纯燃油（公制 km/h · L/100km · °C · bar）全屏导航 + 800&times;480 HUD 合成模拟器</div>
+<div class="wrap">
+  <header>
+    <div>
+      <h1 id="hdrTitle">Cockpit+ · PC 浏览器实时预览台</h1>
+      <div class="sub" id="hdrSub">1920×720 原生分层高清表盘（动态指针 · 0x100 精确开口合成）· 800×480 纯净 HUD · 1600×520 中控图形化菜单</div>
+    </div>
+    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+      <span class="pill ok" id="hdPill">HD 1920×720</span>
+      <span class="pill warn" id="capPill">PC 模拟掩膜 · 非车机 GPU</span>
+      <span class="pill" id="statPill">连接中...</span>
+    </div>
+  </header>
 
   <div class="toolbar">
-    <label><input type="checkbox" id="carView" checked> 显示实车表圈框架</label>
-    <label>仪表底图:
+    <label><span data-i18n="langLbl">语言</span>:
+      <select id="langSel">
+        <option value="zh-CN">简体中文</option>
+        <option value="zh-TW">繁體中文</option>
+        <option value="en">English</option>
+      </select>
+    </label>
+    <div class="seg" id="vehicleSeg">
+      <button data-veh="ice" class="active">ICE 330i</button>
+      <button data-veh="phev">PHEV 530e</button>
+      <button data-veh="bev">BEV i4</button>
+    </div>
+    <div class="seg" id="unitSeg">
+      <button data-unit="metric" class="active" data-i18n="uMetric">公制</button>
+      <button data-unit="us" data-i18n="uUs">美制</button>
+      <button data-unit="uk" data-i18n="uUk">英制</button>
+    </div>
+    <div class="seg" id="hostModeSeg">
+      <button data-host="fullview_dials" data-i18n="modeFull">全屏 FullView</button>
+      <button data-host="center_panel" data-i18n="modeCenter">居中 Center</button>
+      <button data-host="native" data-i18n="modeNative">纯原厂 Native</button>
+    </div>
+    <label><span data-i18n="backdropLbl">表盘</span>:
       <select id="clusterStyle">
-        <option value="alpina" selected>G20 330i 阿尔宾娜 KOMBI4 (FullView 1632×720)</option>
-        <option value="media">对比：530e 混动实拍 + 媒体封面</option>
-        <option value="edrive">对比：530e 混动实拍 + eDrive</option>
-        <option value="autohold">对比：530e 公制实拍 + AUTO H</option>
-        <option value="telltales">对比：530e 警示灯实拍</option>
+        <option value="cal260" selected data-opt="cal260">G20 260 标定矢量 (1:1 实车内腔)</option>
+        <option value="cal330" data-opt="cal330">M 330 标定矢量 (1:1 实车内腔)</option>
+        <option value="hd260" data-opt="hd260">T095-v2 艺术参考 (260 HD)</option>
+        <option value="hd330" data-opt="hd330">T095-v2 艺术参考 (330 HD)</option>
+        <option value="codex260_low" data-opt="codex260_low">Studio 缩略图 (676×254 放大)</option>
+        <option value="media" data-opt="media">530e 实拍 · 媒体</option>
+        <option value="edrive" data-opt="edrive">530e 实拍 · eDrive</option>
       </select>
     </label>
-    <label>Map Source:
-      <select id="mapSource">
-        <option value="carplay" selected>CarPlay / 全屏地图 (waze-on-cluster)</option>
-        <option value="bmw">BMW 原车地图背景</option>
-      </select>
-    </label>
-    <label title="Preview overlap if BMW's optional secondary km/h box is left enabled"><input type="checkbox" id="bmwSecondSpeed"> BMW Second Speed (km/h)</label>
-    <label><input type="checkbox" id="showGuides"> Keep-out &amp; Layer Guides</label>
-    <span class="pill" id="statPill">connecting...</span>
+    <label><input type="checkbox" id="carView" checked><span data-i18n="showBezel">显示表盘</span></label>
+    <label><input type="checkbox" id="showGuides"><span data-i18n="showGuides">避让与图层框</span></label>
+    <label><input type="checkbox" id="bmwSecondSpeed"><span data-i18n="secSpeed">原车副车速</span></label>
   </div>
 
-  <div class="presets" id="presets"></div>
+  <!-- Instrument Cluster -->
+  <div class="card">
+    <div class="card-hd">
+      <strong data-i18n="panelTitle">仪表盘 (1920 × 720 · 0x203 + 0x100 精确开口合成)</strong>
+      <span id="panelMeta">—</span>
+    </div>
+    <div class="canvas-wrap">
+      <canvas id="panel" width="1920" height="720"></canvas>
+    </div>
+  </div>
 
-  <div class="grid">
+  <!-- HUD + Live Interactive CID Studio Menu -->
+  <div class="two-col">
     <div class="card">
       <div class="card-hd">
-        <strong>Instrument Cluster (1920 &times; 720)</strong>
-        <span id="panelMeta">—</span>
+        <strong data-i18n="hudTitle">抬头显示 HUD (800 × 480)</strong>
+        <span id="hudMeta">—</span>
       </div>
       <div class="canvas-wrap">
-        <canvas id="panel" width="1920" height="720"></canvas>
+        <canvas id="hud" width="800" height="480"></canvas>
+      </div>
+      <div class="hud-opts">
+        <label><span data-i18n="hudBgLbl">背景</span>:
+          <select id="hudBgMode">
+            <option value="clean_night" selected data-opt="hudCleanNight">纯净夜路（无假箭头）</option>
+            <option value="codex_hud" data-opt="hudCodex">Codex 预览底图 (320×128 放大)</option>
+            <option value="black" data-opt="hudBlack">纯黑透明</option>
+          </select>
+        </label>
+        <label><input type="checkbox" id="hudOemSpeed" checked><span data-i18n="hudOemSpd">原厂车速/限速参考</span></label>
+        <label><input type="checkbox" id="hudOemTurn"><span data-i18n="hudOemTurn">原厂转向参考</span></label>
+        <label><input type="checkbox" id="hudShowMapSim" checked><span data-i18n="hudMapSim">WOC 地图窗示意</span></label>
       </div>
     </div>
 
-    <div class="two-col">
-      <div class="card">
+    <div class="card" style="display:flex;flex-direction:column;justify-content:space-between">
+      <div>
         <div class="card-hd">
-          <strong>Windshield HUD (800 &times; 480)</strong>
-          <span id="hudMeta">—</span>
+          <strong data-i18n="cidTitle">中控菜单模拟 (CID Studio · 1600 × 520 实时交互)</strong>
+          <span id="cidMeta">—</span>
         </div>
         <div class="canvas-wrap">
-          <canvas id="hud" width="800" height="480"></canvas>
+          <canvas id="cid" width="1600" height="520" tabindex="0"></canvas>
         </div>
       </div>
-
-      <div class="card">
-        <div class="card-hd">
-          <strong>Manual Signal Bench</strong>
-          <span id="telemSummary">demo loop</span>
+      <div class="cid-bar">
+        <div class="cid-knob">
+          <button id="btnStPrev" data-i18n="stPrev">◀ 上一项</button>
+          <button id="btnStNext" data-i18n="stNext">▶ 下一项</button>
+          <button id="btnStOk" class="primary" data-i18n="stOk">● 确认</button>
+          <button id="btnStBack" data-i18n="stBack">↩ 返回</button>
+          <button id="btnStToggle" data-i18n="stToggle">打开/收起</button>
         </div>
-        <div class="controls-grid" id="manualControls"></div>
+        <div style="display:flex;gap:8px;align-items:center;font-size:11.5px;color:var(--muted)">
+          <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer"><input type="checkbox" id="cidShowHits"><span data-i18n="cidHits">热区框</span></label>
+          <span data-i18n="cidTip">可直点菜单或用方向键/Enter/Esc</span>
+        </div>
       </div>
-    </div>
-
-    <div class="card">
-      <div class="card-hd">
-        <strong>Live App Settings (iDrive UI Schema)</strong>
-        <span>instant IPC push</span>
-      </div>
-      <div class="settings-grid" id="settingsBox"></div>
-    </div>
-
-    <div class="card">
-      <div class="card-hd">
-        <strong>App Status &amp; Scene Layers</strong>
-        <span id="sceneMeta">—</span>
-      </div>
-      <pre id="log"></pre>
     </div>
   </div>
+
+  <!-- Scenarios, Quick Events & Fuel Replay -->
+  <div class="card">
+    <div class="card-hd">
+      <strong data-i18n="scenTitle">场景预设与快捷交互</strong>
+      <span id="telemSummary">—</span>
+    </div>
+    <div class="row-actions" id="presets"></div>
+    <div class="row-actions" style="margin-top:8px">
+      <button id="btnBc" class="primary" data-i18n="btnBc">按一下 BC 键 (切右翼)</button>
+      <div class="seg" id="driveModeSeg">
+        <button data-dm="eco_pro">ECO PRO</button>
+        <button data-dm="comfort" class="active">Comfort</button>
+        <button data-dm="comfort_plus">Comfort+</button>
+        <button data-dm="sport">Sport</button>
+        <button data-dm="sport_plus">Sport+</button>
+      </div>
+      <div class="seg" id="callSeg">
+        <button data-call="0" class="active" data-i18n="callOff">无来电</button>
+        <button data-call="1" data-i18n="callRing">来电振铃</button>
+        <button data-call="2" data-i18n="callOn">通话中</button>
+      </div>
+      <button id="btnJunc" data-i18n="btnJunc">高速出口/路口触发</button>
+      <button id="btnMMode" data-i18n="btnMMode">M 仪表适配</button>
+    </div>
+    <div class="replay-bar">
+      <strong style="font-size:12px" data-i18n="replayLbl">油耗回放 (C067 · 8→14→抖动→收油)</strong>
+      <button id="btnRepStart" class="primary" data-i18n="repStart">开始</button>
+      <button id="btnRepPause" data-i18n="repPause">暂停</button>
+      <button id="btnRepReset" data-i18n="repReset">重置</button>
+      <div class="replay-prog"><i id="repBar"></i></div>
+      <span class="pill" id="repInfo">—</span>
+    </div>
+  </div>
+
+  <!-- Manual Sliders -->
+  <div class="card">
+    <div class="card-hd">
+      <strong data-i18n="manualTitle">手动信号台（单字段同步，多标签实时一致）</strong>
+      <span id="unitSummary">—</span>
+    </div>
+    <div class="controls-grid" id="manualControls"></div>
+  </div>
+
+  <!-- Live Settings -->
+  <div class="card">
+    <details>
+      <summary><span data-i18n="settingsTitle">全部应用设置 (iDrive Schema · 即时推送)</span></summary>
+      <div style="margin-bottom:8px;display:flex;gap:8px;align-items:center">
+        <input type="search" id="settingFilter" placeholder="Filter..." style="min-width:220px">
+        <span id="settingCount" style="color:var(--muted);font-size:11.5px"></span>
+      </div>
+      <div class="settings-grid" id="settingsBox"></div>
+    </details>
+  </div>
+
+  <!-- Status, Layer Inspector & Log -->
+  <div class="card">
+    <details open>
+      <summary><span data-i18n="diagTitle">图层检查器与运行日志</span> <span id="sceneMeta" style="color:var(--muted);font-weight:400;margin-left:8px">—</span></summary>
+      <table class="layer-table">
+        <thead><tr><th>Target</th><th>Ref</th><th>Kind</th><th>z</th><th>Rect (x,y w×h)</th><th>Image</th><th>Vis</th></tr></thead>
+        <tbody id="layerRows"></tbody>
+      </table>
+      <pre id="log"></pre>
+    </details>
+  </div>
+</div>
 
 <script>
 'use strict';
+
+// Language switching UX inspired by PR #52 (scottminor-pt); expanded to zh-CN / zh-TW / en.
+const I18N = {
+  'zh-CN': {
+    hdrTitle: 'Cockpit+ · PC 浏览器实时预览台',
+    hdrSub: '1920×720 原生分层高清表盘（动态指针 · 0x100 精确开口合成）· 800×480 纯净 HUD · 1600×520 中控图形化菜单',
+    capText: 'PC 模拟掩膜 · 非车机 GPU',
+    langLbl: '语言', backdropLbl: '表盘',
+    uMetric: '公制', uUs: '美制', uUk: '英制',
+    modeFull: '全屏 FullView', modeCenter: '居中 Center', modeNative: '纯原厂 Native',
+    showBezel: '显示表盘', showGuides: '避让与图层框', secSpeed: '原车副车速',
+    panelTitle: '仪表盘 (1920 × 720 · 0x203 + 0x100 精确开口合成)',
+    hudTitle: '抬头显示 HUD (800 × 480)',
+    hudBgLbl: '背景', hudOemSpd: '原厂车速/限速参考', hudOemTurn: '原厂转向参考', hudMapSim: 'WOC 地图窗示意',
+    cidTitle: '中控菜单模拟 (CID Studio · 1600 × 520 实时交互)',
+    stPrev: '◀ 上一项', stNext: '▶ 下一项', stOk: '● 确认', stBack: '↩ 返回', stToggle: '打开/收起',
+    cidHits: '热区框', cidTip: '可直点菜单或用方向键/Enter/Esc',
+    scenTitle: '场景预设与快捷交互',
+    btnBc: '按一下 BC 键 (切右翼)', callOff: '无来电', callRing: '来电振铃', callOn: '通话中',
+    btnJunc: '高速出口/路口触发', btnMMode: 'M 仪表适配',
+    replayLbl: '油耗回放 (C067 · 8→14→抖动→收油)', repStart: '开始', repPause: '暂停', repReset: '重置',
+    manualTitle: '手动信号台（单字段同步，多标签实时一致）',
+    settingsTitle: '全部应用设置 (iDrive Schema · 即时推送)',
+    diagTitle: '图层检查器与运行日志',
+    cal260: 'G20 260 标定矢量 (1:1 实车内腔)',
+    cal330: 'M 330 标定矢量 (1:1 实车内腔)',
+    hd260: 'T095-v2 艺术参考 (260 HD)',
+    hd330: 'T095-v2 艺术参考 (330 HD)',
+    codex260_low: 'Studio 缩略图 (676×254 放大)',
+    media: '530e 实拍 · 媒体', edrive: '530e 实拍 · eDrive',
+    hudCleanNight: '纯净夜路（无假箭头）', hudCodex: 'Codex 预览底图 (320×128 放大)', hudBlack: '纯黑透明',
+    p_demo: '演示循环 (Demo)', p_city: '城市导航 (62 km/h · D5)', p_hwy: '高速巡航 (120 km/h · D8)',
+    p_cold: '冷车暖机 (机油 52°C)', p_sport: 'Sport 急加速 (0.95 bar)', p_brake: '重刹 + ABS (0.58g)',
+    p_tpms: '左前胎压偏低 (1.9 bar)', p_park: '停车怠速 (P 档)',
+    stageLbl: '挡位 / 模式', chkBrake: '刹车踏板', chkAbs: 'ABS 介入', chkNav: '导航路线 (转向/ETA)',
+    repIdle: '未启动 · 模拟值（非实车 DME）',
+    repPhases: { steady_8: '稳定 8.0', ramp_8_14: '升载 8→14', steady_14: '稳定 14.0', jitter_14: '小抖动 14±0.4', dfco_lift: '收油断油 DFCO' },
+    sliders: {
+      speed: '车速 (km/h)', rpm: '转速 (RPM)', gear: '挡位 (1-8)', boost: '增压 (bar)',
+      oil: '机油 (°C)', coolant: '水温 (°C)', gLong: '纵向 G 值', pedalPct: '油门 (%)',
+      tyreFlBar: '左前胎压 (bar)', soc: 'HV 电量 (%)', hvKw: 'HV 功率 (kW)',
+    },
+  },
+  'zh-TW': {
+    hdrTitle: 'Cockpit+ · PC 瀏覽器即時預覽台',
+    hdrSub: '1920×720 原生分層高清錶盤（動態指針 · 0x100 精確開口合成）· 800×480 純淨 HUD · 1600×520 中控圖形化選單',
+    capText: 'PC 模擬遮罩 · 非車機 GPU',
+    langLbl: '語言', backdropLbl: '錶盤',
+    uMetric: '公制', uUs: '美制', uUk: '英制',
+    modeFull: '全螢幕 FullView', modeCenter: '置中 Center', modeNative: '純原廠 Native',
+    showBezel: '顯示錶盤', showGuides: '避讓與圖層框', secSpeed: '原車副車速',
+    panelTitle: '儀表盤 (1920 × 720 · 0x203 + 0x100 精確開口合成)',
+    hudTitle: '抬頭顯示 HUD (800 × 480)',
+    hudBgLbl: '背景', hudOemSpd: '原廠車速/限速參考', hudOemTurn: '原廠轉向參考', hudMapSim: 'WOC 地圖窗示意',
+    cidTitle: '中控選單模擬 (CID Studio · 1600 × 520 即時互動)',
+    stPrev: '◀ 上一項', stNext: '▶ 下一項', stOk: '● 確認', stBack: '↩ 返回', stToggle: '開啟/收起',
+    cidHits: '熱區框', cidTip: '可直點選單或用方向鍵/Enter/Esc',
+    scenTitle: '場景預設與快捷互動',
+    btnBc: '按一下 BC 鍵 (切右翼)', callOff: '無來電', callRing: '來電響鈴', callOn: '通話中',
+    btnJunc: '高速出口/路口觸發', btnMMode: 'M 儀表適配',
+    replayLbl: '油耗回放 (C067 · 8→14→抖動→收油)', repStart: '開始', repPause: '暫停', repReset: '重置',
+    manualTitle: '手動訊號台（單欄位同步，多分頁即時一致）',
+    settingsTitle: '全部應用設定 (iDrive Schema · 即時推送)',
+    diagTitle: '圖層檢查器與執行日誌',
+    cal260: 'G20 260 標定向量 (1:1 實車內腔)',
+    cal330: 'M 330 標定向量 (1:1 實車內腔)',
+    hd260: 'T095-v2 藝術參考 (260 HD)',
+    hd330: 'T095-v2 藝術參考 (330 HD)',
+    codex260_low: 'Studio 縮圖 (676×254 放大)',
+    media: '530e 實拍 · 媒體', edrive: '530e 實拍 · eDrive',
+    hudCleanNight: '純淨夜路（無假箭頭）', hudCodex: 'Codex 預覽底圖 (320×128 放大)', hudBlack: '純黑透明',
+    p_demo: '展示循環 (Demo)', p_city: '市區導航 (62 km/h · D5)', p_hwy: '高速巡航 (120 km/h · D8)',
+    p_cold: '冷車暖機 (機油 52°C)', p_sport: 'Sport 急加速 (0.95 bar)', p_brake: '重煞 + ABS (0.58g)',
+    p_tpms: '左前胎壓偏低 (1.9 bar)', p_park: '停車怠速 (P 檔)',
+    stageLbl: '檔位 / 模式', chkBrake: '煞車踏板', chkAbs: 'ABS 介入', chkNav: '導航路線 (轉向/ETA)',
+    repIdle: '未啟動 · 模擬值（非實車 DME）',
+    repPhases: { steady_8: '穩定 8.0', ramp_8_14: '升載 8→14', steady_14: '穩定 14.0', jitter_14: '小抖動 14±0.4', dfco_lift: '收油斷油 DFCO' },
+    sliders: {
+      speed: '車速 (km/h)', rpm: '轉速 (RPM)', gear: '檔位 (1-8)', boost: '增壓 (bar)',
+      oil: '機油 (°C)', coolant: '水溫 (°C)', gLong: '縱向 G 值', pedalPct: '油門 (%)',
+      tyreFlBar: '左前胎壓 (bar)', soc: 'HV 電量 (%)', hvKw: 'HV 功率 (kW)',
+    },
+  },
+  'en': {
+    hdrTitle: 'Cockpit+ · PC Browser Simulator',
+    hdrSub: '1920×720 native HD layered dials (live needles · exact 0x100 clip) · 800×480 clean HUD · 1600×520 live CID Studio',
+    capText: 'PC sim mask · not device GPU',
+    langLbl: 'Lang', backdropLbl: 'Dials',
+    uMetric: 'Metric', uUs: 'US', uUk: 'UK',
+    modeFull: 'FullView', modeCenter: 'Center 0x100', modeNative: 'Pure Native',
+    showBezel: 'Show dials', showGuides: 'Guides & layers', secSpeed: 'OEM 2nd speed',
+    panelTitle: 'Instrument Cluster (1920 × 720 · 0x203 + 0x100 exact opening)',
+    hudTitle: 'Windshield HUD (800 × 480)',
+    hudBgLbl: 'Backdrop', hudOemSpd: 'OEM speed/SLI ref', hudOemTurn: 'OEM turn ref', hudMapSim: 'WOC map window',
+    cidTitle: 'CID Studio Menu (1600 × 520 · live cockpit_menu.js)',
+    stPrev: '◀ Prev', stNext: '▶ Next', stOk: '● OK', stBack: '↩ Back', stToggle: 'Open/Close',
+    cidHits: 'Hitboxes', cidTip: 'Click menu or use Arrows/Enter/Esc',
+    scenTitle: 'Presets & Quick Events',
+    btnBc: 'Press BC Stalk', callOff: 'No call', callRing: 'Ringing', callOn: 'In call',
+    btnJunc: 'Exit / Junction', btnMMode: 'M Cluster',
+    replayLbl: 'Fuel Replay (C067 · 8→14→jitter→DFCO)', repStart: 'Start', repPause: 'Pause', repReset: 'Reset',
+    manualTitle: 'Manual Signal Bench (single-field multi-tab sync)',
+    settingsTitle: 'All App Settings (iDrive Schema · instant push)',
+    diagTitle: 'Layer Inspector & Runtime Log',
+    cal260: 'G20 260 Calibrated (1:1 real-car)',
+    cal330: 'M 330 Calibrated (1:1 real-car)',
+    hd260: 'T095-v2 art ref (260 HD)',
+    hd330: 'T095-v2 art ref (330 HD)',
+    codex260_low: 'Studio thumbnail (676×254 upscaled)',
+    media: '530e photo · media', edrive: '530e photo · eDrive',
+    hudCleanNight: 'Clean night road (no arrow)', hudCodex: 'Codex hud preview (320×128 upscaled)', hudBlack: 'Pure black',
+    p_demo: 'Demo loop', p_city: 'City nav (62 km/h · D5)', p_hwy: 'Highway (120 km/h · D8)',
+    p_cold: 'Cold warm-up (52°C oil)', p_sport: 'Sport boost (0.95 bar)', p_brake: 'Hard brake + ABS',
+    p_tpms: 'Low FL TPMS (1.9 bar)', p_park: 'Parked idle (P)',
+    stageLbl: 'Stage / Mode', chkBrake: 'Brake pedal', chkAbs: 'ABS active', chkNav: 'Nav route (turn/ETA)',
+    repIdle: 'idle · simulated (not DME evidence)',
+    repPhases: { steady_8: 'steady 8.0', ramp_8_14: 'ramp 8→14', steady_14: 'steady 14.0', jitter_14: 'jitter ±0.4', dfco_lift: 'DFCO lift-off' },
+    sliders: {
+      speed: 'Speed (km/h)', rpm: 'RPM', gear: 'Gear (1-8)', boost: 'Boost (bar)',
+      oil: 'Oil (°C)', coolant: 'Coolant (°C)', gLong: 'Long. G', pedalPct: 'Pedal (%)',
+      tyreFlBar: 'FL TPMS (bar)', soc: 'HV SoC (%)', hvKw: 'HV Power (kW)',
+    },
+  },
+};
 
 const panelCv = document.getElementById('panel');
 const panelCtx = panelCv.getContext('2d');
 const hudCv = document.getElementById('hud');
 const hudCtx = hudCv.getContext('2d');
+const cidCv = document.getElementById('cid');
+const cidCtx = cidCv.getContext('2d');
+const mapOffCv = document.createElement('canvas');
+mapOffCv.width = 1088; mapOffCv.height = 480;
+const mapOffCtx = mapOffCv.getContext('2d');
+const centerMapMaskCv = document.createElement('canvas');
+centerMapMaskCv.width = 1920; centerMapMaskCv.height = 720;
+const centerMapMaskCtx = centerMapMaskCv.getContext('2d');
 
+let uiLang = 'zh-CN';
 let carView = true;
 let showGuides = false;
-let clusterStyle = 'alpina';
-let mapSource = 'carplay';
+let clusterStyle = 'cal260';
 let bmwSecondSpeed = false;
-let simMode = 'demo';
-let activePreset = 'demo';
+let hudBgMode = 'clean_night';
+let hudOemSpeed = true;
+let hudOemTurn = false;
+let hudShowMapSim = true;
+let cidShowHits = false;
+let simMode = 'manual';
+let activePreset = 'city_nav';
+let vehicleKind = 'ice';
+let driveMode = 'comfort';
+let callState = 0;
+let junctionDemo = false;
 let geometry = {};
-let hostState = null;
-let bezelFeather = 168;
-let layers = new Map();       // key -> meta
-let layerCanvases = new Map(); // key -> HTMLCanvasElement (offscreen RGBA image)
+let wingGeoms = null;
+let hdGeom = null;
+let hdCurveLut = null;
+let hdAperturePath = null;
+let hdAvailable = false;
+let layers = new Map();
+let layerCanvases = new Map();
 let latestSettings = null;
-let telemetry = {
-  speedKmh: 62, rpm: 1850, gear: 5, stage: 'D', program: 'D',
-  hvKw: null, soc: null, battTempC: null, oilTempC: 92, coolantTempC: 90,
-  boostBar: 0.28, gLong: 0.02, pedalPct: 22, driverBraking: false, absActive: false,
-  frictionG: 0, pureRegen: false, erangeKm: null, frangeKm: 410, ambientC: 18.5,
-  driveMode: 'comfort', isEv: false, tyreFlBar: 2.4,
-};
-
+let resolvedUnits = { speedUnit: 'km/h', distUnit: 'km', tempUnit: 'C', pressUnit: 'bar', fuelEffUnit: 'l_100km' };
+let studioImg = null;
+let studioOpen = false;
+let studioTargets = [];
+let telemetry = { speedKmh: 62, rpm: 1850, gear: 5, stage: 'D', program: 'D', oilTempC: 92, coolantTempC: 90, boostBar: 0.24, frictionG: 0, isEv: false, driveMode: 'comfort', ambientC: 18.5, frangeKm: 410 };
 let manualState = {
   speed: 62, rpm: 1850, gear: 5, stage: 'D', program: 'D',
-  oil: 92, coolant: 90, boost: 0.28, gLong: 0.02, pedalPct: 22,
-  driverBraking: false, absActive: false, tyreFlBar: 2.4, navActive: true,
+  oil: 92, coolant: 90, boost: 0.24, gLong: 0.02, pedalPct: 20,
+  driverBraking: false, absActive: false, tyreFlBar: 2.4, navActive: true, soc: 68, hvKw: 0,
 };
 
 const PRESETS = [
-  { id: 'demo', label: 'G20 330i 演示循环 (Demo)', mode: 'demo' },
-  { id: 'city_nav', label: '城市导航巡航 (62 km/h · D5)', mode: 'manual', v: { speed: 62, rpm: 1850, gear: 5, stage: 'D', program: 'D', oil: 92, coolant: 90, boost: 0.24, gLong: 0.02, pedalPct: 20, driverBraking: false, absActive: false, tyreFlBar: 2.4, navActive: true } },
-  { id: 'hwy_cruise', label: '高速巡航 (120 km/h · D8)', mode: 'manual', v: { speed: 120, rpm: 2050, gear: 8, stage: 'D', program: 'D', oil: 98, coolant: 92, boost: 0.36, gLong: 0.01, pedalPct: 24, driverBraking: false, absActive: false, tyreFlBar: 2.4, navActive: true } },
-  { id: 'cold_warm', label: '冷车暖机 (机油 52°C · D4)', mode: 'manual', v: { speed: 48, rpm: 2100, gear: 4, stage: 'D', program: 'D', oil: 52, coolant: 76, boost: 0.16, gLong: 0.03, pedalPct: 24, driverBraking: false, absActive: false, tyreFlBar: 2.4, navActive: true } },
-  { id: 'sport_boost', label: 'Sport 急加速 (0.95 bar · S4)', mode: 'manual', v: { speed: 108, rpm: 4250, gear: 4, stage: 'D', program: 'S', oil: 102, coolant: 94, boost: 0.95, gLong: 0.28, pedalPct: 72, driverBraking: false, absActive: false, tyreFlBar: 2.4, navActive: true } },
-  { id: 'hard_brake', label: '重刹 + ABS (0.58g)', mode: 'manual', v: { speed: 78, rpm: 1650, gear: 5, stage: 'D', program: 'D', oil: 94, coolant: 91, boost: 0, gLong: -0.58, pedalPct: 0, driverBraking: true, absActive: true, tyreFlBar: 2.4, navActive: true } },
-  { id: 'low_tpms', label: '左前胎压偏低 (1.9 bar)', mode: 'manual', v: { speed: 68, rpm: 1900, gear: 5, stage: 'D', program: 'D', oil: 92, coolant: 90, boost: 0.22, gLong: 0.02, pedalPct: 20, driverBraking: false, absActive: false, tyreFlBar: 1.9, navActive: true } },
-  { id: 'park_idle', label: '停车怠速 (P 档)', mode: 'manual', v: { speed: 0, rpm: 740, gear: 0, stage: 'P', program: 'D', oil: 88, coolant: 90, boost: 0, gLong: 0, pedalPct: 0, driverBraking: true, absActive: false, tyreFlBar: 2.4, navActive: false } },
+  { id: 'city_nav', key: 'p_city', mode: 'manual', v: { speed: 62, rpm: 1850, gear: 5, stage: 'D', program: 'D', oil: 92, coolant: 90, boost: 0.24, gLong: 0.02, pedalPct: 20, driverBraking: false, absActive: false, tyreFlBar: 2.4, navActive: true } },
+  { id: 'hwy_cruise', key: 'p_hwy', mode: 'manual', v: { speed: 120, rpm: 2050, gear: 8, stage: 'D', program: 'D', oil: 98, coolant: 92, boost: 0.36, gLong: 0.01, pedalPct: 24, driverBraking: false, absActive: false, tyreFlBar: 2.4, navActive: true } },
+  { id: 'cold_warm', key: 'p_cold', mode: 'manual', v: { speed: 48, rpm: 2100, gear: 4, stage: 'D', program: 'D', oil: 52, coolant: 76, boost: 0.16, gLong: 0.03, pedalPct: 24, driverBraking: false, absActive: false, tyreFlBar: 2.4, navActive: true } },
+  { id: 'sport_boost', key: 'p_sport', mode: 'manual', v: { speed: 108, rpm: 4250, gear: 4, stage: 'D', program: 'S', oil: 102, coolant: 94, boost: 0.95, gLong: 0.28, pedalPct: 72, driverBraking: false, absActive: false, tyreFlBar: 2.4, navActive: true } },
+  { id: 'hard_brake', key: 'p_brake', mode: 'manual', v: { speed: 78, rpm: 1650, gear: 5, stage: 'D', program: 'D', oil: 94, coolant: 91, boost: 0, gLong: -0.58, pedalPct: 0, driverBraking: true, absActive: true, tyreFlBar: 2.4, navActive: true } },
+  { id: 'low_tpms', key: 'p_tpms', mode: 'manual', v: { speed: 68, rpm: 1900, gear: 5, stage: 'D', program: 'D', oil: 92, coolant: 90, boost: 0.22, gLong: 0.02, pedalPct: 20, driverBraking: false, absActive: false, tyreFlBar: 1.9, navActive: true } },
+  { id: 'park_idle', key: 'p_park', mode: 'manual', v: { speed: 0, rpm: 740, gear: 0, stage: 'P', program: 'D', oil: 88, coolant: 90, boost: 0, gLong: 0, pedalPct: 0, driverBraking: true, absActive: false, tyreFlBar: 2.4, navActive: false } },
+  { id: 'demo', key: 'p_demo', mode: 'demo' },
 ];
 
 const SLIDERS = [
-  { key: 'speed', label: '车速 (km/h)', min: 0, max: 260, step: 1 },
-  { key: 'rpm', label: '转速 (RPM)', min: 0, max: 7000, step: 50 },
-  { key: 'gear', label: '档位 (1-8)', min: 1, max: 8, step: 1 },
-  { key: 'boost', label: '涡轮增压 (bar)', min: 0, max: 1.5, step: 0.02 },
-  { key: 'oil', label: '机油温度 (°C)', min: 20, max: 135, step: 1 },
-  { key: 'coolant', label: '水温 (°C)', min: 30, max: 120, step: 1 },
-  { key: 'gLong', label: '纵向 G 值 (-刹车/+加速)', min: -0.75, max: 0.5, step: 0.01 },
-  { key: 'pedalPct', label: '油门踏板 (%)', min: 0, max: 100, step: 1 },
-  { key: 'tyreFlBar', label: '左前胎压 (bar)', min: 1.4, max: 3.0, step: 0.05 },
+  { key: 'speed', min: 0, max: 330, step: 1 },
+  { key: 'rpm', min: 0, max: 7000, step: 50 },
+  { key: 'gear', min: 1, max: 8, step: 1 },
+  { key: 'boost', min: 0, max: 1.5, step: 0.02 },
+  { key: 'oil', min: 20, max: 135, step: 1 },
+  { key: 'coolant', min: 30, max: 120, step: 1 },
+  { key: 'gLong', min: -0.75, max: 0.5, step: 0.01 },
+  { key: 'pedalPct', min: 0, max: 100, step: 1 },
+  { key: 'tyreFlBar', min: 1.4, max: 3.0, step: 0.05 },
+  { key: 'soc', min: 0, max: 100, step: 1 },
+  { key: 'hvKw', min: -40, max: 120, step: 1 },
 ];
 
-function buildUiControls() {
+const IMG_URLS = {
+  'hd-base-fullview': '/hd-asset/base-fullview.png',
+  'hd-base-center': '/hd-asset/base-center.png',
+  'hd-base-native': '/hd-asset/base-native.png',
+  'hd-slot-mask': '/hd-asset/slot-100-mask.png',
+  'hd-rim-260': '/hd-asset/rim-260.png',
+  'hd-rim-330': '/hd-asset/rim-330.png',
+  full260: '/studio-asset/full260.png',
+  center260: '/studio-asset/center260.png',
+  hud: '/studio-asset/hud.png',
+};
+const OPTIONAL_PHOTO_URLS = {
+  media: '/assets/cluster_530e_media.jpg',
+  edrive: '/assets/cluster_530e_edrive.jpg',
+};
+let photoAssetsAvailable = false;
+const imgs = {};
+Object.keys(IMG_URLS).forEach((k) => {
+  const im = new Image();
+  im.onload = () => renderAll();
+  im.src = IMG_URLS[k];
+  imgs[k] = im;
+});
+function ensureOptionalPhoto(k) {
+  if (!photoAssetsAvailable || imgs[k] || !OPTIONAL_PHOTO_URLS[k]) return null;
+  const im = new Image();
+  im.onload = () => renderAll();
+  im.src = OPTIONAL_PHOTO_URLS[k];
+  imgs[k] = im;
+  return im;
+}
+
+function buildCurveLut(g) {
+  if (!g || !Array.isArray(g.curve)) return null;
+  const pts = [];
+  let total = 0;
+  const cubic = (seg, t) => {
+    const u = 1 - t;
+    const x = u * u * u * seg[0][0] + 3 * u * u * t * seg[1][0] + 3 * u * t * t * seg[2][0] + t * t * t * seg[3][0];
+    const y = u * u * u * seg[0][1] + 3 * u * u * t * seg[1][1] + 3 * u * t * t * seg[2][1] + t * t * t * seg[3][1];
+    return [x, y];
+  };
+  for (let s = 0; s < g.curve.length; s++) {
+    const seg = g.curve[s];
+    for (let k = (s === 0 ? 0 : 1); k <= 60; k++) {
+      const p = cubic(seg, k / 60);
+      if (pts.length) total += Math.hypot(p[0] - pts[pts.length - 1][0], p[1] - pts[pts.length - 1][1]);
+      pts.push([p[0], p[1], total]);
+    }
+  }
+  return { pts, total };
+}
+
+// Preview-only Y alignment for Codex T095-v2 rim art so dial centers match real KOMBI4 SPEED_BASE (y=372)
+// and rim bottom sits cleanly above the real bottom readout row (y=628..720). Never alters product coords.
+const HD_RIM_DY = 46;
+
+function sampleCurveAt(frac, depth, flip) {
+  if (!hdCurveLut) return [0, 0];
+  const d = Math.max(0, Math.min(1, frac)) * hdCurveLut.total;
+  const pts = hdCurveLut.pts;
+  let i = 0;
+  while (i < pts.length - 2 && pts[i + 1][2] < d) i++;
+  const a = pts[i], b = pts[i + 1];
+  const segLen = Math.max(1e-6, b[2] - a[2]);
+  const t = Math.max(0, Math.min(1, (d - a[2]) / segLen));
+  const x = a[0] + (b[0] - a[0]) * t;
+  const y = a[1] + (b[1] - a[1]) * t;
+  const dx = b[0] - a[0], dy = b[1] - a[1];
+  const nlen = Math.hypot(dx, dy) || 1;
+  // Inward normal matches T095-v2 build.js: (dy, -dx) points inside the left dial arc
+  let rx = x - (dy / nlen) * depth;
+  let ry = y + (dx / nlen) * depth + HD_RIM_DY;
+  if (flip) rx = 1920 - rx;
+  return [rx, ry];
+}
+
+function tickFraction(idx) {
+  const sc = hdGeom && hdGeom.scale;
+  if (!sc || !sc.length) return idx / 7;
+  const i0 = Math.max(0, Math.min(sc.length - 2, Math.floor(idx)));
+  const f = idx - i0;
+  return sc[i0] + (sc[i0 + 1] - sc[i0]) * f;
+}
+
+function drawHdNeedle(ctx, right, value, top) {
+  if (!hdGeom || !hdCurveLut) return;
+  const list = right ? hdGeom.rpmTicks : (hdGeom.speedTicks[String(top)] || hdGeom.speedTicks['260']);
+  const v = Math.max(0, Math.min(list[7], value));
+  let i = 0;
+  while (i < 6 && v > list[i + 1]) i++;
+  const t = tickFraction(i + (v - list[i]) / Math.max(1e-6, list[i + 1] - list[i]));
+  const a = sampleCurveAt(t, -3, right);
+  const b = sampleCurveAt(t, 87, right);
+  const nx = (a[1] - b[1]) * 0.068;
+  const ny = (b[0] - a[0]) * 0.068;
+  ctx.save();
+  ctx.shadowBlur = 22;
+  ctx.shadowColor = '#f02016';
+  ctx.fillStyle = '#ff3522';
+  ctx.beginPath();
+  ctx.moveTo(a[0] - nx, a[1] - ny);
+  ctx.lineTo(a[0] + nx, a[1] + ny);
+  ctx.lineTo(b[0], b[1]);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+  ctx.save();
+  ctx.strokeStyle = '#ffc9a0';
+  ctx.lineWidth = 2.4;
+  ctx.lineCap = 'round';
+  const c2 = sampleCurveAt(t, 58, right);
+  ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(c2[0], c2[1]); ctx.stroke();
+  ctx.restore();
+}
+
+function drawAuxNeedles(ctx) {
+  // Fuel (left, fixed ~65%) & oil temp (right, reacts live to oilTempC 40..130°C)
+  const oilC = typeof telemetry.oilTempC === 'number' ? telemetry.oilTempC : 92;
+  const oilF = Math.max(0, Math.min(1, (oilC - 40) / 90));
+  const oilAngle = oilF * 0.7 - 0.35;
+  ctx.save(); ctx.translate(0, HD_RIM_DY); ctx.lineCap = 'round';
+  // Left fuel needle
+  ctx.strokeStyle = '#ff4525'; ctx.lineWidth = 6;
+  ctx.beginPath(); ctx.moveTo(79, 425); ctx.lineTo(145, 440); ctx.stroke();
+  ctx.strokeStyle = '#ffdbc0'; ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.moveTo(79, 424); ctx.lineTo(145, 439); ctx.stroke();
+  // Right oil temp needle
+  ctx.translate(1920, 0); ctx.scale(-1, 1);
+  const ry = Math.round(461 - oilAngle * 68);
+  ctx.strokeStyle = '#ff4525'; ctx.lineWidth = 6;
+  ctx.beginPath(); ctx.moveTo(86, 484); ctx.lineTo(157, ry); ctx.stroke();
+  ctx.strokeStyle = '#ffdbc0'; ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.moveTo(86, 483); ctx.lineTo(157, ry - 1); ctx.stroke();
+  ctx.restore();
+}
+
+function drawHdBottomBar(ctx, top, isCal) {
+  const u = currentUnits();
+  const isBev = vehicleKind === 'bev';
+  const hm = currentHostMode();
+  const s = (latestSettings && latestSettings.values) || {};
+  const crOn = (s.cornerRightDisplay || 'auto') !== 'off';
+  ctx.save();
+  // Clean dark bottom band matching real KOMBI4 lower readout row (y=640..720)
+  const barTop = isCal ? 638 : 626;
+  const barGrad = ctx.createLinearGradient(0, barTop, 0, 720);
+  barGrad.addColorStop(0, 'rgba(4,7,13,0.78)');
+  barGrad.addColorStop(0.28, 'rgba(4,7,13,0.97)');
+  barGrad.addColorStop(1, '#04070d');
+  ctx.fillStyle = barGrad;
+  ctx.fillRect(0, barTop, 1920, 720 - barTop);
+
+  const rowY = isCal ? 682 : 674;
+  ctx.textBaseline = 'middle';
+  // Fuel pump icon + range + clock inside FUEL_RANGE_CLOCK (126..480, 650..716)
+  ctx.strokeStyle = '#e8ebee'; ctx.lineWidth = 3; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.beginPath();
+  ctx.moveTo(161, rowY + 14); ctx.lineTo(183, rowY + 14);
+  ctx.moveTo(165, rowY + 11); ctx.lineTo(165, rowY - 15); ctx.lineTo(180, rowY - 15); ctx.lineTo(180, rowY + 11);
+  ctx.moveTo(166, rowY - 2); ctx.lineTo(180, rowY - 2);
+  ctx.stroke();
+  const rngVal = isBev ? (u.mph ? 198 : 318) : (u.mph ? 255 : 410);
+  ctx.fillStyle = '#fff'; ctx.textAlign = 'left';
+  ctx.font = '600 34px "Segoe UI", -apple-system, sans-serif';
+  ctx.fillText(String(rngVal), 206, rowY);
+  ctx.fillStyle = '#d6dfeb'; ctx.font = '500 22px "Segoe UI", sans-serif';
+  ctx.fillText(u.distUnit, 282, rowY + 4);
+  ctx.fillStyle = '#fff'; ctx.font = '600 34px "Segoe UI", sans-serif';
+  ctx.fillText('20:23', 392, rowY);
+
+  // Driving mode label (COMFORT / COMFORT+ / ECO PRO / SPORT / SPORT+)
+  const mTxt = driveMode === 'sport_plus' ? 'SPORT+' : (driveMode === 'sport' ? 'SPORT' : (driveMode === 'eco_pro' ? 'ECO PRO' : (driveMode === 'comfort_plus' ? 'COMFORT+' : 'COMFORT')));
+  ctx.textAlign = 'center';
+  ctx.fillStyle = driveMode.indexOf('sport') === 0 ? '#ff6b6b' : (driveMode === 'eco_pro' ? '#56d1ff' : '#dce1eb');
+  ctx.font = '600 23px "Segoe UI", sans-serif';
+  ctx.fillText(mTxt, isCal ? 1298 : 1296, rowY + 1);
+
+  // Selector (D / S4 / M4 / P / R / N) aligned inside GEAR_WIN (1380..1460, 656..720)
+  const sel = isBev ? (telemetry.stage || 'D') : ((telemetry.program === 'S' || telemetry.program === 'M') ? (telemetry.program + Math.max(1, Math.round(telemetry.gear || 1))) : (telemetry.stage || 'D'));
+  ctx.fillStyle = '#fff'; ctx.font = '600 42px "Segoe UI", sans-serif';
+  ctx.fillText(sel, isCal ? 1420 : 1456, rowY - 1);
+
+  // Ambient temp aligned inside AMBIENT_TEMP (1540..1668, 652..712)
+  const amb = u.cels ? '+18.5' : '+65.3';
+  ctx.font = '600 32px "Segoe UI", sans-serif';
+  ctx.fillText(amb, isCal ? 1582 : 1574, rowY);
+  ctx.font = '500 21px "Segoe UI", sans-serif';
+  ctx.fillText('°' + u.tempUnit, isCal ? 1646 : 1644, rowY + 3);
+
+  // Right-bottom oil temp only when Cockpit+ corner_right isn't drawing there
+  if (!crOn && top === 260 && !isBev) {
+    const ov = typeof telemetry.oilTempC === 'number' ? Math.round(u.cels ? telemetry.oilTempC : telemetry.oilTempC * 9 / 5 + 32) : '--';
+    ctx.font = '600 26px "Segoe UI", sans-serif'; ctx.fillStyle = '#fff';
+    ctx.fillText(ov + '°' + u.tempUnit, isCal ? 1860 : 1814, rowY - 8);
+    ctx.font = '600 16px "Segoe UI", sans-serif'; ctx.fillStyle = '#b7c2d0';
+    ctx.fillText('OIL', isCal ? 1860 : 1814, rowY + 18);
+  }
+
+  // Stock BMW speed inside left dial when NOT in FullView (or OEM 2nd speed toggled on)
+  if (hm !== 'fullview_dials' || bmwSecondSpeed) {
+    const spdVal = Math.round(u.mph ? (telemetry.speedKmh || 0) * 0.621371 : (telemetry.speedKmh || 0));
+    const sy = isCal ? 372 : (326 + HD_RIM_DY);
+    const sx = isCal ? 542 : 564;
+    ctx.fillStyle = '#fff'; ctx.textAlign = 'right';
+    ctx.font = '600 78px "Segoe UI", -apple-system, sans-serif';
+    ctx.fillText(String(spdVal), sx, sy);
+    ctx.textAlign = 'left'; ctx.font = '500 28px "Segoe UI", sans-serif';
+    ctx.fillText(u.speedUnit, sx + 10, sy + 18);
+    ctx.strokeStyle = 'rgba(220,230,242,0.72)'; ctx.lineWidth = 3.2;
+    ctx.beginPath(); ctx.moveTo(isCal ? 408 : 408, sy + 50); ctx.lineTo(isCal ? 624 : 701, sy + 50); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+// ---------- 1:1 Real-Car Calibrated G30 Vector Cluster (built directly from image_decode.js DEFAULT_WING_GEOM) ----------
+function buildCalDialLut(geom) {
+  if (!geom || !Array.isArray(geom.outer) || !geom.outer.length) return null;
+  // Ordered bottom -> top so frac=0 sits at 0 (bottom) and frac=1 sits at 260/330/7 (top).
+  const outerAsc = geom.outer.slice().reverse().map(([y, x]) => [x, y]);
+  const topAsc = Array.isArray(geom.top) ? geom.top.slice(0, -1).reverse() : [];
+  const raw = outerAsc.concat(topAsc);
+  // Smooth Catmull-Rom spline interpolation (eliminates polygon corners & normal jump bulges)
+  const sm = [];
+  for (let i = 0; i < raw.length - 1; i++) {
+    const p0 = raw[Math.max(0, i - 1)];
+    const p1 = raw[i];
+    const p2 = raw[i + 1];
+    const p3 = raw[Math.min(raw.length - 1, i + 2)];
+    const steps = 8;
+    for (let s = (i === 0 ? 0 : 1); s <= steps; s++) {
+      const t = s / steps, t2 = t * t, t3 = t2 * t;
+      const x = 0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * t + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3);
+      const y = 0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * t + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3);
+      sm.push([x, y]);
+    }
+  }
+  const pts = [];
+  let total = 0;
+  for (let i = 0; i < sm.length; i++) {
+    if (i > 0) total += Math.hypot(sm[i][0] - sm[i - 1][0], sm[i][1] - sm[i - 1][1]);
+    pts.push([sm[i][0], sm[i][1], total]);
+  }
+  return { pts, total };
+}
+
+function sampleCalPt(lut, frac, outDist, flipLeft) {
+  const d = Math.max(0, Math.min(1, frac)) * lut.total;
+  const pts = lut.pts;
+  let i = 0;
+  while (i < pts.length - 2 && pts[i + 1][2] < d) i++;
+  const a = pts[i], b = pts[i + 1];
+  const seg = Math.max(1e-6, b[2] - a[2]);
+  const t = Math.max(0, Math.min(1, (d - a[2]) / seg));
+  const x = a[0] + (b[0] - a[0]) * t;
+  const y = a[1] + (b[1] - a[1]) * t;
+  // Wide-window central-difference normal keeps outer+36 silky smooth with zero spikes
+  const na = pts[Math.max(0, i - 5)];
+  const nb = pts[Math.min(pts.length - 1, i + 6)];
+  const dx = nb[0] - na[0], dy = nb[1] - na[1];
+  const nlen = Math.hypot(dx, dy) || 1;
+  let rx = x + (-dy / nlen) * outDist;
+  let ry = y + (dx / nlen) * outDist;
+  if (flipLeft) rx = 1920 - rx;
+  return [rx, ry];
+}
+
+function traceCalPath(ctx, lut, f0, f1, outDist, flipLeft, steps) {
+  const n = steps || 96;
+  ctx.beginPath();
+  for (let k = 0; k <= n; k++) {
+    const p = sampleCalPt(lut, f0 + (f1 - f0) * (k / n), outDist, flipLeft);
+    if (k === 0) ctx.moveTo(p[0], p[1]);
+    else ctx.lineTo(p[0], p[1]);
+  }
+}
+
+function drawCalWingBg(ctx, geom, isLeft) {
+  if (!geom || !geom.top || !geom.outer || !geom.inner) return;
+  const X = (x) => (isLeft ? 1920 - x : x);
+  ctx.save();
+  ctx.beginPath();
+  geom.top.forEach(([x, y], i) => (i ? ctx.lineTo(X(x), y) : ctx.moveTo(X(x), y)));
+  geom.outer.forEach(([y, x]) => ctx.lineTo(X(x), y));
+  geom.inner.slice().reverse().forEach(([y, x]) => ctx.lineTo(X(x), y));
+  if (Array.isArray(geom.handleBottom)) geom.handleBottom.slice().reverse().forEach(([x, y]) => ctx.lineTo(X(x), y));
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(4, 8, 16, 0.72)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(130, 152, 182, 0.22)';
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawCalAuxGauge(ctx, isRight, top) {
+  const oilC = typeof telemetry.oilTempC === 'number' ? telemetry.oilTempC : 92;
+  const oilF = Math.max(0, Math.min(1, (oilC - 40) / 90));
+  const isPhev = vehicleKind === 'phev';
+  const socPct = typeof telemetry.socPct === 'number' ? telemetry.socPct : (manualState.soc || 68);
+  ctx.save();
+  if (!isRight) {
+    // Left fuel sub-gauge tucked strictly inside x=14..148, y=458..618 (clears dial rim + FUEL label + CORNER_LEFT y=643)
+    ctx.beginPath();
+    ctx.arc(178, 534, 158, Math.PI * 0.84, Math.PI * 1.19);
+    ctx.strokeStyle = 'rgba(20, 28, 42, 0.85)'; ctx.lineWidth = 24; ctx.lineCap = 'round'; ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(178, 534, 166, Math.PI * 0.84, Math.PI * 1.19);
+    ctx.strokeStyle = '#c8d2e0'; ctx.lineWidth = 2.6; ctx.stroke();
+    // Reserve red zone + full white cap
+    ctx.beginPath();
+    ctx.arc(178, 534, 166, Math.PI * 0.84, Math.PI * 0.90);
+    ctx.strokeStyle = '#f03e3e'; ctx.lineWidth = 3.2; ctx.stroke();
+    // Needle (~65% fuel)
+    const fa = Math.PI * (0.84 + 0.35 * 0.65);
+    ctx.strokeStyle = '#ff4a28'; ctx.lineWidth = 4.5;
+    ctx.beginPath(); ctx.moveTo(178 + Math.cos(fa) * 165, 534 + Math.sin(fa) * 165); ctx.lineTo(178 + Math.cos(fa) * 136, 534 + Math.sin(fa) * 136); ctx.stroke();
+    ctx.fillStyle = '#dce6f4'; ctx.font = '600 16px "Segoe UI", sans-serif'; ctx.textAlign = 'left';
+    ctx.fillText('1', 64, 464); ctx.fillText('½', 38, 538); ctx.fillText('0', 76, 608);
+    ctx.fillStyle = '#cbd5e1'; ctx.font = '600 13px "Segoe UI", sans-serif'; ctx.fillText('FUEL', 22, 632);
+  } else {
+    // Right oil temp / PHEV HV SoC sub-gauge strictly inside SOC_GAUGE_LOWER_RIGHT (1782..1916, 415..642)
+    // Leaves upper pocket x=1796..1888, y=452..508 clean dark for PHEV HV_SOC_GAUGE_BASE overlay.
+    ctx.beginPath();
+    ctx.arc(1742, 534, 158, -Math.PI * 0.19, Math.PI * 0.16);
+    ctx.strokeStyle = 'rgba(20, 28, 42, 0.85)'; ctx.lineWidth = 24; ctx.lineCap = 'round'; ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(1742, 534, 166, -Math.PI * 0.19, Math.PI * 0.16);
+    ctx.strokeStyle = isPhev ? '#38bdf8' : '#c8d2e0'; ctx.lineWidth = 2.6; ctx.stroke();
+    if (!isPhev) {
+      ctx.beginPath();
+      ctx.arc(1742, 534, 166, -Math.PI * 0.19, -Math.PI * 0.12);
+      ctx.strokeStyle = '#ff3830'; ctx.lineWidth = 3.2; ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(1742, 534, 166, Math.PI * 0.10, Math.PI * 0.16);
+      ctx.strokeStyle = '#3b82f6'; ctx.lineWidth = 3.2; ctx.stroke();
+    }
+    const frac = isPhev ? Math.max(0, Math.min(1, socPct / 100)) : oilF;
+    const ra = Math.PI * (0.16 - 0.35 * frac);
+    ctx.strokeStyle = isPhev ? '#38c7ff' : '#ff4a28'; ctx.lineWidth = 4.5;
+    ctx.beginPath(); ctx.moveTo(1742 + Math.cos(ra) * 165, 534 + Math.sin(ra) * 165); ctx.lineTo(1742 + Math.cos(ra) * 136, 534 + Math.sin(ra) * 136); ctx.stroke();
+    ctx.fillStyle = '#cbd5e1'; ctx.font = '600 13px "Segoe UI", sans-serif'; ctx.textAlign = 'right';
+    ctx.fillText(isPhev ? 'HV' : (top === 330 ? 'PWR' : 'OIL'), 1898, 632);
+  }
+  ctx.restore();
+}
+
+function drawCalibratedCluster(ctx, top, hm) {
+  const stdGeom = wingGeoms && wingGeoms.standard;
+  if (!stdGeom) return false;
+  const lut = buildCalDialLut(stdGeom);
+  if (!lut) return false;
+  const isM = top === 330;
+  const u = currentUnits();
+  const accent = isM ? '#ff4a1e' : '#c41638';
+  const accentGlow = isM ? 'rgba(255, 72, 24, 0.38)' : 'rgba(196, 22, 56, 0.32)';
+
+  // Exact real-car eyebrow handle + C-crescent anatomy directly from image_decode.js DEFAULT_WING_GEOM:
+  //   - top + outer (d=0): meets the bottom edge of the red/orange scale band seamlessly (0px black gap!)
+  //   - handleBottom: authentic vertical drop + flat BMW eyebrow handle right underneath 260/330/7
+  //   - inner: sharp calibrated inner chevron wall down to flat horizontal bottom y=599.
+  const traceWingInnerEdge = (isLeft, moveFirst) => {
+    // DEFAULT_WING_GEOM is calibrated for the RIGHT wing; mirror X only for the LEFT wing!
+    const X = (x) => (isLeft ? 1920 - x : x);
+    const hb = Array.isArray(stdGeom.handleBottom) ? stdGeom.handleBottom : [];
+    const inn = Array.isArray(stdGeom.inner) ? stdGeom.inner : [];
+    hb.forEach(([x, y], i) => {
+      if (i === 0) { if (moveFirst) ctx.moveTo(X(x), y); else ctx.lineTo(X(x), y); }
+      else ctx.lineTo(X(x), y);
+    });
+    for (let i = 1; i < inn.length; i++) {
+      ctx.lineTo(X(inn[i][1]), inn[i][0]);
+    }
+  };
+  const traceCrescent = (isLeft) => {
+    const bPt = sampleCalPt(lut, 0, 0, isLeft); // y = 599 exact
+    ctx.beginPath();
+    ctx.moveTo(bPt[0], 599);
+    for (let k = 1; k <= 96; k++) {
+      const p = sampleCalPt(lut, k / 96, 0, isLeft);
+      ctx.lineTo(p[0], p[1]);
+    }
+    traceWingInnerEdge(isLeft, false);
+    // Flat horizontal bottom edge at y=599
+    ctx.lineTo(bPt[0], 599);
+    ctx.closePath();
+  };
+
+  // 1. Base & center map layer
+  const fvImg = imgs['hd-base-fullview'];
+  const maskImg = imgs['hd-slot-mask'];
+  if (hm === 'fullview_dials' && fvImg && fvImg.complete && fvImg.naturalWidth > 0) {
+    ctx.drawImage(fvImg, 0, 0, 1920, 720);
+  } else if (fvImg && fvImg.complete && fvImg.naturalWidth > 0 && maskImg && maskImg.complete && maskImg.naturalWidth > 0) {
+    centerMapMaskCtx.clearRect(0, 0, 1920, 720);
+    centerMapMaskCtx.globalCompositeOperation = 'source-over';
+    centerMapMaskCtx.drawImage(fvImg, 0, 0, 1920, 720);
+    centerMapMaskCtx.globalCompositeOperation = 'destination-in';
+    centerMapMaskCtx.drawImage(maskImg, 0, 0, 1920, 720);
+    centerMapMaskCtx.globalCompositeOperation = 'source-over';
+    ctx.drawImage(centerMapMaskCv, 0, 0, 1920, 720);
+  } else {
+    const baseKey = hm === 'center_panel' ? 'hd-base-center' : 'hd-base-native';
+    const baseImg = imgs[baseKey];
+    if (baseImg && baseImg.complete && baseImg.naturalWidth > 0) {
+      ctx.drawImage(baseImg, 0, 0, 1920, 720);
+    }
+  }
+
+  // Mask strictly outside both outer+36 chrome rims to pure black (#020408).
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, 1920, 720);
+  const ltBot = sampleCalPt(lut, 0, 36, true);
+  const ltTop = sampleCalPt(lut, 1, 36, true);
+  const rtTop = sampleCalPt(lut, 1, 36, false);
+  ctx.moveTo(ltBot[0], ltBot[1]);
+  for (let k = 1; k <= 96; k++) {
+    const p = sampleCalPt(lut, k / 96, 36, true);
+    ctx.lineTo(p[0], p[1]);
+  }
+  if (hm === 'fullview_dials') {
+    ctx.lineTo(ltTop[0], 0);
+    ctx.lineTo(rtTop[0], 0);
+  }
+  ctx.lineTo(rtTop[0], rtTop[1]);
+  for (let k = 95; k >= 0; k--) {
+    const p = sampleCalPt(lut, k / 96, 36, false);
+    ctx.lineTo(p[0], p[1]);
+  }
+  ctx.lineTo(ltBot[0], ltBot[1]);
+  ctx.closePath();
+  ctx.fillStyle = '#020408';
+  ctx.fill('evenodd');
+  ctx.restore();
+
+  // 1b. Paint real-car matte blue-slate gray outer C-crescents (strictly inside d=0, flat bottom y=599).
+  // FullView uses a whisper-subtle edge tint (0.24 -> 0.00) barely perceptible against the road edges.
+  [true, false].forEach((isLeft) => {
+    ctx.save();
+    traceCrescent(isLeft);
+    if (hm === 'fullview_dials') {
+      const fg = ctx.createLinearGradient(isLeft ? 150 : 1770, 0, isLeft ? 440 : 1480, 0);
+      fg.addColorStop(0, 'rgba(34, 42, 58, 0.24)');
+      fg.addColorStop(0.45, 'rgba(26, 33, 46, 0.10)');
+      fg.addColorStop(1, 'rgba(18, 24, 34, 0.0)');
+      ctx.fillStyle = fg;
+      ctx.fill();
+    } else {
+      const cg = ctx.createRadialGradient(isLeft ? 280 : 1640, 290, 40, isLeft ? 340 : 1580, 345, 420);
+      cg.addColorStop(0, 'rgba(46, 55, 72, 0.96)');
+      cg.addColorStop(0.58, 'rgba(28, 34, 46, 0.97)');
+      cg.addColorStop(1, 'rgba(14, 18, 26, 0.98)');
+      ctx.fillStyle = cg;
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // Inner eyebrow + diagonal bevel crease ONLY in Center/Native (FullView keeps road seamless & open)
+    if (hm !== 'fullview_dials') {
+      ctx.save();
+      ctx.beginPath();
+      traceWingInnerEdge(isLeft, true);
+      ctx.strokeStyle = 'rgba(2, 5, 10, 0.78)';
+      ctx.lineWidth = 5;
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(130, 146, 170, 0.42)';
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+      ctx.restore();
+    }
+  });
+
+  // Gentle vertical top/bottom vignette in Center/Native so edges blend into pure black
+  if (hm !== 'fullview_dials') {
+    const vf = ctx.createLinearGradient(0, 0, 0, 720);
+    vf.addColorStop(0, 'rgba(2,4,8,0.65)'); vf.addColorStop(0.08, 'rgba(2,4,8,0)');
+    vf.addColorStop(0.88, 'rgba(2,4,8,0)'); vf.addColorStop(1, '#020408');
+    ctx.fillStyle = vf; ctx.fillRect(0, 0, 1920, 720);
+  }
+
+  // 2. Render both calibrated scale bands ON TOP of the matte blue-slate C-crescent (matching real G30 photo!)
+  const spdTicks = isM ? [0, 30, 60, 100, 150, 210, 270, 330] : [0, 20, 40, 60, 100, 140, 200, 260];
+  const spdMax = isM ? 330 : 260;
+  const spdFrac = (v) => {
+    const c = Math.max(0, Math.min(spdMax, v));
+    for (let i = 0; i < spdTicks.length - 1; i++) {
+      if (c <= spdTicks[i + 1]) return (i + (c - spdTicks[i]) / (spdTicks[i + 1] - spdTicks[i])) / 7;
+    }
+    return 1;
+  };
+
+  [true, false].forEach((isLeft) => {
+    if (!isLeft && vehicleKind === 'bev') {
+      // Minimal e-Power border on BEV
+      traceCalPath(ctx, lut, 0, 1, 20, false, 90);
+      ctx.strokeStyle = 'rgba(56, 199, 255, 0.28)'; ctx.lineWidth = 30; ctx.lineCap = 'butt'; ctx.stroke();
+      traceCalPath(ctx, lut, 0, 1, 36, false, 90);
+      ctx.strokeStyle = '#7cd7ff'; ctx.lineWidth = 3.2; ctx.stroke();
+      return;
+    }
+    ctx.save();
+    // Seamless red/orange scale band directly touching the matte gray eyebrow/crescent at d=0 (0px black gap!)
+    traceCalPath(ctx, lut, 0, 1, 18, isLeft, 96);
+    ctx.strokeStyle = isM ? 'rgba(235, 62, 22, 0.28)' : 'rgba(182, 20, 52, 0.26)'; ctx.lineWidth = 36; ctx.lineCap = 'butt'; ctx.stroke();
+    traceCalPath(ctx, lut, 0, 1, 23, isLeft, 96);
+    ctx.strokeStyle = accentGlow; ctx.lineWidth = 26; ctx.lineCap = 'butt'; ctx.stroke();
+    traceCalPath(ctx, lut, 0, 1, 31, isLeft, 96);
+    ctx.strokeStyle = isM ? 'rgba(255, 88, 32, 0.72)' : 'rgba(218, 36, 68, 0.56)'; ctx.lineWidth = 10; ctx.lineCap = 'butt'; ctx.stroke();
+    // Crisp bright inner accent hairline meeting the gray eyebrow edge at d=0
+    traceCalPath(ctx, lut, 0, 1, 0, isLeft, 96);
+    ctx.strokeStyle = isM ? 'rgba(255, 96, 48, 0.65)' : 'rgba(214, 44, 78, 0.55)'; ctx.lineWidth = 1.6; ctx.stroke();
+
+    // Right tach redline 6..7
+    if (!isLeft) {
+      traceCalPath(ctx, lut, 6 / 7, 1, 29, false, 24);
+      ctx.strokeStyle = 'rgba(255, 28, 36, 0.94)'; ctx.lineWidth = 9; ctx.lineCap = 'butt'; ctx.stroke();
+    }
+
+    // Crisp outer brushed-silver metallic bezel at d=+36 (+ smooth bottom return lip)
+    const rimGrad = ctx.createLinearGradient(0, 56, 0, 634);
+    rimGrad.addColorStop(0, '#f4f7ff'); rimGrad.addColorStop(0.28, '#aeb7c7');
+    rimGrad.addColorStop(0.5, '#ffffff'); rimGrad.addColorStop(0.76, '#c7d0dc'); rimGrad.addColorStop(1, '#98a3b2');
+    traceCalPath(ctx, lut, 0, 1, 36, isLeft, 96);
+    ctx.strokeStyle = 'rgba(95,112,132,0.42)'; ctx.lineWidth = 8; ctx.stroke();
+    traceCalPath(ctx, lut, 0, 1, 36, isLeft, 96);
+    ctx.strokeStyle = rimGrad; ctx.lineWidth = 3.6; ctx.stroke();
+    if (hm !== 'fullview_dials') {
+      const bPt = sampleCalPt(lut, 0, 36, isLeft);
+      ctx.beginPath(); ctx.moveTo(bPt[0], bPt[1]); ctx.lineTo(isLeft ? 536 : 1384, bPt[1]);
+      ctx.strokeStyle = 'rgba(182, 194, 212, 0.65)'; ctx.lineWidth = 2.6; ctx.stroke();
+    }
+
+    // Live glowing needle spanning d=-4..+37 (drawn before numerals so speed/rpm digits stay razor-sharp!)
+    const valFrac = isLeft
+      ? spdFrac(u.mph ? (telemetry.speedKmh || 0) * 0.621371 : (telemetry.speedKmh || 0))
+      : Math.max(0, Math.min(1, ((telemetry.rpm || 0) / 1000) / 7));
+    const na = sampleCalPt(lut, valFrac, -4, isLeft);
+    const nb = sampleCalPt(lut, valFrac, 37, isLeft);
+    const dx = nb[0] - na[0], dy = nb[1] - na[1];
+    const nl = Math.hypot(dx, dy) || 1;
+    const nx = (-dy / nl) * 3.8, ny = (dx / nl) * 3.8;
+    ctx.shadowBlur = 16; ctx.shadowColor = accent;
+    ctx.fillStyle = '#ff3822';
+    ctx.beginPath();
+    ctx.moveTo(na[0] - nx * 0.55, na[1] - ny * 0.55);
+    ctx.lineTo(na[0] + nx * 0.55, na[1] + ny * 0.55);
+    ctx.lineTo(nb[0] + nx, nb[1] + ny);
+    ctx.lineTo(nb[0] - nx, nb[1] - ny);
+    ctx.closePath(); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = '#ffd6b5'; ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.moveTo(na[0], na[1]); ctx.lineTo(nb[0], nb[1]); ctx.stroke();
+
+    // Major & minor ticks strictly inside d=+22..+35
+    const stepsPer = isLeft ? 4 : 5;
+    for (let i = 0; i <= 7; i++) {
+      for (let j = 0; j < (i === 7 ? 1 : stepsPer); j++) {
+        const f = (i + j / stepsPer) / 7;
+        const p0 = sampleCalPt(lut, f, j === 0 ? 22 : 27, isLeft);
+        const p1 = sampleCalPt(lut, f, 35, isLeft);
+        ctx.strokeStyle = j === 0 ? '#ffffff' : 'rgba(226, 232, 242, 0.78)';
+        ctx.lineWidth = j === 0 ? 3.2 : 1.6;
+        ctx.beginPath(); ctx.moveTo(p0[0], p0[1]); ctx.lineTo(p1[0], p1[1]); ctx.stroke();
+      }
+      // Larger bold BMW-style numerals layered ON TOP of both red glow and gray eyebrow seam (matching real-car photo)
+      const np = sampleCalPt(lut, i / 7, 10, isLeft);
+      const lbl = isLeft ? String(spdTicks[i]) : String(i);
+      ctx.fillStyle = (!isLeft && i >= 6) ? '#ffdfe2' : '#f8fbff';
+      ctx.font = '700 ' + (isLeft ? 27 : 30) + 'px "Segoe UI", -apple-system, sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.lineWidth = 3.8; ctx.strokeStyle = 'rgba(2, 5, 10, 0.88)';
+      ctx.strokeText(lbl, np[0], np[1]);
+      ctx.fillText(lbl, np[0], np[1]);
+    }
+    ctx.restore();
+  });
+
+  if (vehicleKind !== 'bev') {
+    ctx.save();
+    ctx.fillStyle = 'rgba(218,228,242,0.86)'; ctx.font = '600 14px "Segoe UI", sans-serif';
+    ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    ctx.fillText('1/min ×1000', 1666, 624);
+    ctx.restore();
+  }
+
+  drawCalAuxGauge(ctx, false, top);
+  drawCalAuxGauge(ctx, true, top);
+  drawHdBottomBar(ctx, top, true);
+  return true;
+}
+
+fetch('/hd-geometry').then((r) => (r.ok ? r.json() : null)).then((g) => {
+  if (!g) return;
+  hdGeom = g;
+  hdCurveLut = buildCurveLut(g);
+  if (g.aperture) hdAperturePath = new Path2D(g.aperture);
+  hdAvailable = true;
+  renderAll();
+}).catch(() => {});
+
+function t(key) {
+  const dict = I18N[uiLang] || I18N['zh-CN'];
+  return dict[key] || I18N['en'][key] || key;
+}
+
+function applyI18n() {
+  document.documentElement.lang = uiLang;
+  document.getElementById('hdrTitle').textContent = t('hdrTitle');
+  document.getElementById('hdrSub').textContent = t('hdrSub');
+  document.getElementById('capPill').textContent = t('capText');
+  document.querySelectorAll('[data-i18n]').forEach((el) => { el.textContent = t(el.dataset.i18n); });
+  document.querySelectorAll('[data-opt]').forEach((el) => { el.textContent = t(el.dataset.opt); });
+  document.querySelectorAll('#presets button').forEach((b) => {
+    const p = PRESETS.find((x) => x.id === b.dataset.id);
+    if (p) b.textContent = t(p.key);
+  });
+  const slDict = (I18N[uiLang] || I18N['zh-CN']).sliders || {};
+  SLIDERS.forEach((s) => {
+    const lbl = document.getElementById('lbl_' + s.key);
+    if (lbl) lbl.textContent = slDict[s.key] || s.key;
+  });
+  const langSel = document.getElementById('langSel');
+  if (langSel.value !== uiLang) langSel.value = uiLang;
+}
+
+function buildControls() {
   const pBox = document.getElementById('presets');
   pBox.innerHTML = '';
   PRESETS.forEach((p) => {
     const b = document.createElement('button');
-    b.textContent = p.label;
+    b.textContent = t(p.key);
     b.dataset.id = p.id;
     if (p.id === activePreset) b.className = 'active';
     b.onclick = () => applyPreset(p);
@@ -214,123 +1136,135 @@ function buildUiControls() {
 
   const mBox = document.getElementById('manualControls');
   mBox.innerHTML = '';
+  const slDict = (I18N[uiLang] || I18N['zh-CN']).sliders || {};
   SLIDERS.forEach((s) => {
     const d = document.createElement('div');
     d.className = 'ctrl';
-    d.innerHTML = '<span>' + s.label + ': <strong id="val_' + s.key + '">' + manualState[s.key] + '</strong></span>' +
+    d.innerHTML = '<span><span id="lbl_' + s.key + '">' + (slDict[s.key] || s.key) + '</span>: <strong id="val_' + s.key + '">' + manualState[s.key] + '</strong></span>' +
       '<input type="range" id="rng_' + s.key + '" min="' + s.min + '" max="' + s.max + '" step="' + s.step + '" value="' + manualState[s.key] + '">';
     d.querySelector('input').oninput = (ev) => {
       manualState[s.key] = Number(ev.target.value);
       document.getElementById('val_' + s.key).textContent = manualState[s.key];
       activePreset = 'custom';
       syncPresetButtons();
-      pushManual();
+      pushManual(s.key);
     };
     mBox.appendChild(d);
   });
 
-  const progDiv = document.createElement('div');
-  progDiv.className = 'ctrl';
-  progDiv.innerHTML = '<span>挡位 / 驾驶模式</span><div class="ctrl-row"><select id="sel_stage"><option value="D">D</option><option value="P">P</option><option value="R">R</option><option value="N">N</option></select><select id="sel_program"><option value="D">D (Comfort)</option><option value="S">S (Sport)</option><option value="M">M (手动)</option></select></div>';
-  progDiv.querySelector('#sel_stage').onchange = (ev) => {
-    manualState.stage = ev.target.value;
-    pushManual();
-  };
-  progDiv.querySelector('#sel_program').onchange = (ev) => {
-    manualState.program = ev.target.value;
-    pushManual();
-  };
-  mBox.appendChild(progDiv);
-
-  const brDiv = document.createElement('div');
-  brDiv.className = 'ctrl';
-  brDiv.innerHTML = '<label><input type="checkbox" id="chk_driverBraking"> 刹车踏板</label>' +
-    '<label><input type="checkbox" id="chk_absActive"> ABS 介入</label>' +
-    '<label><input type="checkbox" id="chk_navActive" checked> 导航路线 (5AU/转向卡/ETA)</label>';
-  brDiv.querySelector('#chk_driverBraking').onchange = (ev) => { manualState.driverBraking = ev.target.checked; pushManual(); };
-  brDiv.querySelector('#chk_absActive').onchange = (ev) => { manualState.absActive = ev.target.checked; pushManual(); };
-  brDiv.querySelector('#chk_navActive').onchange = (ev) => { manualState.navActive = ev.target.checked; pushManual(); };
-  mBox.appendChild(brDiv);
+  const stgDiv = document.createElement('div');
+  stgDiv.className = 'ctrl';
+  stgDiv.innerHTML = '<span data-i18n="stageLbl">' + t('stageLbl') + '</span>' +
+    '<div class="ctrl-row"><select id="sel_stage"><option value="D">D</option><option value="P">P</option><option value="R">R</option><option value="N">N</option></select>' +
+    '<select id="sel_program"><option value="D">D</option><option value="S">S</option><option value="M">M</option></select></div>' +
+    '<div class="ctrl-row" style="margin-top:4px">' +
+    '<label style="color:var(--text)"><input type="checkbox" id="chk_driverBraking"> <span data-i18n="chkBrake">' + t('chkBrake') + '</span></label>' +
+    '<label style="color:var(--text)"><input type="checkbox" id="chk_absActive"> <span data-i18n="chkAbs">' + t('chkAbs') + '</span></label>' +
+    '<label style="color:var(--text)"><input type="checkbox" id="chk_navActive" checked> <span data-i18n="chkNav">' + t('chkNav') + '</span></label>' +
+    '</div>';
+  stgDiv.querySelector('#sel_stage').onchange = (ev) => { manualState.stage = ev.target.value; pushManual('stage'); };
+  stgDiv.querySelector('#sel_program').onchange = (ev) => { manualState.program = ev.target.value; pushManual('program'); };
+  stgDiv.querySelector('#chk_driverBraking').onchange = (ev) => { manualState.driverBraking = ev.target.checked; pushManual('driverBraking'); };
+  stgDiv.querySelector('#chk_absActive').onchange = (ev) => { manualState.absActive = ev.target.checked; pushManual('absActive'); };
+  stgDiv.querySelector('#chk_navActive').onchange = (ev) => { manualState.navActive = ev.target.checked; pushManual('navActive'); };
+  mBox.appendChild(stgDiv);
 }
 
 function syncPresetButtons() {
-  document.querySelectorAll('#presets button').forEach((b) => {
-    b.className = b.dataset.id === activePreset ? 'active' : '';
-  });
+  document.querySelectorAll('#presets button').forEach((b) => { b.className = b.dataset.id === activePreset ? 'active' : ''; });
 }
 
-function syncSliders() {
+function syncControlUi() {
   SLIDERS.forEach((s) => {
     const r = document.getElementById('rng_' + s.key);
     const v = document.getElementById('val_' + s.key);
-    if (r) r.value = manualState[s.key];
-    if (v) v.textContent = manualState[s.key];
+    if (r && manualState[s.key] !== undefined) r.value = manualState[s.key];
+    if (v && manualState[s.key] !== undefined) v.textContent = manualState[s.key];
   });
-  const stg = document.getElementById('sel_stage');
-  if (stg) stg.value = manualState.stage || 'D';
-  const sel = document.getElementById('sel_program');
-  if (sel) sel.value = manualState.program;
-  const br = document.getElementById('chk_driverBraking');
-  if (br) br.checked = Boolean(manualState.driverBraking);
-  const ab = document.getElementById('chk_absActive');
-  if (ab) ab.checked = Boolean(manualState.absActive);
-  const nv = document.getElementById('chk_navActive');
-  if (nv) nv.checked = manualState.navActive !== false;
+  const stg = document.getElementById('sel_stage'); if (stg) stg.value = manualState.stage || 'D';
+  const prg = document.getElementById('sel_program'); if (prg) prg.value = manualState.program || 'D';
+  const br = document.getElementById('chk_driverBraking'); if (br) br.checked = Boolean(manualState.driverBraking);
+  const ab = document.getElementById('chk_absActive'); if (ab) ab.checked = Boolean(manualState.absActive);
+  const nv = document.getElementById('chk_navActive'); if (nv) nv.checked = manualState.navActive !== false;
+  document.querySelectorAll('#vehicleSeg button').forEach((b) => b.className = b.dataset.veh === vehicleKind ? 'active' : '');
+  document.querySelectorAll('#driveModeSeg button').forEach((b) => b.className = b.dataset.dm === driveMode ? 'active' : '');
+  document.querySelectorAll('#callSeg button').forEach((b) => b.className = Number(b.dataset.call) === callState ? 'active' : '');
+  document.getElementById('btnJunc').className = junctionDemo ? 'active' : '';
+  syncPresetButtons();
+}
+
+function postJson(url, body) {
+  return fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 }
 
 function applyPreset(p) {
-  activePreset = p.id;
-  simMode = p.mode;
-  syncPresetButtons();
-  if (p.mode === 'demo') {
-    fetch('/signals', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'demo' }) });
-    return;
-  }
+  activePreset = p.id; simMode = p.mode; syncPresetButtons();
+  if (p.mode === 'demo') { postJson('/signals', { mode: 'demo', preset: 'demo' }); return; }
   manualState = Object.assign({}, manualState, p.v);
-  syncSliders();
-  pushManual();
+  syncControlUi();
+  postJson('/signals', { mode: 'manual', preset: p.id, values: manualState });
 }
 
-function pushManual() {
+function pushManual(singleKey) {
   simMode = 'manual';
-  fetch('/signals', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ mode: 'manual', values: manualState }),
-  });
+  const patch = singleKey ? { [singleKey]: manualState[singleKey] } : manualState;
+  postJson('/signals', { mode: 'manual', preset: activePreset, values: patch });
+}
+
+function currentUnits() {
+  const u = (telemetry && telemetry.units) || (latestSettings && latestSettings.units) || resolvedUnits;
+  return {
+    mph: u.distUnit === 'mi' || u.speedUnit === 'mph',
+    cels: u.tempUnit !== 'F',
+    speedUnit: u.speedUnit || (u.distUnit === 'mi' ? 'mph' : 'km/h'),
+    distUnit: u.distUnit || 'km',
+    tempUnit: u.tempUnit || 'C',
+    pressUnit: u.pressUnit || 'bar',
+    fuelEffUnit: u.fuelEffUnit || 'l_100km',
+  };
+}
+
+function currentHostMode() {
+  const s = (latestSettings && latestSettings.values) || {};
+  return s.mapHostMode || 'fullview_dials';
+}
+
+function syncToolbarSettingsButtons() {
+  const s = (latestSettings && latestSettings.values) || {};
+  const hm = s.mapHostMode || 'fullview_dials';
+  document.querySelectorAll('#hostModeSeg button').forEach((b) => b.className = b.dataset.host === hm ? 'active' : '');
+  const us = s.unitSystem || 'metric';
+  document.querySelectorAll('#unitSeg button').forEach((b) => b.className = b.dataset.unit === us ? 'active' : '');
+  document.getElementById('btnMMode').className = s.mClusterMode ? 'active' : '';
 }
 
 function renderSettingsUi(msg) {
   latestSettings = msg;
+  if (msg.units) resolvedUnits = msg.units;
+  syncToolbarSettingsButtons();
+  const q = (document.getElementById('settingFilter').value || '').trim().toLowerCase();
   const box = document.getElementById('settingsBox');
   box.innerHTML = '';
-  (msg.schema || []).forEach((item) => {
+  const items = (msg.schema || []).filter((it) => !q || (it.key + ' ' + (it.label || '')).toLowerCase().indexOf(q) >= 0);
+  document.getElementById('settingCount').textContent = items.length + ' / ' + (msg.schema || []).length;
+  items.forEach((item) => {
     const wrap = document.createElement('div');
     wrap.className = 'setting-item';
-    const lbl = document.createElement('span');
-    lbl.textContent = item.label || item.key;
+    const lbl = document.createElement('span'); lbl.title = item.key; lbl.textContent = item.label || item.key;
     wrap.appendChild(lbl);
     const cur = msg.values ? msg.values[item.key] : item.default;
     if (item.type === 'bool') {
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      cb.checked = Boolean(cur);
-      cb.onchange = () => fetch('/setting', { method: 'POST', body: JSON.stringify({ key: item.key, value: cb.checked }) });
+      const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = Boolean(cur);
+      cb.onchange = () => postJson('/setting', { key: item.key, value: cb.checked });
       wrap.appendChild(cb);
     } else {
       const sel = document.createElement('select');
       const opts = item.type === 'choice' ? item.options : (item.steps || []).map((v) => [v, String(v) + (item.unit ? ' ' + item.unit : '')]);
       opts.forEach(([val, text]) => {
-        const o = document.createElement('option');
-        o.value = JSON.stringify(val);
-        o.textContent = text;
-        if (val === cur) o.selected = true;
-        sel.appendChild(o);
+        const o = document.createElement('option'); o.value = JSON.stringify(val); o.textContent = text;
+        if (val === cur) o.selected = true; sel.appendChild(o);
       });
-      sel.onchange = () => {
-        const parsed = JSON.parse(sel.value);
-        fetch('/setting', { method: 'POST', body: JSON.stringify({ key: item.key, value: parsed }) });
-      };
+      sel.onchange = () => postJson('/setting', { key: item.key, value: JSON.parse(sel.value) });
       wrap.appendChild(sel);
     }
     box.appendChild(wrap);
@@ -339,621 +1273,44 @@ function renderSettingsUi(msg) {
 
 function appendLog(line) {
   const pre = document.getElementById('log');
-  pre.textContent = line + '\n' + pre.textContent.slice(0, 4000);
-}
-
-// --- Photo-Exact BMW G30 530e Live Cockpit Professional (1920x720) & HUD (800x480) ---
-const SCENE_ASSETS = {
-  media: '/assets/cluster_530e_media.jpg',
-  edrive: '/assets/cluster_530e_edrive.jpg',
-  autohold: '/assets/cluster_530e_autohold.jpg',
-  telltales: '/assets/cluster_530e_telltales.jpg',
-};
-const sceneImages = {};
-Object.keys(SCENE_ASSETS).forEach((key) => {
-  const img = new Image();
-  img.onload = () => renderPanel();
-  img.src = SCENE_ASSETS[key];
-  sceneImages[key] = img;
-});
-
-function unitSettings() {
-  const vals = (latestSettings && latestSettings.values) || {};
-  const sys = vals.unitSystem || 'auto';
-  const mph = vals.distUnit === 'km' ? false : (vals.distUnit === 'mi' ? true : (sys !== 'metric'));
-  const cels = vals.tempUnit === 'C' ? true : (vals.tempUnit === 'F' ? false : (sys === 'metric' || sys === 'uk'));
-  return { mph, cels };
-}
-
-function drawWazeOnClusterMap(ctx) {
-  // CarPlay / Android Auto map window (waze-on-cluster: Waze, Google Maps, Apple Maps) inside [660..1195, 124..582]
-  ctx.save();
-  ctx.beginPath();
-  ctx.roundRect(664, 126, 528, 452, 22);
-  ctx.clip();
-
-  const mapGrad = ctx.createLinearGradient(664, 126, 664, 578);
-  mapGrad.addColorStop(0, '#0c1624');
-  mapGrad.addColorStop(0.6, '#101d30');
-  mapGrad.addColorStop(1, '#09111c');
-  ctx.fillStyle = mapGrad;
-  ctx.fillRect(664, 126, 528, 452);
-
-  // Subtle city/arterial road network
-  ctx.strokeStyle = 'rgba(115, 148, 190, 0.20)';
-  ctx.lineWidth = 4;
-  [[680, 250, 1180, 225], [670, 368, 1185, 392], [685, 488, 1175, 462], [790, 130, 745, 575], [1065, 130, 1110, 575]].forEach(([x0, y0, x1, y1]) => {
-    ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
-  });
-
-  // Highlighted CarPlay / AA active navigation route
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-  ctx.strokeStyle = 'rgba(30, 100, 220, 0.45)';
-  ctx.lineWidth = 22;
-  ctx.beginPath();
-  ctx.moveTo(918, 566); ctx.quadraticCurveTo(926, 390, 956, 260); ctx.lineTo(1038, 152);
-  ctx.stroke();
-
-  ctx.strokeStyle = '#38bdf8';
-  ctx.lineWidth = 11;
-  ctx.beginPath();
-  ctx.moveTo(918, 566); ctx.quadraticCurveTo(926, 390, 956, 260); ctx.lineTo(1038, 152);
-  ctx.stroke();
-
-  // Navigation puck
-  ctx.fillStyle = '#ffffff';
-  ctx.beginPath(); ctx.arc(925, 470, 16, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = '#0284c7';
-  ctx.beginPath();
-  ctx.moveTo(925, 457); ctx.lineTo(935, 479); ctx.lineTo(925, 474); ctx.lineTo(915, 479);
-  ctx.closePath(); ctx.fill();
-
-  // Compact turn pill at top of CarPlay / AA map
-  ctx.fillStyle = 'rgba(13, 25, 42, 0.90)';
-  ctx.strokeStyle = 'rgba(90, 155, 225, 0.35)';
-  ctx.lineWidth = 1.5;
-  ctx.beginPath(); ctx.roundRect(760, 144, 336, 44, 12); ctx.fill(); ctx.stroke();
-  ctx.fillStyle = '#38bdf8';
-  ctx.font = '700 16px -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.textAlign = 'left';
-  ctx.fillText('0.4 mi', 778, 172);
-  ctx.fillStyle = '#eaf2fc';
-  ctx.font = '600 16px -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.fillText('Keep right onto I-280 N', 842, 172);
-
-  // Feather outer border into cluster glass so left speed & right album art stay untouched
-  const edgeL = ctx.createLinearGradient(664, 0, 704, 0);
-  edgeL.addColorStop(0, 'rgba(11, 16, 24, 0.92)');
-  edgeL.addColorStop(1, 'rgba(11, 16, 24, 0)');
-  ctx.fillStyle = edgeL; ctx.fillRect(664, 126, 40, 452);
-
-  const edgeR = ctx.createLinearGradient(1152, 0, 1192, 0);
-  edgeR.addColorStop(0, 'rgba(11, 16, 24, 0)');
-  edgeR.addColorStop(1, 'rgba(11, 16, 24, 0.92)');
-  ctx.fillStyle = edgeR; ctx.fillRect(1152, 126, 40, 452);
-  ctx.restore();
-}
-
-function drawDynamicPhotoPatches(ctx) {
-  const { mph } = unitSettings();
-  const spdMph = Math.max(0, (telemetry.speedKmh || 0) * 0.621371);
-  const dispSpd = Math.round(mph ? spdMph : (telemetry.speedKmh || 0));
-
-  // On driving plates ('media' & 'edrive'), photo natively displays '67 mph' and 'ELECTRIC  D'.
-  // Patch cleanly when user tests other speeds, metric km/h, Gas/Sport modes, or S/M/P/R/N selector!
-  if (clusterStyle === 'media' || clusterStyle === 'edrive') {
-    if (!mph || dispSpd !== 67) {
-      const g = ctx.createLinearGradient(458, 344, 642, 424);
-      g.addColorStop(0, '#171d27');
-      g.addColorStop(1, '#121720');
-      ctx.save();
-      ctx.fillStyle = g;
-      ctx.beginPath(); ctx.roundRect(458, 344, 184, 80, 8); ctx.fill();
-      ctx.textAlign = 'right';
-      ctx.fillStyle = '#f3f6fb';
-      ctx.font = '700 62px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif';
-      ctx.fillText(String(dispSpd), 556, 412);
-      ctx.textAlign = 'left';
-      ctx.fillStyle = '#d4deec';
-      ctx.font = '600 22px -apple-system, BlinkMacSystemFont, sans-serif';
-      ctx.fillText(mph ? 'mph' : 'km/h', 564, 412);
-      ctx.restore();
-    }
-
-    const needSelectorPatch = !telemetry.isEv || telemetry.program === 'S' || telemetry.program === 'M' || (telemetry.stage && telemetry.stage !== 'D');
-    if (needSelectorPatch) {
-      ctx.save();
-      ctx.fillStyle = '#0c1017';
-      ctx.fillRect(1234, 656, 198, 56);
-      ctx.textAlign = 'right';
-      const modeName = telemetry.program === 'S' || telemetry.driveMode === 'sport'
-        ? 'SPORT'
-        : (telemetry.isEv ? 'ELECTRIC' : 'HYBRID');
-      ctx.fillStyle = modeName === 'SPORT' ? '#f87171' : (modeName === 'ELECTRIC' ? '#38bdf8' : '#a9bdd6');
-      ctx.font = '700 22px -apple-system, BlinkMacSystemFont, sans-serif';
-      ctx.fillText(modeName, 1384, 699);
-
-      const stockSel = (telemetry.program === 'S' || telemetry.program === 'M')
-        ? (telemetry.program + String(Math.round(telemetry.gear || 1)))
-        : (telemetry.stage || 'D');
-      ctx.textAlign = 'left';
-      ctx.fillStyle = '#f2f5fa';
-      ctx.font = '700 40px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif';
-      ctx.fillText(stockSel, 1402, 696);
-      ctx.restore();
-    }
-  } else if (clusterStyle === 'telltales' && (telemetry.stage || 'D') !== 'P') {
-    const stockSel = (telemetry.program === 'S' || telemetry.program === 'M')
-      ? (telemetry.program + String(Math.round(telemetry.gear || 1)))
-      : (telemetry.stage || 'D');
-    ctx.save();
-    ctx.fillStyle = '#0c1017';
-    ctx.fillRect(1386, 658, 46, 54);
-    ctx.textAlign = 'left';
-    ctx.fillStyle = '#f2f5fa';
-    ctx.font = '700 40px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif';
-    ctx.fillText(stockSel, 1402, 696);
-    ctx.restore();
-  }
-
-  // Optional stock BMW secondary speed box (when user turns ON "BMW Second Speed (km/h)" to test overlap)
-  if (bmwSecondSpeed && clusterStyle !== 'autohold') {
-    const secVal = mph ? Math.round(telemetry.speedKmh || 0) : Math.round(spdMph);
-    const secUnit = mph ? 'km/h' : 'mph';
-    ctx.save();
-    ctx.textAlign = 'right';
-    ctx.fillStyle = 'rgba(218, 228, 240, 0.90)';
-    ctx.font = '600 38px -apple-system, BlinkMacSystemFont, sans-serif';
-    ctx.fillText(String(secVal), 548, 480);
-    ctx.textAlign = 'left';
-    ctx.font = '600 20px -apple-system, BlinkMacSystemFont, sans-serif';
-    ctx.fillText(secUnit, 556, 480);
-    ctx.restore();
-  }
-}
-
-function drawSyntheticClusterFallback(ctx) {
-  // Vector G30 530e Live Cockpit Professional fallback when local bench/assets/*.jpg are absent
-  const bg = ctx.createLinearGradient(0, 0, 0, 720);
-  bg.addColorStop(0, '#0a0f18');
-  bg.addColorStop(0.55, '#111826');
-  bg.addColorStop(1, '#090d14');
-  ctx.fillStyle = bg;
-  ctx.fillRect(0, 0, 1920, 720);
-
-  // Left & right angular BMW Live Cockpit boomerangs
-  ctx.save();
-  ctx.strokeStyle = 'rgba(205, 220, 242, 0.85)';
-  ctx.lineWidth = 5;
-  ctx.beginPath();
-  ctx.moveTo(695, 58); ctx.lineTo(395, 92); ctx.lineTo(222, 232); ctx.lineTo(188, 375); ctx.lineTo(298, 560); ctx.lineTo(445, 646); ctx.lineTo(745, 646);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(1225, 58); ctx.lineTo(1525, 92); ctx.lineTo(1698, 232); ctx.lineTo(1732, 375); ctx.lineTo(1622, 560); ctx.lineTo(1475, 646); ctx.lineTo(1175, 646);
-  ctx.stroke();
-
-  // Lower-left Fuel & lower-right SoC sub-gauge arcs
-  ctx.strokeStyle = 'rgba(148, 168, 196, 0.55)';
-  ctx.lineWidth = 4;
-  ctx.beginPath(); ctx.moveTo(150, 445); ctx.lineTo(106, 540); ctx.lineTo(176, 636); ctx.lineTo(270, 642); ctx.stroke();
-  ctx.beginPath(); ctx.moveTo(1770, 445); ctx.lineTo(1814, 540); ctx.lineTo(1744, 636); ctx.lineTo(1650, 642); ctx.stroke();
-
-  // Stock speed ("67 mph", patched dynamically when speed != 67 or metric)
-  ctx.textAlign = 'right';
-  ctx.fillStyle = '#f3f6fb';
-  ctx.font = '700 62px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif';
-  ctx.fillText('67', 556, 412);
-  ctx.textAlign = 'left';
-  ctx.fillStyle = '#d4deec';
-  ctx.font = '600 22px -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.fillText('mph', 564, 412);
-  ctx.strokeStyle = 'rgba(210, 224, 244, 0.55)';
-  ctx.lineWidth = 2;
-  ctx.beginPath(); ctx.moveTo(418, 424); ctx.lineTo(664, 424); ctx.stroke();
-
-  // Right-side album artwork preview when 'media' selected
-  if (clusterStyle === 'media') {
-    const artGlow = ctx.createRadialGradient(1425, 365, 24, 1425, 365, 235);
-    artGlow.addColorStop(0, 'rgba(168, 85, 247, 0.36)');
-    artGlow.addColorStop(1, 'rgba(15, 23, 42, 0)');
-    ctx.fillStyle = artGlow;
-    ctx.fillRect(1185, 160, 505, 430);
-    ctx.fillStyle = '#3b1d5e';
-    ctx.fillRect(1344, 232, 108, 108);
-    ctx.textAlign = 'center';
-    ctx.fillStyle = '#f2f5fa';
-    ctx.font = '700 21px -apple-system, BlinkMacSystemFont, sans-serif';
-    ctx.fillText('Media Artwork', 1398, 382);
-  }
-
-  // Power % label, bottom bar stock items (range, clock, ELECTRIC D, ambient, EV range)
-  ctx.textAlign = 'left';
-  ctx.fillStyle = '#b4c5dc';
-  ctx.font = '600 18px -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.fillText('Power %', 1468, 594);
-  ctx.fillStyle = '#e5edf8';
-  ctx.font = '600 26px -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.fillText('312 mi', 156, 699);
-  ctx.fillText('12:00', 344, 699);
-  ctx.textAlign = 'right';
-  ctx.fillStyle = '#38bdf8';
-  ctx.font = '700 22px -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.fillText('ELECTRIC', 1384, 696);
-  ctx.textAlign = 'left';
-  ctx.fillStyle = '#f2f5fa';
-  ctx.font = '700 40px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif';
-  ctx.fillText('D', 1402, 696);
-  ctx.fillStyle = '#e5edf8';
-  ctx.font = '600 26px -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.fillText('+68.0 °F', 1546, 696);
-  ctx.fillText('21 mi', 1732, 696);
-  ctx.restore();
-}
-
-let cachedBezelCanvas = null;
-let cachedBezelFeather = -1;
-
-function getSplitEllipseBezelCanvas(featherPx) {
-  const fPx = typeof featherPx === 'number' && featherPx > 1 ? featherPx : 168;
-  if (cachedBezelCanvas && cachedBezelFeather === fPx) return cachedBezelCanvas;
-  const cv = document.createElement('canvas');
-  cv.width = 1632;
-  cv.height = 720;
-  const ctx = cv.getContext('2d');
-  const img = ctx.createImageData(1632, 720);
-  const d = img.data;
-  const smoothstep = (e0, e1, v) => {
-    const t = Math.max(0, Math.min(1, (v - e0) / (e1 - e0)));
-    return t * t * (3 - 2 * t);
-  };
-  const f = Math.max(0.04, Math.min(0.45, fPx / 816.0));
-  for (let y = 0; y < 720; y++) {
-    const ry = y < 374 ? 354.0 : 408.0;
-    const dy = (y - 374.0) / ry;
-    const dy2 = dy * dy;
-    const botFade = 1.0 - smoothstep(0.0, 20.0, 720.0 - y);
-    const rowOff = y * 1632;
-    for (let x = 0; x < 1632; x++) {
-      const dx = (x - 816.0) / 816.0;
-      const e = Math.sqrt(dx * dx + dy2);
-      const arcA = smoothstep(1.0 - f, 1.0, e);
-      const a = Math.max(arcA, botFade);
-      if (a > 0.002) {
-        const o = (rowOff + x) * 4;
-        d[o] = 2; d[o + 1] = 4; d[o + 2] = 9;
-        d[o + 3] = Math.round(Math.min(1, a) * 255);
-      }
-    }
-  }
-  ctx.putImageData(img, 0, 0);
-  cachedBezelCanvas = cv;
-  cachedBezelFeather = fPx;
-  return cv;
-}
-
-function drawHostedFullviewMap(ctx, rect, applyBezelMask, featherPx) {
-  const rx = rect.x, ry = rect.y, rw = rect.w, rh = rect.h;
-  ctx.save();
-  ctx.beginPath();
-  if (rw < 1400) {
-    ctx.roundRect(rx, ry, rw, rh, 18);
-  } else {
-    ctx.rect(rx, ry, rw, rh);
-  }
-  ctx.clip();
-
-  // Dark 3D-perspective CarPlay / AMAP navigation base covering the exact hosted rect
-  const bgGrad = ctx.createLinearGradient(rx, ry, rx, ry + rh);
-  bgGrad.addColorStop(0, '#0a1426');
-  bgGrad.addColorStop(0.5, '#0f1e36');
-  bgGrad.addColorStop(1, '#08101e');
-  ctx.fillStyle = bgGrad;
-  ctx.fillRect(rx, ry, rw, rh);
-
-  // Perspective city blocks so user can clearly see full-bleed map extent inside outer gauge rings
-  const cx = rx + rw * 0.5;
-  ctx.fillStyle = 'rgba(24, 42, 70, 0.55)';
-  const blocks = [
-    [-640, 110, 190, 120], [-410, 140, 175, 110], [-190, 80, 160, 130], [70, 95, 170, 120], [310, 130, 185, 115], [530, 110, 180, 130],
-    [-610, 310, 200, 140], [-360, 340, 180, 120], [110, 290, 195, 135], [370, 320, 190, 140], [580, 290, 160, 150],
-    [-580, 500, 210, 130], [-300, 520, 175, 110], [140, 490, 185, 120], [420, 500, 195, 130]
-  ];
-  blocks.forEach(([ox, y, bw, bh]) => {
-    const x = cx + ox;
-    if (x + bw > rx && x < rx + rw && ry + y + bh > ry && ry + y < ry + rh) {
-      ctx.fillRect(x, ry + y, bw, bh);
-      ctx.strokeStyle = 'rgba(56, 92, 140, 0.25)';
-      ctx.lineWidth = 1.5;
-      ctx.strokeRect(x, ry + y, bw, bh);
-    }
-  });
-
-  // Secondary streets & elevated arterial roads across full 1632x720 span
-  ctx.strokeStyle = 'rgba(118, 156, 204, 0.24)';
-  ctx.lineWidth = 4;
-  for (let gx = -720; gx <= 720; gx += 180) {
-    ctx.beginPath();
-    ctx.moveTo(cx + gx * 0.72, ry);
-    ctx.lineTo(cx + gx * 1.18, ry + rh);
-    ctx.stroke();
-  }
-  for (let gy = 80; gy <= rh; gy += 115) {
-    ctx.beginPath();
-    ctx.moveTo(rx, ry + gy);
-    ctx.lineTo(rx + rw, ry + gy + (gy - rh / 2) * 0.04);
-    ctx.stroke();
-  }
-
-  // Green expressway corridor + Chinese road labels across left/center/right span
-  ctx.strokeStyle = 'rgba(34, 197, 94, 0.55)';
-  ctx.lineWidth = 7;
-  ctx.beginPath();
-  ctx.moveTo(cx + 390, ry);
-  ctx.lineTo(cx + 515, ry + rh);
-  ctx.stroke();
-
-  // Active navigation polyline + glowing guidance chevron
-  const routeY0 = ry + rh * 0.84;
-  const routeY1 = ry + rh * 0.56;
-  const routeY2 = ry + rh * 0.48;
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-  ctx.strokeStyle = 'rgba(37, 99, 235, 0.42)';
-  ctx.lineWidth = 24;
-  ctx.beginPath();
-  ctx.moveTo(cx + 12, routeY0);
-  ctx.lineTo(cx, routeY1);
-  ctx.lineTo(cx - 210, routeY2);
-  ctx.lineTo(cx - 270, ry + rh * 0.22);
-  ctx.stroke();
-
-  ctx.strokeStyle = '#38bdf8';
-  ctx.lineWidth = 11;
-  ctx.beginPath();
-  ctx.moveTo(cx + 12, routeY0);
-  ctx.lineTo(cx, routeY1);
-  ctx.lineTo(cx - 210, routeY2);
-  ctx.lineTo(cx - 270, ry + rh * 0.22);
-  ctx.stroke();
-
-  // Map POIs & labels (Chinese, visible inside dial arcs when FullView is active)
-  ctx.font = '600 15px "Microsoft YaHei", -apple-system, sans-serif';
-  ctx.fillStyle = 'rgba(205, 224, 245, 0.78)';
-  ctx.textAlign = 'left';
-  if (rw >= 1400) {
-    ctx.fillText('天府大道中段', cx - 565, ry + 265);
-    ctx.fillText('世纪城路', cx - 510, ry + 485);
-    ctx.fillText('绕城高速 G4202', cx + 380, ry + 245);
-    ctx.fillText('科华南路', cx + 335, ry + 455);
-  }
-  ctx.textAlign = 'center';
-  ctx.fillStyle = 'rgba(232, 242, 255, 0.88)';
-  ctx.fillText('当前位置 · 绿地468公馆', cx, routeY0 + 36);
-
-  // Car puck
-  const puckY = routeY1 + (routeY0 - routeY1) * 0.42;
-  ctx.fillStyle = '#ffffff';
-  ctx.beginPath(); ctx.arc(cx + 5, puckY, 18, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = '#0284c7';
-  ctx.beginPath();
-  ctx.moveTo(cx + 5, puckY - 12); ctx.lineTo(cx + 15, puckY + 10); ctx.lineTo(cx + 5, puckY + 5); ctx.lineTo(cx - 5, puckY + 10);
-  ctx.closePath(); ctx.fill();
-
-  // Apply real split-ellipse KOMBI4 bezel corner fade (BEZEL_MASK_FS parity!)
-  if (applyBezelMask && rw >= 1600 && rh >= 700) {
-    ctx.drawImage(getSplitEllipseBezelCanvas(featherPx), rx, ry);
-  }
-  ctx.restore();
-}
-
-function drawAlpinaKombiForeground(ctx) {
-  const { mph } = unitSettings();
-  const rpm = Math.max(0, telemetry.rpm || 0);
-
-  ctx.save();
-  // Clean Alpina / KOMBI4 outer dial rings ONLY (completely transparent interior — NO fake halo boxes)
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-  const drawDial = (pts, labels, needleRatio, isLeft, redFromIdx) => {
-    ctx.strokeStyle = 'rgba(29, 78, 216, 0.72)';
-    ctx.lineWidth = 8;
-    ctx.beginPath();
-    ctx.moveTo(pts[0][0], pts[0][1]);
-    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
-    ctx.stroke();
-
-    ctx.strokeStyle = 'rgba(236, 244, 255, 0.94)';
-    ctx.lineWidth = 3.5;
-    ctx.beginPath();
-    ctx.moveTo(pts[0][0], pts[0][1]);
-    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
-    ctx.stroke();
-
-    if (typeof redFromIdx === 'number' && redFromIdx < pts.length - 1) {
-      ctx.strokeStyle = 'rgba(239, 68, 68, 0.92)';
-      ctx.lineWidth = 5;
-      ctx.beginPath();
-      ctx.moveTo(pts[redFromIdx][0], pts[redFromIdx][1]);
-      for (let i = redFromIdx + 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
-      ctx.stroke();
-    }
-
-    ctx.fillStyle = '#f2f6fc';
-    ctx.font = '700 23px -apple-system, BlinkMacSystemFont, sans-serif';
-    ctx.textAlign = 'center';
-    labels.forEach(([lx, ly, txt]) => {
-      ctx.fillText(txt, lx, ly);
-    });
-
-    // Red Alpina needle
-    const nr = Math.max(0, Math.min(1, needleRatio));
-    const idx = Math.min(pts.length - 2, Math.floor(nr * (pts.length - 1)));
-    const frac = nr * (pts.length - 1) - idx;
-    const tx = pts[idx][0] + (pts[idx + 1][0] - pts[idx][0]) * frac;
-    const ty = pts[idx][1] + (pts[idx + 1][1] - pts[idx][1]) * frac;
-    const vx = isLeft ? tx - 86 : tx + 86;
-    const vy = ty + 24;
-    ctx.strokeStyle = '#ef4444';
-    ctx.lineWidth = 6;
-    ctx.beginPath();
-    ctx.moveTo(tx, ty);
-    ctx.lineTo(vx, vy);
-    ctx.stroke();
-  };
-
-  const leftPts = [[716, 70], [395, 96], [202, 224], [142, 360], [188, 502], [296, 594], [696, 608]];
-  const leftLabels = mph
-    ? [[215, 515, '20'], [190, 415, '40'], [220, 305, '60'], [312, 200, '100'], [465, 138, '140'], [665, 118, '200']]
-    : [[220, 515, '30'], [188, 415, '60'], [216, 305, '90'], [308, 200, '150'], [465, 138, '210'], [665, 118, '340']];
-  drawDial(leftPts.slice().reverse(), leftLabels, Math.min(1, (telemetry.speedKmh || 0) / 340), true);
-
-  const rightPts = [[1204, 70], [1525, 96], [1718, 224], [1778, 360], [1732, 502], [1624, 594], [1224, 608]];
-  const rightLabels = [[1705, 515, '1'], [1732, 415, '2'], [1704, 305, '3'], [1612, 200, '4'], [1455, 138, '6'], [1255, 118, '7']];
-  drawDial(rightPts.slice().reverse(), rightLabels, Math.min(1, rpm / 7000), false, 5);
-
-  // Lower-left Fuel gauge (1 / 1/2 / 0) & lower-right Coolant Temp gauge (ICE G20 330i — no HV battery)
-  ctx.strokeStyle = 'rgba(220, 232, 248, 0.88)';
-  ctx.lineWidth = 3;
-  ctx.beginPath(); ctx.moveTo(154, 446); ctx.lineTo(106, 544); ctx.lineTo(182, 626); ctx.lineTo(272, 632); ctx.stroke();
-  ctx.beginPath(); ctx.moveTo(1766, 446); ctx.lineTo(1814, 544); ctx.lineTo(1738, 626); ctx.lineTo(1648, 632); ctx.stroke();
-  ctx.fillStyle = '#dce6f4';
-  ctx.font = '700 15px -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText('1', 152, 468);
-  ctx.fillText('1/2', 124, 548);
-  ctx.fillText('0', 228, 616);
-
-  // Opaque bottom OEM status bar (G20 330i ICE: fuel range, clock, COMFORT/SPORT, selector, ambient — NO ELECTRIC / EV range)
-  const barGrad = ctx.createLinearGradient(0, 628, 0, 720);
-  barGrad.addColorStop(0, 'rgba(6, 10, 16, 0.65)');
-  barGrad.addColorStop(0.28, 'rgba(6, 10, 16, 0.96)');
-  barGrad.addColorStop(1, 'rgba(4, 7, 12, 1)');
-  ctx.fillStyle = barGrad;
-  ctx.fillRect(0, 628, 1920, 92);
-
-  ctx.textAlign = 'left';
-  ctx.fillStyle = '#e8eff9';
-  ctx.font = '600 28px -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.fillText(mph ? '255 mi' : '410 km', 186, 694);
-  ctx.fillText('20:23', 362, 694);
-
-  const modeName = telemetry.program === 'S' || telemetry.driveMode === 'sport' ? 'SPORT' : 'COMFORT';
-  ctx.textAlign = 'right';
-  ctx.fillStyle = modeName === 'SPORT' ? '#f87171' : '#b7c7dc';
-  ctx.font = '700 22px -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.fillText(modeName, 1384, 696);
-
-  const stockSel = (telemetry.program === 'S' || telemetry.program === 'M')
-    ? (telemetry.program + String(Math.round(telemetry.gear || 1)))
-    : (telemetry.stage || 'D');
-  ctx.textAlign = 'left';
-  ctx.fillStyle = '#f4f7fc';
-  ctx.font = '700 40px -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.fillText(stockSel, 1402, 694);
-
-  const amb = unitSettings().cels ? '+18.5 °C' : '+65.3 °F';
-  ctx.fillStyle = '#e8eff9';
-  ctx.font = '600 28px -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.fillText(amb, 1546, 694);
-  ctx.restore();
-}
-
-function drawStockClusterBg(ctx) {
-  if (clusterStyle === 'alpina') {
-    ctx.fillStyle = '#04070d';
-    ctx.fillRect(0, 0, 1920, 720);
-    return;
-  }
-  const img = sceneImages[clusterStyle] || sceneImages.media;
-  if (img && img.complete && img.naturalWidth > 0) {
-    ctx.drawImage(img, 0, 0, 1920, 720);
-  } else {
-    drawSyntheticClusterFallback(ctx);
-  }
-  drawDynamicPhotoPatches(ctx);
-}
-
-function drawClusterMapAndForeground(ctx) {
-  const effectLayer = Array.from(layers.values()).find((l) => l.target === 'panel' && l.kind === 'effect' && l.visible);
-  const hosted = hostState && hostState.shown ? hostState : null;
-
-  if (mapSource === 'carplay') {
-    if (hosted) {
-      drawHostedFullviewMap(ctx, hosted, Boolean(effectLayer), bezelFeather);
-    } else {
-      // Unhosted / Map Host Off: small stock 0x100 window
-      drawHostedFullviewMap(ctx, { x: 664, y: 126, w: 528, h: 452 }, false, bezelFeather);
-    }
-  }
-
-  if (clusterStyle === 'alpina') {
-    drawAlpinaKombiForeground(ctx);
-  }
+  pre.textContent = line + '\n' + pre.textContent.slice(0, 5000);
 }
 
 function drawGuides(ctx, targetName) {
-  ctx.save();
-  ctx.lineWidth = 1.5;
-  ctx.setLineDash([5, 4]);
+  ctx.save(); ctx.lineWidth = 1.5; ctx.setLineDash([5, 4]); ctx.font = '11px monospace';
   const g = geometry || {};
-
-  if (targetName === 'panel' && Array.isArray(g.HOOD) && g.HOOD.length > 1) {
-    ctx.strokeStyle = '#f87171';
-    ctx.beginPath();
-    ctx.moveTo(g.HOOD[0][0], g.HOOD[0][1]);
-    for (let i = 1; i < g.HOOD.length; i++) ctx.lineTo(g.HOOD[i][0], g.HOOD[i][1]);
-    ctx.stroke();
-    ctx.font = '12px monospace';
-    ctx.fillStyle = '#f87171';
-    ctx.fillText('HOOD_BEZEL', 890, 18);
-  }
-
-  const winBox = g.HUD_WINDOW ? [g.HUD_WINDOW.x, g.HUD_WINDOW.y, g.HUD_WINDOW.x + g.HUD_WINDOW.w, g.HUD_WINDOW.y + g.HUD_WINDOW.h] : null;
   const boxes = targetName === 'panel'
-    ? [
-        ['LANE_CENTER', g.LANE_CENTERING, '#fbbf24'],
-        ['BRAKE_ABS_DSC', g.BRAKE_ABS_DSC, '#fbbf24'],
-        ['AUTO_HOLD_PARK', g.AUTO_HOLD_PARK, '#fbbf24'],
-        ['STEERING_FAULT', g.STEERING_FAULT, '#fbbf24'],
-        ['MID_RIGHT', g.MIDDLE_RIGHT_ICONS, '#fbbf24'],
-        ['NEEDLE_FAN', g.SPEED_NEEDLE_FAN, '#f87171'],
-        ['MAIN_SPEED', g.MAIN_SPEED_DIGITS, '#94a3b8'],
-        ['TRAFFIC_SIGN', g.TRAFFIC_LIGHT_SIGN, '#fbbf24'],
-        ['CENTER_MAP', g.CENTER_MAP, '#60a5fa'],
-        ['MEDIA_ART', g.MEDIA_WIDGET, '#a78bfa'],
-        ['WARN_TRI', g.MASTER_WARN_TRIANGLE, '#fbbf24'],
-        ['POWER_%', g.POWER_PCT_LABEL, '#34d399'],
-        ['FUEL_GAUGE', g.FUEL_GAUGE_LOWER_LEFT, '#94a3b8'],
-        ['REAR_BELTS', g.REAR_BELTS_AIRBAG, '#fbbf24'],
-        ['GEAR_WIN', g.GEAR_WIN || g.STOCK_D_INDICATOR, '#f87171'],
-        ['AMBIENT', g.AMBIENT_TEMP, '#34d399'],
-        ['SOC_GAUGE', g.SOC_GAUGE_LOWER_RIGHT, '#94a3b8'],
-        ['EV_RANGE', g.EV_RANGE, '#34d399'],
-      ]
-    : [
-        ['HUD_WINDOW', winBox, '#60a5fa'],
-        ['STOCK_SPD', g.HUD_STOCK_SPEED, '#34d399'],
-        ['STOCK_NAV', g.HUD_STOCK_NAV, '#a78bfa'],
-      ];
-  ctx.font = '11px monospace';
-  boxes.forEach(([name, b, col]) => {
+    ? [['GEAR_WIN', g.GEAR_WIN || g.STOCK_D_INDICATOR, '#f87171'], ['MAIN_SPEED', g.MAIN_SPEED_DIGITS, '#94a3b8'], ['CENTER_MAP', g.CENTER_MAP, '#60a5fa'], ['AMBIENT', g.AMBIENT_TEMP, '#34d399'], ['EV_RANGE', g.EV_RANGE, '#34d399']]
+    : [['HUD_OPTICAL', [120, 100, 680, 394], '#60a5fa'], ['STOCK_SPD', g.HUD_STOCK_SPEED, '#34d399'], ['STOCK_NAV', g.HUD_STOCK_NAV, '#a78bfa']];
+  boxes.forEach(([n, b, c]) => {
     if (!b || b.length < 4) return;
-    ctx.strokeStyle = col;
-    ctx.strokeRect(b[0], b[1], b[2] - b[0], b[3] - b[1]);
-    ctx.fillStyle = col;
-    ctx.fillText(name, b[0] + 4, b[1] + 13);
+    ctx.strokeStyle = c; ctx.strokeRect(b[0], b[1], b[2] - b[0], b[3] - b[1]);
+    ctx.fillStyle = c; ctx.fillText(n, b[0] + 4, b[1] + 13);
   });
-
-  // Active ClusterRender overlay layers outline
-  ctx.setLineDash([3, 2]);
-  ctx.lineWidth = 2;
+  if (targetName === 'panel') {
+    ctx.strokeStyle = '#a78bfa'; ctx.strokeRect(416, 120, 1088, 480);
+    ctx.fillStyle = '#a78bfa'; ctx.fillText('0x100 MAP (416,120 1088x480)', 422, 134);
+    if (hdAperturePath) { ctx.strokeStyle = '#38c7ff'; ctx.stroke(hdAperturePath); }
+    if (Array.isArray(g.HOOD) && g.HOOD.length) {
+      ctx.strokeStyle = '#fbbf24'; ctx.beginPath();
+      g.HOOD.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+      ctx.stroke(); ctx.fillStyle = '#fbbf24'; ctx.fillText('HOOD', 14, 248);
+    }
+    const wg = wingGeoms && wingGeoms.standard;
+    if (wg && wg.top && wg.outer && wg.inner) {
+      ctx.strokeStyle = '#2dd4bf'; ctx.beginPath();
+      wg.top.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+      wg.outer.forEach(([y, x]) => ctx.lineTo(x, y));
+      wg.inner.slice().reverse().forEach(([y, x]) => ctx.lineTo(x, y));
+      ctx.closePath(); ctx.stroke();
+      ctx.fillStyle = '#2dd4bf'; ctx.fillText('DEFAULT_WING_GEOM', 1300, 114);
+    }
+  }
+  ctx.setLineDash([3, 2]); ctx.lineWidth = 2;
   layers.forEach((l) => {
     if (!l.visible || l.target !== targetName) return;
-    ctx.strokeStyle = '#38c7ff';
-    ctx.strokeRect(l.x, l.y, l.w, l.h);
-    ctx.fillStyle = '#38c7ff';
-    ctx.fillText('L:' + l.ref + ' (' + l.x + ',' + l.y + ' ' + l.w + 'x' + l.h + ')', l.x + 2, Math.max(12, l.y - 4));
+    ctx.strokeStyle = '#38c7ff'; ctx.strokeRect(l.x, l.y, l.w, l.h);
+    ctx.fillStyle = '#38c7ff'; ctx.fillText('L:' + l.ref + ' z' + l.z + ' (' + l.x + ',' + l.y + ' ' + l.w + '×' + l.h + ')', l.x + 2, Math.max(12, l.y - 4));
   });
   ctx.restore();
 }
@@ -961,183 +1318,353 @@ function drawGuides(ctx, targetName) {
 function renderPanel() {
   const ctx = panelCtx;
   ctx.clearRect(0, 0, 1920, 720);
+  ctx.fillStyle = '#04070c'; ctx.fillRect(0, 0, 1920, 720);
+
+  const hm = currentHostMode();
+  const isCal = clusterStyle === 'cal260' || clusterStyle === 'cal330';
+  const isHd = clusterStyle === 'hd260' || clusterStyle === 'hd330';
+  const calReady = Boolean(wingGeoms && wingGeoms.standard);
+  const hdReady = hdAvailable && imgs['hd-rim-260'] && imgs['hd-rim-260'].complete && imgs['hd-rim-260'].naturalWidth > 0;
+  let resTag = '676×254 fallback';
+
   if (carView) {
-    drawStockClusterBg(ctx);
-    drawClusterMapAndForeground(ctx);
-  } else {
-    ctx.fillStyle = '#04070c';
-    ctx.fillRect(0, 0, 1920, 720);
-    if (mapSource === 'carplay' && hostState && hostState.shown) {
-      const effectLayer = Array.from(layers.values()).find((l) => l.target === 'panel' && l.kind === 'effect' && l.visible);
-      drawHostedFullviewMap(ctx, hostState, Boolean(effectLayer), bezelFeather);
+    if (isCal && calReady) {
+      const top = clusterStyle === 'cal330' ? 330 : 260;
+      drawCalibratedCluster(ctx, top, hm);
+      resTag = '1:1 Calibrated (' + top + ')';
+    } else if (isHd && hdReady) {
+      const top = clusterStyle === 'hd330' ? 330 : 260;
+      const baseKey = hm === 'fullview_dials' ? 'hd-base-fullview' : (hm === 'center_panel' ? 'hd-base-center' : 'hd-base-native');
+      const rimKey = top === 330 ? 'hd-rim-330' : 'hd-rim-260';
+      const baseImg = imgs[baseKey];
+      const rimImg = imgs[rimKey];
+      if (baseImg && baseImg.complete && baseImg.naturalWidth > 0) ctx.drawImage(baseImg, 0, 0, 1920, 720);
+      if (rimImg && rimImg.complete && rimImg.naturalWidth > 0) ctx.drawImage(rimImg, 0, HD_RIM_DY, 1920, 720);
+      const u = currentUnits();
+      const dispSpd = u.mph ? (telemetry.speedKmh || 0) * 0.621371 : (telemetry.speedKmh || 0);
+      drawHdNeedle(ctx, false, dispSpd, top);
+      if (vehicleKind !== 'bev') drawHdNeedle(ctx, true, (telemetry.rpm || 0) / 1000, top);
+      drawAuxNeedles(ctx);
+      drawHdBottomBar(ctx, top, false);
+      resTag = 'T095-v2 ref (' + top + ')';
+    } else if (clusterStyle === 'media' || clusterStyle === 'edrive') {
+      const im = ensureOptionalPhoto(clusterStyle);
+      if (im && im.complete && im.naturalWidth > 0) { ctx.drawImage(im, 0, 0, 1920, 720); resTag = '530e photo'; }
+    } else {
+      const pick = hm === 'fullview_dials' ? 'full260' : 'center260';
+      const im = imgs[pick];
+      if (im && im.complete && im.naturalWidth > 0) ctx.drawImage(im, 0, 0, 1920, 720);
     }
+  } else {
+    resTag = 'layers only';
   }
 
-  // Composite uploaded overlay layers in z-order directly over the 1920x720 cluster
-  const list = Array.from(layers.values()).filter((l) => l.target === 'panel' && l.visible && l.kind !== 'effect')
+  // 0x100 native map slot (416, 120, 1088x480 -> y=120..600): clip to real slot bounds,
+  // NOT T095-v2's illustrative aperture (y=139..550), which sliced off map_eta_pill (y=542..600).
+  const mapLayers = Array.from(layers.values()).filter((l) => l.target === 'map' && l.visible && l.kind !== 'effect')
     .sort((a, b) => (a.z - b.z) || (a.ref - b.ref));
-  list.forEach((l) => {
-    const img = layerCanvases.get(l.key);
-    if (img) ctx.drawImage(img, 0, 0, l.iw, l.ih, l.x, l.y, l.w, l.h);
+  if (mapLayers.length > 0) {
+    mapOffCtx.clearRect(0, 0, 1088, 480);
+    mapLayers.forEach((l) => {
+      const im = layerCanvases.get(l.key);
+      if (im) mapOffCtx.drawImage(im, 0, 0, l.iw, l.ih, l.x, l.y, l.w, l.h);
+    });
+    ctx.save();
+    ctx.beginPath(); ctx.rect(416, 120, 1088, 480); ctx.clip();
+    ctx.drawImage(mapOffCv, 416, 120);
+    ctx.restore();
+  }
+
+  // 0x203 panel layers at true 1:1 1920x720
+  const panelLayers = Array.from(layers.values()).filter((l) => l.target === 'panel' && l.visible && l.kind !== 'effect')
+    .sort((a, b) => (a.z - b.z) || (a.ref - b.ref));
+  panelLayers.forEach((l) => {
+    const im = layerCanvases.get(l.key);
+    if (im) ctx.drawImage(im, 0, 0, l.iw, l.ih, l.x, l.y, l.w, l.h);
   });
 
   if (showGuides) drawGuides(ctx, 'panel');
-  const hostDesc = (mapSource === 'carplay' && hostState && hostState.shown)
-    ? (hostState.w >= 1600 ? ('FullView 1632×720 · feather ' + bezelFeather + 'px') : ('Center ' + hostState.w + '×' + hostState.h))
-    : 'Native 0x100';
-  document.getElementById('panelMeta').textContent = list.length + ' layers visible · ' + hostDesc + ' · ' + clusterStyle;
+  const hp = document.getElementById('hdPill');
+  hp.textContent = (isCal && calReady) ? '1:1 标定矢量' : (hdReady ? 'HD 1920×720' : '676×254 fallback');
+  hp.className = ((isCal && calReady) || hdReady) ? 'pill ok' : 'pill warn';
+  document.getElementById('panelMeta').textContent = resTag + ' · panel ' + panelLayers.length + ' · map(0x100) ' + mapLayers.length + ' · ' + hm;
 }
 
 function drawHudBg(ctx) {
   const W = 800, H = 480;
-  // Dusk road & windshield scene
-  const sky = ctx.createLinearGradient(0, 0, 0, H);
-  sky.addColorStop(0, '#0c1626');
-  sky.addColorStop(0.45, '#192638');
-  sky.addColorStop(0.5, '#141920');
-  sky.addColorStop(1, '#080b0f');
-  ctx.fillStyle = sky;
-  ctx.fillRect(0, 0, W, H);
+  if (hudBgMode === 'black') { ctx.fillStyle = '#030508'; ctx.fillRect(0, 0, W, H); return; }
+  if (hudBgMode === 'codex_hud' && imgs.hud && imgs.hud.complete && imgs.hud.naturalWidth > 0) {
+    ctx.drawImage(imgs.hud, 0, 0, W, H);
+  } else {
+    // Clean dusk/night windshield — NO fake turn arrow so Cockpit+ overlays are razor-clear
+    const sky = ctx.createLinearGradient(0, 0, 0, H);
+    sky.addColorStop(0, '#09111e'); sky.addColorStop(0.47, '#121d2d'); sky.addColorStop(0.51, '#0e1319'); sky.addColorStop(1, '#05080c');
+    ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+    ctx.strokeStyle = 'rgba(180,205,235,0.16)'; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.moveTo(400, 240); ctx.lineTo(110, 480); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(400, 240); ctx.lineTo(690, 480); ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,255,255,0.09)'; ctx.setLineDash([12, 16]);
+    ctx.beginPath(); ctx.moveTo(400, 240); ctx.lineTo(400, 480); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.strokeStyle = 'rgba(90,150,210,0.28)'; ctx.lineWidth = 1.2;
+    ctx.strokeRect(120, 100, 560, 294);
+    // Show HUD optical box (120..680, 100..394) vs resolveWocHudPreset max envelope (408..704, 96..388)
+    const hs = (latestSettings && latestSettings.values) || {};
+    if (hs.hudNavMode === 'map_projection') {
+      ctx.save();
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = 'rgba(245,158,11,0.55)'; ctx.lineWidth = 1.2;
+      ctx.strokeRect(408, 96, 296, 292);
+      ctx.setLineDash([]);
+      ctx.fillStyle = 'rgba(245,158,11,0.82)'; ctx.font = '600 10px monospace'; ctx.textAlign = 'right';
+      ctx.fillText('HUD 680×394 | WOC max 704×388 (+24 R / -4 T)', 704, 408);
+      ctx.restore();
+    }
+  }
 
-  // Perspective lanes
-  ctx.strokeStyle = 'rgba(200, 215, 235, 0.24)';
-  ctx.lineWidth = 3;
-  ctx.beginPath(); ctx.moveTo(400, 235); ctx.lineTo(130, 480); ctx.stroke();
-  ctx.beginPath(); ctx.moveTo(400, 235); ctx.lineTo(670, 480); ctx.stroke();
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.12)';
-  ctx.setLineDash([14, 18]);
-  ctx.beginPath(); ctx.moveTo(400, 235); ctx.lineTo(400, 480); ctx.stroke();
-  ctx.setLineDash([]);
+  // Exact match with overlay_renderer.js resolveWocHudPreset()
+  const s = (latestSettings && latestSettings.values) || {};
+  if (hudShowMapSim && s.hudNavMode === 'map_projection') {
+    const clampN = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    const key = s.hudMapSize === 'compact' ? 'compact' : 'standard';
+    const first = (s.hudLine1 || 'off') !== 'off';
+    const second = (s.hudLine2 || 'off') !== 'off';
+    const third = (s.hudLine3 || 'off') !== 'off';
+    const vitals = s.hudShowVitals !== false && (first || second || third);
+    const headway = (s.hudHeadway || 'full') !== 'off';
+    const compat = vitals || headway;
+    const compactNav = compat && s.hudMapLayout === 'vitals_first';
+    const aboveMap = s.hudMapNavOverlay !== false && !compactNav;
+    const tallHeader = aboveMap && vitals && (third || (first && second));
+    const base = key === 'compact'
+      ? (compat ? { w: 240, h: 200, x: 456, y: 168, minX: 408, minY: 146 } : { w: 240, h: 240, x: 456, y: 124, minX: 406, minY: 96 })
+      : (compat ? { w: 288, h: 240, x: 408, y: 148, minX: 408, minY: 146 } : { w: 288, h: 288, x: 408, y: 100, minX: 406, minY: 96 });
+    if (compat && tallHeader) {
+      base.minY = 168;
+      if (key === 'standard') { base.h = 216; base.y = 172; }
+    }
+    const hx = clampN(Number(s.hudNudgeX) || 0, -40, 40);
+    const hy = clampN(Number(s.hudNudgeY) || 0, -40, 80);
+    const mw = base.w, mh = base.h;
+    const mx = clampN(Math.round(base.x + hx), base.minX, 704 - mw);
+    const my = clampN(Math.round(base.y + hy), base.minY, 388 - mh);
+    ctx.save();
+    ctx.beginPath(); ctx.roundRect(mx, my, mw, mh, 12); ctx.clip();
+    ctx.fillStyle = 'rgba(14, 30, 52, 0.88)'; ctx.fillRect(mx, my, mw, mh);
+    ctx.strokeStyle = 'rgba(56,189,248,0.65)'; ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.moveTo(mx + mw * 0.5, my + mh); ctx.lineTo(mx + mw * 0.52, my + mh * 0.25); ctx.stroke();
+    ctx.strokeStyle = 'rgba(120,180,245,0.45)'; ctx.lineWidth = 2; ctx.strokeRect(mx + 1, my + 1, mw - 2, mh - 2);
+    ctx.fillStyle = 'rgba(200,225,250,0.75)'; ctx.font = '600 12px sans-serif'; ctx.textAlign = 'right';
+    ctx.fillText('WOC HUD ' + mw + '×' + mh, mx + mw - 8, my + mh - 8);
+    ctx.restore();
+  }
 
-  // Subtle HUD optical combiner aperture matching visible.HUD_WINDOW (120, 100, 485x278)
-  ctx.strokeStyle = 'rgba(90, 150, 210, 0.18)';
-  ctx.lineWidth = 1.5;
-  ctx.strokeRect(120, 100, 560, 280);
+  if (hudOemSpeed) {
+    const u = currentUnits();
+    const dispSpd = Math.round(u.mph ? (telemetry.speedKmh || 0) * 0.621371 : (telemetry.speedKmh || 0));
+    ctx.beginPath(); ctx.arc(172, 344, 21, 0, Math.PI * 2);
+    ctx.fillStyle = '#f3f6fa'; ctx.fill(); ctx.lineWidth = 4; ctx.strokeStyle = '#dc2626'; ctx.stroke();
+    ctx.fillStyle = '#0f141c'; ctx.textAlign = 'center'; ctx.font = '700 16px sans-serif';
+    ctx.fillText(u.mph ? '40' : '60', 172, 350);
+    ctx.fillStyle = 'rgba(255,146,68,0.95)'; ctx.textAlign = 'right'; ctx.font = '700 52px -apple-system, sans-serif';
+    ctx.fillText(String(dispSpd), 308, 362);
+    ctx.textAlign = 'left'; ctx.fillStyle = 'rgba(225,195,165,0.88)'; ctx.font = '600 17px sans-serif';
+    ctx.fillText(u.speedUnit, 316, 362);
+  }
 
-  // Stock BMW HUD Speed Limit + Speed in lower-left (matching HUD_STOCK_SPEED = [135, 308, 395, 378])
-  const { mph } = unitSettings();
-  const dispSpd = Math.round(mph ? (telemetry.speedKmh || 0) * 0.621371 : (telemetry.speedKmh || 0));
-
-  ctx.beginPath(); ctx.arc(172, 344, 21, 0, Math.PI * 2);
-  ctx.fillStyle = '#f3f6fa'; ctx.fill();
-  ctx.lineWidth = 4; ctx.strokeStyle = '#dc2626'; ctx.stroke();
-  ctx.fillStyle = '#0f141c'; ctx.textAlign = 'center';
-  ctx.font = '700 17px -apple-system, sans-serif';
-  ctx.fillText('65', 172, 350);
-
-  ctx.fillStyle = 'rgba(255, 146, 68, 0.95)';
-  ctx.textAlign = 'right';
-  ctx.font = '700 54px -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.fillText(String(dispSpd), 308, 362);
-  ctx.textAlign = 'left';
-  ctx.fillStyle = 'rgba(225, 195, 165, 0.88)';
-  ctx.font = '600 18px -apple-system, sans-serif';
-  ctx.fillText(mph ? 'mph' : 'km/h', 316, 362);
-
-  // Stock BMW HUD Navigation on Right (matching HUD_STOCK_NAV = [405, 115, 680, 378])
-  ctx.strokeStyle = '#38bdf8';
-  ctx.lineWidth = 6;
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-  ctx.beginPath();
-  ctx.moveTo(458, 252); ctx.lineTo(458, 178); ctx.lineTo(506, 178);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(492, 164); ctx.lineTo(510, 178); ctx.lineTo(492, 192);
-  ctx.stroke();
-  ctx.fillStyle = 'rgba(240, 247, 255, 0.92)';
-  ctx.textAlign = 'left';
-  ctx.font = '700 22px -apple-system, sans-serif';
-  ctx.fillText('0.3 mi', 528, 186);
-  ctx.fillStyle = 'rgba(186, 208, 232, 0.85)';
-  ctx.font = '500 17px -apple-system, sans-serif';
-  ctx.fillText('Oak Creek Rd', 528, 214);
+  if (hudOemTurn) {
+    ctx.save(); ctx.strokeStyle = 'rgba(56,189,248,0.5)'; ctx.lineWidth = 6; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.beginPath(); ctx.moveTo(458, 252); ctx.lineTo(458, 178); ctx.lineTo(506, 178); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(492, 164); ctx.lineTo(510, 178); ctx.lineTo(492, 192); ctx.stroke();
+    ctx.fillStyle = 'rgba(240,247,255,0.55)'; ctx.textAlign = 'left'; ctx.font = '700 18px sans-serif';
+    ctx.fillText('OEM REF', 526, 185);
+    ctx.restore();
+  }
 }
 
 function renderHud() {
   const ctx = hudCtx;
   ctx.clearRect(0, 0, 800, 480);
-  if (carView) drawHudBg(ctx);
-  else { ctx.fillStyle = '#04070c'; ctx.fillRect(0, 0, 800, 480); }
-
+  drawHudBg(ctx);
   const list = Array.from(layers.values()).filter((l) => l.target === 'hud' && l.visible)
     .sort((a, b) => (a.z - b.z) || (a.ref - b.ref));
   list.forEach((l) => {
-    const img = layerCanvases.get(l.key);
-    if (img) ctx.drawImage(img, 0, 0, l.iw, l.ih, l.x, l.y, l.w, l.h);
+    const im = layerCanvases.get(l.key);
+    if (im) ctx.drawImage(im, 0, 0, l.iw, l.ih, l.x, l.y, l.w, l.h);
   });
   if (showGuides) drawGuides(ctx, 'hud');
-  document.getElementById('hudMeta').textContent = list.length + ' layers visible';
+  const s = (latestSettings && latestSettings.values) || {};
+  document.getElementById('hudMeta').textContent = list.length + ' layers · ' + (s.hudNavMode || 'own_nav_minimap') + ' · ' + currentUnits().speedUnit;
 }
 
-function renderAll() {
-  renderPanel();
-  renderHud();
+function renderCid() {
+  const ctx = cidCtx;
+  ctx.clearRect(0, 0, 1600, 520);
+  ctx.fillStyle = '#070b12'; ctx.fillRect(0, 0, 1600, 520);
+  if (studioOpen && studioImg && studioImg.complete && studioImg.naturalWidth > 0) {
+    ctx.drawImage(studioImg, 0, 0, 1600, 520);
+    if (cidShowHits) {
+      ctx.save(); ctx.strokeStyle = 'rgba(56,199,255,0.75)'; ctx.lineWidth = 2; ctx.setLineDash([4, 3]);
+      ctx.font = '14px monospace'; ctx.fillStyle = 'rgba(56,199,255,0.9)';
+      studioTargets.forEach((tg) => { ctx.strokeRect(tg.x, tg.y, tg.w, tg.h); ctx.fillText(tg.key, tg.x + 4, tg.y + 16); });
+      ctx.restore();
+    }
+  } else {
+    ctx.fillStyle = '#6f87a3'; ctx.font = '600 26px -apple-system, "Microsoft YaHei", sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText(studioOpen ? 'Loading cockpit_menu.js...' : 'CID Studio menu closed', 800, 265);
+  }
+  document.getElementById('cidMeta').textContent = studioOpen ? ('open · ' + studioTargets.length + ' hitboxes') : 'closed';
 }
+
+function renderLayerTable() {
+  const tb = document.getElementById('layerRows');
+  const arr = Array.from(layers.values()).sort((a, b) => a.target.localeCompare(b.target) || a.z - b.z || a.ref - b.ref);
+  tb.innerHTML = arr.slice(0, 40).map((l) =>
+    '<tr><td>' + l.target + '</td><td>' + l.ref + '</td><td>' + l.kind + '</td><td>' + l.z +
+    '</td><td>' + l.x + ',' + l.y + ' ' + l.w + '×' + l.h + '</td><td>' + l.iw + '×' + l.ih +
+    '</td><td style="color:' + (l.visible ? 'var(--green)' : 'var(--muted)') + '">' + (l.visible ? 'ON' : 'off') + '</td></tr>'
+  ).join('');
+}
+
+function renderAll() { renderPanel(); renderHud(); renderCid(); }
 
 async function fetchPxPatch(m) {
-  const url = '/px?key=' + encodeURIComponent(m.key) + '&x=' + m.x + '&y=' + m.y + '&w=' + m.w + '&h=' + m.h;
-  const res = await fetch(url);
+  const res = await fetch('/px?key=' + encodeURIComponent(m.key) + '&x=' + m.x + '&y=' + m.y + '&w=' + m.w + '&h=' + m.h);
   if (!res.ok) return;
   const buf = new Uint8Array(await res.arrayBuffer());
   let cv = layerCanvases.get(m.key);
   if (!cv || cv.width !== m.iw || cv.height !== m.ih) {
-    cv = document.createElement('canvas');
-    cv.width = m.iw;
-    cv.height = m.ih;
+    cv = document.createElement('canvas'); cv.width = m.iw; cv.height = m.ih;
     layerCanvases.set(m.key, cv);
   }
-  const cctx = cv.getContext('2d');
-  const imgData = new ImageData(new Uint8ClampedArray(buf), m.w, m.h);
-  cctx.putImageData(imgData, m.x, m.y);
-  renderAll();
+  cv.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(buf), m.w, m.h), m.x, m.y);
+  renderPanel(); renderHud();
 }
 
-document.getElementById('carView').onchange = (ev) => { carView = ev.target.checked; renderAll(); };
-document.getElementById('showGuides').onchange = (ev) => { showGuides = ev.target.checked; renderAll(); };
-document.getElementById('clusterStyle').onchange = (ev) => { clusterStyle = ev.target.value; renderAll(); };
-document.getElementById('mapSource').onchange = (ev) => { mapSource = ev.target.value; renderAll(); };
-document.getElementById('bmwSecondSpeed').onchange = (ev) => { bmwSecondSpeed = ev.target.checked; renderAll(); };
+cidCv.onclick = (ev) => {
+  const r = cidCv.getBoundingClientRect();
+  cidCv.focus();
+  postJson('/studio', { action: 'tap', x: Math.round((ev.clientX - r.left) * (1600 / r.width)), y: Math.round((ev.clientY - r.top) * (520 / r.height)) });
+};
+cidCv.onkeydown = (ev) => {
+  if (ev.key === 'ArrowUp' || ev.key === 'ArrowLeft') { ev.preventDefault(); postJson('/studio', { action: 'prev' }); }
+  else if (ev.key === 'ArrowDown' || ev.key === 'ArrowRight') { ev.preventDefault(); postJson('/studio', { action: 'next' }); }
+  else if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); postJson('/studio', { action: 'ok' }); }
+  else if (ev.key === 'Escape' || ev.key === 'Backspace') { ev.preventDefault(); postJson('/studio', { action: 'back' }); }
+};
 
-buildUiControls();
+document.getElementById('btnStPrev').onclick = () => postJson('/studio', { action: 'prev' });
+document.getElementById('btnStNext').onclick = () => postJson('/studio', { action: 'next' });
+document.getElementById('btnStOk').onclick = () => postJson('/studio', { action: 'ok' });
+document.getElementById('btnStBack').onclick = () => postJson('/studio', { action: 'back' });
+document.getElementById('btnStToggle').onclick = () => postJson('/studio', { action: studioOpen ? 'close' : 'open' });
+document.getElementById('cidShowHits').onchange = (ev) => { cidShowHits = ev.target.checked; renderCid(); };
+
+document.getElementById('langSel').onchange = (ev) => { uiLang = ev.target.value; applyI18n(); postJson('/lang', { lang: uiLang }); };
+document.getElementById('carView').onchange = (ev) => { carView = ev.target.checked; renderPanel(); };
+document.getElementById('showGuides').onchange = (ev) => { showGuides = ev.target.checked; renderPanel(); renderHud(); };
+document.getElementById('clusterStyle').onchange = (ev) => { clusterStyle = ev.target.value; renderPanel(); };
+document.getElementById('bmwSecondSpeed').onchange = (ev) => { bmwSecondSpeed = ev.target.checked; renderPanel(); };
+document.getElementById('hudBgMode').onchange = (ev) => { hudBgMode = ev.target.value; renderHud(); };
+document.getElementById('hudOemSpeed').onchange = (ev) => { hudOemSpeed = ev.target.checked; renderHud(); };
+document.getElementById('hudOemTurn').onchange = (ev) => { hudOemTurn = ev.target.checked; renderHud(); };
+document.getElementById('hudShowMapSim').onchange = (ev) => { hudShowMapSim = ev.target.checked; renderHud(); };
+document.getElementById('settingFilter').oninput = () => { if (latestSettings) renderSettingsUi(latestSettings); };
+
+document.querySelectorAll('#vehicleSeg button').forEach((b) => b.onclick = () => postJson('/action', { type: 'vehicle', kind: b.dataset.veh }));
+document.querySelectorAll('#unitSeg button').forEach((b) => b.onclick = () => postJson('/setting', { key: 'unitSystem', value: b.dataset.unit }));
+document.querySelectorAll('#hostModeSeg button').forEach((b) => b.onclick = () => postJson('/setting', { key: 'mapHostMode', value: b.dataset.host }));
+document.querySelectorAll('#driveModeSeg button').forEach((b) => b.onclick = () => postJson('/action', { type: 'driveMode', mode: b.dataset.dm }));
+document.querySelectorAll('#callSeg button').forEach((b) => b.onclick = () => postJson('/action', { type: 'call', state: Number(b.dataset.call) }));
+document.getElementById('btnBc').onclick = () => postJson('/action', { type: 'bc' });
+document.getElementById('btnJunc').onclick = () => postJson('/action', { type: 'junction', active: !junctionDemo });
+document.getElementById('btnMMode').onclick = () => {
+  const cur = Boolean(latestSettings && latestSettings.values && latestSettings.values.mClusterMode);
+  postJson('/setting', { key: 'mClusterMode', value: !cur });
+};
+document.getElementById('btnRepStart').onclick = () => postJson('/action', { type: 'replay', action: 'start' });
+document.getElementById('btnRepPause').onclick = () => {
+  const paused = telemetry.replay && telemetry.replay.paused;
+  postJson('/action', { type: 'replay', action: paused ? 'resume' : 'pause' });
+};
+document.getElementById('btnRepReset').onclick = () => postJson('/action', { type: 'replay', action: 'reset' });
+
+buildControls();
+applyI18n();
 
 const es = new EventSource('/events');
 es.onmessage = (ev) => {
   const m = JSON.parse(ev.data);
   if (m.t === 'hello') {
     geometry = m.geometry || {};
+    wingGeoms = m.wingGeoms || null;
+    photoAssetsAvailable = Boolean(m.photoAssets);
+    if (!photoAssetsAvailable) {
+      document.querySelectorAll('#clusterStyle option[value="media"], #clusterStyle option[value="edrive"]').forEach((el) => { el.disabled = true; el.hidden = true; });
+    }
     const tStr = m.targets && typeof m.targets === 'object' ? Object.keys(m.targets).join(' ') : String(m.targets || '');
-    document.getElementById('statPill').textContent = 'connected · ' + tStr;
+    const sp = document.getElementById('statPill'); sp.className = 'pill ok'; sp.textContent = 'connected · ' + tStr;
     renderAll();
-  } else if (m.t === 'host') {
-    hostState = m.host || null;
-    if (typeof m.feather === 'number' && m.feather > 1) bezelFeather = m.feather;
-    renderAll();
+  } else if (m.t === 'controls') {
+    if (m.lang && m.lang !== uiLang) { uiLang = m.lang; applyI18n(); }
+    if (m.values) Object.assign(manualState, m.values);
+    if (m.mode) simMode = m.mode;
+    if (m.preset) activePreset = m.preset;
+    if (m.vehicleKind) vehicleKind = m.vehicleKind;
+    if (m.driveMode) driveMode = m.driveMode;
+    if (typeof m.callState === 'number') callState = m.callState;
+    if (typeof m.junctionDemo === 'boolean') junctionDemo = m.junctionDemo;
+    syncControlUi();
   } else if (m.t === 'scene') {
-    const next = new Map();
-    (m.layers || []).forEach((l) => next.set(l.key, l));
-    layers = next;
+    const next = new Map(); (m.layers || []).forEach((l) => next.set(l.key, l)); layers = next;
     document.getElementById('sceneMeta').textContent = m.layers.length + ' layers · ' + Math.round((m.pixels || 0) / 1024) + ' KiB';
-    renderAll();
+    renderLayerTable(); renderPanel(); renderHud();
   } else if (m.t === 'px') {
     fetchPxPatch(m);
   } else if (m.t === 'settings') {
-    renderSettingsUi(m);
-    renderAll();
+    renderSettingsUi(m); renderAll();
+  } else if (m.t === 'studio') {
+    studioOpen = Boolean(m.open);
+    studioTargets = Array.isArray(m.targets) ? m.targets : [];
+    if (m.png) {
+      const im = new Image(); im.onload = () => { studioImg = im; renderCid(); };
+      im.src = 'data:image/png;base64,' + m.png;
+    } else renderCid();
   } else if (m.t === 'status') {
     appendLog('[STATUS] ' + m.s);
+  } else if (m.t === 'log') {
+    appendLog('[' + (m.level || 'info').toUpperCase() + '] ' + m.text);
+  } else if (m.t === 'worker' && !m.running) {
+    const sp = document.getElementById('statPill'); sp.className = 'pill err'; sp.textContent = 'worker exited (' + m.code + ')';
   } else if (m.t === 'telemetry') {
     telemetry = Object.assign(telemetry, m.v || {});
-    const fg = telemetry.frictionG > 0 ? telemetry.frictionG.toFixed(2) + 'g brake' : (telemetry.pureRegen ? 'pure regen' : 'coast/drv');
+    if (m.v && m.v.units) resolvedUnits = m.v.units;
+    const u = currentUnits();
+    const dispSpd = Math.round(u.mph ? (telemetry.speedKmh || 0) * 0.621371 : (telemetry.speedKmh || 0));
+    document.getElementById('unitSummary').textContent = u.speedUnit + ' · ' + u.distUnit + ' · °' + u.tempUnit + ' · ' + u.pressUnit + ' · ' + u.fuelEffUnit;
     document.getElementById('telemSummary').textContent =
-      'G20 330i · ' + Math.round(telemetry.speedKmh || 0) + ' km/h · ' +
-      Math.round(telemetry.rpm || 0) + ' rpm · ' +
-      (telemetry.program || 'D') + (telemetry.gear || '') + ' · ' +
-      (typeof telemetry.boostBar === 'number' ? telemetry.boostBar.toFixed(2) : '0.00') + ' bar · ' + fg;
-    renderAll();
+      (telemetry.vehicleKind || vehicleKind).toUpperCase() + ' · ' + dispSpd + ' ' + u.speedUnit + ' · ' +
+      Math.round(telemetry.rpm || 0) + ' rpm · ' + (telemetry.program || 'D') + (telemetry.gear || '') + ' · ' +
+      (telemetry.driveMode || driveMode);
+    if (telemetry.replay) {
+      const rp = telemetry.replay;
+      const bar = document.getElementById('repBar');
+      const info = document.getElementById('repInfo');
+      if (rp.active) {
+        bar.style.width = Math.min(100, (rp.tSec / 20) * 100) + '%';
+        const dict = (I18N[uiLang] || I18N['zh-CN']).repPhases || {};
+        info.textContent = (rp.paused ? 'PAUSED · ' : '') + (dict[rp.phase] || rp.phase) + ' · in=' + rp.targetFuelL100 + ' L/100km · ' + rp.tSec.toFixed(1) + 's (sim)';
+        info.className = rp.dfco ? 'pill ok' : 'pill warn';
+      } else {
+        bar.style.width = '0%'; info.textContent = t('repIdle'); info.className = 'pill';
+      }
+    }
+    renderPanel(); renderHud();
   }
 };
-es.onerror = () => { document.getElementById('statPill').textContent = 'reconnecting...'; };
+es.onerror = () => {
+  const sp = document.getElementById('statPill'); sp.className = 'pill err'; sp.textContent = 'reconnecting...';
+};
 </script>
 </body>
 </html>

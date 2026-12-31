@@ -2674,6 +2674,58 @@ function inBox(x, y, box) {
         }
         assert.strictEqual(belowSafe, 0, 'Vehicle Health TPMS widget must keep ry >= 455 (world y >= 543) clear of stock labels');
 
+        // TPMS cache must track painted text and colours, including changes below display precision.
+        {
+            const metric = unitsMod.METRIC_PRESET;
+            const us = unitsMod.US_PRESET;
+            const page = (tel, u, alert, profile) => r._tpmsView(tel, alert, u || metric, { profile });
+            const tire = (pressureBar, targetBar, tempC) => ({ tpms: { FL: { pressureBar, targetBar, tempC } } });
+            const base = tire(2.30, 2.4, 26);
+            const micro = tire(2.33, 2.4, 26);
+            const low = tire(2.30, 2.9, 26);
+            assert.deepStrictEqual(page(base), page(Object.assign({ coolantTempC: 91 }, micro)));
+            assert.strictEqual(page(base, us).wheels.FL.pressure, '33');
+            assert.strictEqual(page(micro, us).wheels.FL.pressure, '34');
+            assert.strictEqual(page(base).wheels.FL.sev, 'ok');
+            assert.strictEqual(page(low).wheels.FL.sev, 'red');
+            assert.strictEqual(page(low).anyCrit, true);
+            assert.strictEqual(page({}).wheels.FL.sev, 'none');
+            assert.strictEqual(page(tire(2.30, 2.4, 84.9)).wheels.FL.heat, '');
+            assert.strictEqual(page(tire(2.30, 2.4, 85)).wheels.FL.heat, 'amber');
+            assert.strictEqual(page(tire(2.30, 2.4, 98)).wheels.FL.heat, 'red');
+            assert.notDeepStrictEqual(page(base, us), page(tire(2.30, 2.4, 26.45), us));
+            assert.notDeepStrictEqual(page({ v12: 11.69 }), page({ v12: 11.71 }));
+            assert.notDeepStrictEqual(page({ gearboxOilC: 39.9 }), page({ gearboxOilC: 40 }));
+            const bev = { vehicleType: 'bev' };
+            const range = (km, u) => page({ hvSocPct: 60, erangeKm: km }, u, null, bev).vitals[2].sub;
+            assert.strictEqual(range(100), '100 km');
+            assert.strictEqual(range(101), '101 km');
+            assert.strictEqual(range(100, us), '62 mi');
+            const hot = { id: 'tpms_temp', corner: 'FL', severity: 'amber' };
+            assert.strictEqual(page(base, metric, hot).wheels.FL.pLow, false);
+            assert.strictEqual(page(low, metric, hot).wheels.FL.pLow, true);
+            assert.notDeepStrictEqual(page({}, metric, { id: 'gbox', label: 'hot' }),
+                page({ coolantTempC: 91 }, metric, { id: 'gbox', label: 'hot' }));
+
+            const renderer = new OverlayRenderer({ allowPanel: true });
+            const paint = renderer._paintRightTpmsAlerts;
+            let paints = 0;
+            renderer._paintRightTpmsAlerts = function () {
+                paints++;
+                return paint.apply(this, arguments);
+            };
+            const renderTires = (update, time) => {
+                const telemetry = Object.assign({}, m.telemetry, update);
+                renderer.render(Object.assign({}, m, { telemetry, units: metric }), settingsObj, time);
+                return Buffer.from(renderer.layers.rw_tpms.cv.d);
+            };
+            const initial = renderTires(base, 3000);
+            assert.ok(initial.equals(renderTires(Object.assign({ coolantTempC: 91 }, micro), 3300)));
+            assert.strictEqual(paints, 1);
+            assert.ok(!initial.equals(renderTires(low, 3600)));
+            assert.strictEqual(paints, 2);
+        }
+
         // Driver is on 'trip' (bcStep = 1), then TPMS Low Alert fires -> auto-switches to 'tpms' + shows HUD alert!
         m.telemetry.media.bcStep = 1;
         r.render(m, settingsObj, 3200);
@@ -4061,12 +4113,18 @@ function inBox(x, y, box) {
         assert.strictEqual(gpuOps.drops[2], gpuOps.fonts[0].ref, 'Font asset must be dropped AFTER its text layers');
         assert.strictEqual(gpuOps.drops[3], gpuOps.fonts[1].ref, 'Shadow font asset must be dropped AFTER its text layers');
 
-        // All 4 speedScale x 2 speedFontStyle presets MUST produce power-of-two w, 4-byte aligned w & h (prevents GL_R8 GL_UNPACK_ALIGNMENT=4 shearing!)
+        // All 4 speedScale x 3 speedFontStyle presets must produce aligned GPU atlases.
         let tAtlas = 2300;
         for (const sc of ['compact', 'standard', 'large', 'xlarge']) {
-            for (const fsName of ['sport', 'oem']) {
+            for (const fsName of ['sport', 'oem', 'm_perf']) {
                 tAtlas += 100;
                 rGpu.render(model, Object.assign({}, cfgGpu, { speedScale: sc, speedFontStyle: fsName }), tAtlas);
+                if (fsName === 'm_perf') {
+                    assert(rGpu._speedGpu.fontKey.startsWith('m_perf|'));
+                    const face = require('./kit/fonts').get('m_perf', 84, '288');
+                    assert.strictEqual(face._vec, 'm_perf');
+                    for (const ch of '0123456789-') assert(face._ttf.cmapLookup(ch.charCodeAt(0)));
+                }
                 for (const latestFont of gpuOps.fonts.slice(-2)) {
                     assert.strictEqual(latestFont.w & (latestFont.w - 1), 0, 'GPU R8 atlas w must be power-of-two for ' + sc + '/' + fsName + ', got ' + latestFont.w);
                     assert.strictEqual(latestFont.w % 4, 0, 'GPU R8 atlas w must be 4-byte aligned for ' + sc + '/' + fsName);
@@ -5298,7 +5356,7 @@ function inBox(x, y, box) {
         const migrate=require(path.join(APP_DIR,'driver_profile')).migrateLaneSettings;
         const legacy={cidLaneMode:'hud',amapLaneOutput:'oem',hudNativeLaneStyle:'oem',hudNavMode:'own_nav_minimap'};
         assert(migrate(legacy));
-        assert.deepStrictEqual(legacy,{hudShowLanes:true,amapLaneOutput:'off',hudNavMode:'own_nav_minimap'});
+        assert.deepStrictEqual(legacy,{hudShowLanes:true,amapLaneOutput:'off',hudNavMode:'own_nav_minimap',mClusterMode:false});
         assert(!migrate(legacy));
         const rangeOf = require('../apps/id7_cockpit_plus/nav_tracker').laneRange;
         const tracker = {laneEpoch:1,nextInt:{rawMeters:300},nextIntAt:0,rawFinal:{epoch:1,at:0,total:4200}};
@@ -5363,6 +5421,30 @@ function inBox(x, y, box) {
         );
         assert(fs.readFileSync(hudJuncFile, 'utf8').indexOf('on=0 ') === 0, 'Priority 2 control file must be on=0 when Priority 1 active');
 
+        // Distance-only updates must not scale the same junction again.
+        const paintJunction = r._paintRightJunction;
+        let auxPaints = 0;
+        r._paintRightJunction = function () { auxPaints++; return paintJunction.apply(this, arguments); };
+        const junctionModel = mkModel();
+        for (const distance of [90, 70, 50]) {
+            junctionModel.telemetry.hudNav.turnDistMeters = distance;
+            junctionModel.telemetry.hudNav.show.dist = String(distance);
+            r.render(junctionModel, baseSettings, 3100 - distance);
+            assert.strictEqual(r.lastSummary.rightWidgetPage, 'junction3d');
+        }
+        assert.strictEqual(auxPaints, 0);
+        junctionModel.cidVision.junction.hash = 'changed';
+        r.render(junctionModel, baseSettings, 3110);
+        assert.strictEqual(auxPaints, 1);
+        r.layers.rw_aux._connEpoch--;
+        r.render(junctionModel, baseSettings, 3120);
+        assert.strictEqual(auxPaints, 2);
+        junctionModel.cidVision.junction.hash = '';
+        r.render(junctionModel, baseSettings, 3130);
+        r.render(junctionModel, baseSettings, 3140);
+        assert.strictEqual(auxPaints, 4, 'missing content identity must never authorize reuse');
+        r._paintRightJunction = paintJunction;
+
         // Driver presses BC button (bcStep 0 -> 1) -> dismisses Right-BC junction cleanly
         r.render(mkModel({ telemetry: { speedKmh: 55, stage: 'D', driveMode: 'comfort', media: { bcStep: 1, active: false }, hudNav: { routeActive: true, guide: 'CAR_PLAY', hasLanes: false, junctionTrigger: true, turnDistMeters: 110, show: { kind: 'turn', dir: 'RIGHT', dist: '110', unit: 'm', road: 'Main St' } } } }), baseSettings, 3200);
         assert.notStrictEqual(r.lastSummary.rightWidgetPage, 'junction3d', 'BC button must dismiss Right-BC 3D junction');
@@ -5401,6 +5483,50 @@ function inBox(x, y, box) {
         assert.strictEqual(r.lastSummary.hudCarplayJuncActive, false);
         assert.strictEqual(r.lastSummary.hudCidLaneActive, false);
         assert(fs.readFileSync(hudJuncFile, 'utf8').indexOf('on=0 ') === 0, 'Sport pause must turn off /dev/shm/cockpit-hud-junction');
+
+        // One projected drive across a call, a reroute and a manual BC selection.
+        const drive = new OverlayRenderer({ allowPanel: true, wazeStatusPath: path.join(tmpV, 'w.json'), nativeZoomPath: path.join(tmpV, 'z') });
+        const guidance = new NavTracker();
+        const savedPages = [];
+        drive.onStableBcPage = page => savedPages.push(page);
+        guidance.feedField('carplay', 'projectedGuidanceActive', true, 1000);
+        const scene = (at, meters, dir, step, junction, call, popup) => {
+            guidance.feedEvents({ viewContent: [{ eventsInView: [{ maneuver: { intersection: {
+                uid: dir === 'RIGHT' ? 101 : 102, turnDirection: dir,
+                formattedDistance: { distance: String(meters), unit: 'METER', rawDistance: meters },
+                description: { elements: [{ text: dir === 'RIGHT' ? 'Main St' : 'Oak Ave' }] },
+            } } }] }] }, at, at - 10);
+            const model = mkModel();
+            const nav = guidance.snapshot(at, at);
+            assert.strictEqual(nav.turnDistMeters, meters);
+            nav.popupSlot = popup || '';
+            Object.assign(model.telemetry, { hudNav: nav, callRinging: call, callActive: call });
+            model.telemetry.media.bcStep = step;
+            model.telemetry.media.everActive = true;
+            model.cidVision.junction.active = junction;
+            model.cidVision.lane.active = junction;
+            drive.render(model, baseSettings, at);
+            return Object.assign({ epoch: nav.laneEpoch }, drive.lastSummary);
+        };
+        const originalPage = scene(1500, 500, 'RIGHT', 0, false).rightWidgetPage;
+        const first = scene(4500, 31, 'RIGHT', 0, true);
+        assert.strictEqual(first.rightWidgetPage, 'junction3d');
+        assert.ok(first.hudCidLaneActive);
+        const ringing = scene(5000, 31, 'RIGHT', 0, true, true);
+        assert.ok(!ringing.showHud && !ringing.panelAllowed);
+        const rerouted = scene(9000, 311, 'LEFT', 0, false, false, '0x322');
+        assert.ok(rerouted.epoch > first.epoch && !rerouted.showHud);
+        assert.strictEqual(rerouted.rightWidgetPage, originalPage);
+        assert.ok(!rerouted.hudCidLaneActive && !rerouted.hudCidJuncActive);
+        assert.strictEqual(scene(21000, 22, 'LEFT', 0, true).rightWidgetPage, 'junction3d');
+        assert.deepStrictEqual(savedPages, []);
+        const dismissed = scene(22000, 20, 'LEFT', 1, true);
+        assert.notStrictEqual(dismissed.rightWidgetPage, 'junction3d');
+        const selected = scene(23000, 15, 'LEFT', 2, false);
+        assert.strictEqual(selected.rightWidgetPage, 'trip');
+        assert.strictEqual(scene(31000, 10, 'LEFT', 2, false).rightWidgetPage, selected.rightWidgetPage);
+        assert.strictEqual(savedPages[savedPages.length - 1], selected.rightWidgetPage);
+        drive.close();
 
         // 30s HUD Alignment Crosshair
         r.render(mkModel({ hudCalibActive: true }), baseSettings, 4500);
@@ -5898,7 +6024,7 @@ function inBox(x, y, box) {
             'cockpit-cid-vision.service must chown hmi_5000:tm_oap_app and chmod 0777 /dev/shm/cockpit-vision');
 
         // 8. Chinese green exit badge & China G/S expressway shield extraction + rendering
-        const { decodeDescription } = require(path.join(APP_DIR, 'nav_tracker'));
+        const { decodeDescription, decodeEvent: decodeBadgeEvent } = require(path.join(APP_DIR, 'nav_tracker'));
         const { drawHudRoadBanner, drawHudNav, drawRoadShield } = require(path.join(APP_DIR, 'hud_nav_renderer'));
         const cnEx1 = decodeDescription({ description: { elements: [{ text: '出口 去往 青衣(北) 荃灣' }] } }, false);
         assert.strictEqual(cnEx1.exitBadge, '出口');
@@ -5914,6 +6040,19 @@ function inBox(x, y, box) {
         assert.strictEqual(cn5g.shields.length, 0, '5G must not falsely match China G expressway shield');
         const cnAutoEx = decodeDescription({ description: { elements: [{ text: '去往 三环路成渝立交' }] } }, true);
         assert.strictEqual(cnAutoEx.exitBadge, '出口', 'Chinese highway exit maneuver must auto-tag green 出口 badge');
+        const badgeFor = (type, geom, icon) => {
+            const elements = icon ? [{ icon: { text: icon } }] : [];
+            elements.push({ text: '去往 城南路' });
+            const body = { branchType: type, direction: type, detailedGeometry: geom, description: { elements } };
+            return decodeBadgeEvent(type === 'SLIGHT_RIGHT' ? { intersection: body } : { branch: body }).exitBadge;
+        };
+        ['BRANCH_LEFT', 'FORK_LEFT', 'FORK_RIGHT', 'TRIPLE_FORK_STRAIGHT', 'HIGHWAY_IN_RIGHT',
+            'OVERPASS', 'UNDERPASS', 'SLIGHT_RIGHT'].forEach(type => assert.strictEqual(badgeFor(type), null, type));
+        ['HIGHWAY_OUT_LEFT', 'HIGHWAY_OUT_RIGHT', 'HIGHWAY_OUT_STRAIGHT'].forEach(type =>
+            assert.strictEqual(badgeFor(type), '出口', type));
+        assert.strictEqual(badgeFor('SLIGHT_RIGHT', 'EXIT_RIGHT_TAKE_RIGHT'), '出口');
+        assert.strictEqual(badgeFor('FORK_LEFT', null, '出口 12A'), '出口 12A');
+        assert.strictEqual(badgeFor('HIGHWAY_OUT_LEFT', null, '12'), '12');
 
         const { Canvas } = require(path.join(KIT_RT, 'canvas'));
         const cnBannerCv = new Canvas(544, 38);
@@ -6704,6 +6843,68 @@ function inBox(x, y, box) {
         }
     });
 
+    await test('C098 navigation suspends RPC, discards late replies and resumes after wake', async () => {
+        const { NavTracker } = require(path.join(APP_DIR, 'nav_tracker'));
+        const nt = new NavTracker();
+        const flush = () => new Promise(resolve => setImmediate(resolve));
+        const pending = [];
+        let ask, opts, refreshed = 0, events = 0, views = 0;
+        const signals = {
+            watch(name, inst, handlers, log, config) {
+                if (handlers.guidanceState) opts = config;
+                if (handlers.registeredViews) handlers.registeredViews(['hud']);
+                return { proxy: {}, available: true, refreshFields: () => refreshed++ };
+            },
+            proxy: () => Promise.resolve({}),
+            call(px, key) {
+                if (key === 'getViewConfig') return Promise.resolve({ targetUI: 'HUD' });
+                return new Promise(resolve => pending.push(resolve));
+            },
+        };
+        nt.feedEvents = () => events++;
+        nt.feedRenderedContent = () => views++;
+        const saved = global.setInterval;
+        try {
+            global.setInterval = fn => { ask = fn; return null; };
+            nt.start({ signals }, null, () => true);
+        } finally { global.setInterval = saved; }
+        nt.feedField('carplay', 'projectedGuidanceActive', true);
+        await flush();
+        ask();
+        await flush();
+        assert.ok(pending.length >= 2);
+        const epoch = opts.fetchEpoch();
+        NavTracker.prototype.feedRenderedContent.call(nt, 'opaque', {
+            ramsesSceneId: 0x01000210, type: { contentType: 'HIGH_GUIDING' },
+        });
+        assert.ok(nt.hudRenderedMiniMap);
+        nt.setVehicleSleeping(true);
+        assert.ok(!nt.hudRenderedMiniMap);
+        assert.ok(nt._isHudView('opaque', nt.viewStates.opaque));
+        assert.strictEqual(nt.viewStates.opaque.contentType, 'NONE');
+        assert.ok(!opts.fetchAllowed());
+        const before = pending.length;
+        ask();
+        await flush();
+        assert.strictEqual(pending.length, before);
+        nt.setVehicleSleeping(false);
+        assert.ok(opts.fetchAllowed() && epoch !== opts.fetchEpoch() && refreshed > 0);
+        const release = async () => { pending.splice(0).forEach(fn => fn({})); await flush(); };
+        await release();
+        assert.deepStrictEqual([events, views], [0, 0]);
+        ask();
+        await flush();
+        await release();
+        assert.deepStrictEqual([events, views], [1, 1]);
+        ask();
+        await flush();
+        nt.feedField('carplay', 'projectedGuidanceActive', false);
+        await release();
+        assert.deepStrictEqual([events, views], [1, 1]);
+        nt.stop();
+        assert.ok(!opts.fetchAllowed());
+    });
+
     await test('v0.9.40: native-lane session lock, OAP cache caps, Right-BC dedup, borderless junction & shared-stem combo lanes', () => {
         // 1. NavTracker routeEverHadNativeLanes latches on native lanes, ignores self-injected OEM lanes, and resets on route end
         const { NavTracker } = require(path.join(APP_DIR, 'nav_tracker'));
@@ -6726,6 +6927,9 @@ function inBox(x, y, box) {
         nt.feedField('phone', 'currentLaneGuiding', sampleLanePayload, 1200);
         assert.strictEqual(nt.snapshot(1200, 1200).routeEverHadNativeLanes, true, 'Native CarPlay lanes must latch routeEverHadNativeLanes');
         nt.feedField('phone', 'currentLaneGuiding', { rows: [] }, 1300);
+        assert.strictEqual(nt.snapshot(1300, 1300).nativeLaneGrace, true);
+        nt.feedField('phone', 'currentLaneGuiding', { rows: [] }, 1350);
+        assert.strictEqual(nt.snapshot(1800, 1800).nativeLaneGrace, false, 'empty repeats cannot lock CID out');
         assert.strictEqual(nt.snapshot(1300, 1300).routeEverHadNativeLanes, true, 'routeEverHadNativeLanes must stay latched between intersections');
         nt.feedField('carplay', 'projectedGuidanceActive', false, 1400);
         assert.strictEqual(nt.snapshot(1400, 1400).routeEverHadNativeLanes, false, 'routeEverHadNativeLanes must reset when route ends');
@@ -7099,8 +7303,8 @@ function inBox(x, y, box) {
         }
     });
 
-    await test('v0.9.51: unified HUD y=332..384 zero-jump lanes, Route A/C lanes, local-time logs & multi-path stock fonts', async () => {
-        // 1. HUD single-row lane bar stays fixed at y=332..384 (0px jump) across junction/no-junction & standard/reduced
+    await test('v0.9.51: unified HUD y=342..394 zero-jump lanes, Route A/C lanes, local-time logs & multi-path stock fonts', async () => {
+        // 1. HUD single-row lane bar stays fixed at y=342..394 across junction/no-junction & standard/reduced
         const { OverlayRenderer } = require(path.join(APP_DIR, 'overlay_renderer'));
         const r = new OverlayRenderer({ log: { info() {}, warn() {} }, renderd: null });
         const laneRow = { lanes: [{ follows: ['STRAIGHT_ON'], others: [], hi: true }, { follows: [], others: ['RIGHT'], hi: false }], rec: 0, markers: ['SOLID', 'DASHED', 'SOLID'] };
@@ -8688,16 +8892,48 @@ function inBox(x, y, box) {
         assert.strictEqual(mg.visible, true, 'offline-changed GPU marquee must reveal once drained');
         rReal.close();
 
-        // 8. app.json must keep default 192 MB budget (no memoryKB override), brakeIndicator default 'off', and synced 0.10.12 / 1.2.25 / 2.9.19 / 2.9.14 versions
+        // 8. app.json must keep default 192 MB budget (no memoryKB override), brakeIndicator default 'off', and synced 0.10.13 / 1.2.26 / 2.9.20 / 2.9.14 versions
         const appSpec2 = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'app.json'), 'utf8'));
         assert.strictEqual(appSpec2.memoryKB, undefined, 'app.json must NOT set memoryKB override');
-        assert.strictEqual(appSpec2.version, '0.10.12', 'app.json version must be 0.10.12');
-        assert.strictEqual(appSpec2.requires['cockpit-fullview'], '1.2.25', 'app.json must require cockpit-fullview 1.2.25');
-        assert.strictEqual(appSpec2.requires['waze-on-cluster'], '2.9.19', 'app.json must require waze-on-cluster 2.9.19');
+        assert.strictEqual(appSpec2.version, '0.10.13', 'app.json version must be 0.10.13');
+        assert.strictEqual(appSpec2.requires['cockpit-fullview'], '1.2.26', 'app.json must require cockpit-fullview 1.2.26');
+        assert.strictEqual(appSpec2.requires['waze-on-cluster'], '2.9.20', 'app.json must require waze-on-cluster 2.9.20');
         assert.strictEqual(appSpec2.requires['cluster-render'], '2.9.14', 'app.json must require cluster-render 2.9.14');
         const brakeItem = appSpec2.settings.find((it) => it && it.key === 'brakeIndicator');
         assert.strictEqual(brakeItem && brakeItem.default, 'off', 'brakeIndicator default in app.json must be off');
         r.close();
+    });
+
+    await test('C097 AA and native online cover discovery, bounded readiness and private diagnostics', () => {
+        const { MediaTracker, setCoverDiagProbe, sourceLabelForInstance } = require(path.join(APP_DIR, 'media_tracker'));
+        const instances = ['CarPlayMedia', 'AndroidAuto_PrivatePhone', 'OnlineMusic_PrivateUser', 'InternalMusic'];
+        for (let i = 0; i < 8; i++) instances.push('ExternalDeviceBt' + String.fromCharCode(65 + i));
+        const mt = new MediaTracker();
+        const events = [];
+        setCoverDiagProbe(e => events.push(e));
+        try {
+            mt.start({ signals: {
+                loadConfig: () => ({ instances }),
+                watch: (name, inst) => ({ proxy: inst === instances[2] ? null : {} }),
+            } });
+            const route = mt.getCoverRouteDiag();
+            assert.strictEqual(route.found, 12);
+            assert.strictEqual(route.omitted, 2);
+            assert.strictEqual(route.requested.length, 10);
+            assert.ok(route.requested.includes('Online') && route.ready.includes('Android Auto'));
+            assert.ok(!route.ready.includes('Online'));
+            assert.strictEqual(sourceLabelForInstance('QQMusic'), 'Online');
+            assert.strictEqual(sourceLabelForInstance('InternalMusic'), 'Music');
+            mt.feedHmiMenu({ selectedEntryId: 1, menuEntries: [{ id: 1, iconKind: 'ONLINE_MUSIC' }] });
+            assert.strictEqual(mt._slotMatchesHmiSourceKind(mt._getMpSlot(instances[1])), false);
+            assert.strictEqual(mt._slotMatchesHmiSourceKind(mt._getMpSlot(instances[2])), true);
+            mt.feedMediaPlayerMetadata({ title: 'PrivateSong' }, 1000, instances[1]);
+            assert.ok(events.some(e => e.ev === 'mp_input' && e.family === 'Android Auto'));
+            assert.ok(!JSON.stringify([route, events]).includes('Private'));
+        } finally {
+            setCoverDiagProbe(null);
+            mt.stop();
+        }
     });
 
     await test('C044 media refetch dedupe, AA->CarPlay switch, cover_diag privacy & brakeIndicator demand', async () => {
@@ -9669,6 +9905,8 @@ function inBox(x, y, box) {
                 tracePath, diagDir, framesDir, dataDir, procRoot: procDir, appVersion: '0.10.5',
                 getIpcDiag: () => ipcMock,
                 getMediaDiag: () => ({ aborted: 1, staleSkipped: 2, coalesced: 3, jsFallback: 0 }),
+                getRwDiag: () => ({ history: ['visible_flip', 'first_paint', 'dirty_diff', 'partial', 'hide', 'unknown']
+                    .map((switchMode) => ({ switchMode })) }),
             });
             assert.strictEqual(dr._lagTimer, null, 'inactive recorder must have no lag timer');
             assert.strictEqual(dr._memTimer, null, 'inactive recorder must have no mem timer');
@@ -9734,6 +9972,9 @@ function inBox(x, y, box) {
             assert.ok(fs.existsSync(stagedPath));
             const staged = JSON.parse(fs.readFileSync(stagedPath, 'utf8'));
             assert.strictEqual(staged.prior.bootId, bootA);
+            assert.deepStrictEqual(staged.prior.rwDiag.history.map((h) => h.switchMode),
+                ['visible_flip', 'first_paint', 'dirty_diff', 'partial', 'hide', ''],
+                'BC update types must survive breadcrumb export while unknown input is stripped');
             assert.ok(fs.statSync(path.join(dataDir, 'crash_breadcrumb.json')).size <= 32 * 1024);
 
             // T054 #5: renameSync EIO during staging MUST invalidate previous staged breadcrumb
@@ -10469,19 +10710,121 @@ function inBox(x, y, box) {
         assert.strictEqual(JSON.stringify(vmaRes).indexOf('7f00'), -1, 'no raw VMA address leakage');
     });
 
-    await test('C053-Batch1-C: M-cluster linked lower group lift (y+h<=644, >=10px gap), panel-only yield & migration', async () => {
+    await test('M-cluster opt-in survives driver changes without inheriting legacy hints or another driver', () => {
+        const { DriverProfileStore, migrateLaneSettings } = require(path.join(APP_DIR, 'driver_profile'));
+        for (const hint of ['m_compat', 'standard', 'safe_minimal']) {
+            const legacy = { clusterProfile: hint };
+            assert.strictEqual(migrateLaneSettings(legacy), true);
+            assert.deepStrictEqual(legacy, { mClusterMode: false });
+            assert.strictEqual(migrateLaneSettings(legacy), false);
+        }
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-m-profiles-'));
+        const file = path.join(dir, 'driver_profiles.json');
+        const settings = {
+            schema: require(path.join(APP_DIR, 'app.json')).settings,
+            file: path.join(dir, 'settings.json'),
+            values: { mClusterMode: true, clusterProfile: 'safe_minimal' },
+        };
+        const read = p => JSON.parse(fs.readFileSync(p, 'utf8'));
+        const own = values => ({ own: true, values });
+        let store;
+        try {
+            fs.writeFileSync(file, JSON.stringify({
+                v: 1, shared: { clusterProfile: 'm_compat' }, profiles: {
+                    M: own({ mClusterMode: true, clusterProfile: 'standard', clusterPauseInSport: true }),
+                    Old: own({ clusterProfile: 'm_compat', bcLastPage: 'trip' }),
+                    Missing: own({}), Off: own({ clusterProfile: 'm_compat', mClusterMode: false }),
+                    Inactive: own({ clusterProfile: 'safe_minimal', mClusterMode: 'true' }),
+                },
+            }));
+            store = new DriverProfileStore({ settings, dataDir: dir });
+            const switchTo = (id, expected) => {
+                assert(store.feedProfileEvent(id));
+                for (const values of [settings.values, read(settings.file)]) {
+                    assert.strictEqual(values.mClusterMode, expected, id);
+                    assert(!('clusterProfile' in values), id);
+                }
+            };
+            switchTo('M', true);
+            assert.strictEqual(settings.values.clusterPauseSportPlus, true);
+            switchTo('Old', false);
+            assert.strictEqual(settings.values.bcLastPage, 'trip');
+            switchTo('M', true);
+            switchTo('Missing', false);
+            switchTo('M', true);
+            switchTo('Guest', false);
+            switchTo('Off', false);
+            store.stop();
+            const saved = read(file);
+            assert.strictEqual(saved.shared.mClusterMode, false);
+            assert(!('clusterProfile' in saved.shared));
+            for (const id of Object.keys(saved.profiles)) {
+                const values = saved.profiles[id].values;
+                assert(!('clusterProfile' in values));
+                assert.strictEqual(values.mClusterMode, id === 'M', id);
+            }
+            store = new DriverProfileStore({ settings, dataDir: dir });
+            assert(!store._saveDirty, 'clean profiles must not require another migration write');
+            switchTo('M', true);
+            settings.values.mClusterMode = false;
+            store.onSettingChanged('mClusterMode', false);
+            store.stop();
+            store = new DriverProfileStore({ settings, dataDir: dir });
+            switchTo('M', false);
+            store.stop();
+            fs.writeFileSync(file, JSON.stringify({ v: 1, profiles: { M: own({ mClusterMode: true }) } }));
+            Object.assign(settings.values, { driverProfileOwn: true, mClusterMode: true });
+            store = new DriverProfileStore({ settings, dataDir: dir });
+            switchTo('Guest', false);
+            switchTo('M', true);
+        } finally {
+            if (store) store.stop();
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    await test('C101 static turn art is pixel-identical across distance, exit and route changes', () => {
         const { OverlayRenderer } = require(path.join(APP_DIR, 'overlay_renderer'));
-        const { migrateLaneSettings } = require(path.join(APP_DIR, 'driver_profile'));
+        const r = new OverlayRenderer({ allowPanel: true });
+        const name = 'guidance_turn_card';
+        for (const scale of [0.85, 1, 1.15, 1.30]) {
+            const w = Math.round(400 * scale), h = Math.round(96 * scale);
+            const layer = r._ensureOrLocal(name, { target: 'panel', x: 700, y: 18, w, h, visible: true });
+            const ref = new Canvas(w, h);
+            for (const align of ['left', 'center', 'auto_fit']) {
+                const guide = { kind: 'turn', dir: 'LEFT', dist: '150', unit: 'm', road: '中环路锦绣大道段' };
+                const paint = () => {
+                    r._syncTurnCard(name, layer, guide, {}, 'none', scale, align, 0);
+                    r._paintClusterTurnCard(ref, guide, {}, 'none', scale, align, 0);
+                    assert.ok(Buffer.from(ref.d).equals(Buffer.from(layer.cv.d)), [scale, align, guide.dist, guide.dir].join('/'));
+                };
+                paint();
+                const first = r._turnArt;
+                guide.dist = '149';
+                paint();
+                assert.strictEqual(r._turnArt, first, 'same geometry reuses static pixels');
+                guide.lanes = { lanes: [], anim: { t: 0.5 } };
+                const priorKey = layer._renderedKey;
+                paint();
+                assert.strictEqual(layer._renderedKey, priorKey);
+                for (const change of [{ dist: '99' }, { dist: '1.2', unit: 'km' },
+                    { exitBadge: '23A', dir: 'RIGHT' }, { road: 'New Rd', dist: '7' },
+                    { kind: 'roundabout', side: 'left', exit: 3 }, { side: 'right' }]) {
+                    Object.assign(guide, change);
+                    paint();
+                }
+            }
+        }
+        assert.ok(r.getMemComposition().turnArtBytes > 0 && r.getMemComposition().turnArtBytes <= 256 * 1024);
+        r.shedInactiveCaches();
+        assert.strictEqual(r.getMemComposition().turnArtBytes, 0);
+        r.close();
+    });
 
-        // Legacy m_compat migration
-        const mig = { clusterProfile: 'm_compat' };
-        assert.strictEqual(migrateLaneSettings(mig), true);
-        assert.strictEqual(mig.mClusterMode, true);
-        const noMig = { clusterProfile: 'standard' };
-        migrateLaneSettings(noMig);
-        assert.strictEqual(noMig.mClusterMode, undefined);
+    await test('M-cluster ICE bottom row, guard rails and panel-only yield', async () => {
+        const { OverlayRenderer } = require(path.join(APP_DIR, 'overlay_renderer'));
 
-        // User's +20 center_panel config: eta_pill + cluster_cid_lane must NOT overlap and all panel layers <= 644
+        // Default ICE coordinates must match with the M switch on and off.
         const r = new OverlayRenderer({ log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } });
         r.isBench = true;
         const laneRgba = Buffer.alloc(64 * 24 * 4, 255);
@@ -10504,19 +10847,96 @@ function inBox(x, y, box) {
             amapLaneOutput: 'cutout', cabinTempDisplay: true,
             cornerLeftDisplay: 'oil_cool', cornerRightDisplay: 'soc12',
         };
+        const readout = new OverlayRenderer({ allowPanel: true });
+        const steady = mkModel('comfort', false);
+        const paints = [0, 0, 0];
+        ['_paintCornerLeft', '_paintCornerRight', '_paintCabinTemp'].forEach((name, i) => {
+            const original = readout[name];
+            readout[name] = function () { paints[i]++; return original.apply(this, arguments); };
+        });
+        const readings = steady.telemetry;
+        readings.oilTempC = 117.9;
+        readout.render(steady, baseSettings, 1000);
+        const initialOil = Buffer.from(readout.layers.corner_left.cv.d);
+        for (let i = 1; i <= 8; i++) readout.render(steady, baseSettings, 1000 + i * 250);
+        assert.deepStrictEqual(paints, [1, 1, 1], 'unchanged readings skip text and pixel diffs');
+        readings.oilTempC = 118;
+        readings.cabinHvacMode = 'cooling';
+        readout.render(steady, baseSettings, 3250);
+        assert.deepStrictEqual(paints, [2, 1, 2], 'same rounded number must still change colour');
+        assert.ok(!initialOil.equals(Buffer.from(readout.layers.corner_left.cv.d)));
+        readout.layers.corner_right._connEpoch--;
+        readout.render(steady, baseSettings, 3500);
+        assert.deepStrictEqual(paints, [2, 2, 2]);
+        steady.units.tempUnit = 'F';
+        readings.soc12 = 35;
+        readout.render(steady, baseSettings, 3750);
+        assert.deepStrictEqual(paints, [3, 3, 3]);
+        readout.close();
         r.render(mkModel('comfort', false), baseSettings, 10000);
         assert.strictEqual(r.lastSummary.panelAllowed, true);
         const ep = r.layers.eta_pill.rect;
         const cl = r.layers.cluster_cid_lane.rect;
-        assert.ok(ep.y + ep.h <= 644, 'eta_pill bottom must be <= 644, got ' + (ep.y + ep.h));
-        assert.ok(cl.y + cl.h <= 644, 'cluster_cid_lane bottom must be <= 644, got ' + (cl.y + cl.h));
-        assert.ok(ep.y - (cl.y + cl.h) >= 10, 'gap between lane and eta must be >= 10px, got ' + (ep.y - (cl.y + cl.h)));
+        const stock = {
+            eta_pill: [760, 648], cluster_cid_lane: [804, 566],
+            corner_left: [8, 643], cabin_temp: [1712, 654], corner_right: [1816, 646],
+        };
+        const checkStock = () => Object.keys(stock).forEach(k => {
+            const layer = r.layers[k];
+            assert(layer && layer.visible, k);
+            assert.deepStrictEqual([layer.rect.x, layer.rect.y], stock[k], k + ' ' + JSON.stringify(layer.rect));
+        });
+        checkStock();
+        assert.strictEqual(ep.y - (cl.y + cl.h), 10);
         Object.keys(r.layers).forEach((k) => {
             const ly = r.layers[k];
-            if (ly.target === 'panel' && ly.visible) {
+            if (ly.target === 'panel' && ly.visible && !stock[k]) {
                 assert.ok(ly.rect.y + ly.rect.h <= 644, 'panel layer ' + k + ' bottom must be <= 644, got ' + (ly.rect.y + ly.rect.h));
             }
         });
+        r.render(mkModel('comfort', false), Object.assign({}, baseSettings, { mClusterMode: false }), 10100);
+        checkStock();
+        const off = Object.assign({}, baseSettings, { mClusterMode: false, gearDisplay: 'next_to_d' });
+        for (const hint of ['m_compat', 'safe_minimal']) {
+            r.render(mkModel('comfort', false), Object.assign({}, off, { clusterProfile: hint }), 10120);
+            assert.strictEqual(r.lastSummary.clusterProfile, 'standard');
+            assert(r.layers.gear_d.visible);
+            checkStock();
+        }
+        const ev = mkModel('comfort', false);
+        ev.profile.vehicleType = 'bev';
+        for (const protectedModel of [ev, mkModel('comfort', true)]) {
+            r.render(protectedModel, off, 10150);
+            assert.strictEqual(r.lastSummary.mLayoutMode, 'standard');
+            assert.strictEqual(r.lastSummary.clusterProfile, 'm_compat');
+            assert(!r.layers.gear_d.visible);
+        }
+        const parked = mkModel('comfort', false);
+        Object.assign(parked.telemetry, { stage: 'P', speedKmh: 0 });
+        r.render(parked, baseSettings, 10200);
+        assert.strictEqual(r.layers.eta_pill.rect.y, 628);
+        assert.strictEqual(r.layers.cluster_cid_lane.rect.y, 546);
+        parked.layoutTarget = 'eta_pill';
+        r.render(parked, baseSettings, 10300);
+        assert.strictEqual(r.layers.studio_0.rect.y, 648);
+        const checkRaised = k => {
+            const rect = r.layers[k].rect;
+            assert(rect.y + rect.h <= 644, k + ' ' + JSON.stringify(rect));
+        };
+        r.render(mkModel('comfort', false), Object.assign({}, baseSettings, {
+            etaPillNudgeX: 520, etaPillNudgeY: 60, clusterCidLaneNudgeX: 520, clusterCidLaneNudgeY: 120,
+        }), 10400);
+        checkRaised('eta_pill');
+        checkRaised('cluster_cid_lane');
+        r.render(mkModel('sport', true), Object.assign({}, baseSettings, { mClusterSportPolicy: 'bracket_sport' }), 10500);
+        assert.strictEqual(r._mLayoutMode, 'm_bracket');
+        Object.keys(stock).forEach(checkRaised);
+        const hybrid = mkModel('comfort', false);
+        hybrid.profile.vehicleType = 'phev';
+        r.render(hybrid, baseSettings, 10600);
+        Object.keys(stock).forEach(checkRaised);
+        r.render(mkModel('comfort', false), baseSettings, 10700);
+        checkStock();
 
         // M Sport yield_panel policy releases panel ONLY (no sportPaused / no -sport lease), HUD stays independent
         r.render(mkModel('sport', false), Object.assign({}, baseSettings, { mClusterSportPolicy: 'yield_panel' }), 11000);
@@ -10998,12 +11418,12 @@ function inBox(x, y, box) {
             await new Promise((res) => setTimeout(res, 40));
             assert.strictEqual(received.length, 3, 'sleeping must send zero ctl commands');
 
-            // 5. Compat layout with left telemetry ON -> hud_nav at x=408, w=288, h=44 strictly above 288x240 WOC map (y=148)
+            // 5. Explicit vehicle-data priority preserves the previous compact layout.
             fs.writeFileSync(statusPath, JSON.stringify({ state: 'showing', target: 'map', hud: 1, hud_state: 'showing', hud_width_pct: 36, hud_w: 288, hud_h: 240, hud_crop: 1, hud_x: 152, hud_y: 28, hud_keep_shown: 0 }));
             r.render(mkModel({ routeActive: true, wocHudShowing: true }), {
                 enabled: true, displayTarget: 'both', hudNavMode: 'map_projection',
                 hudMapMode: 'always', hudMapSize: 'standard', hudMapNavOverlay: true,
-                hudShowVitals: true, hudLine1: 'efficiency_gear', hudShowRoad: true, hudShowTurn: true,
+                hudMapLayout: 'vitals_first', hudShowVitals: true, hudLine1: 'efficiency_gear', hudShowRoad: true, hudShowTurn: true,
             }, 20000);
             assert.strictEqual(r.lastSummary.wocHudCoexist, true);
             assert.strictEqual(r.lastSummary.wocHudCompat, true);
@@ -11042,10 +11462,16 @@ function inBox(x, y, box) {
                 hudMapMode: 'always', hudMapNavOverlay: true,
             }, 32000);
             assert.strictEqual(r.layers.hud_nav.visible, false, 'OEM HUD popup must yield hud_nav');
+            // Each control write uses a new connection. Wait for the preceding
+            // map-on write before issuing off, since socket end order can vary.
+            await waitLen(4);
+            assert.strictEqual(received.length, 4);
+            assert.strictEqual(JSON.parse(received[3]).on, '1');
             r.render(mkModel({ routeActive: true, wocHudShowing: true }), {
                 enabled: true, displayTarget: 'both', hudNavMode: 'own_nav_minimap',
             }, 36000);
             await waitLen(5);
+            assert.strictEqual(received.length, 5);
             assert.strictEqual(JSON.parse(received[received.length - 1]).on, '0', 'leaving map_projection must turn WOC HUD off');
 
             r.close();
@@ -11633,8 +12059,20 @@ function inBox(x, y, box) {
         assert.strictEqual(r.renderMediaFast(mkModel(4, 'Song C').telemetry.media, baseS, 11350), false);
 
         // Unblock -> delivers ONLY latest media page once, byte-exact with canvas
+        let retries = 0;
+        r.onRwRetry = () => { retries++; r.render(mkModel(4, 'Song C'), baseS, 11500); };
         fakeCr.blocked = false;
-        r.render(mkModel(4, 'Song C'), baseS, 11500);
+        fakeCr.emit('drain');
+        fakeCr.blocked = true;
+        await new Promise(resolve => setImmediate(resolve));
+        assert.strictEqual(retries, 0, 'reblocked pump must not retry');
+        fakeCr.blocked = false;
+        fakeCr.emit('drain');
+        fakeCr.emit('drain');
+        assert.strictEqual(retries, 0);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.strictEqual(retries, 1);
+        assert.ok(r._rwHistory.some(e => e.bcStep === 4 && e.viaDrain));
         const rwUnblockedCalls = pixelCalls.filter((c) => c.ref === rwMediaRef);
         assert.strictEqual(rwUnblockedCalls.length, 1, 'unblock must deliver only final coalesced page');
         assert.strictEqual(r._rwDeliveredPage, 'media');
@@ -11646,11 +12084,25 @@ function inBox(x, y, box) {
         setCalls.length = 0;
         pixelCalls.length = 0;
         r.render(mkModel(5, 'Song C'), baseS, 12000); // trip (coalesced)
+        fakeCr.blocked = false;
+        fakeCr.emit('drain');
+        fakeCr.blocked = true;
         r.render(mkModel(7, 'Song C'), baseS, 12100); // off (priority hide)
+        fakeCr.blocked = false;
+        await new Promise(resolve => setImmediate(resolve));
+        assert.strictEqual(retries, 1, 'off cancels scheduled delivery');
         assert.strictEqual(r._rwBlockedPending, false, 'off must clear blockedPending');
         assert.strictEqual(r._rwTargetPage, 'off');
         assert.ok(setCalls.some((s) => s.ref === rwMediaRef && s.opts && s.opts.visible === false), 'off must hide rw_media immediately even while blocked');
         assert.strictEqual(pixelCalls.filter((c) => c.ref === rwTripRef).length, 0, 'off must not upload stale trip frame');
+        // Six cycles, warm switches and two simulated idle intervals.
+        let now = 12100;
+        for (let step = 8; step < 40; step++) {
+            now += step === 32 ? 360000 : step === 36 ? 600000 : 200;
+            r.render(mkModel(step, 'Song C'), baseS, now);
+            assert.strictEqual(r._rwDeliveredPage, ['media', 'trip', 'tpms', 'off'][step % 4]);
+        }
+        assert.strictEqual(r._rwHistory.length, 24);
         r.close();
     });
 
@@ -11914,6 +12366,77 @@ function inBox(x, y, box) {
             r.render(mkM(mkLanes(3)), setBase, 3000);
             r.render(mkM(null), Object.assign({}, setBase, { hudShowLanes: false }), 3100);
             assert.strictEqual(r._lastHudNavCtx.wocLanes, null, 'disabling hudShowLanes must immediately clear lane hold');
+            // C089: the full nav card must be identical with or without telemetry and headway.
+            const model = mkM(mkLanes(6), { road: 'Main Street' });
+            model.telemetry.leadVehicle = { active: true, gapM: 34, headwaySec: 1.8, relSpeedKmh: -6 };
+            model.telemetry.oilTempC = 92;
+            model.telemetry.coolantTempC = 90;
+            let tick = 4000;
+            r.render(model, setBase, tick++);
+            const reference = Buffer.from(r.layers.hud_nav.cv.d);
+            const stripe = (buf, from, to) => buf.slice(from * 268 * 4, to * 268 * 4);
+            assert(stripe(reference, 64, 100).some(v => v), 'lane row must be drawn');
+            r.render(model, Object.assign({}, setBase, { hudShowRoad: false }), tick++);
+            assert(!stripe(reference, 32, 60).equals(stripe(r.layers.hud_nav.cv.d, 32, 60)), 'road toggle must change the road row');
+            for (const size of ['standard', 'compact']) {
+                for (const nudge of [-40, 0, 40]) {
+                    for (const rows of [0, 1, 3]) {
+                        const cfg = Object.assign({}, setBase, {
+                            hudMapSize: size, hudNudgeX: nudge, hudNudgeY: nudge * (nudge > 0 ? 2 : 1),
+                            hudHeadway: 'full', hudShowVitals: true, hudLine1: rows ? 'temps' : 'off',
+                            hudLine2: rows === 3 ? 'soc12' : 'off', hudLine3: rows === 3 ? 'temps' : 'off'
+                        });
+                        model.telemetry.leadVehicle.active = true;
+                        r.render(model, cfg, tick++);
+                        const nav = r.layers.hud_nav;
+                        const map = r.lastSummary.wocHudTargetRect;
+                        const hw = r.layers.hud_headway;
+                        assert(nav.visible && hw.visible && hw.cv.d.some(v => v));
+                        assert(reference.equals(nav.cv.d), 'road, distance and all lanes stay pixel-identical');
+                        assert(nav.rect.x + nav.rect.w <= 404 && nav.rect.y + nav.rect.h <= 200);
+                        assert(hw.rect.x >= 408 && hw.rect.x + hw.rect.w <= 704 && hw.rect.y >= 96);
+                        assert(hw.rect.y + hw.rect.h <= map.y && map.y + map.h <= 388);
+                        if (rows) {
+                            const main = r.layers.hud_main;
+                            assert(main.visible && main.rect.x >= 408 && main.rect.y + main.rect.h <= map.y);
+                            for (let y = 0; y < hw.rect.h; y++) {
+                                for (let x = 148; x < 268; x++) {
+                                    assert.strictEqual(main.cv.d[(y * main.rect.w + x) * 4 + 3], 0, 'no painted pixels behind headway');
+                                }
+                            }
+                            if (rows === 3) assert(stripe(main.cv.d, 44, 68).some(v => v), 'keep third row');
+                        }
+                        model.telemetry.leadVehicle.active = false;
+                        r.render(model, cfg, tick++);
+                        assert(!r.layers.hud_headway.visible && reference.equals(r.layers.hud_nav.cv.d));
+                        assert.deepStrictEqual(r.lastSummary.wocHudTargetRect, map, 'lead dropout must not resize map');
+                    }
+                }
+            }
+            const manual = Object.assign({}, setBase, { hudHeadway: 'full', hudMapLayout: 'vitals_first' });
+            r.render(model, manual, tick++);
+            assert.strictEqual(r.layers.hud_nav.rect.h, 44);
+            manual.hudMapLayout = 'nav_first';
+            r.render(model, manual, tick++);
+            assert(reference.equals(r.layers.hud_nav.cv.d), 'manual switch restores full card');
+            const vitalsOnly = Object.assign({}, setBase, {
+                hudShowVitals: true, hudLine1: 'temps', hudLine2: 'soc12', hudLine3: 'off'
+            });
+            model.previewAlert = { id: 'sample', hudText: 'TEST', severity: 'amber' };
+            r.render(model, vitalsOnly, tick++);
+            assert(!r.layers.hud_headway.visible && reference.equals(r.layers.hud_nav.cv.d));
+            assert(stripe(r.layers.hud_main.cv.d, 44, 68).some(v => v), 'warning stays below two rows');
+            const largeMap = r.lastSummary.wocHudTargetRect;
+            assert.deepStrictEqual([largeMap.w, largeMap.h], [288, 216]);
+            vitalsOnly.hudLine1 = 'off';
+            r.render(model, vitalsOnly, tick++);
+            assert(reference.equals(r.layers.hud_nav.cv.d));
+            assert(stripe(r.layers.hud_main.cv.d, 25, 44).some(v => v), 'warning fits under a lone second line');
+            assert.strictEqual(r.lastSummary.wocHudTargetRect.h, 240);
+            delete model.previewAlert;
+            vitalsOnly.hudMapNavOverlay = false;
+            r.render(model, vitalsOnly, tick++);
+            assert(!r.layers.hud_nav.visible && r.layers.hud_main.rect.x < 200, 'no overlay restores telemetry on left');
             r.close();
             assert.strictEqual(r._wocLaneHold, null, 'close() must clear _wocLaneHold');
         } finally {
@@ -11993,6 +12516,13 @@ function inBox(x, y, box) {
         r.render(mkModel({ fuel: 12.0 }), { enabled: true, rightWidgetMode: 'trip' }, 2500);
         assert.strictEqual(effects.length, 1, 're-entering Trip reuses existing effect');
         assert.strictEqual(r._tripBoomerangGpu.visible, true);
+        const fuelUpdates = () => uniforms.filter(u => u.name === 'u_trip').map(u => u.val[0]);
+        const count = fuelUpdates().length;
+        [6, 6.1, 6.2, 6.3, 20, 19.9, 20].forEach((fuel, i) => {
+            r.render(mkModel({ fuel }), { enabled: true, rightWidgetMode: 'trip' }, 2550 + i * 50);
+        });
+        assert.deepStrictEqual(fuelUpdates().slice(count), [0.3, 0.315, 1, 0.995, 1],
+            'respond immediately, accumulate small movements and preserve transitions at full scale');
 
         // 3. Refusing TRIP_BOOMERANG_FS triggers CPU fallback cleanly
         r._handleGpuFailure(r._tripBoomerangGpu.ref, 'refused:effect:test');
@@ -12632,6 +13162,13 @@ function inBox(x, y, box) {
         assert.strictEqual(r.layers.corner_right, undefined, 'corner_right must bypass CPU canvas allocation when GPU singleFont succeeds');
         assert(r._gpuTexts.corner_right_val && r._gpuTexts.corner_right_val.visible, 'corner_right_val GPU text must be active');
         assert(r._gpuTexts.corner_right_tag && r._gpuTexts.corner_right_tag.visible, 'corner_right_tag GPU text must be active');
+        const gpuSlots = ['corner_right_val', 'corner_right_tag'];
+        const gpuRects = gpuSlots.map(k => Object.assign({}, r._gpuTexts[k].rect));
+        r.render(mkModel(0, 'Short Title', 30, 1), Object.assign({}, baseS, { mClusterMode: true }), 10100);
+        gpuSlots.forEach((k, i) => {
+            assert(r._gpuTexts[k].visible && r._gpuTexts[k].rect.y >= 644, k);
+            assert.deepStrictEqual(r._gpuTexts[k].rect, gpuRects[i]);
+        });
         assert(r._activeGpuFontCount() <= 8, 'active GPU font slots must respect <=8 ceiling, got ' + r._activeGpuFontCount());
 
         // 4b. tpms -> off -> media (no backdrop): rw_media framebuffer must be byte-for-byte identical to canvas!
@@ -13599,6 +14136,15 @@ function inBox(x, y, box) {
             const freshBoot = runBoot('fresh', null);
             assert.strictEqual(freshBoot.values.mClusterSportPolicy, 'normal', 'fresh install must not infer brackets from Sport');
             assert.strictEqual(freshBoot.setCalls, 0, 'fresh install must do 0 settings writes');
+            for (const mode of [undefined, false, true, null, 'true']) {
+                const name = 'oldM_' + mode;
+                const upgrade = runBoot(name, { clusterProfile: 'm_compat', mClusterMode: mode, _mClusterPolicyV: 1 });
+                assert.strictEqual(upgrade.setCalls, 1);
+                const saved = JSON.parse(fs.readFileSync(path.join(tmpSetDir, name + '.json'), 'utf8'));
+                assert.strictEqual(saved.mClusterMode, mode === true);
+                assert(!('clusterProfile' in saved));
+                assert.strictEqual(runBoot(name, saved).setCalls, 0, 'restart must not rewrite cleaned settings');
+            }
             assert.strictEqual(runBoot('legacyPause', { clusterPauseInSport: true }).values.clusterPauseSportPlus, true);
             assert.strictEqual(runBoot('splitPause', { clusterPauseInSport: true, clusterPauseSportPlus: false }).values.clusterPauseSportPlus, false);
             const upgTrue = runBoot('upg_true', { mClusterMode: true, mClusterYieldSM: true });
@@ -14429,7 +14975,7 @@ function inBox(x, y, box) {
                     assert(r._rwBgGpu.artVisible);
                     assert.strictEqual(r._rwBgGpu.rect.w,592);
                     assert.strictEqual(r.layers.rw_media.rect.x,1252);
-                    assert.strictEqual(r.layers.corner_left.rect.x,584);
+                    assert.strictEqual(r.layers.corner_left.rect.x,8);
                     assert.strictEqual(r.lastSummary.rwBackground,'gpu_art');
                 } else assert(r.lastSummary.showNativeMapEtaPill || r.lastSummary.showNativeMapTurnCard);
                 const lease = r.nativeZoomPath+'-sport';
@@ -14474,14 +15020,16 @@ function inBox(x, y, box) {
             for (const k of ['corner_left','corner_right','cabin_temp']) {
                 assert(cpu.layers[k].visible, k);
                 const rect = cpu.layers[k].rect;
-                assert(rect.y + rect.h <= 644);
+                assert(rect.y >= 643 && rect.y + rect.h <= 720);
                 for (const name of ['BRAKE_ABS_DSC','AUTO_HOLD_PARK','STEERING_FAULT','MIDDLE_RIGHT_ICONS',
+                    'FUEL_RANGE_CLOCK','REAR_BELTS_AIRBAG','DRIVE_MODE_STOCK_D','AMBIENT_TEMP',
                     'FUEL_GAUGE_LOWER_LEFT','SOC_GAUGE_LOWER_RIGHT','TRAFFIC_LIGHT_SIGN','GEAR_WIN','MASTER_WARN_TRIANGLE']) {
                     assert(!visible.overlaps(rect, visible[name]), k + ' vs ' + name);
                 }
             }
             cpu.render(mIce,Object.assign({},regularM,{etaPillNudgeX:-170}),4250);
-            assert(cpu.layers.eta_pill.visible && !cpu.layers.corner_left.visible,'custom ETA takes priority');
+            assert(cpu.layers.eta_pill.visible && cpu.layers.corner_left.visible,'custom ETA clears the restored left corner');
+            assert(cpu.layers.eta_pill.rect.y + cpu.layers.eta_pill.rect.h <= 644);
             cpu.render(mIce,regularM,4500);
             assert(cpu.layers.corner_left.visible);
         } finally { fs.rmSync(pauseDir,{recursive:true,force:true}); }
@@ -14759,11 +15307,20 @@ function inBox(x, y, box) {
         // 9. Recording-only slow-window (>200ms) & memory composition (>=175MB / drop>=25MB) diag snapshots
         const tmpDiag = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-c059-diag-'));
         try {
-            const dr = new DiagRecorder({
-                log: { info: () => {}, warn: () => {}, error: () => {} },
-                dataDir: tmpDiag,
-                getMemComposition: () => r1.getMemComposition(),
-            });
+            // Exercise the real background callback without starting vehicle I/O.
+            const main = fs.readFileSync(path.join(APP_DIR, 'main.js'), 'utf8');
+            const init = main.slice(main.indexOf('let activeUi ='), main.indexOf('const sanitizeShutdownReason'));
+            const setter = main.match(/setActiveUi\(ui\) \{[^}]+\}/)[0];
+            const runtime = new Function('renderer', 'DiagRecorder', 'dataDir', 'log', 'bg', 'hub',
+                init + '\nreturn {diagRecorder, ' + setter + '};')(r1, DiagRecorder, tmpDiag,
+                { info() {}, warn() {}, error() {} }, {}, {});
+            const dr = runtime.diagRecorder;
+            assert.strictEqual(dr.getMemComposition().studioLastPx, 0);
+            runtime.setActiveUi({ _img: { STUDIO_GFX: { lastPx: Buffer.alloc(1234) } } });
+            assert.strictEqual(dr.getMemComposition().studioLastPx, 1234);
+            assert.strictEqual(dr.getMemComposition().layerCount, r1.getMemComposition().layerCount);
+            runtime.setActiveUi(null);
+            assert.strictEqual(dr.getMemComposition().studioLastPx, 0);
             // Recording OFF -> zero events
             assert.strictEqual(dr.recordSlowWindow({ winStartMs: 1000, winEndMs: 1350, rwMs: 220 }, 1350), false);
             dr.start(2000);

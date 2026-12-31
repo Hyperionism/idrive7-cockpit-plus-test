@@ -652,7 +652,8 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
   const res = patchIdriveApps(idriveRoot);
   assert.strictEqual(res.clusterRenderVersion, pins.clusterRenderVersion);
   assert.strictEqual(res.wazeOnClusterVersion, pins.wazeOnClusterVersion);
-  assert.strictEqual(res.robertnWazeAppVersion, '0.7.1');
+  assert.strictEqual(res.robertnWazeAppVersion, pins.robertnWazeAppVersion);
+  assert.match(res.robertnWazeAppVersion, /^2\.9\.\d+$/, 'FullView controller uses the suite version series');
   assert.strictEqual(fs.readFileSync(path.join(crDir, 'kit', 'yuv_atlas.cpp'), 'utf8'), origAtlas, 'kit/yuv_atlas.cpp must stay untouched for upstream TraceGpu shader hash parity');
   assert.strictEqual(fs.readFileSync(path.join(crDir, 'kit', 'block_pack.cpp'), 'utf8'), origBlock, 'kit/block_pack.cpp must stay untouched for upstream TraceGpu shader hash parity');
   assert.ok(fs.readFileSync(path.join(crDir, 'src', 'map_upload.h'), 'utf8').includes('frame_bytes(uint32_t w, uint32_t h)'));
@@ -686,8 +687,14 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
   assert.ok(fs.readFileSync(path.join(crDir, 'src', 'server.cpp'), 'utf8').includes('"host_mask"'));
   assert.strictEqual(JSON.parse(fs.readFileSync(path.join(crDir, 'component.json'), 'utf8')).uninstallable, true);
   assert.strictEqual(JSON.parse(fs.readFileSync(path.join(wocDir, 'component.json'), 'utf8')).uninstallable, true);
-  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(wocAppDir, 'package', 'package.json'), 'utf8')).version, '0.7.1');
-  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(wocAppDir, 'mgu-app.json'), 'utf8')).version, '0.7.1');
+  const controlPackage = JSON.parse(fs.readFileSync(path.join(wocAppDir, 'package', 'package.json'), 'utf8'));
+  const controlManifest = JSON.parse(fs.readFileSync(path.join(wocAppDir, 'mgu-app.json'), 'utf8'));
+  const controlRelease = JSON.parse(fs.readFileSync(path.join(wocAppDir, 'release.json'), 'utf8'));
+  assert.strictEqual(controlPackage.name, 'robertn_waze_cluster');
+  assert.strictEqual(controlManifest.id, controlPackage.name);
+  assert.strictEqual(controlPackage.version, pins.robertnWazeAppVersion);
+  assert.strictEqual(controlManifest.version, controlPackage.version);
+  assert.strictEqual(controlRelease.requires['waze-on-cluster'], pins.wazeOnClusterVersion);
   assert.ok(fs.readFileSync(path.join(wocAppDir, 'src', 'waze_cluster_control.js'), 'utf8').includes("ps.res !== '1632x720'"));
   assert.ok(fs.readFileSync(path.join(wocAppDir, 'src', 'waze_cluster_control.js'), 'utf8').includes("ps.safe !== '560x500+536+110'"));
   const patchdOut = fs.readFileSync(path.join(wocDir, 'patch', 'patchd.js'), 'utf8');

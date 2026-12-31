@@ -550,7 +550,7 @@ class CidVisionClient {
         const rJunc = raw.laneEpoch !== undefined && raw.laneEpoch !== this._laneEpoch ? {} : (raw.junction || {});
         const image = this.state.junction;
         if (rJunc.active && rJunc.w > 0 && rJunc.h > 0 && rJunc.hash) {
-            if (String(rJunc.hash) !== image.hash || !image.rgba) {
+            if (String(rJunc.hash) !== image.hash || rJunc.w !== image.w || rJunc.h !== image.h || !image.rgba) {
                 try {
                     const rgba = this._image('junction', rJunc, 320 * 280 * 4);
                     this.state.junction = { active: true, w: rJunc.w, h: rJunc.h, hash: String(rJunc.hash), rgba };

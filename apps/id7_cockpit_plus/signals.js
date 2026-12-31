@@ -2387,6 +2387,7 @@ class SignalHub {
             if (locked === null) return;
             const wasLocked = Boolean(this.live.carLocked);
             this.live.carLocked = locked;
+            this.navTracker.setVehicleSleeping(locked || this.live.huPowerOff);
             if (!wasLocked && locked) revokePowertrainValidityOnSleep();
             if (wasLocked && !locked && !this.live.huPowerOff) {
                 this.wakeUds();
@@ -2407,6 +2408,7 @@ class SignalHub {
                 const off = st.sleeping ? true : (st.off && !ignitionActive);
                 const wasOff = Boolean(this.live.huPowerOff);
                 this.live.huPowerOff = off;
+                this.navTracker.setVehicleSleeping(this.live.carLocked || off);
                 if (!wasOff && off) revokePowertrainValidityOnSleep();
                 if (wasOff && !off && !this.live.carLocked) {
                     this.wakeUds();
@@ -3176,7 +3178,8 @@ class SignalHub {
 
         if (wantNav && !this._navActive) {
             this._navActive = true;
-            this.navTracker.start(this.ctx, this.log, () => Boolean(this._demand.nav));
+            this.navTracker.setVehicleSleeping(this.live.carLocked || this.live.huPowerOff);
+            this.navTracker.start(this.ctx, this.log, () => Boolean(this._demand.nav && !this.live.carLocked && !this.live.huPowerOff));
         } else if (!wantNav && this._navActive) {
             this._navActive = false;
             this.navTracker.stop();

@@ -138,7 +138,7 @@ function sanitizeCgroup(cg) {
 function sanitizeRwDiag(rw) {
     if (!rw || typeof rw !== 'object') return null;
     const allowPage = { media: 1, trip: 1, tpms: 1, charging: 1, junction3d: 1, off: 1, '': 1 };
-    const allowAct = { switch: 1, hide: 1, coalesced_blocked: 1, delivered_after_block: 1, '': 1 };
+    const allowAct = { switch: 1, hide: 1, coalesced_blocked: 1, queued_blocked: 1, delivered_after_block: 1, '': 1 };
     const tStr = String(rw.target || 'off');
     const dStr = String(rw.delivered || 'off');
     const rawH = Array.isArray(rw.history) ? rw.history.slice(-8) : [];
@@ -152,11 +152,12 @@ function sanitizeRwDiag(rw) {
         history.push({
             ts: safeInt(h.ts),
             seq: safeInt(h.seq),
+            bcStep: safeInt(h.bcStep),
             target: allowPage[ht] ? ht : 'off',
             delivered: allowPage[hd] ? hd : 'off',
             blocked: Boolean(h.blocked),
             action: allowAct[ha] ? ha : '',
-            switchMode: /^(visible_flip|first_paint|hide|)$/.test(String(h.switchMode || '')) ? String(h.switchMode || '') : '',
+            switchMode: /^(visible_flip|first_paint|dirty_diff|partial|hide)$/.test(String(h.switchMode || '')) ? String(h.switchMode) : '',
             drawMs: safeInt(h.drawMs),
             diffMs: safeInt(h.diffMs),
             uploadB: safeInt(h.uploadB),
@@ -471,7 +472,7 @@ class DiagRecorder {
             if (!this.active || !data) return;
             const nowDiag = Date.now();
             const sig = [
-                data.ev, data.source, data.ownerInst, data.rawShape, data.sink,
+                data.ev, data.epoch, data.gen, data.family, data.source, data.ownerInst, data.rawShape, data.sink,
                 data.hasBuf ? 1 : 0, data.bufLen, data.magic, data.totalSize,
                 data.offset, data.scheme, data.stage, data.result,
                 data.cacheHit ? 1 : 0, data.rejectReason, data.coverRev, data.coverNull ? 1 : 0,
@@ -483,6 +484,7 @@ class DiagRecorder {
         });
         this._perf = null;
         this._nextPerf = now;
+        this._lastPerfBc = null;
         this._lastNavSig = '';
         this._lastMediaSource = '';
         this.framesWritten = 0;
@@ -1463,6 +1465,15 @@ class DiagRecorder {
             this._perf = perf && perf.next;
             if (perf) {
                 this._startPerfTickExtra(perf, now);
+                const mediaStats = perf.data.coverDecodeStats;
+                if (mediaStats && Array.isArray(mediaStats.bcDiag)) {
+                    const rows = mediaStats.bcDiag;
+                    const prev = rows.indexOf(this._lastPerfBc);
+                    this._lastPerfBc = rows[rows.length - 1] || null;
+                    if (prev >= 0) perf.data.coverDecodeStats = Object.assign({}, mediaStats, {
+                        bcDiag: rows.slice(prev + 1),
+                    });
+                }
                 perf.data.uploadKB = sum && sum.uploadKB;
                 perf.data.layerKB = sum && sum.layerKB;
                 perf.data.marquee = sum && sum.marqueeStats;
@@ -1652,7 +1663,10 @@ class DiagRecorder {
             if (fs.existsSync(this.tracePath)) {
                 const st = fs.statSync(this.tracePath);
                 if (st.size >= MAX_TRACE_BYTES) {
-                    try { fs.renameSync(this.tracePath, this.tracePath + '.1'); } catch (e) { /* ignore */ }
+                    try {
+                        fs.renameSync(this.tracePath, this.tracePath + '.1');
+                        this._lastPerfBc = null;
+                    } catch (e) { /* ignore */ }
                 }
             }
             fs.appendFileSync(this.tracePath, lines.join('\n') + '\n', 'utf8');

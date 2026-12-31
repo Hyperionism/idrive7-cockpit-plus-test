@@ -308,7 +308,9 @@ function decodeEvent(e) {
         const altDir = enumOf('TurnDirection', b.turnDirection);
         if (altDir) base.dir = altDir;
     }
-    const isHwyExit = base.kind === 'branch' || /^EXIT_/.test(base.geom || '');
+    // A branch also describes entrances, forks and overpasses. Only infer
+    // an exit for an explicit exit maneuver. Signed text/icons work on any turn.
+    const isHwyExit = /^HIGHWAY_OUT_/.test(base.dir || '') || /^EXIT_/.test(base.geom || '');
     const desc = decodeDescription(b, isHwyExit);
     base.passive = false;
     base.rawMeters = rawMeters;
@@ -733,6 +735,11 @@ class NavTracker {
         this._subs = [];
         this._elTimer = null;
         this._stopped = false;
+        this._session = 0;
+        this._queryEpoch = 0;
+        this._sleepEpoch = 0;
+        this._sleeping = false;
+        this._nativeLaneClearedAt = -Infinity;
     }
 
     routeSure() {
@@ -779,7 +786,20 @@ class NavTracker {
         }
     }
 
+    setVehicleSleeping(value) {
+        const sleeping = Boolean(value);
+        if (sleeping === this._sleeping) return;
+        this._sleeping = sleeping;
+        this._sleepEpoch++;
+        if (sleeping) this._reset(mono(), false);
+        else if (!this._stopped) this._subs.forEach(sub => {
+            if (sub.available && sub.refreshFields) sub.refreshFields();
+        });
+    }
+
     _reset(nowMs, keepBmwDart) {
+        this._queryEpoch++;
+        this._nativeLaneClearedAt = -Infinity;
         ++this.laneEpoch;
         this.rawFinal = this.rangeSample = null;
         this.displayLaneKey = '';
@@ -818,7 +838,10 @@ class NavTracker {
         this.hudRenderedReason = '';
         const vkeys = Object.keys(this.viewStates);
         for (let i = 0; i < vkeys.length; i++) {
-            this.viewStates[vkeys[i]] = { contentType: 'NONE', ramsesSceneId: 0, isMapType: false };
+            // An opaque view can be identified only by its scene. Retain the
+            // routing hint but discard the map and the associated maneuver.
+            const scene = this.viewStates[vkeys[i]].ramsesSceneId;
+            this.viewStates[vkeys[i]] = { contentType: 'NONE', ramsesSceneId: scene || 0, isMapType: false };
         }
         this.route.resetAt = nowMs;
     }
@@ -957,6 +980,7 @@ class NavTracker {
                     }
                 }
                 this.lanes = decoded;
+                this._nativeLaneClearedAt = -Infinity;
                 this.lanesAt = now;
                 if (!(typeof this.isSelfInjectingLanes === 'function' && this.isSelfInjectingLanes())) {
                     this.routeEverHadNativeLanes = true;
@@ -974,6 +998,8 @@ class NavTracker {
                         this.lanesMiniMapSince = now;
                     }
                 }
+                if (this.lanes && this.routeEverHadNativeLanes &&
+                    !(this.isSelfInjectingLanes && this.isSelfInjectingLanes())) this._nativeLaneClearedAt = now;
                 this.lanes = null;
                 this.lanePromo = null;
                 this.lanesAt = now;
@@ -1223,7 +1249,7 @@ class NavTracker {
     snapshot(nowWallMs, nowMonoMs, localClockOffsetMin, junctionTriggerM) {
         const wall = typeof nowWallMs === 'number' ? nowWallMs : Date.now();
         const mNow = typeof nowMonoMs === 'number' ? nowMonoMs : mono();
-        this._pollStatusFiles(wall);
+        if (!this._sleeping) this._pollStatusFiles(wall);
 
         const routeActive = this.routing() && !this.phonesMismatch();
         const show = routeActive ? this.currentManeuver(mNow) : null;
@@ -1374,6 +1400,8 @@ class NavTracker {
             laneEpoch: this.laneEpoch,
             screenOwner: this.screenOwner, screenSeq: this.screenSeq,
             routeEverHadNativeLanes: Boolean(routeActive && this.routeEverHadNativeLanes),
+            nativeLaneGrace: Boolean(routeActive && !hasLanes && mNow >= this._nativeLaneClearedAt &&
+                mNow - this._nativeLaneClearedAt < 500),
             hasStackedLanes,
             laneAnimating,
             turnDistMeters,
@@ -1401,6 +1429,10 @@ class NavTracker {
     start(ctx, log, wantedFn) {
         this._stopped = false;
         if (!ctx || !ctx.signals || typeof ctx.signals.watch !== 'function') return;
+        const session = ++this._session;
+        const live = () => !this._stopped && session === this._session;
+        const wanted = () => live() && !this._sleeping && (!wantedFn || wantedFn());
+        const valid = epoch => epoch === this._queryEpoch && wanted();
         const sources = [
             {
                 name: 'guidance',
@@ -1433,15 +1465,19 @@ class NavTracker {
             const handlers = {};
             for (let j = 0; j < S.fields.length; j++) {
                 const f = S.fields[j];
-                handlers[f] = (v) => this.feedField(S.name, f, v, mono());
+                handlers[f] = (v) => {
+                    if (live() && (!this._sleeping || f === 'projectedGuidanceActive' ||
+                        f === 'guidingProvider' || f === 'guidanceState')) this.feedField(S.name, f, v, mono());
+                };
             }
-            const watchOpts = S.name === 'guidance' ? { pollMs: 3000 } : undefined;
+            const watchOpts = { fetchAllowed: wanted, fetchEpoch: () => this._sleepEpoch };
+            if (S.name === 'guidance') watchOpts.pollMs = 3000;
             try {
                 const p = ctx.signals.watch(S.iface, S.inst, handlers, log, watchOpts);
                 if (p && typeof p.then === 'function') {
                     p.then((res) => {
                         if (!res) return;
-                        if (this._stopped) {
+                        if (!live()) {
                             try { if (res.shutdown) res.shutdown(); } catch (e) { /* ignore */ }
                             return;
                         }
@@ -1458,19 +1494,22 @@ class NavTracker {
         const knownViewIds = Object.create(null);
         const queriedConfigs = Object.create(null);
         const pollHudViewContent = (id) => {
-            if (!id || !rcProxy || !ctx.signals.call) return Promise.resolve();
+            if (!wanted() || !id || !rcProxy || !ctx.signals.call) return Promise.resolve();
+            const epoch = this._queryEpoch;
             return ctx.signals.call(rcProxy, 'getViewContent', { viewId: id }, 900)
-                .then((cntReply) => { this.feedRenderedContent(id, cntReply, mono()); })
+                .then((cntReply) => { if (valid(epoch)) this.feedRenderedContent(id, cntReply, mono()); })
                 .catch(() => {});
         };
         const inspectViewId = (vid) => {
             const id = typeof vid === 'string' ? vid : '';
             if (!id) return;
             knownViewIds[id] = true;
-            if (!rcProxy || !ctx.signals.call || queriedConfigs[id]) return;
+            if (!wanted() || !rcProxy || !ctx.signals.call || queriedConfigs[id]) return;
+            const epoch = this._queryEpoch;
             queriedConfigs[id] = true;
             ctx.signals.call(rcProxy, 'getViewConfig', { viewId: id }, 1500)
                 .then((cfgReply) => {
+                    if (!valid(epoch)) { queriedConfigs[id] = false; return null; }
                     this.feedRenderedConfig(id, cfgReply);
                     if (this._isHudView(id, this.viewStates[id])) {
                         return pollHudViewContent(id);
@@ -1486,15 +1525,16 @@ class NavTracker {
                 'Main_Instance',
                 {
                     registeredViews: (v) => {
+                        if (!live()) return;
                         const list = Array.isArray(v) ? v : (isObj(v) && Array.isArray(v.registeredViews) ? v.registeredViews : []);
                         for (let i = 0; i < list.length; i++) inspectViewId(list[i]);
                     },
                 },
-                log
+                log, { fetchAllowed: wanted, fetchEpoch: () => this._sleepEpoch }
             );
             Promise.resolve(rcWatch).then((res) => {
                 if (!res) return;
-                if (this._stopped) {
+                if (!live()) {
                     try { if (res.shutdown) res.shutdown(); } catch (e) { /* ignore */ }
                     return;
                 }
@@ -1504,6 +1544,7 @@ class NavTracker {
                     Object.keys(knownViewIds).forEach((id) => inspectViewId(id));
                     if (typeof ctx.signals.on === 'function') {
                         ctx.signals.on(rcProxy, 'viewContentChanged', (arg0, arg1) => {
+                            if (!wanted()) return;
                             let vid = '';
                             let payload = arg0;
                             if (typeof arg0 === 'string') {
@@ -1526,11 +1567,11 @@ class NavTracker {
         let callFailedAt = -Infinity;
         let callFails = 0;
         let asking = false;
-        const want = typeof wantedFn === 'function' ? wantedFn : () => true;
 
         const ask = () => {
             const now = mono();
-            if (this._stopped || !this.routing() || !want()) return;
+            if (!wanted() || !this.routing()) return;
+            const epoch = this._queryEpoch;
             if (rcProxy && !rcPolling && ctx.signals.call) {
                 const vIds = Object.keys(knownViewIds);
                 const hudIds = vIds.filter((id) => !queriedConfigs[id] || this._isHudView(id, this.viewStates[id]));
@@ -1549,14 +1590,17 @@ class NavTracker {
             asking = true;
             const askedAt = now;
             Promise.resolve().then(() => {
+                if (!valid(epoch)) return null;
                 if (elProxy) return elProxy;
                 return ctx.signals.proxy('de.bmw.infotainment.navigation.guiding.GuidanceEventList', 'Main_Instance')
                     .then((px) => { elProxy = px; return px; }, (err) => { proxyFailedAt = mono(); throw err; });
-            }).then((px) => ctx.signals.call(px, 'queryContent', eventQuery(), QUERY_TIMEOUT_MS))
+            }).then((px) => valid(epoch) && px ? ctx.signals.call(px, 'queryContent', eventQuery(), QUERY_TIMEOUT_MS) : null)
                 .then((reply) => {
+                    if (!valid(epoch)) return;
                     callFails = 0;
                     this.feedEvents(reply, mono(), askedAt);
                 }).catch((err) => {
+                    if (!valid(epoch)) return;
                     this.lastErr = String((err && err.message) || err).slice(0, 160);
                     if (elProxy) {
                         callFailedAt = mono();
@@ -1576,6 +1620,9 @@ class NavTracker {
 
     stop() {
         this._stopped = true;
+        this._reset(mono(), false);
+        this.viewStates = Object.create(null);
+        this.viewTargets = Object.create(null);
         if (this._elTimer) {
             clearInterval(this._elTimer);
             this._elTimer = null;

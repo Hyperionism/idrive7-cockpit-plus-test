@@ -1959,8 +1959,16 @@ static std::vector<ParsedLane> classifyLaneSpans(const ImageRgba &cutout, bool k
         int left = 0, right = 0, tip = 0, hiL = 0, hiC = 0, hiR = 0;
         int returnL = 0, returnR = 0, crownL = 0, crownR = 0;
         bool legLowL = false, legLowR = false;
+        // Amap stacks a horizontal turn above a U-turn on the same stem.
+        // Use this glyph's own height: the neighbouring glyph can be taller.
+        struct StackedTurn {
+            int bar = 0, gap = 0, bridge = 0, leg = 0;
+            int ink[2] = {}, bright[2] = {};
+        } stacked[2];
         for (int y = yMin; y <= yMax; ++y) {
             const float ny = (float)(y - yMin) / normH;
+            const float row = (float)(y - yMin) / sh;
+            int farInk[2] = {}, innerInk[2] = {}, returnInk[2] = {};
             int middle[2] = {}, outer[2] = {}, shoulder[2] = {};
             for (int x = x0; x <= x1; ++x) {
                 if (!ink(x,y)) continue;
@@ -1976,6 +1984,16 @@ static std::vector<ParsedLane> classifyLaneSpans(const ImageRgba &cutout, bool k
                 // pixels at the very tip alone may be too dim.
                 const int side = dx > 0;
                 const float ax = std::fabs(dx) / normH;
+                const float rel = std::fabs(dx) / sh;
+                if (rel > 0.43f) ++farInk[side];
+                if (rel > 0.12f && rel < 0.30f) ++innerInk[side];
+                if (rel > 0.24f && rel < 0.54f) ++returnInk[side];
+                // Exclude the common stem and sample each head separately.
+                if ((row < 0.32f && rel > 0.35f) || (row > 0.65f && rel > 0.21f)) {
+                    const int head = row > 0.65f ? 1 : 0;
+                    ++stacked[side].ink[head];
+                    if (bright) ++stacked[side].bright[head];
+                }
                 if (ny < 0.20f && std::fabs(dx) <= sh * 0.10f) {
                     ++headCount;
                     if (bright) ++hiC;
@@ -1995,6 +2013,11 @@ static std::vector<ParsedLane> classifyLaneSpans(const ImageRgba &cutout, bool k
             }
             if (ny < 0.30f && shoulder[0] && shoulder[1]) ++wings;
             for (int side = 0; side < 2; ++side) {
+                StackedTurn &s = stacked[side];
+                if (row < 0.27f && farInk[side] && innerInk[side] >= sh * 0.12f) ++s.bar;
+                if (row >= 0.26f && row < 0.44f && !returnInk[side] && !farInk[side]) ++s.gap;
+                if (row >= 0.37f && row < 0.60f && innerInk[side] >= sh * 0.13f && returnInk[side]) ++s.bridge;
+                if (row >= 0.63f && row < 0.94f && returnInk[side] && innerInk[side] < sh * 0.10f) ++s.leg;
                 if (ny >= 0.22f && ny <= 0.54f && outer[side] && middle[side] <= normH / 16)
                     ++gaps[side];
                 if (ny < 0.50f && outer[side] && middle[side] >= normH * 0.14f)
@@ -2039,10 +2062,18 @@ static std::vector<ParsedLane> classifyLaneSpans(const ImageRgba &cutout, bool k
                 solid[side] <= normH / 5 && diagonal[side] > solid[side] * 6;
         };
         ParsedLane pl;
+        const StackedTurn &pair = stacked[hasRight ? 1 : 0];
+        const bool isPair = sh >= 22 && !straight && (hasLeft != hasRight) && pair.bar >= 2 &&
+            pair.gap >= 2 && pair.bridge >= 2 && pair.leg >= sh * 0.15f && pair.ink[1] >= minArm;
         std::vector<std::string> dirs;
-        if (straight) dirs.push_back("STRAIGHT_ON");
-        if (hasLeft) dirs.push_back(uLeft ? "UTURN_LEFT" : slight(0) ? "SLIGHT_LEFT" : "LEFT");
-        if (hasRight) dirs.push_back(uRight ? "UTURN_RIGHT" : slight(1) ? "SLIGHT_RIGHT" : "RIGHT");
+        if (isPair) {
+            dirs.push_back(hasLeft ? "LEFT" : "RIGHT");
+            dirs.push_back(hasLeft ? "UTURN_LEFT" : "UTURN_RIGHT");
+        } else {
+            if (straight) dirs.push_back("STRAIGHT_ON");
+            if (hasLeft) dirs.push_back(uLeft ? "UTURN_LEFT" : slight(0) ? "SLIGHT_LEFT" : "LEFT");
+            if (hasRight) dirs.push_back(uRight ? "UTURN_RIGHT" : slight(1) ? "SLIGHT_RIGHT" : "RIGHT");
+        }
         if (dirs.empty()) continue;
 
         if (dirs.size() >= 2) {
@@ -2051,7 +2082,9 @@ static std::vector<ParsedLane> classifyLaneSpans(const ImageRgba &cutout, bool k
             for (size_t d = 0; d < dirs.size(); d++) {
                 const std::string &dn = dirs[d];
                 const int minBright = std::max(4, normH * normH / 220);
-                const bool branchHi = dn == "STRAIGHT_ON"
+                const bool branchHi = isPair
+                    ? pair.bright[d] >= minBright && pair.bright[d] * 3 >= pair.ink[d]
+                    : dn == "STRAIGHT_ON"
                     ? hiC >= std::max(3, minBright / 2) && hiC * 3 >= headCount
                     : dn.find("LEFT") != std::string::npos
                         ? hiL >= minBright && hiL * 3 >= left

@@ -442,6 +442,8 @@ function createBackgroundRuntime(bg) {
             );
         };
     }
+    // Diagnostics can run before the foreground is created and after it closes.
+    let activeUi = null;
     const diagRecorder = new DiagRecorder({
         log,
         dataDir,
@@ -450,7 +452,7 @@ function createBackgroundRuntime(bg) {
         getRwDiag: () => (renderer.lastSummary && renderer.lastSummary.rwDiag) ? renderer.lastSummary.rwDiag : null,
         getMemComposition: () => {
             const rc = typeof renderer.getMemComposition === 'function' ? renderer.getMemComposition() : null;
-            const stImg = ui && ui._img && ui._img.STUDIO_GFX;
+            const stImg = activeUi && activeUi._img && activeUi._img.STUDIO_GFX;
             const studioLastPx = stImg && stImg.lastPx ? (stImg.lastPx.length || 0) : 0;
             return Object.assign({}, rc || {}, { studioLastPx });
         },
@@ -459,6 +461,8 @@ function createBackgroundRuntime(bg) {
             if (!mt) return null;
             return Object.assign({}, mt.coverDecodeStats || {}, {
                 queryStats: mt.coverQueryStats ? Object.assign({}, mt.coverQueryStats) : undefined,
+                route: mt.getCoverRouteDiag(),
+                lastMediaDraw: renderer.lastMediaDraw,
                 rpcStats: mt.rpcStats ? Object.assign({}, mt.rpcStats) : undefined,
                 trackGenReasons: mt.trackGenReasons ? Object.assign({}, mt.trackGenReasons) : undefined,
                 bcDiag: typeof mt.getBcDiag === 'function' ? mt.getBcDiag().slice(-12) : undefined,
@@ -529,6 +533,7 @@ function isStationaryForDemo(tel) {
         visionClient,
         driverProfiles,
         diagRecorder,
+        setActiveUi(ui) { activeUi = ui; },
         setOnProfileApplied(fn) { onProfileApplied = fn; },
         setPageVisible(name, shown) { visiblePages[String(name || '')] = Boolean(shown); },
         diagVisible: false,
@@ -628,7 +633,7 @@ function isStationaryForDemo(tel) {
             // In OEM lane mode keep wantCidLane active so our own injected lanes don't feedback-disable capture.
             // Recheck the visible app after returning from a menu. The native
             // detector only accepts Amap, and live native lanes still win.
-            const nativeLaneLocked = Boolean(hn && hn.routeEverHadNativeLanes && hn.hasLanes &&
+            const nativeLaneLocked = Boolean(hn && hn.routeEverHadNativeLanes && (hn.hasLanes || hn.nativeLaneGrace) &&
                 !(hub.navTracker && hub.navTracker.isSelfInjectingLanes()));
             const wantCidLane = (clusterLane || (hudNeedsLane && settings.get('hudShowLanes') !== false)) && !nativeLaneLocked && (!(hn && hn.hasLanes) || laneOutputMode === 'oem');
             const sleeping = Boolean(telemetry && (telemetry.carLocked || telemetry.huPowerOff));
@@ -778,6 +783,7 @@ function isStationaryForDemo(tel) {
             return model;
         },
         cleanup() {
+            activeUi = null;
             clearInterval(timer);
             clearTimeout(cjkWarmupTimer);
             if (speedFastTimer) {
@@ -941,7 +947,22 @@ function isStationaryForDemo(tel) {
         }
     };
     hub.start();
+    // Correlate the input edge with client-side writes even between sample ticks.
+    function recordBcTiming(kind, row) {
+        if (!diagRecorder.active) return;
+        try {
+            const t = process.hrtime();
+            diagRecorder.recordEvent(kind, Object.assign({
+                monoMs: t[0] * 1000 + Math.floor(t[1] / 1000000),
+            }, row));
+        } catch (e) { /* diagnostics must not delay recovery on failure */ }
+    }
+    renderer.onRwEvent = row => recordBcTiming('rw_transition', row);
+    renderer.onRwRetry = () => {
+        try { state.tick(Date.now(), false); } catch (e) { log.warn('bc drain: ' + (e.message || e)); }
+    };
     if (hub.mediaTracker) {
+        hub.mediaTracker.onBcEvent = row => recordBcTiming('bc_edge', row);
         hub.mediaTracker.onBcClick = () => {
             try { state.tick(Date.now(), false); } catch (e) { log.warn('bc tick: ' + (e.message || e)); }
         };
@@ -997,6 +1018,7 @@ mgu.run({
     async start(ctx) {
         const { ui, settings, log } = ctx;
         const runtime = ctx.background || createBackgroundRuntime(ctx);
+        runtime.setActiveUi(ui);
         const { hub, renderer, visionClient, driverProfiles, diagRecorder, computeModel, tick } = runtime;
 
         let mainVisible = Boolean(ui && typeof ui.isVisible === 'function' && ui.isVisible('MAIN'));
@@ -1032,6 +1054,7 @@ mgu.run({
             ['hudMapMode', 'hudMapSize', 'hudMapZoom', 'hudMapPureFilter', 'hudMapNavOverlay'].forEach((k) => {
                 ui.visible('SET_' + k.toUpperCase(), isMap);
             });
+            ui.visible('SET_HUDMAPLAYOUT', isMap && settings.get('hudMapNavOverlay') !== false);
             ['hudLayoutProfile', 'hudJunctionMode', 'hudJunctionTriggerM'].forEach((k) => {
                 ui.visible('SET_' + k.toUpperCase(), !isYield && !isMap);
             });
@@ -1048,7 +1071,7 @@ mgu.run({
                 settings.values._mClusterPolicyV = 1;
             }
             driverProfiles.onSettingChanged(key, value);
-            if (key==='hudNavMode') syncHudControls();
+            if (key==='hudNavMode' || key==='hudMapNavOverlay') syncHudControls();
             if (key === 'uiLanguage') {
                 syncUiLanguage(true);
                 tick(Date.now(), true);

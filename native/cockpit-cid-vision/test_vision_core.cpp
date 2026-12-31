@@ -701,6 +701,41 @@ int main() {
         assert(turns[0].follows[0] == (dir < 0 ? "UTURN_LEFT" : "UTURN_RIGHT"));
     }
 
+    // Same-side turn above a return arrow, each highlighted independently.
+    // The accompanying straight arrow supplies the white reference for grey lanes.
+    for (bool mirror : {false, true}) for (int mask = 0; mask < 4; ++mask) for (int scale : {1, 2}) {
+        ImageRgba g;
+        g.w = 120 * scale;
+        g.h = 60 * scale;
+        g.rgba.assign(g.w * g.h * 4, 0);
+        auto rect = [&](int x0, int y0, int x1, int y1, bool hi) {
+            const uint8_t v = hi ? 255 : 87;
+            fillRectBgra(g.rgba, g.w, g.h, (mirror ? 120-x1 : x0)*scale, y0*scale,
+                         (mirror ? 120-x0 : x1)*scale, y1*scale, v, v, v);
+        };
+        rect(39, 9, 46, 57, mask & 1);
+        rect(15, 9, 41, 16, mask & 1);
+        rect(18, 26, 40, 33, mask & 2);
+        rect(17, 29, 24, 50, mask & 2);
+        rect(84, 20, 92, 57, true);
+        for (int k = 0; k <= 15; ++k) {
+            const int half = k * 2 / 3;
+            rect(10+k, 12-half, 11+k, 13+half, mask & 1);
+            if (k <= 11) rect(20-half, 56-k, 21+half, 57-k, mask & 2);
+            rect(88-half, 3+k, 89+half, 4+k, true);
+        }
+        rect(78, 19, 99, 22, true);
+        const auto lanes = classifyLaneArrows(g, true);
+        assert(lanes.size() == 2);
+        const auto &pair = lanes[mirror ? 1 : 0];
+        assert(pair.hi == (mask != 0) && pair.follows.size() + pair.others.size() == 2);
+        for (int head = 0; head < 2; ++head) {
+            const auto &dirs = (mask & (1 << head)) ? pair.follows : pair.others;
+            const std::string dir = std::string(head ? "UTURN_" : "") + (mirror ? "RIGHT" : "LEFT");
+            assert(std::find(dirs.begin(), dirs.end(), dir) != dirs.end());
+        }
+    }
+
     // Mirror each case. Keep a full-height reference arrow next to the grey turn.
     for (int dir : {-1, 1}) {
         const std::string turn = dir < 0 ? "LEFT" : "RIGHT";

@@ -7,6 +7,7 @@
 const { Canvas } = require('./kit/canvas');
 const { t, getLanguage } = require('./kit/i18n');
 const studioAssets = require('./studio_assets');
+const hudMapLayout = require('./hud_map_layout');
 const W = 1280, H = 416, COUNT = 5;
 const DONATE_URL = 'https://hyperionism.github.io/cockpit-plus-donate/';
 
@@ -76,9 +77,9 @@ const names = {
         '開啟後，自繪內容避開原廠檔位顯示區，降低黑塊出現的風險。'
     ],
     mClusterMediaHint: [
-        'The media background follows the standard M dial outline.',
-        '普通 M 仪表的媒体背景会按表盘轮廓调整。',
-        '一般 M 儀表的媒體背景會依錶盤輪廓調整。'
+        'Fits the media background. Gas models keep the bottom row.',
+        '普通 M 仪表媒体背景贴合表盘，燃油车底栏保留原位。',
+        '一般 M 儀表媒體背景貼合錶盤，燃油車底欄保留原位。'
     ],
     mClusterBracketHint: [
         'In "Pause cluster projection", select modes that show brackets.',
@@ -162,9 +163,9 @@ const names = {
         '顯示 Cockpit+ 增強轉向、高速出口牌、動態車道線與 3D 路口放大圖，穩定低耗。',
     ],
     hudHintMap: [
-        'Projects live 3D nav map onto windshield with floating top turn/ETA bar; clears OEM speed & ACC.',
-        '将导航 3D 地图直接投屏至前挡风玻璃，顶部悬浮转向/路名/到达时间，自动避让原车车速与 ACC。',
-        '將導航 3D 地圖直接投屏至前擋風玻璃，頂部懸浮轉向/路名/到達時間，自動避讓原車車速與 ACC。',
+        'The live map appears on the right. Choose which information stays on the left.',
+        '实时地图显示在右侧，可选择左上角优先显示导航或车况。',
+        '即時地圖顯示在右側，可選擇左上角優先顯示導航或車況。',
     ],
     hudHintYield: [
         'Hides Cockpit+ HUD guidance during active routes so BMW native HUD takes control.',
@@ -182,9 +183,9 @@ const names = {
         '選擇未設目的地巡航時是否也投屏 3D 車道，或僅在發起導航路線時顯示。',
     ],
     hudHintSzStd: [
-        'Standard (288x288): tall 1:1 3D road crop on the right, clearing OEM speed/SLI/ACC (288x240 with left vitals).',
-        '标准（288×288）：右侧高纵深 1:1 居中裁剪 3D 视野，避开原车车速/ACC（开启左侧仪表数据时自动适配 288×240）。',
-        '標準（288×288）：右側高縱深 1:1 置中裁剪 3D 視野，避開原車車速/ACC（開啟左側儀表資料時自動適配 288×240）。',
+        'Standard map, up to 288 × 288. Height adjusts to the selected data rows.',
+        '标准地图最大 288×288，高度按已选车况信息自动调整。',
+        '標準地圖最大 288×288，高度按已選車況資訊自動調整。',
     ],
     hudHintSzCompact: [
         'Compact (240x240): smaller right-side 3D map crop with wider margins around OEM speed/ACC (240x200 with vitals).',
@@ -197,9 +198,19 @@ const names = {
         '智慧模式（預設）：白天柔和壓暗藍天保留完整道路，夜晚純黑透明底去雜色；全天純黑強制全天候透明底。',
     ],
     hudHintBar: [
-        'Shows turn arrow, distance, road & compact lanes beside (or above) the HUD map, yielding to calls/popups.',
-        '在投屏地图旁（或上方）显示转向、距离、路名与车道引导，自动避让来电与原车弹窗。',
-        '在投屏地圖旁（或上方）顯示轉向、距離、路名與車道引導，自動避讓來電與原車彈窗。',
+        'Show guidance alongside the live map. Calls and BMW popups take precedence.',
+        '显示实时地图的导航指引，自动避让来电与原车弹窗。',
+        '顯示即時地圖的導航指引，自動避讓來電與原車彈窗。',
+    ],
+    hudHintNavFirst: [
+        'Keep turns, road and lanes at top left. Headway and vehicle data move above the map.',
+        '转向、路名和车道留在左上角。前车距离、接近时间和车况自动移到地图上方。',
+        '轉向、路名和車道留在左上角。前車距離、接近時間和車況自動移到地圖上方。',
+    ],
+    hudHintVitalsFirst: [
+        'Keep vehicle data on the left. Compact guidance above the map shows lanes in place of road names.',
+        '开启车况或前车信息时，左侧保留车况。地图上方显示精简导航，有车道时隐藏路名。',
+        '開啟車況或前車資訊時，左側保留車況。地圖上方顯示精簡導航，有車道時隱藏路名。',
     ],
     hudOemTag: ['BMW Native HUD', '宝马原厂 HUD', '寶馬原廠 HUD'],
     hudOemTurnTag: ['BMW Native Turn', '宝马原厂转向区', '寶馬原廠轉向區'],
@@ -219,7 +230,7 @@ const pages = {
     nav: 'mapHostMode mClusterMode clusterPause mClusterSportPolicy nativeMapZoom mapBezelFeather mapBezelFeatherCustomPx ' +
         'clusterTurnCard turnCardTriggerM turnCardAlign turnCardScale turnCardPlate ' +
         'clusterEtaPill etaPillScale etaPillPlate cidJunctionCluster amapLaneOutput clusterCidLaneScale callsHudOnly',
-    hud: 'scene hudNavMode hudMapMode hudMapSize hudMapZoom hudMapPureFilter hudMapNavOverlay hudLayoutProfile hudCalib hudShowRoad hudShowTurn hudJunctionMode hudJunctionTriggerM ' +
+    hud: 'scene hudNavMode hudMapMode hudMapSize hudMapZoom hudMapPureFilter hudMapNavOverlay hudMapLayout hudLayoutProfile hudCalib hudShowRoad hudShowTurn hudJunctionMode hudJunctionTriggerM ' +
         'hudShowLanes hudHeadway hudShowVitals hudLine1 hudLine2 hudLine3 hudPauseInSport',
     hudCalib: 'calibBox calibDemo calibPhoneQr',
     layout: 'posTarget posStep xAxis yAxis reset',
@@ -259,7 +270,7 @@ function fitPage(cv) {
             if (!asset) return;
             const dx = ox + x * scale, dy = oy + y * scale, dw = w * scale, dh = h * scale;
             if (typeof cv.image === 'function') cv.image(asset.id, dx, dy, dw, dh);
-            else if (typeof cv.drawImage === 'function' && asset.data) cv.drawImage(asset.data, asset.w, asset.h, dx, dy, dw, dh);
+            else if (typeof cv.drawImage === 'function' && asset.data) cv.drawImage(asset.data, asset.w, asset.h, dx, dy, dw, dh, asset.blend);
         },
         target: (x, y, w, h, fn, key) => cv.target(ox + x * scale, oy + y * scale, w * scale, h * scale, fn, key, 6),
     };
@@ -494,6 +505,7 @@ function createMenu(ctx, actions) {
             if (k === 'mClusterSportPolicy' && (!settings.get('mClusterMode') || settings.get(k) !== 'yield_panel')) return false;
             if (page === 'hud') {
                 const hMode = settings.get('hudNavMode') || 'own_nav_minimap';
+                if (k === 'hudMapLayout' && (hMode !== 'map_projection' || settings.get('hudMapNavOverlay') === false)) return false;
                 if (hMode !== 'map_projection' && /^(hudMapMode|hudMapSize|hudMapZoom|hudMapPureFilter|hudMapNavOverlay)$/.test(k)) return false;
                 if (hMode === 'map_projection' && /^(hudLayoutProfile|hudJunctionMode|hudJunctionTriggerM)$/.test(k)) return false;
                 if (hMode === 'yield_route' && /^(scene|hudLayoutProfile|hudShowLanes|hudShowRoad|hudShowTurn|hudJunctionMode|hudJunctionTriggerM)$/.test(k)) return false;
@@ -732,7 +744,7 @@ function createMenu(ctx, actions) {
         const pixmapSide = !frame ? Infinity : (gpuInfo && gpuInfo.pixmap ? (Number(gpuInfo.pixmapSide) || Infinity) : 0);
         function getPixmapAsset(name) {
             if (!pixmapSide) return null;
-            const asset = studioAssets.getAsset(name);
+            const asset = studioAssets.getAsset(name, pixmapSide);
             if (!asset) return null;
             if (asset.w > pixmapSide || asset.h > pixmapSide) return null;
             return asset;
@@ -1397,7 +1409,7 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
         const hMode = s.hudNavMode || 'own_nav_minimap';
         const hudMapOn = hMode === 'map_projection';
 
-        if (s.hudShowVitals || layout) {
+        if ((!hudMapOn && s.hudShowVitals) || layout) {
             text('92° / 90°', vx + 178, vy + 110, 17, '#7ee0ff', 'center');
         }
         if (s.hudShowVitals || hudMapOn || layout) {
@@ -1414,20 +1426,28 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
             }
         }
         if (hudMapOn && !layout) {
-            // Schematic preview of HUD v2 1:1 cropped 3D map projection (288x288 standard / 240x240 compact; compat with left vitals)
+            // Same layout decision as the HUD, using only settings and sample values.
             const szKey = s.hudMapSize === 'compact' ? 'compact' : 'standard';
-            const vitalsOn = Boolean(
-                (s.hudShowVitals !== false && (
-                    (s.hudLine1 !== undefined ? s.hudLine1 !== 'off' : true) ||
-                    (s.hudLine2 && s.hudLine2 !== 'off') ||
-                    (s.hudLine3 && s.hudLine3 !== 'off')
-                )) ||
-                (s.hudHeadway !== undefined ? s.hudHeadway !== 'off' : true)
-            );
+            const plan = hudMapLayout(s);
             const mapW = szKey === 'compact' ? 168 : 204;
-            const mapH = vitalsOn ? Math.round(mapW * 0.83) : mapW;
+            const mapH = !plan.compat ? mapW : (szKey === 'compact' ? 140 : (plan.tallHeader ? 153 : 170));
             const mapX = vx + vw - 20 - mapW;
-            const mapY = Math.max(vy + (vitalsOn ? 74 : 28), vy + vh - 16 - mapH);
+            const mapY = vy + vh - 16 - mapH;
+            const dataX = plan.aboveMap ? mapX + mapW - 190 : vx + 68;
+            const dataY = plan.aboveMap ? mapY - (plan.tallHeader ? 65 : 44) : vy + 42;
+            if (plan.vitals) {
+                const samples = { efficiency_gear: '6.8 L/100 D5', efficiency: '6.8 L/100', power: '32 kW',
+                    power_gear: '32 kW D5', gear: 'D5', soc: '68%', soc12: '12V 72%', temps: '92° / 90°',
+                    headway: '1.8 s  34 m', odometer: '12345 km', brake: '0.12 g', soc_oil: '68%  92°' };
+                let row = 0;
+                for (const mode of [s.hudLine1, s.hudLine2, s.hudLine3]) {
+                    if (samples[mode]) text(samples[mode], dataX, dataY + 16 + 19 * row++, 15, aqua, 'left', 110);
+                }
+            }
+            if (plan.headway) {
+                text('1.8 s', dataX + 186, dataY + 17, 18, ink, 'right');
+                text(s.hudHeadway === 'compact' ? '34 m' : '34m  -6km/h', dataX + 186, dataY + 35, 12, aqua, 'right', 79);
+            }
             const filterMode = (s.hudMapPureFilter === 'off' || s.hudMapPureFilter === false)
                 ? 'off'
                 : (s.hudMapPureFilter === 'pure' ? 'pure' : 'auto');
@@ -1449,8 +1469,8 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
             cv.polyline([[mx - Math.round(spread * 0.34), myBot], [mx - 3, myTop + 4]], 2, '#f2c94c');
             cv.polyline([[mx + Math.round(spread * 0.34), myBot], [mx + 3, myTop + 4]], 5, '#38e6a2');
             if (s.hudMapNavOverlay !== false) {
-                if (!vitalsOn) {
-                    const cardX = mapX - 206;
+                if (!plan.compactNav) {
+                    const cardX = vx + 68;
                     const cardY = vy + 30;
                     if (s.hudShowTurn !== false) {
                         turn(cardX + 18, cardY + 24, 0.68, ink);
@@ -1531,15 +1551,17 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
             else if (focusedKey === 'hudMapZoom') hintKey = 'hudHintZoom';
             else if (focusedKey === 'hudMapPureFilter') hintKey = 'hudHintPure';
             else if (focusedKey === 'hudMapNavOverlay') hintKey = 'hudHintBar';
+            else if (focusedKey === 'hudMapLayout') hintKey = s.hudMapLayout === 'vitals_first' ? 'hudHintVitalsFirst' : 'hudHintNavFirst';
             const hintText = word(hintKey);
             const cardY = 352, cardH = 58;
             cv.roundRect(vx, cardY, vw, cardH, 10, '#0c1828');
             cv.strokeRoundRect(vx, cardY, vw, cardH, 10, 1.1, '#223a54');
-            const hLines = wrapLines(hintText, 16, vw - 28).slice(0, 2);
+            const hLines = wrapLines(hintText, vw - 28, 16).slice(0, 2);
             const hBase = hLines.length > 1 ? (cardY + 24) : (cardY + 35);
             hLines.forEach((ln, i) => text(ln, vx + 14, hBase + i * 22, 16, '#d6e3f2', 'left', vw - 28));
         }
-    } else {
+    } else if (layout || !require('./studio_cluster').drawCluster(cv, s, focusedKey, getPixmapAsset, text, lanes)) {
+        // Keep interactive position handles and the fallback for smaller pixmaps.
         // KOMBI4 cluster preview (8:3 aspect ratio: 676 x 254 at x=572, y=76)
         const bx = 572, by = 76, bw = 676, bh = 254;
         const cx = bx + bw / 2 + (s.clusterNudgeX || 0) * 0.25;
@@ -1561,13 +1583,6 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
                 cv.polyline(p, 8, '#16304c');
                 cv.polyline(p, 2.5, d < 0 ? aqua : '#ff6448');
             }
-        }
-
-        // Feather transition highlight when focused on mapBezelFeather
-        if (focusedKey === 'mapBezelFeather' || focusedKey === 'mapBezelFeatherCustomPx') {
-            const fw = s.mapBezelFeather === 'custom' ? (s.mapBezelFeatherCustomPx || 60) : 60;
-            cv.roundRect(bx + 94, by + 102, 54, 24, 10, '#0a1f36e0');
-            text(fw + ' px', bx + 121, by + 120, 15, aqua, 'center');
         }
 
         const scale = k => ({ compact: 0.85, large: 1.12, xlarge: 1.22 }[s[k]] || 1);
@@ -1655,6 +1670,12 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
         }
     }
 
+    if (page === 'nav' && (focusedKey === 'mapBezelFeather' || focusedKey === 'mapBezelFeatherCustomPx')) {
+        const mode = focusedKey === 'mapBezelFeatherCustomPx' ? 'custom' : s.mapBezelFeather;
+        const fw = require('./overlay_renderer').resolveMapFeatherPx(mode, s.mapBezelFeatherCustomPx);
+        cv.roundRect(866, 351, 88, 36, 10, '#0a1f36e0');
+        text(fw + ' px', 910, 376, 19, aqua, 'center');
+    }
     if (page === 'clusterPause' || (page === 'nav' && focusedKey === 'clusterPause')) {
         cv.roundRect(572, 340, 676, 70, 10, '#0c1828');
         text(word('pauseScope'), 586, 366, 19, '#d6e3f2', 'left', 648);

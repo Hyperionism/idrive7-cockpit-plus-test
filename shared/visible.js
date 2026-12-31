@@ -44,7 +44,7 @@ const AMBIENT_TEMP = [1540, 652, 1668, 712];
 const SOC_GAUGE_LOWER_RIGHT = [1782, 415, 1916, 642];
 const EV_RANGE = [1680, 650, 1814, 714];
 
-const HUD_WINDOW = { x: 120, y: 100, w: 560, h: 280 };
+const HUD_WINDOW = { x: 120, y: 100, w: 560, h: 294 };
 const HUD_ACC_ASSIST = [120, 202, 395, 308];
 const HUD_BMW = [120, 202, 395, 380];
 const HUD_STOCK_SPEED = [135, 308, 395, 378];

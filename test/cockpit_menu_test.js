@@ -223,6 +223,76 @@ module.exports = async function testMenu(save) {
         assert.strictEqual(qWords[imgOpIdx], 18, 'trailing op must be OP.IMAGE (18)');
         assert.strictEqual(qNative[imgOpIdx + 6], hudAsset.id, 'OP.IMAGE after OP.QUAD must be translated to native layout');
         menu.visible(false);
+        // Studio 260 preview. Same map opening in center and OEM, independent
+        // image versions for changed glyphs and no settings writes on focus.
+        const ids = studioAssets.ASSET_IDS;
+        const images = require(path.join(kit, 'record')).imageById;
+        assert.strictEqual(studioAssets.getAsset('full260', 512), null);
+        assert(!images.has(ids.full260));
+        ctx.display.gpu.info.pixmapSide = 1024;
+        const saved = Object.assign({}, values);
+        Object.assign(values, { mapHostMode: 'fullview_dials', clusterSpeedOverlay: 'auto', speedFontStyle: 'sport',
+            widgetTrip: true, clusterTurnCard: true, clusterEtaPill: true });
+        menu.visible(true); await wait();
+        await tap('home-cluster');
+        assert(frame.images.has(ids.full260) && frame.images.has(ids.wing));
+        const speedPixels = Buffer.from(images.get(ids.speed).data);
+        const probe = new Recorder(160, 64);
+        probe.image(ids.speed, 0, 0, 160, 64);
+        const preview = new Canvas(160, 64);
+        preview.clear('#134679');
+        play(probe.words(), preview);
+        assert.deepStrictEqual(Array.from(preview.d.slice(0, 4)), [19, 70, 121, 255],
+            'transparent speed margins must preserve the preview background');
+        const wingVer = images.get(ids.wing).ver;
+        await tap('cluster-speedFontStyle');
+        handlers.ST_NEXT(); await wait();
+        handlers.ST_NEXT(); await wait();
+        assert.strictEqual(values.speedFontStyle, 'sport');
+        assert(!speedPixels.equals(Buffer.from(images.get(ids.speed).data)));
+        assert.strictEqual(images.get(ids.wing).ver, wingVer);
+        const speedRev = images.get(ids.speed).ver;
+        handlers.ST_BACK(); await wait();
+        assert.strictEqual(values.speedFontStyle, 'sport');
+        assert(speedPixels.equals(Buffer.from(images.get(ids.speed).data)));
+        menu.visible(false);
+        assert(!images.has(ids.full260) && !images.has(ids.speed) && !images.has(ids.wing));
+        values.mClusterMode = true;
+        menu.visible(true); await wait();
+        await tap('home-cluster');
+        assert(frame.images.has(ids.full260));
+        assert.strictEqual(studioAssets.getAsset('center260', 512), null);
+        assert(images.has(ids.full260));
+        assert.strictEqual(images.get(ids.full260).w, 845);
+        assert.strictEqual(studioAssets.getAsset('center260', 676).w, 676);
+        assert(!images.has(ids.full260));
+        assert.strictEqual(studioAssets.getAsset('center260', 1024).w, 845);
+        assert.strictEqual(studioAssets.getAsset('center260', 799).h, 254);
+        assert.strictEqual(studioAssets.getAsset('center260', 675), null);
+        menu.visible(false);
+        values.mClusterMode = false;
+        for (const mode of ['center_panel', 'native']) {
+            values.mapHostMode = mode;
+            menu.visible(true); await wait();
+            await tap('home-cluster');
+            assert(frame.images.has(ids.center260) && !frame.images.has(ids.full260));
+            assert(frame.images.has(ids.turn) && frame.images.has(ids.eta));
+            assert.strictEqual(frame.images.has(ids.wing), mode === 'center_panel');
+            assert(images.get(ids.speed).ver > speedRev);
+            menu.visible(false);
+        }
+        Object.assign(values, { hudNavMode: 'map_projection', hudShowTurn: true, hudMapNavOverlay: true, hudHeadway: 'full' });
+        assert.strictEqual(values.hudMapLayout, 'nav_first');
+        menu.visible(true); await wait();
+        await tap('home-hud'); await tap('hud-page1');
+        await tap('hud-hudMapLayout'); await tap('hud-option1');
+        assert.strictEqual(values.hudMapLayout, 'vitals_first');
+        await tap('hud-hudMapLayout'); await tap('hud-option0');
+        assert.strictEqual(values.hudMapLayout, 'nav_first');
+        await tap('hud-hudMapNavOverlay');
+        assert(!frame.targets.some(x=>x.key==='hud-hudMapLayout'));
+        menu.visible(false);
+        Object.assign(values, saved);
         let input, released=0, owned=true;
         ctx.display.own=()=>owned; ctx.display.gpu={info:{controller:false}};
         ctx.signals={watch(iface,id,h){input=h.statusRotaryEncoderState;return Promise.resolve({shutdown(){released++;}});}};
