@@ -5372,6 +5372,19 @@ function patchHudDualRoiCopy(crDir, wocDir) {
     if (mfh.indexOf('COCKPIT_DUAL_ROI_COPY') === -1) {
       mfh = replaceExactOrThrow(
         mfh,
+        "    bool hud_keep_shown = false;   /* the HUD map kept shown over the stock HMI's pop-ups */",
+        [
+          "    bool hud_keep_shown = false;   /* the HUD map kept shown over the stock HMI's pop-ups */",
+          '    /* COCKPIT_DUAL_ROI_COPY */',
+          '    uint64_t hud_roi_submits = 0;',
+          '    uint64_t hud_roi_sent = 0;',
+          '    uint64_t hud_roi_drops = 0;',
+          '    uint64_t hud_roi_fallback = 0;',
+        ].join('\n'),
+        'map_feed.h ROI status fields'
+      );
+      mfh = replaceExactOrThrow(
+        mfh,
         '    bool latest(std::vector<uint8_t> *out) const;',
         [
           '    bool latest(std::vector<uint8_t> *out) const;',
@@ -5379,13 +5392,28 @@ function patchHudDualRoiCopy(crDir, wocDir) {
           '    bool want_roi_shape(uint32_t *cx, uint32_t *cy, uint32_t *cw, uint32_t *ch) const;',
           '    bool latest_roi(uint32_t full_w, uint32_t full_h, uint32_t cx, uint32_t cy, uint32_t cw, uint32_t ch, std::vector<uint8_t> *out) const;',
           '    void offer_roi(std::vector<uint8_t> *roi, uint64_t id, uint32_t cw, uint32_t ch, int64_t now_ms);',
+          '    bool has_roi_only() const { return held_roi_w_ != 0 || held_roi_h_ != 0 || in_worker_roi_ || (scaling_ && !in_worker_ && !held_part_.set() && held_.empty()); }',
+          '    void note_roi_fallback() { roi_fallback_++; }',
+          '    uint64_t roi_submits() const { return roi_submits_; }',
+          '    uint64_t roi_sent() const { return roi_sent_; }',
+          '    uint64_t roi_drops() const { return roi_drops_stale_ + roi_drops_unseen_ + roi_drops_gen_; }',
+          '    uint64_t roi_fallback() const { return roi_fallback_; }',
         ].join('\n'),
         'map_feed.h ROI methods'
       );
       mfh = replaceExactOrThrow(
         mfh,
         '    OutputPart held_part_;',
-        '    OutputPart held_part_;\n    /* COCKPIT_DUAL_ROI_COPY */\n    uint32_t held_roi_w_ = 0, held_roi_h_ = 0;\n    uint32_t roi_geom_gen_ = 0, held_roi_gen_ = 0;\n    mutable uint64_t roi_copies_ = 0;',
+        [
+          '    OutputPart held_part_;',
+          '    /* COCKPIT_DUAL_ROI_COPY */',
+          '    ScaleShape in_worker_shape_;',
+          '    uint32_t held_roi_w_ = 0, held_roi_h_ = 0;',
+          '    uint32_t roi_geom_gen_ = 0, held_roi_gen_ = 0, in_worker_gen_ = 0;',
+          '    bool in_worker_roi_ = false;',
+          '    mutable uint64_t roi_copies_ = 0;',
+          '    uint64_t roi_submits_ = 0, roi_sent_ = 0, roi_drops_stale_ = 0, roi_drops_unseen_ = 0, roi_drops_gen_ = 0, roi_fallback_ = 0;',
+        ].join('\n'),
         'map_feed.h ROI state'
       );
       fs.writeFileSync(mfhPath, mfh, 'utf8');
@@ -5398,8 +5426,68 @@ function patchHudDualRoiCopy(crDir, wocDir) {
       mf = replaceExactOrThrow(
         mf,
         'void MapFeed::remake_layer()\n{\n    if (layer_) {',
-        'void MapFeed::remake_layer()\n{\n    roi_geom_gen_++;\n    held_roi_w_ = held_roi_h_ = 0;\n    if (layer_) {',
+        [
+          'void MapFeed::remake_layer()',
+          '{',
+          '    roi_geom_gen_++;',
+          '    if (held_roi_w_ || held_roi_h_ || (in_worker_ && in_worker_roi_) || (scaling_ && !in_worker_ && !held_part_.set() && held_.empty())) {',
+          '        held_.clear();',
+          '        held_roi_w_ = held_roi_h_ = 0;',
+          '        elsewhere_ = true;',
+          '        held_new_ = true;',
+          '    }',
+          '    if (layer_) {',
+        ].join('\n'),
         'map_feed.cpp remake_layer bump roi_geom_gen_'
+      );
+      mf = replaceExactOrThrow(
+        mf,
+        [
+          '    if (worker_.take(&scaled_, &sid, shape_, in_worker_ ? &held_ : nullptr)) {',
+          '        in_worker_ = false;',
+          '        if (unseen())',
+          '            held_new_ = !held_.empty();   /* scaled again when seen */',
+          '        else if (!scaled_.empty() && layer_)',
+          '            client_.frame(layer_, &scaled_, sid);',
+          '    }',
+        ].join('\n'),
+        [
+          '    const bool take_roi = in_worker_ && in_worker_roi_;',
+          '    if (worker_.take(&scaled_, &sid, in_worker_ ? in_worker_shape_ : shape_, (in_worker_ && !take_roi) ? &held_ : nullptr)) {',
+          '        const bool take_gen_ok = !in_worker_ || (in_worker_gen_ == roi_geom_gen_);',
+          '        in_worker_ = false;',
+          '        in_worker_roi_ = false;',
+          '        if (unseen()) {',
+          '            if (take_roi) {',
+          '                held_.clear();',
+          '                held_roi_w_ = held_roi_h_ = 0;',
+          '                held_new_ = elsewhere_ = true;',
+          '                roi_drops_unseen_++;',
+          '            } else {',
+          '                held_new_ = !held_.empty();   /* scaled again when seen */',
+          '            }',
+          '        } else if (!take_gen_ok) {',
+          '            if (take_roi) {',
+          '                held_.clear();',
+          '                held_roi_w_ = held_roi_h_ = 0;',
+          '                held_new_ = elsewhere_ = true;',
+          '                roi_drops_gen_++;',
+          '            } else {',
+          '                held_new_ = !held_.empty();',
+          '            }',
+          '        } else if (!scaled_.empty() && layer_) {',
+          '            client_.frame(layer_, &scaled_, sid);',
+          '            if (take_roi)',
+          '                roi_sent_++;',
+          '        } else if (take_roi) {',
+          '            held_.clear();',
+          '            held_roi_w_ = held_roi_h_ = 0;',
+          '            held_new_ = elsewhere_ = true;',
+          '            roi_drops_gen_++;',
+          '        }',
+          '    }',
+        ].join('\n'),
+        'map_feed.cpp send_pending ROI take'
       );
       mf = replaceExactOrThrow(
         mf,
@@ -5407,12 +5495,15 @@ function patchHudDualRoiCopy(crDir, wocDir) {
         [
           '    /* COCKPIT_DUAL_ROI_COPY: explicit per-frame geometry for ROI buffers */',
           '    ScaleShape run_shape = shape_;',
-          '    if (held_roi_w_ && held_roi_h_) {',
+          '    const bool is_roi = (held_roi_w_ && held_roi_h_);',
+          '    if (is_roi) {',
           '        const size_t expect = (size_t)held_roi_w_ * held_roi_h_ * 3 / 2;',
           '        if (held_roi_gen_ != roi_geom_gen_ || held_.size() != expect ||',
           '            held_roi_w_ != shape_.crop_w || held_roi_h_ != shape_.crop_h) {',
+          '            held_.clear();',
           '            held_roi_w_ = held_roi_h_ = 0;',
           '            held_new_ = elsewhere_ = true;',
+          '            roi_drops_stale_++;',
           '            return;',
           '        }',
           '        run_shape.w = held_roi_w_;',
@@ -5423,25 +5514,32 @@ function patchHudDualRoiCopy(crDir, wocDir) {
           '        run_shape.crop_h = held_roi_h_;',
           '    }',
           '    if (worker_.submit(&held_, id_, run_shape)) {',
-          '        held_roi_w_ = held_roi_h_ = 0;',
+          '        in_worker_shape_ = run_shape;',
+          '        in_worker_gen_ = roi_geom_gen_;',
+          '        in_worker_roi_ = is_roi;',
+          '        if (is_roi) {',
+          '            held_.clear();',
+          '            held_roi_w_ = held_roi_h_ = 0;',
+          '            roi_submits_++;',
+          '        }',
         ].join('\n'),
         'map_feed.cpp send_pending ROI shape'
       );
       mf = replaceExactOrThrow(
         mf,
         'void MapFeed::hold(std::vector<uint8_t> *atlas, uint64_t id)\n{\n    id_ = id;\n    held_.swap(*atlas);\n    held_new_ = true;\n    elsewhere_ = in_worker_ = false;\n    held_part_ = OutputPart();\n}',
-        'void MapFeed::hold(std::vector<uint8_t> *atlas, uint64_t id)\n{\n    id_ = id;\n    held_.swap(*atlas);\n    held_new_ = true;\n    elsewhere_ = in_worker_ = false;\n    held_part_ = OutputPart();\n    held_roi_w_ = held_roi_h_ = 0;\n}',
+        'void MapFeed::hold(std::vector<uint8_t> *atlas, uint64_t id)\n{\n    id_ = id;\n    held_.swap(*atlas);\n    held_new_ = true;\n    elsewhere_ = in_worker_ = in_worker_roi_ = false;\n    held_part_ = OutputPart();\n    held_roi_w_ = held_roi_h_ = 0;\n}',
         'map_feed.cpp hold reset ROI'
       );
       mf = replaceExactOrThrow(
         mf,
         'void MapFeed::changed(uint64_t id)\n{\n    id_ = id;\n    held_new_ = elsewhere_ = true;\n    in_worker_ = false;\n}',
-        'void MapFeed::changed(uint64_t id)\n{\n    id_ = id;\n    held_new_ = elsewhere_ = true;\n    in_worker_ = false;\n    held_roi_w_ = held_roi_h_ = 0;\n}',
+        'void MapFeed::changed(uint64_t id)\n{\n    id_ = id;\n    held_new_ = elsewhere_ = true;\n    in_worker_ = in_worker_roi_ = false;\n    held_roi_w_ = held_roi_h_ = 0;\n}',
         'map_feed.cpp changed reset ROI'
       );
       mf = replaceExactOrThrow(
         mf,
-        'bool MapFeed::latest(std::vector<uint8_t> *out) const',
+        'bool MapFeed::latest(std::vector<uint8_t> *out) const\n{\n    if (elsewhere_ || in_worker_ || held_part_.set())\n        return false;',
         [
           '/* COCKPIT_DUAL_ROI_COPY */',
           'bool MapFeed::want_roi_shape(uint32_t *cx, uint32_t *cy, uint32_t *cw, uint32_t *ch) const',
@@ -5512,6 +5610,9 @@ function patchHudDualRoiCopy(crDir, wocDir) {
           '}',
           '',
           'bool MapFeed::latest(std::vector<uint8_t> *out) const',
+          '{',
+          '    if (elsewhere_ || in_worker_ || held_part_.set() || held_roi_w_ || held_roi_h_)',
+          '        return false;',
         ].join('\n'),
         'map_feed.cpp ROI methods'
       );
@@ -5522,6 +5623,12 @@ function patchHudDualRoiCopy(crDir, wocDir) {
   if (fs.existsSync(mfscPath)) {
     let mfsc = fs.readFileSync(mfscPath, 'utf8');
     if (mfsc.indexOf('COCKPIT_DUAL_ROI_COPY') === -1) {
+      mfsc = replaceExactOrThrow(
+        mfsc,
+        '            if (hud_ && hud_->picture_elsewhere() && cluster_->latest(&copy_))\n                hud_->hold(&copy_, id_);',
+        '            if (hud_ && (hud_->picture_elsewhere() || hud_->has_roi_only()) && cluster_->latest(&copy_))\n                hud_->hold(&copy_, id_);',
+        'map_feeds.cpp follow cluster-off ROI handoff'
+      );
       mfsc = replaceExactOrThrow(
         mfsc,
         [
@@ -5538,18 +5645,198 @@ function patchHudDualRoiCopy(crDir, wocDir) {
           '    if (!cluster_ || !hud_ || !hud_->takes_frames() || !hud_->wants_picture(now_ms))',
           '        return;',
           '    uint32_t cx = 0, cy = 0, cw = 0, ch = 0;',
-          '    if (base_.video.w && base_.video.h && hud_->want_roi_shape(&cx, &cy, &cw, &ch) &&',
-          '        cluster_->latest_roi(base_.video.w, base_.video.h, cx, cy, cw, ch, &copy_)) {',
+          '    const bool want_roi = base_.video.w && base_.video.h && hud_->want_roi_shape(&cx, &cy, &cw, &ch);',
+          '    if (want_roi && cluster_->latest_roi(base_.video.w, base_.video.h, cx, cy, cw, ch, &copy_)) {',
           '        hud_->offer_roi(&copy_, id_, cw, ch, now_ms);',
           '        return;',
           '    }',
-          '    if (cluster_->latest(&copy_))',
+          '    if (cluster_->latest(&copy_)) {',
+          '        if (want_roi)',
+          '            hud_->note_roi_fallback();',
           '        hud_->offer(&copy_, id_, now_ms);',
+          '    }',
           '}',
         ].join('\n'),
         'map_feeds.cpp feed_hud ROI'
       );
+      mfsc = replaceExactOrThrow(
+        mfsc,
+        '    s.hud_keep_shown = base_.hud_keep_shown;',
+        [
+          '    s.hud_keep_shown = base_.hud_keep_shown;',
+          '    s.hud_roi_submits = hud_ ? hud_->roi_submits() : 0;',
+          '    s.hud_roi_sent = hud_ ? hud_->roi_sent() : 0;',
+          '    s.hud_roi_drops = hud_ ? hud_->roi_drops() : 0;',
+          '    s.hud_roi_fallback = hud_ ? hud_->roi_fallback() : 0;',
+        ].join('\n'),
+        'map_feeds.cpp status ROI counters'
+      );
       fs.writeFileSync(mfscPath, mfsc, 'utf8');
+    }
+  }
+  const mainPath = path.join(wocDir, 'src', 'main.cpp');
+  if (fs.existsSync(mainPath)) {
+    let mc = fs.readFileSync(mainPath, 'utf8');
+    if (mc.indexOf('hud_roi_submits') === -1) {
+      mc = replaceExactOrThrow(
+        mc,
+        '           ",\\"hud_keep_shown\\":" + (s.hud_keep_shown ? "1" : "0") +',
+        [
+          '           ",\\"hud_keep_shown\\":" + (s.hud_keep_shown ? "1" : "0") +',
+          '           ",\\"hud_roi_submits\\":" + std::to_string(s.hud_roi_submits) +',
+          '           ",\\"hud_roi_sent\\":" + std::to_string(s.hud_roi_sent) +',
+          '           ",\\"hud_roi_drops\\":" + std::to_string(s.hud_roi_drops) +',
+          '           ",\\"hud_roi_fallback\\":" + std::to_string(s.hud_roi_fallback) +',
+        ].join('\n'),
+        'main.cpp status_line ROI counters'
+      );
+      fs.writeFileSync(mainPath, mc, 'utf8');
+    }
+  }
+  const mftPath = path.join(wocDir, 'test', 'map_feed_test.cpp');
+  if (fs.existsSync(mftPath)) {
+    let mft = fs.readFileSync(mftPath, 'utf8');
+    if (mft.indexOf('COCKPIT_DUAL_ROI_E2E_TEST') === -1) {
+      mft = replaceExactOrThrow(
+        mft,
+        '    std::printf(failures ? "%d FAILED\\n" : "all ok\\n", failures);',
+        [
+          '    {   /* COCKPIT_DUAL_ROI_E2E_TEST: dual-output HUD ROI E2E + remake_layer + dual->single handoff */',
+          '        const uint32_t fw = 1632, fh = 720;',
+          '        const auto make_frame = [&](uint8_t seed) {',
+          '            std::vector<uint8_t> buf((size_t)fw * fh * 3 / 2);',
+          '            for (uint32_t y = 0; y < fh; y++)',
+          '                for (uint32_t x = 0; x < fw; x++)',
+          '                    buf[(size_t)y * fw + x] = (uint8_t)(((x * 3u + y * 5u + (uint32_t)seed * 37u) % 210u) + 20u);',
+          '            uint8_t *uv = buf.data() + (size_t)fw * fh;',
+          '            for (uint32_t y = 0; y < fh / 2; y++)',
+          '                for (uint32_t x = 0; x < fw; x++)',
+          '                    uv[(size_t)y * fw + x] = (uint8_t)(64u + ((x + y + (uint32_t)seed * 19u) & 127u));',
+          '            return buf;',
+          '        };',
+          '        const auto hud_r8 = [](Rig &r) {',
+          '            std::vector<uint8_t> px;',
+          '            crs::FakeGraph *g = r.gpu.graph("hud");',
+          '            if (g)',
+          '                for (const auto &kv : g->shown.buffers)',
+          '                    if (kv.second.f == crs::TexFormat::R8)',
+          '                        px = kv.second.px;',
+          '            return px;',
+          '        };',
+          '        const auto pump_feeds = [](Rig &r, MapFeeds &mf, int64_t ms) {',
+          '            for (int64_t t = 0; t < ms; t += 5) {',
+          '                r.now += 5;',
+          '                for (int round = 0; round < 200; round++) {',
+          '                    std::vector<pollfd> fds;',
+          '                    const size_t first = r.svc->poll_fds(&fds);',
+          '                    const int n = !fds.empty() ? ::poll(fds.data(), fds.size(), 0) : 0;',
+          '                    r.port.tick(r.now);',
+          '                    r.svc->after_poll(fds, first, r.now);',
+          '                    const bool pending = (mf.cluster() && mf.cluster()->wants_write()) || (mf.hud_feed() && mf.hud_feed()->wants_write());',
+          '                    const bool busy = scaling(mf, r.now);',
+          '                    if (busy)',
+          '                        usleep(1000);',
+          '                    mf.poll(r.now);',
+          '                    if (round > 0 && n <= 0 && !pending && !busy)',
+          '                        break;',
+          '                }',
+          '            }',
+          '        };',
+          '        Rig dr(false, 6000, false, true, true);',
+          '        dr.feed.reset();',
+          '        dr.sc.targets[0].width = fw;',
+          '        dr.sc.targets[0].height = fh;',
+          '        dr.sc.targets[2].share = true;',
+          '        dr.start();',
+          '        FeedConfig dfc;',
+          '        dfc.socket = dr.path;',
+          '        dfc.rect = MapRect{0, 0, fw, fh};',
+          '        dfc.video.w = fw;',
+          '        dfc.video.h = fh;',
+          '        dfc.video.level_bits = 0;',
+          '        dfc.video.stall_ms = 6000;',
+          '        dfc.hud_w = 288;',
+          '        dfc.hud_h = 288;',
+          '        dfc.hud_crop = 1;',
+          '        dfc.hud_zoom = 133;',
+          '        MapFeeds dfeeds(dfc, true, true, 10);',
+          '        dfeeds.set_stream(true, false, Picture::Shown);',
+          '        pump_feeds(dr, dfeeds, 250);',
+          '        std::vector<uint8_t> dual_px1, dual_px4;',
+          '        for (uint8_t s = 1; s <= 4; s++) {',
+          '            std::vector<uint8_t> fr = make_frame(s);',
+          '            dfeeds.offer(&fr, (uint64_t)s * 100u, dr.now);',
+          '            pump_feeds(dr, dfeeds, 500);',
+          '            if (s == 1) dual_px1 = hud_r8(dr);',
+          '            if (s == 4) dual_px4 = hud_r8(dr);',
+          '        }',
+          '        const FeedStatus dst = dfeeds.status("decode");',
+          '        const size_t expect_hud = (size_t)288u * 288u * 3u / 2u;',
+          '        const bool roi_ok = dual_px1.size() == expect_hud && dual_px4.size() == expect_hud && dual_px1 != dual_px4 &&',
+          '                            dst.hud_roi_submits >= 3 && dst.hud_roi_sent >= 3 && dst.hud_roi_drops == 0 && dst.hud_roi_fallback == 0;',
+          '        if (!roi_ok)',
+          '            std::fprintf(stderr, "ROI_DIAG: px1=%zu px4=%zu eq=%d sub=%llu sent=%llu drop=%llu fb=%llu\\n",',
+          '                         dual_px1.size(), dual_px4.size(), dual_px1 == dual_px4 ? 1 : 0,',
+          '                         (unsigned long long)dst.hud_roi_submits, (unsigned long long)dst.hud_roi_sent,',
+          '                         (unsigned long long)dst.hud_roi_drops, (unsigned long long)dst.hud_roi_fallback);',
+          '        ok("dual ROI E2E: HUD receives non-empty changing frames with zero drops", roi_ok);',
+          '        /* Parity with single-HUD full-frame path on frames 1..4 (same key_background EMA) */',
+          '        Rig sr(false, 6000, false, true, true);',
+          '        sr.feed.reset();',
+          '        sr.sc.targets[2].share = true;',
+          '        sr.start();',
+          '        FeedConfig sfc = dfc;',
+          '        sfc.socket = sr.path;',
+          '        MapFeeds sfeeds(sfc, false, true, 10);',
+          '        sfeeds.set_stream(true, false, Picture::Shown);',
+          '        pump_feeds(sr, sfeeds, 250);',
+          '        for (uint8_t s = 1; s <= 4; s++) {',
+          '            std::vector<uint8_t> fr = make_frame(s);',
+          '            sfeeds.offer(&fr, (uint64_t)s * 100u, sr.now);',
+          '            pump_feeds(sr, sfeeds, 500);',
+          '        }',
+          '        const std::vector<uint8_t> single_px4 = hud_r8(sr);',
+          '        if (single_px4.empty() || dual_px4 != single_px4) {',
+          '            size_t fd = 0, diffs = 0;',
+          '            for (size_t i = 0; i < dual_px4.size() && i < single_px4.size(); i++) {',
+          '                if (dual_px4[i] != single_px4[i]) { if (!diffs) fd = i; diffs++; }',
+          '            }',
+          '            std::fprintf(stderr, "PARITY_DIAG: dual=%zu single=%zu diffs=%zu first=%zu d=%u s=%u\\n",',
+          '                         dual_px4.size(), single_px4.size(), diffs, fd,',
+          '                         fd < dual_px4.size() ? dual_px4[fd] : 0u, fd < single_px4.size() ? single_px4[fd] : 0u);',
+          '        }',
+          '        ok("dual ROI E2E: output matches single-HUD full-frame byte-for-byte",',
+          '           !single_px4.empty() && dual_px4 == single_px4);',
+          '        /* latest() on ROI-only HUD feed must not leak a partial buffer */',
+          '        std::vector<uint8_t> leaked;',
+          '        ok("dual ROI E2E: HUD latest() refuses ROI-only state",',
+          '           dfeeds.hud_feed() && !dfeeds.hud_feed()->latest(&leaked));',
+          '        /* Still-map zoom & filter change (remake_layer) must refresh HUD without new offer() */',
+          '        const uint64_t sent_before = dfeeds.status("decode").hud_roi_sent;',
+          '        dfeeds.set_hud_geometry(0, 0, 0, 0, 150, 0, 0, false, false, true, false);',
+          '        pump_feeds(dr, dfeeds, 250);',
+          '        const std::vector<uint8_t> zoom150_px = hud_r8(dr);',
+          '        ok("dual ROI E2E: still-map zoom remake_layer produces fresh HUD frame",',
+          '           zoom150_px.size() == expect_hud && zoom150_px != dual_px4 && dfeeds.status("decode").hud_roi_sent > sent_before);',
+          '        dfeeds.set_hud_filter(2);',
+          '        pump_feeds(dr, dfeeds, 250);',
+          '        const std::vector<uint8_t> pure_px = hud_r8(dr);',
+          '        ok("dual ROI E2E: still-map filter remake_layer produces fresh HUD frame",',
+          '           pure_px.size() == expect_hud && pure_px != zoom150_px);',
+          '        /* Dual -> single-HUD handoff on still map preserves full frame for subsequent zoom */',
+          '        dfeeds.set_cluster(false);',
+          '        pump_feeds(dr, dfeeds, 200);',
+          '        dfeeds.set_hud_geometry(0, 0, 0, 0, 120, 0, 0, false, false, true, false);',
+          '        pump_feeds(dr, dfeeds, 250);',
+          '        const std::vector<uint8_t> single_handoff_px = hud_r8(dr);',
+          '        ok("dual ROI E2E: cluster-off handoff re-scales full frame on still map",',
+          '           !dfeeds.cluster() && single_handoff_px.size() == expect_hud && single_handoff_px != pure_px);',
+          '    }',
+          '    std::printf(failures ? "%d FAILED\\n" : "all ok\\n", failures);',
+        ].join('\n'),
+        'map_feed_test.cpp dual ROI E2E test'
+      );
+      fs.writeFileSync(mftPath, mft, 'utf8');
     }
   }
 }

@@ -1908,14 +1908,53 @@ mgu.run({
         function readRuntimeVersions() {
             if (_cachedRuntimeVersions) return _cachedRuntimeVersions;
             const out = { app: (ctx.spec && ctx.spec.version) || '' };
-            try {
-                const pkgPath = require('path').join(__dirname, 'package.json');
-                if (fs.existsSync(pkgPath)) {
-                    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-                    if (pkg && pkg.version) out.app = String(pkg.version);
-                    if (pkg && pkg.dependencies && typeof pkg.dependencies === 'object') out.deps = pkg.dependencies;
+            const pathMod = require('path');
+            const readJsonSafe = (p) => {
+                try {
+                    if (fs.existsSync(p)) return JSON.parse(fs.readFileSync(p, 'utf8'));
+                } catch (e) { /* non-fatal */ }
+                return null;
+            };
+            const appJson = readJsonSafe(pathMod.join(__dirname, 'app.json'));
+            if (appJson && appJson.version) out.app = String(appJson.version);
+            if (appJson && appJson.requires && typeof appJson.requires === 'object') {
+                out.declaredRequires = appJson.requires;
+            }
+            const pkg = readJsonSafe(pathMod.join(__dirname, 'package.json'));
+            if (pkg && pkg.version && !out.app) out.app = String(pkg.version);
+            if (pkg && pkg.dependencies && typeof pkg.dependencies === 'object') {
+                out.declaredDeps = pkg.dependencies;
+            }
+            const installed = {};
+            const reg = readJsonSafe('/var/opt/mgu-deploy/installed.json');
+            if (reg && typeof reg === 'object') {
+                const list = Array.isArray(reg) ? reg : (Array.isArray(reg.components) ? reg.components : null);
+                if (list) {
+                    for (let i = 0; i < list.length; i++) {
+                        const it = list[i];
+                        if (it && it.id && it.version) installed[String(it.id)] = String(it.version);
+                    }
+                } else {
+                    const keys = Object.keys(reg);
+                    for (let i = 0; i < keys.length; i++) {
+                        const k = keys[i];
+                        const v = reg[k];
+                        if (typeof v === 'string') installed[k] = v;
+                        else if (v && typeof v === 'object' && v.version) installed[k] = String(v.version);
+                    }
                 }
-            } catch (e) { /* non-fatal */ }
+            }
+            const compIds = ['cockpit-fullview', 'waze-on-cluster', 'cluster-render', 'cockpit-cid-vision'];
+            for (let i = 0; i < compIds.length; i++) {
+                const cid = compIds[i];
+                if (installed[cid]) continue;
+                const cj = readJsonSafe('/opt/mgu-deploy/components/' + cid + '/component.json');
+                if (cj && cj.version) installed[cid] = String(cj.version);
+            }
+            const wazeApp = readJsonSafe('/var/data/oap/apps/robertn_waze_cluster/app.json')
+                || readJsonSafe('/var/data/oap/apps/robertn_waze_cluster/package.json');
+            if (wazeApp && wazeApp.version) installed.robertn_waze_cluster = String(wazeApp.version);
+            if (Object.keys(installed).length > 0) out.installed = installed;
             _cachedRuntimeVersions = out;
             return out;
         }
