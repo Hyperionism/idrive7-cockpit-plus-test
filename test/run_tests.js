@@ -14834,15 +14834,69 @@ function inBox(x, y, box) {
                     bcUnits: { consumption: 'DEFAULT', electricConsumption: 'DEFAULT' },
                     bcData: [{ resetOption: 0, consumptionAverage: 0, consumptionElectricAverage: 0 }],
                 });
+                // C113: SrcA raw=999 (ICE / reset zero) must be recognized as offset zero (not 99.9 kWh/100km)
+                w['de.bmw.infotainment.KombiIF'].statusBordcomputerElectricData({
+                    consumptionAverageElectricBC1: 999,
+                    statusUnitOfMeasurementConsumptionElectricBC: 'KWH_100KM',
+                    commaPositionValueBC: 'KOMMAPOS_AUF_POS_1',
+                });
+                const sZero999 = h.snapshot(fakeT);
+                assert.strictEqual(sZero999.avgEvKmPerKwh, null, 'C113: SrcA raw=999 must decode as offset zero (null), not 99.9 kWh/100km');
+                assert.strictEqual(sZero999.bcEvMeta.sources.srcA.quarantined, 'offset_zero_999');
+                assert.strictEqual(sZero999.bcEvMeta.sources.srcA.offsetAdjusted, -999);
+
+                // C113: SrcA raw=1200 -> (1200-999)/10 = 20.1 kWh/100km (matches OEM CID 20.1), 1273 -> 27.4, 1227 -> 22.8
+                w['de.bmw.infotainment.KombiIF'].statusBordcomputerElectricData({
+                    consumptionAverageElectricBC1: 1200,
+                    statusUnitOfMeasurementConsumptionElectricBC: 'KWH_100KM',
+                    commaPositionValueBC: 'KOMMAPOS_AUF_POS_1',
+                });
+                const sDec1200 = h.snapshot(fakeT);
+                assert.strictEqual(sDec1200.bcEvMeta.source, 'SrcA');
+                assert(Math.abs((100 / sDec1200.avgEvKmPerKwh) - 20.1) < 0.05, 'C113: SrcA raw=1200 must decode to 20.1 kWh/100km');
+                assert.strictEqual(sDec1200.bcEvMeta.sources.srcA.decodedRaw, 201);
+                assert.strictEqual(sDec1200.bcEvMeta.sources.srcA.offsetAdjusted, -999);
+
+                w['de.bmw.infotainment.KombiIF'].statusBordcomputerElectricData({
+                    consumptionAverageElectricBC1: 1273,
+                    statusUnitOfMeasurementConsumptionElectricBC: 'KWH_100KM',
+                    commaPositionValueBC: 'KOMMAPOS_AUF_POS_1',
+                });
+                assert(Math.abs((100 / h.snapshot(fakeT).avgEvKmPerKwh) - 27.4) < 0.05, 'C113: SrcA raw=1273 must decode to 27.4 kWh/100km');
+
+                w['de.bmw.infotainment.KombiIF'].statusBordcomputerElectricData({
+                    consumptionAverageElectricBC1: 2000,
+                    statusUnitOfMeasurementConsumptionElectricBC: 'KWH_100KM',
+                    commaPositionValueBC: 'KOMMAPOS_AUF_POS_1',
+                });
+                const sOver = h.snapshot(fakeT);
+                assert.strictEqual(sOver.avgEvKmPerKwh, null, 'C113: SrcA raw=2000 (>1998) must still be quarantined');
+                assert.strictEqual(sOver.bcEvMeta.sources.srcA.quarantined, 'offset_ge_100');
+
+                // C113: commaPos=2 (10.00 kWh/100km) and wh_km (1000 Wh/km) must NOT subtract 999
+                w['de.bmw.infotainment.KombiIF'].statusBordcomputerElectricData({
+                    consumptionAverageElectricBC1: 1000,
+                    statusUnitOfMeasurementConsumptionElectricBC: 'KWH_100KM',
+                    commaPositionValueBC: 'KOMMAPOS_AUF_POS_2',
+                });
+                assert(Math.abs((100 / h.snapshot(fakeT).avgEvKmPerKwh) - 10.0) < 0.05, 'C113: commaPos=2 raw=1000 must stay 10.0 kWh/100km');
+                w['de.bmw.infotainment.KombiIF'].statusBordcomputerElectricData({
+                    consumptionAverageElectricBC1: 1000,
+                    statusUnitOfMeasurementConsumptionElectricBC: 4,
+                    commaPositionValueBC: 0,
+                });
+                assert(Math.abs((1000 / h.snapshot(fakeT).avgEvKmPerKwh) - 1000) < 0.5, 'C113: wh_km raw=1000 must stay 1000 Wh/km');
+
                 w['de.bmw.infotainment.KombiIF'].statusBordcomputerElectricData({
                     consumptionAverageElectricBC1: 1227,
                     statusUnitOfMeasurementConsumptionElectricBC: 'KWH_100KM',
                     commaPositionValueBC: 'KOMMAPOS_AUF_POS_1',
                 });
-                const sQuar = h.snapshot(fakeT);
-                assert.strictEqual(sQuar.avgEvKmPerKwh, null, 'C108: SrcA raw=1227 (122.7 kWh/100km) must be quarantined instead of displayed');
-                assert.strictEqual(sQuar.bcEvMeta.sources.srcA.raw, 1227);
-                assert.strictEqual(sQuar.bcEvMeta.sources.srcA.quarantined, 'offset_ge_100');
+                const sDec1227 = h.snapshot(fakeT);
+                assert(Math.abs((100 / sDec1227.avgEvKmPerKwh) - 22.8) < 0.05, 'C113: SrcA raw=1227 must decode to 22.8 kWh/100km');
+                assert.strictEqual(sDec1227.bcEvMeta.sources.srcA.raw, 1227);
+                assert.strictEqual(sDec1227.bcEvMeta.sources.srcA.decodedRaw, 228);
+                assert.strictEqual(sDec1227.bcEvMeta.sources.srcA.quarantined, null);
 
                 w['de.bmw.infotainment.KombiIF'].statusConsumptionAverageElectricVehicle({
                     consumptionAverageElectricVehicleBC1: 228,
@@ -14852,9 +14906,19 @@ function inBox(x, y, box) {
                 assert.strictEqual(sSrcB.bcEvMeta.source, 'SrcB', 'C108: SrcB must win with VERBRAUCH_IN_KWH_S_100KM');
                 assert(Math.abs((100 / sSrcB.avgEvKmPerKwh) - 22.8) < 0.05, 'C108: SrcB raw=228 must decode to 22.8 kWh/100km');
                 assert.strictEqual(sSrcB.bcEvMeta.sources.srcA.raw, 1227);
-                assert.strictEqual(sSrcB.bcEvMeta.sources.srcA.quarantined, 'offset_ge_100');
+                assert.strictEqual(sSrcB.bcEvMeta.sources.srcA.decodedRaw, 228);
                 assert.strictEqual(sSrcB.bcEvMeta.sources.srcB.raw, 228);
                 assert.strictEqual(sSrcB.bcEvMeta.sources.srcB.valid, true);
+
+                // C113: SrcB >= 100 kWh/100km is quarantined and falls back cleanly to decoded SrcA (22.8)
+                w['de.bmw.infotainment.KombiIF'].statusConsumptionAverageElectricVehicle({
+                    consumptionAverageElectricVehicleBC1: 1200,
+                    unitOfMeasurementConsumptionElectricVehicleBC: 'VERBRAUCH_IN_KWH_S_100KM',
+                });
+                const sSrcBQuar = h.snapshot(fakeT);
+                assert.strictEqual(sSrcBQuar.bcEvMeta.source, 'SrcA', 'C113: quarantined SrcB>=100 must yield to valid decoded SrcA');
+                assert.strictEqual(sSrcBQuar.bcEvMeta.sources.srcB.quarantined, 'ge_100');
+                assert(Math.abs((100 / sSrcBQuar.avgEvKmPerKwh) - 22.8) < 0.05);
 
                 w['de.bmw.infotainment.vehicle.CDS'].statusEngineSpeed2({ actualValueRPMEngineCrankshaft: 0 });
                 fakeT += 780000; // +13 minutes pure-EV standstill/driving without RPM re-notify

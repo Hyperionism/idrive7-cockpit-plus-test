@@ -2641,21 +2641,57 @@ class SignalHub {
                     this.live.bcEvRaw = rawEv;
                     const fbEvUnit = this.resolvedUnits().evEffUnit;
                     const evKind = resolveEvUnitKind(v.statusUnitOfMeasurementConsumptionElectricBC, false) || fbEvUnit || 'kwh_100km';
-                    const kmKwh = bcEvToKmPerKwh(
-                        rawEv,
-                        v.statusUnitOfMeasurementConsumptionElectricBC,
-                        v.commaPositionValueBC,
-                        false,
-                        fbEvUnit
-                    );
-                    const offsetQuarantined = Boolean(kmKwh !== null && evKind === 'kwh_100km' && (100 / kmKwh) >= 100);
-                    if (kmKwh !== null && !offsetQuarantined) {
+                    const commaPos = v.commaPositionValueBC;
+                    const isComma1 = (commaPos === 1 || commaPos === 'KOMMAPOS_AUF_POS_1');
+                    const isOffsetScale = isComma1 && (evKind === 'kwh_100km' || evKind === 'kwh_100mi');
+                    let adjRaw = rawEv;
+                    let offsetAdjusted = 0;
+                    let quarantined = null;
+                    let kmKwh = null;
+                    if (isOffsetScale && rawEv === 999) {
+                        adjRaw = 0;
+                        offsetAdjusted = -999;
+                        quarantined = 'offset_zero_999';
+                    } else if (isOffsetScale && rawEv >= 1000 && rawEv <= 1998) {
+                        adjRaw = rawEv - 999;
+                        offsetAdjusted = -999;
+                        kmKwh = bcEvToKmPerKwh(
+                            adjRaw,
+                            v.statusUnitOfMeasurementConsumptionElectricBC,
+                            commaPos,
+                            false,
+                            fbEvUnit
+                        );
+                    } else if (isOffsetScale && rawEv > 1998) {
+                        adjRaw = null;
+                        quarantined = 'offset_ge_100';
+                    } else {
+                        kmKwh = bcEvToKmPerKwh(
+                            rawEv,
+                            v.statusUnitOfMeasurementConsumptionElectricBC,
+                            commaPos,
+                            false,
+                            fbEvUnit
+                        );
+                        const overCap = Boolean(
+                            kmKwh !== null &&
+                            (evKind === 'kwh_100km' || evKind === 'kwh_100mi') &&
+                            ((evKind === 'kwh_100mi' ? 160.9344 : 100) / kmKwh) >= 100
+                        );
+                        if (overCap) {
+                            kmKwh = null;
+                            quarantined = 'offset_ge_100';
+                        }
+                    }
+                    if (kmKwh !== null && !quarantined) {
                         this._bcEvSeq = (this._bcEvSeq || 0) + 1;
                         this._bcEvSrcA = {
                             val: kmKwh,
                             raw: rawEv,
+                            decodedRaw: adjRaw,
+                            offsetAdjusted,
                             unit: v.statusUnitOfMeasurementConsumptionElectricBC,
-                            comma: v.commaPositionValueBC,
+                            comma: commaPos,
                             period: this.live.bcResetOption || null,
                             seq: this._bcEvSeq,
                             src: 'SrcA',
@@ -2667,12 +2703,14 @@ class SignalHub {
                         this._bcEvSrcA = {
                             val: null,
                             raw: rawEv,
+                            decodedRaw: adjRaw,
+                            offsetAdjusted,
                             unit: v.statusUnitOfMeasurementConsumptionElectricBC,
-                            comma: v.commaPositionValueBC,
+                            comma: commaPos,
                             period: this.live.bcResetOption || null,
                             seq: 0,
                             src: 'SrcA',
-                            quarantined: offsetQuarantined ? 'offset_ge_100' : null,
+                            quarantined,
                             atMs: ts,
                         };
                         this._syncBcEvLive(ts);
@@ -2681,6 +2719,8 @@ class SignalHub {
                     this._bcEvSrcA = {
                         val: null,
                         raw: rawEv,
+                        decodedRaw: null,
+                        offsetAdjusted: 0,
                         unit: v.statusUnitOfMeasurementConsumptionElectricBC,
                         comma: v.commaPositionValueBC,
                         period: this.live.bcResetOption || null,
@@ -2697,23 +2737,34 @@ class SignalHub {
                 const ts = Date.now();
                 const rawEv = v.consumptionAverageElectricVehicleBC1;
                 if (isValidU12(rawEv) && rawEv > 0) {
-                    const kmKwh = bcEvToKmPerKwh(
+                    const fbEvUnit = this.resolvedUnits().evEffUnit;
+                    const evKind = resolveEvUnitKind(v.unitOfMeasurementConsumptionElectricVehicleBC, false) || fbEvUnit || 'kwh_100km';
+                    let kmKwh = bcEvToKmPerKwh(
                         rawEv,
                         v.unitOfMeasurementConsumptionElectricVehicleBC,
                         null,
                         false,
-                        this.resolvedUnits().evEffUnit
+                        fbEvUnit
                     );
+                    const outOfRange = Boolean(
+                        kmKwh !== null &&
+                        (evKind === 'kwh_100km' || evKind === 'kwh_100mi') &&
+                        ((evKind === 'kwh_100mi' ? 160.9344 : 100) / kmKwh) >= 100
+                    );
+                    if (outOfRange) kmKwh = null;
                     if (kmKwh !== null) {
                         this._bcEvSeq = (this._bcEvSeq || 0) + 1;
                         this._bcEvSrcB = {
                             val: kmKwh,
                             raw: rawEv,
+                            decodedRaw: rawEv,
+                            offsetAdjusted: 0,
                             unit: v.unitOfMeasurementConsumptionElectricVehicleBC,
                             comma: null,
                             period: this.live.bcResetOption || null,
                             seq: this._bcEvSeq,
                             src: 'SrcB',
+                            quarantined: null,
                             atMs: ts,
                         };
                         this._syncBcEvLive(ts);
@@ -2721,11 +2772,14 @@ class SignalHub {
                         this._bcEvSrcB = {
                             val: null,
                             raw: rawEv,
+                            decodedRaw: null,
+                            offsetAdjusted: 0,
                             unit: v.unitOfMeasurementConsumptionElectricVehicleBC,
                             comma: null,
                             period: this.live.bcResetOption || null,
                             seq: 0,
                             src: 'SrcB',
+                            quarantined: outOfRange ? 'ge_100' : null,
                             atMs: ts,
                         };
                         this._syncBcEvLive(ts);
@@ -2734,11 +2788,14 @@ class SignalHub {
                     this._bcEvSrcB = {
                         val: null,
                         raw: rawEv,
+                        decodedRaw: null,
+                        offsetAdjusted: 0,
                         unit: v.unitOfMeasurementConsumptionElectricVehicleBC,
                         comma: null,
                         period: this.live.bcResetOption || null,
                         seq: 0,
                         src: 'SrcB',
+                        quarantined: null,
                         atMs: ts,
                     };
                     this._syncBcEvLive(ts);
@@ -4013,6 +4070,8 @@ class SignalHub {
     _bcEvSourcesDiag() {
         const fmt = (s) => (s ? {
             raw: s.raw !== undefined ? s.raw : null,
+            decodedRaw: s.decodedRaw !== undefined ? s.decodedRaw : null,
+            offsetAdjusted: s.offsetAdjusted || 0,
             unit: s.unit !== undefined ? s.unit : null,
             comma: s.comma !== undefined ? s.comma : null,
             period: s.period || null,
