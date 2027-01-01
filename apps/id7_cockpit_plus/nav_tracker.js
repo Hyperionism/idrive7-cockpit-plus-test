@@ -591,7 +591,7 @@ function decodeDart(v) {
 }
 
 function parseHudStatusText(txt) {
-    const out = { miniMapScene: false, stockGuidanceScene: false, hudSlots: '', popupSlot: '' };
+    const out = { miniMapScene: false, stockGuidanceScene: false, hudSlots: '', popupSlot: '', hudSlot323Showing: false };
     if (!txt || typeof txt !== 'string') return out;
     const lines = txt.split(/\r?\n/);
     const slots = [];
@@ -618,6 +618,9 @@ function parseHudStatusText(txt) {
                 contentId !== 0x01000210 && contentId !== 0x01000211 &&
                 contentId !== 0x01000300 && contentId !== 0x01000301 &&
                 !(contentId >= 0x01000310 && contentId <= 0x01000314)) out.popupSlot = slotHex;
+            if (slotHex === '0x323' && slotSt === 2 && contentId && (mapSt === 1 || mapSt === 2)) {
+                out.hudSlot323Showing = true;
+            }
             if (contentId === 0x01000200 || contentId === 0x01000201) {
                 out.stockGuidanceScene = true;
                 if (mapSt >= 1 && mapSt <= 3 && (slotSt === 1 || slotSt === 2)) {
@@ -727,6 +730,7 @@ class NavTracker {
         this.popupUntil = 0;
         this.dcsmMiniMap = false;
         this.hudSlots = '';
+        this.hudSlot323Showing = false;
         this.wocHudShowing = false;
         this.lastErr = null;
         this.lastEventRaw = 0;
@@ -1230,6 +1234,7 @@ class NavTracker {
             const parsed = parseHudStatusText(crTxt);
             this.dcsmMiniMap = parsed.miniMapScene;
             this.hudSlots = parsed.hudSlots;
+            this.hudSlot323Showing = Boolean(parsed.hudSlot323Showing);
             if (parsed.popupSlot) {
                 this.popupSlot = parsed.popupSlot;
                 this.popupUntil = nowWallMs + 600;
@@ -1237,10 +1242,25 @@ class NavTracker {
         } catch (e) {
             this.dcsmMiniMap = false;
             this.hudSlots = '';
+            this.hudSlot323Showing = false;
         }
         try {
-            const wTxt = fs.readFileSync(this.wazeStatusPath, 'utf8');
-            this.wocHudShowing = parseWazeHudShowing(wTxt);
+            let stale = false;
+            try {
+                if (typeof fs.statSync === 'function') {
+                    const st = fs.statSync(this.wazeStatusPath);
+                    if (st && typeof st.mtimeMs === 'number' && isFinite(st.mtimeMs) &&
+                        st.mtimeMs > 0 && nowWallMs > st.mtimeMs + 6000) {
+                        stale = true;
+                    }
+                }
+            } catch (se) { /* ignore stat errors in mocks */ }
+            if (stale) {
+                this.wocHudShowing = false;
+            } else {
+                const wTxt = fs.readFileSync(this.wazeStatusPath, 'utf8');
+                this.wocHudShowing = parseWazeHudShowing(wTxt);
+            }
         } catch (e) {
             this.wocHudShowing = false;
         }
@@ -1415,6 +1435,7 @@ class NavTracker {
             noTurnFallback,
             hudViewSeen: this.hudViewSeen,
             wocHudShowing: this.wocHudShowing,
+            hudSlot323Showing: Boolean(this.hudSlot323Showing),
             hudSlots: this.hudSlots,
             popupSlot: wall < this.popupUntil ? this.popupSlot : '',
             rawNextIntersection: this.rawNextIntersection,

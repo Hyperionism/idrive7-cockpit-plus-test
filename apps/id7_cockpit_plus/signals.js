@@ -2113,20 +2113,26 @@ class SignalHub {
         };
 
         const markReal = () => { this.lastRealSignalT = Date.now(); };
-        const watchInst = (iface, inst, handlers, extraOpts) => {
+        const watchInst = (iface, inst, handlers, extraOpts, onReady) => {
             if (!this.ctx.signals || typeof this.ctx.signals.watch !== 'function') return;
             try {
                 const sub = this.ctx.signals.watch(iface, inst, handlers, this.log, extraOpts);
                 if (sub && typeof sub.then === 'function') {
-                    sub.then((r) => { if (r) this.subs.push(r); }).catch(() => {});
+                    sub.then((r) => {
+                        if (r) {
+                            this.subs.push(r);
+                            if (typeof onReady === 'function') onReady(r);
+                        }
+                    }).catch(() => {});
                 } else if (sub) {
                     this.subs.push(sub);
+                    if (typeof onReady === 'function') onReady(sub);
                 }
             } catch (e) {
                 this.log.warn('watch ' + iface + ': ' + (e.message || e));
             }
         };
-        const watch = (iface, handlers, extraOpts) => watchInst(iface, '1', handlers, extraOpts);
+        const watch = (iface, handlers, extraOpts, onReady) => watchInst(iface, '1', handlers, extraOpts, onReady);
 
         watch('de.bmw.infotainment.vehicle.CDS', {
             statusEngineSpeed2: (v) => {
@@ -2392,6 +2398,9 @@ class SignalHub {
             if (wasLocked && !locked && !this.live.huPowerOff) {
                 this.wakeUds();
                 if (typeof this._onWakeCallSync === 'function') this._onWakeCallSync();
+                if (this._tpmsWatch && typeof this._tpmsWatch.refreshFields === 'function') {
+                    try { this._tpmsWatch.refreshFields(); } catch (e) { /* non-fatal */ }
+                }
             }
         };
         watch('de.bmw.infrastructure.VehicleCondition', {
@@ -2413,6 +2422,9 @@ class SignalHub {
                 if (wasOff && !off && !this.live.carLocked) {
                     this.wakeUds();
                     if (typeof this._onWakeCallSync === 'function') this._onWakeCallSync();
+                    if (this._tpmsWatch && typeof this._tpmsWatch.refreshFields === 'function') {
+                        try { this._tpmsWatch.refreshFields(); } catch (e) { /* non-fatal */ }
+                    }
                 }
             },
         });
@@ -2911,11 +2923,17 @@ class SignalHub {
             IndicatorSteeringColumnComplete: (v) => this.mediaTracker.feedStalk(v, Date.now(), 'isc_complete'),
         });
 
+        this._tpmsWatch = null;
         watch('de.bmw.infotainment.vehicle.TPMS', {
             statusTyrePressure: (v) => this._updateTpms('pressure', v),
             statusTyreTemperature: (v) => this._updateTpms('temp', v),
             statusTargetTyrePressure: (v) => this._updateTpms('target', v),
-        }, { pollMs: 10000 });
+        }, {
+            pollMs: 10000,
+            fetchAllowed: () => !this.isSleeping(),
+        }, (sub) => {
+            this._tpmsWatch = sub;
+        });
 
         watch('de.bmw.chassis.VehicleStabilizationManagement', {
             StabilizationManagement: (v) => {

@@ -177,6 +177,11 @@ const names = {
         '调节 HUD 实时地图缩放倍率（默认 1.33×）：更高倍率可放大路名与限速，1.0× 视野最宽。',
         '調節 HUD 即時地圖縮放倍率（預設 1.33×）：更高倍率可放大路名與限速，1.0× 視野最寬。',
     ],
+    hudHintAnchor: [
+        'Pins Amap road-name card near the bottom edge (94%) to show more road ahead; Default crop keeps legacy framing.',
+        '路名贴底将高德当前路名卡锚定在底边 94%，为前方红绿灯留出更多视野；默认裁切保持原取景。',
+        '路名貼底將高德當前路名卡錨定在底邊 94%，為前方紅綠燈留出更多視野；預設裁切保持原取景。',
+    ],
     hudHintTiming: [
         'Choose always-on (cruise 3D lanes + nav) or project the HUD map only during active routes.',
         '选择未设目的地巡航时是否也投屏 3D 车道，或仅在发起导航路线时显示。',
@@ -193,9 +198,9 @@ const names = {
         '緊湊（240×240）：右側小巧 1:1 置中裁剪視野，四周留白更充裕（開啟左側儀表資料時自動適配 240×200）。',
     ],
     hudHintPure: [
-        'Smart (default): Day Soft with 3D blue-sky suppression + Night Pure black BG. Full Pure forces all-day black BG.',
-        '智能模式（默认）：白天柔和压暗蓝天保留完整道路，夜晚纯黑透明底去杂色；全天纯黑强制全天候透明底。',
-        '智慧模式（預設）：白天柔和壓暗藍天保留完整道路，夜晚純黑透明底去雜色；全天純黑強制全天候透明底。',
+        'Smart (default): Day 3D Soft / Day 2D Clean Anti-Glare + Night Pure black BG. Night Only leaves daytime maps unfiltered; Full Pure forces all-day black BG.',
+        '智能模式（默认）：白天 3D 柔压蓝天 / 2D 通透防眩光，夜晚纯黑去背景；仅夜间纯黑白天保持原画；全天纯黑强制全天候透明底。',
+        '智慧模式（預設）：白天 3D 柔壓藍天 / 2D 通透防眩光，夜晚純黑去背景；僅夜間純黑白天保持原畫；全天純黑強制全天候透明底。',
     ],
     hudHintBar: [
         'Show guidance alongside the live map. Calls and BMW popups take precedence.',
@@ -230,7 +235,7 @@ const pages = {
     nav: 'mapHostMode mClusterMode clusterPause mClusterSportPolicy nativeMapZoom mapBezelFeather mapBezelFeatherCustomPx ' +
         'clusterTurnCard turnCardTriggerM turnCardAlign turnCardScale turnCardPlate ' +
         'clusterEtaPill etaPillScale etaPillPlate cidJunctionCluster amapLaneOutput clusterCidLaneScale callsHudOnly',
-    hud: 'scene hudNavMode hudMapMode hudMapSize hudMapZoom hudMapPureFilter hudMapNavOverlay hudMapLayout hudLayoutProfile hudCalib hudShowRoad hudShowTurn hudJunctionMode hudJunctionTriggerM ' +
+    hud: 'scene hudNavMode hudMapMode hudMapSize hudMapZoom hudMapAnchor hudMapPureFilter hudMapNavOverlay hudMapLayout hudLayoutProfile hudCalib hudShowRoad hudShowTurn hudJunctionMode hudJunctionTriggerM ' +
         'hudShowLanes hudHeadway hudShowVitals hudLine1 hudLine2 hudLine3 hudPauseInSport',
     hudCalib: 'calibBox calibDemo calibPhoneQr',
     layout: 'posTarget posStep xAxis yAxis reset',
@@ -506,7 +511,7 @@ function createMenu(ctx, actions) {
             if (page === 'hud') {
                 const hMode = settings.get('hudNavMode') || 'own_nav_minimap';
                 if (k === 'hudMapLayout' && (hMode !== 'map_projection' || settings.get('hudMapNavOverlay') === false)) return false;
-                if (hMode !== 'map_projection' && /^(hudMapMode|hudMapSize|hudMapZoom|hudMapPureFilter|hudMapNavOverlay)$/.test(k)) return false;
+                if (hMode !== 'map_projection' && /^(hudMapMode|hudMapSize|hudMapZoom|hudMapAnchor|hudMapPureFilter|hudMapNavOverlay)$/.test(k)) return false;
                 if (hMode === 'map_projection' && /^(hudLayoutProfile|hudJunctionMode|hudJunctionTriggerM)$/.test(k)) return false;
                 if (hMode === 'yield_route' && /^(scene|hudLayoutProfile|hudShowLanes|hudShowRoad|hudShowTurn|hudJunctionMode|hudJunctionTriggerM)$/.test(k)) return false;
             }
@@ -1450,10 +1455,13 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
             }
             const filterMode = (s.hudMapPureFilter === 'off' || s.hudMapPureFilter === false)
                 ? 'off'
-                : (s.hudMapPureFilter === 'pure' ? 'pure' : 'auto');
+                : (s.hudMapPureFilter === 'pure' ? 'pure' : (s.hudMapPureFilter === 'night_only' ? 'night_only' : 'auto'));
             if (filterMode === 'off') {
                 cv.roundRect(mapX, mapY, mapW, mapH, 8, '#0c1b2de0');
                 cv.strokeRoundRect(mapX, mapY, mapW, mapH, 8, 1.2, '#2d4b69');
+            } else if (filterMode === 'night_only') {
+                cv.roundRect(mapX, mapY, mapW, mapH, 8, '#0a1626c8');
+                cv.strokeRoundRect(mapX, mapY, mapW, mapH, 8, 1, '#2a4a68');
             } else if (filterMode === 'auto') {
                 cv.roundRect(mapX, mapY, mapW, mapH, 8, '#081320b0');
                 cv.strokeRoundRect(mapX, mapY, mapW, mapH, 8, 1, '#26445f');
@@ -1549,6 +1557,7 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
             if (focusedKey === 'hudMapMode') hintKey = 'hudHintTiming';
             else if (focusedKey === 'hudMapSize') hintKey = szHintMap[s.hudMapSize || 'standard'] || 'hudHintSzStd';
             else if (focusedKey === 'hudMapZoom') hintKey = 'hudHintZoom';
+            else if (focusedKey === 'hudMapAnchor') hintKey = 'hudHintAnchor';
             else if (focusedKey === 'hudMapPureFilter') hintKey = 'hudHintPure';
             else if (focusedKey === 'hudMapNavOverlay') hintKey = 'hudHintBar';
             else if (focusedKey === 'hudMapLayout') hintKey = s.hudMapLayout === 'vitals_first' ? 'hudHintVitalsFirst' : 'hudHintNavFirst';

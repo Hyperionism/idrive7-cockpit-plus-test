@@ -449,6 +449,7 @@ const HUD_OPTICAL_BOTTOM = 394;
 function normalizeHudFilterMode(v) {
     if (v === false || v === 'off') return 'off';
     if (v === 'pure') return 'pure';
+    if (v === 'night_only') return 'night_only';
     if (v === true || v === 'soft' || v === 'auto') return 'auto';
     return 'auto';
 }
@@ -466,9 +467,13 @@ function normalizeHudMapZoom(v) {
     return 133;
 }
 
+function normalizeHudMapAnchor(v) {
+    return (v === 'road_bottom' || v === 1 || v === '1') ? 'road_bottom' : 'center';
+}
+
 // HUD v2 OEM-safe WOC HUD map placement presets on BMW ID7 800x480 HUD
 // Reserve space from settings only. A lead appearing must not resize the WOC feed.
-function resolveWocHudPreset(sizeKey, hx, hy, compatMode, zoomVal, tallHeader) {
+function resolveWocHudPreset(sizeKey, hx, hy, compatMode, zoomVal, tallHeader, anchorVal) {
     const key = sizeKey === 'compact' ? 'compact' : 'standard';
     const compat = Boolean(compatMode);
     const base = key === 'compact'
@@ -492,7 +497,8 @@ function resolveWocHudPreset(sizeKey, hx, hy, compatMode, zoomVal, tallHeader) {
     const dx = Math.round(x - (800 - base.w) / 2);
     const dy = Math.round(y - (480 - base.h) / 2);
     const zoom = normalizeHudMapZoom(zoomVal);
-    return { pct: base.pct, w: base.w, h: base.h, crop: base.crop, zoom, x, y, dx, dy };
+    const anchor = normalizeHudMapAnchor(anchorVal) === 'road_bottom' ? 1 : 0;
+    return { pct: base.pct, w: base.w, h: base.h, crop: base.crop, zoom, anchor, x, y, dx, dy };
 }
 
 const RW_FG_OX = 8;
@@ -1746,6 +1752,8 @@ class OverlayRenderer {
         this._gpuTextFailedSlots = Object.create(null);
         this._speedGpuFailed = false;
         this._wocPreTakeover = null;
+        this._hadWocHudShowing = false;
+        this._wocHudRecoverUntil = 0;
         this._bsSmooth = { l1At: 0, l2At: 0, l1Mode: '', l2Mode: '', hero: null, subText: '' };
         this._lastPrevBufReclaimAt = 0;
         this._rwTargetPage = '';
@@ -1756,8 +1764,10 @@ class OverlayRenderer {
         this._lastRenderPhases = null;
         this._rwSeq = 0;
         this._rwBlockedPending = false;
+        this._rwBlockedAt = 0;
         this._rwLastDrawMs = 0;
         this._rwLastDiffMs = 0;
+        this._effColorReason = 'normal';
         this._rwHistory = [];
         this._rwPageKeys = Object.create(null);
         this._rwBackdropKey = '';
@@ -1886,6 +1896,7 @@ class OverlayRenderer {
         this._lastMediaCtx = null;
         this._rwPendingCommit = null;
         this._rwBlockedPending = false;
+        this._rwBlockedAt = 0;
         this._marqueeDeferred = null;
         if (this._lastSpeedCtx) this._lastSpeedCtx.show = false;
         this._syncPanelPreload(false, now);
@@ -2070,6 +2081,7 @@ class OverlayRenderer {
                     h: st.hudH !== null ? st.hudH : 0,
                     crop: st.hudCrop !== null ? st.hudCrop : 0,
                     zoom: st.hudZoom !== null ? st.hudZoom : 100,
+                    anchor: st.hudAnchor !== null && st.hudAnchor !== undefined ? st.hudAnchor : 0,
                     keep: st.hudKeepShown !== null ? st.hudKeepShown : 0,
                     filter: st.hudFilter || 'off',
                 };
@@ -2093,12 +2105,15 @@ class OverlayRenderer {
             if (wantHud) {
                 const hasV2Geom = st.hudW !== null && st.hudW !== undefined;
                 const hasZoomField = st.hudZoom !== null && st.hudZoom !== undefined;
+                const hasAnchorField = st.hudAnchor !== null && st.hudAnchor !== undefined;
                 const wantZoom = normalizeHudMapZoom(preset.zoom);
+                const wantAnchor = preset.anchor ? 1 : 0;
                 const geomMatched = !hasV2Geom || (
                     st.hudW === preset.w &&
                     st.hudH === preset.h &&
                     st.hudCrop === preset.crop &&
-                    (!hasZoomField || st.hudZoom === wantZoom)
+                    (!hasZoomField || st.hudZoom === wantZoom) &&
+                    (!hasAnchorField || st.hudAnchor === wantAnchor)
                 );
                 const matched = st.hud === 1 &&
                     st.hudWidthPct === preset.pct &&
@@ -2110,7 +2125,7 @@ class OverlayRenderer {
                     this._wocHudSig = '';
                     this._wocHudTries = 0;
                 } else {
-                    const sig = [1, preset.pct, preset.w, preset.h, preset.crop, wantZoom, preset.dx, preset.dy, 0].join('|');
+                    const sig = [1, preset.pct, preset.w, preset.h, preset.crop, wantZoom, wantAnchor, preset.dx, preset.dy, 0].join('|');
                     if (sig !== this._wocHudSig || this._wocHudTries < 2) {
                         hudNextSig = sig;
                         cmds.push(JSON.stringify({
@@ -2121,6 +2136,7 @@ class OverlayRenderer {
                             hud_h: String(preset.h),
                             hud_crop: String(preset.crop),
                             hud_zoom: String(wantZoom),
+                            hud_anchor: String(wantAnchor),
                             hud_x: String(preset.dx),
                             hud_y: String(preset.dy),
                             hud_keep_shown: '0',
@@ -2130,12 +2146,15 @@ class OverlayRenderer {
             } else if (saved) {
                 const hasV2Geom = st.hudW !== null && st.hudW !== undefined;
                 const hasZoomField = st.hudZoom !== null && st.hudZoom !== undefined;
+                const hasAnchorField = st.hudAnchor !== null && st.hudAnchor !== undefined;
                 const savedZoom = (typeof saved.zoom === 'number' && saved.zoom >= 100 && saved.zoom <= 150) ? saved.zoom : 100;
+                const savedAnchor = saved.anchor ? 1 : 0;
                 const geomMatched = !hasV2Geom || (
                     st.hudW === saved.w &&
                     st.hudH === saved.h &&
                     st.hudCrop === saved.crop &&
-                    (!hasZoomField || st.hudZoom === savedZoom)
+                    (!hasZoomField || st.hudZoom === savedZoom) &&
+                    (!hasAnchorField || st.hudAnchor === savedAnchor)
                 );
                 const restored = st.hud === 1 &&
                     st.hudWidthPct === saved.pct &&
@@ -2143,7 +2162,7 @@ class OverlayRenderer {
                     st.hudY === saved.dy &&
                     st.hudKeepShown === saved.keep &&
                     geomMatched;
-                const sig = 'restore|' + [saved.pct, saved.w, saved.h, saved.crop, savedZoom, saved.dx, saved.dy, saved.keep].join('|');
+                const sig = 'restore|' + [saved.pct, saved.w, saved.h, saved.crop, savedZoom, savedAnchor, saved.dx, saved.dy, saved.keep].join('|');
                 if (restored) {
                     this._wocHudSig = '';
                     this._wocHudTries = 0;
@@ -2160,6 +2179,7 @@ class OverlayRenderer {
                         hud_h: String(saved.h),
                         hud_crop: String(saved.crop),
                         hud_zoom: String(savedZoom),
+                        hud_anchor: String(savedAnchor),
                         hud_x: String(saved.dx),
                         hud_y: String(saved.dy),
                         hud_keep_shown: String(saved.keep),
@@ -2225,7 +2245,7 @@ class OverlayRenderer {
             const st = JSON.parse(fs.readFileSync(this.wazeStatusPath, 'utf8'));
             this.wazeStatus = st && typeof st === 'object' ? {
                 turnCard: ['off', 'bottom', 'top'].indexOf(st.turn_card) >= 0 ? st.turn_card : null,
-                hudFilter: ['off', 'auto', 'soft', 'pure'].indexOf(st.hud_filter) >= 0 ? st.hud_filter : null,
+                hudFilter: ['off', 'auto', 'soft', 'pure', 'night_only'].indexOf(st.hud_filter) >= 0 ? st.hud_filter : null,
                 hud: (st.hud === 0 || st.hud === 1 || typeof st.hud === 'boolean') ? (st.hud ? 1 : 0) : null,
                 hudState: typeof st.hud_state === 'string' ? st.hud_state : '',
                 hudWidthPct: (typeof st.hud_width_pct === 'number' && isFinite(st.hud_width_pct)) ? st.hud_width_pct : null,
@@ -2233,9 +2253,14 @@ class OverlayRenderer {
                 hudH: (typeof st.hud_h === 'number' && isFinite(st.hud_h)) ? st.hud_h : null,
                 hudCrop: (st.hud_crop === 0 || st.hud_crop === 1 || typeof st.hud_crop === 'boolean') ? (st.hud_crop ? 1 : 0) : null,
                 hudZoom: (typeof st.hud_zoom === 'number' && isFinite(st.hud_zoom)) ? st.hud_zoom : null,
+                hudAnchor: (st.hud_anchor === 0 || st.hud_anchor === 1 || typeof st.hud_anchor === 'boolean') ? (st.hud_anchor ? 1 : 0) : null,
                 hudX: (typeof st.hud_x === 'number' && isFinite(st.hud_x)) ? st.hud_x : null,
                 hudY: (typeof st.hud_y === 'number' && isFinite(st.hud_y)) ? st.hud_y : null,
                 hudKeepShown: (st.hud_keep_shown === 0 || st.hud_keep_shown === 1 || typeof st.hud_keep_shown === 'boolean') ? (st.hud_keep_shown ? 1 : 0) : null,
+                decodeW: (typeof st.decode_w === 'number' && isFinite(st.decode_w)) ? st.decode_w : null,
+                decodeH: (typeof st.decode_h === 'number' && isFinite(st.decode_h)) ? st.decode_h : null,
+                gpuCopy: (st.gpu_copy === 0 || st.gpu_copy === 1 || typeof st.gpu_copy === 'boolean') ? (st.gpu_copy ? 1 : 0) : null,
+                copyMode: typeof st.copy_mode === 'string' ? st.copy_mode : '',
                 state: String(st.state || ''),
                 target: String(st.target || ''),
                 reason: st.reason ? String(st.reason) : '',
@@ -3264,8 +3289,10 @@ class OverlayRenderer {
             this.cr.set(cur.textRef, { x: r.x, y: r.y, w: r.w, h: r.h });
         }
         if (cur.colorKey !== colKey) {
+            if (typeof this.cr.textStyle !== 'function' || this.cr.textStyle(cur.textRef, { color: col }) === false) {
+                return false;
+            }
             cur.colorKey = colKey;
-            this.cr.set(cur.textRef, { color: col });
         }
         if (!deferReveal && !cur.visible) {
             cur.visible = true;
@@ -3431,6 +3458,7 @@ class OverlayRenderer {
             switchMode: String(extra.switchMode || ''),
             drawMs: typeof extra.drawMs === 'number' ? extra.drawMs : 0,
             diffMs: typeof extra.diffMs === 'number' ? extra.diffMs : 0,
+            waitMs: typeof extra.waitMs === 'number' ? extra.waitMs : 0,
             uploadB: typeof extra.uploadB === 'number' ? extra.uploadB : 0,
             fgB: typeof extra.fgB === 'number' ? extra.fgB : 0,
             backdropB: typeof extra.backdropB === 'number' ? extra.backdropB : 0,
@@ -3816,6 +3844,7 @@ class OverlayRenderer {
             this._rwDeliveredId = '';
             this._rwDeliveredLayer = '';
             this._rwBlockedPending = false;
+            this._rwBlockedAt = 0;
             this._lastMediaCtx = null;
             if (this._marqueeGpu) {
                 if (this._marqueeGpu.visible && typeof cr.set === 'function') {
@@ -3983,7 +4012,7 @@ class OverlayRenderer {
             clamp(Number(s.hudNudgeX) || 0, -40, 40),
             clamp(Number(s.hudNudgeY) || 0, -40, 80),
             wocHudCompat,
-            s.hudMapZoom, mapLayout.tallHeader
+            s.hudMapZoom, mapLayout.tallHeader, s.hudMapAnchor
         );
         this._syncWocControl({
             hudMapProjection,
@@ -4044,8 +4073,24 @@ class OverlayRenderer {
             hudYieldReason = miniMapOn ? (hn.miniMapReason || 'minimap') : (anyOemLanes ? 'lanes' : (fallbackNavOn ? 'bmw_nav_fallback' : ''));
         }
         const showHud = !hudPopup && ((wantHud && !hudYieldedToNav) || hudCalibActive || hudReplayActive);
+        const hudMapActiveCoexist = Boolean(hudMapProjection && wantWocHud && s.hudMapNavOverlay !== false);
+        if (!hudMapActiveCoexist || !routeOn || sleeping || hudPauseInSport || hudCallYield) {
+            this._hadWocHudShowing = false;
+            this._wocHudRecoverUntil = 0;
+        } else if (hudPopup) {
+            if (this._hadWocHudShowing || wocHudOn) {
+                this._wocHudRecoverUntil = now + 2000;
+            }
+        } else if (wocHudOn) {
+            this._hadWocHudShowing = true;
+            this._wocHudRecoverUntil = 0;
+        }
+        const wocHudRecovering = Boolean(
+            !hudPopup && !wocHudOn && hudMapActiveCoexist && routeOn &&
+            this._wocHudRecoverUntil > 0 && now <= this._wocHudRecoverUntil
+        );
         const wocHudCoexist = Boolean(
-            wocHudOn && hudMapProjection && s.hudMapNavOverlay !== false
+            (wocHudOn || wocHudRecovering) && hudMapProjection && s.hudMapNavOverlay !== false
         );
         const showHudCidJunc = Boolean(
             showHud && !hudPauseInSport && !wocHudOn && !hudMapProjection && hudJunctionMode !== 'off' && hudJunctionMode !== 'carplay_only' && cidJuncObj
@@ -4287,6 +4332,7 @@ class OverlayRenderer {
                 bolt: hasChgKw,
             };
             heroCol = COL.cyan;
+            this._effColorReason = 'charging';
             subText = chg.maxAmps ? (tr('CHARGING') + ' ' + Math.round(chg.maxAmps) + 'A') : tr('CHARGING');
             subCol = COL.softBlue;
         } else {
@@ -4294,6 +4340,9 @@ class OverlayRenderer {
                 ? formatEvEff(eff.evKmPerKwh, units, { isRegen: Boolean(eff.evIsRegen) })
                 : formatFuelEff(eff.fuelLPer100km, eff.isDfco, units);
             heroCol = profile.mode === 'ev_regen' ? COL.cyan : COL.white;
+            this._effColorReason = profile.mode === 'ev_regen'
+                ? 'ev_regen'
+                : (eff && eff.isDfco ? 'dfco' : (eff && eff.evIsRegen ? 'regen_ev' : 'normal'));
             heroUnitCol = profile.isEv ? COL.softBlue : COL.white;
 
             if (profile.isEv) {
@@ -4474,7 +4523,7 @@ class OverlayRenderer {
         );
 
         this.lastSummary = {
-            hero, heroCol, heroUnitCol, subText, subCol, subBolt, inNormalD, dGearText,
+            hero, heroCol, heroUnitCol, effColorReason: this._effColorReason, subText, subCol, subBolt, inNormalD, dGearText,
             isParked, isCharging, showBrakeRail, brakeHold,
             belowSpeedLine1, belowSpeedLine2, showBelowSpeed,
             iceChargeActive, iceChargeKw, iceChargeLit,
@@ -5173,7 +5222,10 @@ class OverlayRenderer {
                     // Coalesce rapid page switches BEFORE allocating/drawing layers while socket is backpressured;
                     // Phase 1 never mutates the visible old page, active shared textures, active uniforms, or visible rw_aux.
                     this._attachCrSockDrain();
-                    if (!this._rwBlockedPending) this._rwSawDrainSinceBlock = false;
+                    if (!this._rwBlockedPending) {
+                        this._rwSawDrainSinceBlock = false;
+                        this._rwBlockedAt = now;
+                    }
                     this._rwBlockedPending = true;
                     this._rwPendingCommit = null;
                     if (targetChanged) this._recordRwHistory(now, 'coalesced_blocked', { reentrant: this._renderDepth > 1 });
@@ -5628,6 +5680,7 @@ class OverlayRenderer {
                             this._attachCrSockDrain();
                             if (!this._rwBlockedPending) {
                                 this._rwSawDrainSinceBlock = false;
+                                this._rwBlockedAt = now;
                                 const fgB = upRes ? (upRes.bytes || 0) : 0;
                                 this._recordRwHistory(now, 'queued_blocked', {
                                     drawMs: Math.max(0, Date.now() - tRw0),
@@ -5645,6 +5698,7 @@ class OverlayRenderer {
                 if (fgOk && bgCommitOk && !targetQueued) {
                     this._rwPendingCommit = null;
                     const wasPending = this._rwBlockedPending;
+                    const waitMs = (wasPending && this._rwBlockedAt > 0 && now >= this._rwBlockedAt) ? (now - this._rwBlockedAt) : 0;
                     const viaDrain = Boolean(wasPending && this._rwSawDrainSinceBlock);
                     const unblockObs = wasPending ? (viaDrain ? 'drain' : (this._crDrainSock ? 'observed' : 'unknown')) : '';
                     const fgBytes = upRes ? (upRes.bytes || 0) : 0;
@@ -5652,11 +5706,13 @@ class OverlayRenderer {
                     this._rwDeliveredId = rwTargetId;
                     this._rwDeliveredLayer = targetLayerName;
                     this._rwBlockedPending = false;
+                    this._rwBlockedAt = 0;
                     this._rwSawDrainSinceBlock = false;
                     if (isRealPageSwitch || wasPending) {
                         this._recordRwHistory(now, wasPending ? 'delivered_after_block' : 'switch', {
                             drawMs: this._rwLastDrawMs,
                             diffMs: this._rwLastDiffMs,
+                            waitMs,
                             uploadB: fgBytes + bgBytes,
                             fgB: fgBytes,
                             backdropB: bgBytes,
@@ -5671,6 +5727,7 @@ class OverlayRenderer {
                 }
             } else {
                 this._rwBlockedPending = false;
+                this._rwBlockedAt = 0;
                 this._rwPendingCommit = null;
                 this._lastMediaCtx = null;
                 this._marqueeDeferred = null;
@@ -5783,6 +5840,7 @@ class OverlayRenderer {
             this._rwPendingCommit = null;
             this._marqueeDeferred = null;
             this._rwBlockedPending = false;
+            this._rwBlockedAt = 0;
             this._lastMediaCtx = null;
             if (this._rwTargetPage && this._rwTargetPage !== 'off') {
                 this._rwSeq++;
@@ -5845,7 +5903,7 @@ class OverlayRenderer {
         const navX = wocHudCoexist
             ? (compactMapNav ? wocHudPreset.x : clamp(136 + hx, 120, Math.min(136, wocHudPreset.x - 4 - navW)))
             : clamp((hudNavStripMode ? 412 : (isReducedHud ? 436 : HUD_NAV_BASE.x)) + hx, 406, 680 - navW);
-        const minNavY = wocHudCoexist ? 96 : (hudNavStripMode ? 100 : (hudTopY + HUD_ROAD_H + 1));
+        const minNavY = wocHudCoexist ? 100 : (hudNavStripMode ? 100 : (hudTopY + HUD_ROAD_H + 1));
         // Protect full 144px junction height against negative hudNudgeY ("sandwich squeeze"), shrinking only if oversized lane bar cannot fit
         const minJuncH = hudNavStripMode
             ? Math.max(96, Math.min(144, (HUD_OPTICAL_BOTTOM - hudLaneH - 8 - (minNavY + navH + 4)) & ~3))
@@ -5864,7 +5922,7 @@ class OverlayRenderer {
             ? maxLaneY
             : Math.min(Math.round(lCfg.y), maxLaneY);
         const hudLaneRect = {
-            x: clamp(Math.round(lCfg.x) + hx, 120, 800 - hudLaneW),
+            x: clamp(Math.round(lCfg.x) + hx, 120, 680 - hudLaneW),
             y: clamp(baseLaneY + hy, laneFloorY, maxLaneY),
             w: hudLaneW,
             h: hudLaneH,
@@ -5902,7 +5960,7 @@ class OverlayRenderer {
         const maxJuncY = Math.max(juncMinY, hudLaneRect.y - 8 - hudJuncH);
         const baseJuncY = hudNavStripMode ? juncMinY : (Math.round(jCfg.y) + hy);
         const hudJuncRect = {
-            x: clamp(Math.round(jCfg.x) + hx, 120, 800 - hudJuncW),
+            x: clamp(Math.round(jCfg.x) + hx, 120, 680 - hudJuncW),
             y: clamp(baseJuncY, juncMinY, maxJuncY),
             w: hudJuncW,
             h: hudJuncH,
@@ -5913,7 +5971,7 @@ class OverlayRenderer {
         this.lastSummary.hudNavMode = hudNavMode;
         // 2a2. HUD FULL-WIDTH ROAD + HIGHWAY EXIT BADGE BANNER (544x38; tucks snugly above active right card in Reduced-Height when left telemetry is off)
         const roadX = clamp(HUD_ROAD_BASE.x + hx, 120, 680 - HUD_ROAD_W);
-        const roadY = isReducedHud && !showHudMain ? clamp(navY - HUD_ROAD_H - 2, 92, 200) : hudTopY;
+        const roadY = isReducedHud && !showHudMain ? clamp(navY - HUD_ROAD_H - 2, 100, 200) : hudTopY;
         if (showHudRoad) {
             const lHudRoad = this._ensureOrLocal('hud_road', {
                 target: 'hud', klass: 'overlay', x: roadX, y: roadY, w: HUD_ROAD_W, h: HUD_ROAD_H, visible: true, z: 14,
@@ -5932,8 +5990,8 @@ class OverlayRenderer {
         // 2b. Move secondary data as a group. Keep its anchor stable between route updates.
         const aboveMap = wocHudCoexist && mapLayout.aboveMap;
         const headerH = mapLayout.tallHeader ? 68 : 44;
-        const headerX = clamp(wocHudPreset.x + Math.round((wocHudPreset.w - HUD_BASE.w) / 2), 408, 704 - HUD_BASE.w);
-        const headerY = Math.max(96, wocHudPreset.y - headerH - 4);
+        const headerX = clamp(wocHudPreset.x + Math.round((wocHudPreset.w - HUD_BASE.w) / 2), 408, 680 - HUD_BASE.w);
+        const headerY = Math.max(100, wocHudPreset.y - headerH - 4);
         const hudX = aboveMap ? headerX : clamp(HUD_BASE.x + hx, 120, 140);
         if (showHudMain) {
             const lHud = this._ensureOrLocal('hud_main', {
@@ -8405,54 +8463,56 @@ class OverlayRenderer {
         }
 
         // 2. DETAILED ANOMALY ALERT VIEW (auto-switched on alert or preview)
+        const sx = (x) => x - offX;
+        const sy = (y) => y - offY;
         const isRed = alertObj.severity === 'red';
         const aCol = isRed ? COL.red : COL.amber;
 
         if (view.wheels) {
-            paintWingContrastBackdrop(cv, midX, 250, isRed ? [239, 68, 68] : [255, 179, 71], 38);
-            drawTopDownCarTpms(cv, { midX, topCarY: 104, view });
+            paintWingContrastBackdrop(cv, midX, sy(250), isRed ? [239, 68, 68] : [255, 179, 71], 38);
+            drawTopDownCarTpms(cv, { midX, topCarY: sy(104), view });
             this._paintRightAlertBanner(cv, alertObj, { baselineY: 366, offX, offY });
             if (alertObj.detail) {
                 const dFit = fitTextLine(cv, tr(alertObj.detail), 372, [22, 20, 18], 'bold');
-                drawTextOutline(cv, dFit.text, midX, 412 - offY, dFit.size, COL.white, { font: 'bold', align: 'center' });
+                drawTextOutline(cv, dFit.text, midX, sy(412), dFit.size, COL.white, { font: 'bold', align: 'center' });
             }
-            drawTextOutline(cv, tr('Press BC to dismiss'), midX, 447 - offY, 17, COL.tagGray, { font: 'label', align: 'center' });
+            drawTextOutline(cv, tr('Press BC to dismiss'), midX, sy(447), 17, COL.tagGray, { font: 'label', align: 'center' });
             return;
         }
 
         // Non-TPMS Detailed Alert (Gearbox Oil Hot/Critical, 12V Battery Low/Critical)
-        paintWingContrastBackdrop(cv, midX, 255 - offY, isRed ? [239, 68, 68] : [255, 179, 71], 44);
+        paintWingContrastBackdrop(cv, midX, sy(255), isRed ? [239, 68, 68] : [255, 179, 71], 44);
         this._paintRightAlertBanner(cv, alertObj, { baselineY: 118, offX, offY });
         const heroTxt = view.hero;
         const heroFit = fitTextLine(cv, heroTxt, 340, [82, 70, 58], 'num');
-        drawTextOutline(cv, heroFit.text, midX, 224 - offY, heroFit.size, aCol, { font: 'num', align: 'center' });
+        drawTextOutline(cv, heroFit.text, midX, sy(224), heroFit.size, aCol, { font: 'num', align: 'center' });
 
         if (alertObj.detail) {
             const dFit = fitTextLine(cv, tr(alertObj.detail), 360, [22, 20, 18], 'bold');
-            drawTextOutline(cv, dFit.text, midX, 272, dFit.size, COL.white, { font: 'bold', align: 'center' });
+            drawTextOutline(cv, dFit.text, midX, sy(272), dFit.size, COL.white, { font: 'bold', align: 'center' });
         }
         if (alertObj.advice) {
             const advFit = fitTextLine(cv, tr(alertObj.advice), 360, [20, 18, 16], 'label');
-            drawTextOutline(cv, advFit.text, midX, 304, advFit.size, COL.softBlue, { font: 'label', align: 'center' });
+            drawTextOutline(cv, advFit.text, midX, sy(304), advFit.size, COL.softBlue, { font: 'label', align: 'center' });
         }
 
-        cv.fillRect(36, 325, 352, 1, [0, 2, 6, 195]);
-        cv.fillRect(36, 324, 352, 1, COL.divider);
+        cv.fillRect(sx(36), sy(325), 352, 1, [0, 2, 6, 195]);
+        cv.fillRect(sx(36), sy(324), 352, 1, COL.divider);
 
         if (alertObj.id === 'gbox') {
-            drawTextOutline(cv, tr('ENGINE OIL'), 46, 350, 15, COL.tagBlue, { font: 'bold', align: 'left' });
-            drawTextOutline(cv, view.context[0], 46, 382, 26, COL.white, { font: 'num', align: 'left' });
-            drawTextOutline(cv, tr('COOLANT'), 378, 350, 15, COL.tagBlue, { font: 'bold', align: 'right' });
-            drawTextOutline(cv, view.context[1], 378, 382, 26, COL.white, { font: 'num', align: 'right' });
+            drawTextOutline(cv, tr('ENGINE OIL'), sx(46), sy(350), 15, COL.tagBlue, { font: 'bold', align: 'left' });
+            drawTextOutline(cv, view.context[0], sx(46), sy(382), 26, COL.white, { font: 'num', align: 'left' });
+            drawTextOutline(cv, tr('COOLANT'), sx(378), sy(350), 15, COL.tagBlue, { font: 'bold', align: 'right' });
+            drawTextOutline(cv, view.context[1], sx(378), sy(382), 26, COL.white, { font: 'num', align: 'right' });
         } else {
             const [vTxt, sTxt] = view.context;
-            drawTextOutline(cv, tr('12V VOLTS'), 46, 350, 15, COL.tagBlue, { font: 'bold', align: 'left' });
-            drawTextOutline(cv, vTxt, 46, 382, 26, COL.white, { font: 'num', align: 'left' });
-            drawTextOutline(cv, tr('12V CHARGE'), 378, 350, 15, COL.tagBlue, { font: 'bold', align: 'right' });
-            drawTextOutline(cv, sTxt, 378, 382, 26, COL.white, { font: 'num', align: 'right' });
+            drawTextOutline(cv, tr('12V VOLTS'), sx(46), sy(350), 15, COL.tagBlue, { font: 'bold', align: 'left' });
+            drawTextOutline(cv, vTxt, sx(46), sy(382), 26, COL.white, { font: 'num', align: 'left' });
+            drawTextOutline(cv, tr('12V CHARGE'), sx(378), sy(350), 15, COL.tagBlue, { font: 'bold', align: 'right' });
+            drawTextOutline(cv, sTxt, sx(378), sy(382), 26, COL.white, { font: 'num', align: 'right' });
         }
 
-        drawTextOutline(cv, tr('Press BC to dismiss'), midX, 424, 17, COL.tagGray, { font: 'label', align: 'center' });
+        drawTextOutline(cv, tr('Press BC to dismiss'), midX, sy(424), 17, COL.tagGray, { font: 'label', align: 'center' });
     }
 
     /**
@@ -9191,8 +9251,11 @@ class OverlayRenderer {
         this._rwDeliveredId = '';
         this._rwDeliveredLayer = '';
         this._rwBlockedPending = false;
+        this._rwBlockedAt = 0;
         this._lastMediaCtx = null;
         this._wocLaneHold = null;
+        this._hadWocHudShowing = false;
+        this._wocHudRecoverUntil = 0;
         if (this.cr) {
             this.cr.close();
             this.cr = null;

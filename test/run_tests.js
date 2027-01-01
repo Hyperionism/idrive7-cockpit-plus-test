@@ -8892,13 +8892,13 @@ function inBox(x, y, box) {
         assert.strictEqual(mg.visible, true, 'offline-changed GPU marquee must reveal once drained');
         rReal.close();
 
-        // 8. app.json must keep default 192 MB budget (no memoryKB override), brakeIndicator default 'off', and synced 0.10.13 / 1.2.26 / 2.9.20 / 2.9.14 versions
+        // 8. app.json must keep default 192 MB budget (no memoryKB override), brakeIndicator default 'off', and synced 0.10.14 / 1.2.27 / 2.9.21 / 2.9.15 versions
         const appSpec2 = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'app.json'), 'utf8'));
         assert.strictEqual(appSpec2.memoryKB, undefined, 'app.json must NOT set memoryKB override');
-        assert.strictEqual(appSpec2.version, '0.10.13', 'app.json version must be 0.10.13');
-        assert.strictEqual(appSpec2.requires['cockpit-fullview'], '1.2.26', 'app.json must require cockpit-fullview 1.2.26');
-        assert.strictEqual(appSpec2.requires['waze-on-cluster'], '2.9.20', 'app.json must require waze-on-cluster 2.9.20');
-        assert.strictEqual(appSpec2.requires['cluster-render'], '2.9.14', 'app.json must require cluster-render 2.9.14');
+        assert.strictEqual(appSpec2.version, '0.10.14', 'app.json version must be 0.10.14');
+        assert.strictEqual(appSpec2.requires['cockpit-fullview'], '1.2.27', 'app.json must require cockpit-fullview 1.2.27');
+        assert.strictEqual(appSpec2.requires['waze-on-cluster'], '2.9.21', 'app.json must require waze-on-cluster 2.9.21');
+        assert.strictEqual(appSpec2.requires['cluster-render'], '2.9.15', 'app.json must require cluster-render 2.9.15');
         const brakeItem = appSpec2.settings.find((it) => it && it.key === 'brakeIndicator');
         assert.strictEqual(brakeItem && brakeItem.default, 'off', 'brakeIndicator default in app.json must be off');
         r.close();
@@ -15413,6 +15413,253 @@ function inBox(x, y, box) {
             try { fs.rmSync(tmpDiag, { recursive: true, force: true }); } catch (e) {}
         }
         r1.close();
+    });
+
+    await test('C111 Batch 1: right alert local coords, GPU textStyle color, rwDiag waitMs, TPMS sleep poll gate', async () => {
+        const r = new OverlayRenderer({ allowPanel: true });
+        const hasInk = (cv, x0, y0, x1, y1) => {
+            for (let y = y0; y <= y1; y++) {
+                for (let x = x0; x <= x1; x++) {
+                    if (cv.d[(y * cv.w + x) * 4 + 3] > 20) return true;
+                }
+            }
+            return false;
+        };
+        const tpmsSample = {
+            FL: { pressureBar: 1.4, targetBar: 2.4, tempC: 28 },
+            FR: { pressureBar: 2.4, targetBar: 2.4, tempC: 26 },
+            RL: { pressureBar: 2.5, targetBar: 2.5, tempC: 25 },
+            RR: { pressureBar: 2.5, targetBar: 2.5, tempC: 25 },
+        };
+        // 1a. TPMS alert on 432x408 (offX=8, offY=56): clear gap between rear wheel labels and banner
+        const cvTpms = new Canvas(432, 408);
+        const tpmsAlert = { id: 'tpms', severity: 'red', corner: 'FL', title: 'TIRE FLAT', detail: 'FL 1.4 bar (Target 2.4 bar)' };
+        r._paintRightTpmsAlerts(cvTpms, { tpms: tpmsSample }, tpmsAlert, unitsMod.METRIC_PRESET, { offX: 8, offY: 56 });
+        assert(hasInk(cvTpms, 80, 200, 350, 260), 'TPMS alert rear wheel text must render inside shifted car zone');
+        assert(hasInk(cvTpms, 40, 282, 380, 320), 'TPMS alert banner must render at shifted y=279..321');
+        // Check horizontal band right between rear temp (baseline ~247) and banner top (279) is free of bright opaque text/box
+        let solidOverlap = 0;
+        for (let y = 262; y <= 274; y++) {
+            for (let x = 20; x <= 400; x++) {
+                const i = (y * cvTpms.w + x) * 4;
+                if (cvTpms.d[i + 3] > 200) solidOverlap++;
+            }
+        }
+        assert.strictEqual(solidOverlap, 0, 'TPMS alert must keep gap between rear wheel readouts and banner');
+
+        // 1b. Non-TPMS gearbox and 12V alerts on 432x408 (offX=8, offY=56): bottom dismiss text must NOT clip past y=408
+        const cvGbx = new Canvas(432, 408);
+        r._paintRightTpmsAlerts(cvGbx, { gearboxOilC: 132, oilTempC: 108, coolantTempC: 96 }, { id: 'gbox', severity: 'red', title: 'GEARBOX HOT', detail: '132 C', advice: 'Slow down' }, unitsMod.METRIC_PRESET, { offX: 8, offY: 56 });
+        assert(hasInk(cvGbx, 100, 350, 320, 375), 'Gearbox alert Press BC to dismiss must be inside 432x408 (y=424-56=368)');
+        const cv12v = new Canvas(432, 408);
+        r._paintRightTpmsAlerts(cv12v, { v12: 11.4, soc12: 42 }, { id: 'v12', severity: 'amber', title: '12V LOW', detail: '11.4 V', advice: 'Charge battery' }, unitsMod.METRIC_PRESET, { offX: 8, offY: 56 });
+        assert(hasInk(cv12v, 100, 350, 320, 375), '12V alert Press BC to dismiss must be inside 432x408 (y=424-56=368)');
+
+        // 2. GPU text color update uses ClusterRender.textStyle and never poisons colorKey on false
+        const sentOps = [];
+        const crWire = new ClusterRender('c111-color');
+        crWire.ready = true;
+        crWire.connected = true;
+        crWire.renderState = true;
+        crWire.texts = true;
+        crWire.sock = {
+            write(buf) { sentOps.push(buf.toString('utf8')); return true; },
+            cork() {}, uncork() {}, on() {}, once() {}, removeListener() {}, destroy() {},
+        };
+        r.cr = crWire;
+        r.ready = true;
+        r.connected = true;
+        r.crRenderState = true;
+        r.crTexts = true;
+        const ok1 = r._syncGpuText('test_eff', {
+            target: 'panel', family: 'num', size: 44,
+            rect: { x: 400, y: 450, w: 100, h: 48 }, baselineY: 490,
+            text: '0.0', align: 'right', color: [0.35, 0.78, 1, 1], z: 12, max: 10,
+        });
+        assert.strictEqual(ok1, true, 'initial GPU text creation should succeed');
+        sentOps.length = 0;
+        const ok2 = r._syncGpuText('test_eff', {
+            target: 'panel', family: 'num', size: 44,
+            rect: { x: 400, y: 450, w: 100, h: 48 }, baselineY: 490,
+            text: '6.8', align: 'right', color: [1, 1, 1, 1], z: 12, max: 10,
+        });
+        assert.strictEqual(ok2, true, 'GPU text color change must succeed via textStyle');
+        const joined = sentOps.join('');
+        assert(joined.indexOf('"op":"text"') >= 0 && joined.indexOf('"color":"1 1 1 1"') >= 0, 'must transmit op:text with updated color');
+        // Failing textStyle must NOT update cached colorKey
+        const prevColorKey = r._gpuTexts.test_eff.colorKey;
+        const origTextStyle = crWire.textStyle.bind(crWire);
+        crWire.textStyle = () => false;
+        const ok3 = r._syncGpuText('test_eff', {
+            target: 'panel', family: 'num', size: 44,
+            rect: { x: 400, y: 450, w: 100, h: 48 }, baselineY: 490,
+            text: '0.0', align: 'right', color: [0.35, 0.78, 1, 1], z: 12, max: 10,
+        });
+        assert.strictEqual(ok3, false, 'failed textStyle must return false');
+        assert.strictEqual(r._gpuTexts.test_eff.colorKey, prevColorKey, 'failed textStyle must not advance cached colorKey');
+        crWire.textStyle = origTextStyle;
+
+        // 3. TPMS 10s watch fetchAllowed sleep gating and wake refresh
+        let tpmsOpts = null;
+        let tpmsRefreshed = 0;
+        const fakeHubCtx = {
+            log: { info() {}, warn() {}, error() {}, debug() {} },
+            settings: { get() { return undefined; } },
+            signals: {
+                watch(iface, inst, handlers, log, extraOpts) {
+                    if (iface === 'de.bmw.infotainment.vehicle.TPMS') {
+                        tpmsOpts = extraOpts;
+                        return {
+                            available: true,
+                            shutdown() {},
+                            refreshFields() { tpmsRefreshed++; },
+                        };
+                    }
+                    return { available: false, shutdown() {} };
+                },
+            },
+        };
+        const hub = new SignalHub(fakeHubCtx, { noDiag: true });
+        hub.start();
+        assert(tpmsOpts && typeof tpmsOpts.fetchAllowed === 'function', 'TPMS watch must pass fetchAllowed guard');
+        assert.strictEqual(tpmsOpts.pollMs, 10000);
+        hub.live.carLocked = false;
+        hub.live.huPowerOff = false;
+        assert.strictEqual(tpmsOpts.fetchAllowed(), true, 'TPMS poll allowed while awake');
+        hub.live.carLocked = true;
+        assert.strictEqual(tpmsOpts.fetchAllowed(), false, 'TPMS poll blocked while locked/sleeping');
+        hub.live.carLocked = false;
+        hub.live.huPowerOff = true;
+        assert.strictEqual(tpmsOpts.fetchAllowed(), false, 'TPMS poll blocked while huPowerOff');
+        hub.stop();
+        r.close();
+    });
+
+    await test('C111 Batch 2: HUD small-widget bounds inside HUD_WINDOW, popup left-lock recovery, 0x323 status, hudMapAnchor', async () => {
+        // 1. Small widgets stay inside existing HUD_WINDOW [120,680]x[100,394] across extreme nudges, while map preset dims stay unchanged
+        const r = new OverlayRenderer({ allowPanel: true });
+        for (const size of ['standard', 'compact']) {
+            for (const nx of [-40, 0, 40]) {
+                for (const ny of [-40, 0, 80]) {
+                    for (const layout of ['nav_first', 'vitals_first']) {
+                        const s = {
+                            enabled: true, displayTarget: 'both',
+                            hudNavMode: 'map_projection', hudMapMode: 'always',
+                            hudMapSize: size, hudMapNavOverlay: true, hudMapLayout: layout,
+                            hudShowVitals: true, hudLine1: 'efficiency', hudLine2: 'temps', hudLine3: 'off',
+                            hudHeadway: 'full', hudShowLanes: true, hudShowRoad: true, hudShowTurn: true,
+                            hudNudgeX: nx, hudNudgeY: ny, hudMapAnchor: 'road_bottom',
+                        };
+                        const m = {
+                            telemetry: {
+                                speedKmh: 72, rpm: 2000, stage: 'D', gear: 5,
+                                leadVehicle: { active: true, gapM: 28, headwaySec: 1.4, relSpeedKmh: -4, status: 'following' },
+                                hudNav: {
+                                    routeActive: true, wocHudShowing: true,
+                                    show: { kind: 'turn', dir: 'RIGHT', road: 'Test Rd', dist: '200', unit: 'm' },
+                                    lanes: { lanes: [{ follow: 'RIGHT', follows: ['RIGHT'], others: [], hi: true }] },
+                                },
+                            },
+                            profile: { vehicleType: 'ice', effectiveType: 'ice', isEv: false, mode: 'gas_warm', engineOn: true },
+                            units: unitsMod.METRIC_PRESET,
+                            efficiency: { fuelLPer100km: 7.2 },
+                        };
+                        r.render(m, s, 10000);
+                        const w = visible.HUD_WINDOW;
+                        const p = r.lastSummary.wocHudTargetRect;
+                        assert(p && p.w === (size === 'compact' ? 240 : 288) && p.anchor === 1, 'map dims untouched and anchor=1');
+                        ['hud_main', 'hud_headway', 'hud_nav', 'hud_road', 'hud_cid_lane', 'hud_junction'].forEach((k) => {
+                            const l = r.layers[k];
+                            if (!l || !l.visible) return;
+                            if (layout === 'vitals_first' && k === 'hud_nav') {
+                                assert(l.rect.x === p.x && l.rect.w === p.w && l.rect.y >= w.y && l.rect.y + l.rect.h <= w.y + w.h,
+                                    'vitals_first hud_nav aligns with untouched map rect and stays inside y=100..394: ' + JSON.stringify(l.rect));
+                                return;
+                            }
+                            assert(l.rect.x >= w.x && l.rect.x + l.rect.w <= w.x + w.w &&
+                                l.rect.y >= w.y && l.rect.y + l.rect.h <= w.y + w.h,
+                            k + ' escaped HUD_WINDOW at ' + size + ' nx=' + nx + ' ny=' + ny + ' layout=' + layout + ': ' + JSON.stringify(l.rect));
+                        });
+                    }
+                }
+            }
+        }
+        // 2. Popup exit left-lock transition holds nav card on left until WOC returns or 2000ms elapses
+        const sPop = {
+            enabled: true, displayTarget: 'both',
+            hudNavMode: 'map_projection', hudMapMode: 'always',
+            hudMapSize: 'standard', hudMapNavOverlay: true, hudMapLayout: 'nav_first',
+            hudShowVitals: false, hudHeadway: 'off', hudShowLanes: false,
+        };
+        const mkPopModel = (wocShowing, popupSlot) => ({
+            telemetry: {
+                speedKmh: 60, rpm: 1800, stage: 'D', gear: 4,
+                hudNav: {
+                    routeActive: true, wocHudShowing: wocShowing, popupSlot: popupSlot || '',
+                    show: { kind: 'turn', dir: 'STRAIGHT_ON', road: 'Main', dist: '300', unit: 'm' },
+                },
+            },
+            profile: { vehicleType: 'ice', effectiveType: 'ice', isEv: false, mode: 'gas_warm', engineOn: true },
+            units: unitsMod.METRIC_PRESET,
+            efficiency: { fuelLPer100km: 6.5 },
+        });
+        r.render(mkPopModel(true, ''), sPop, 20000);
+        assert.strictEqual(r.lastSummary.wocHudCoexist, true);
+        assert(r.layers.hud_nav.rect.x <= 140, 'nav starts on left');
+        r.render(mkPopModel(false, '0x322'), sPop, 20500);
+        assert.strictEqual(r.layers.hud_nav.visible, false, 'yields during OEM popup');
+        r.render(mkPopModel(false, ''), sPop, 21200);
+        assert.strictEqual(r.lastSummary.wocHudCoexist, true, 'holds left-lock during 2s WOC recovery window');
+        assert(r.layers.hud_nav.rect.x <= 140, 'nav stays left instead of flashing right');
+        r.render(mkPopModel(false, ''), sPop, 22600);
+        assert.strictEqual(r.lastSummary.wocHudCoexist, false, 'releases left-lock after 2s timeout');
+        // 3. hudMapAnchor migration
+        const dpMod = require('../apps/id7_cockpit_plus/driver_profile');
+        const badAnchor = { hudMapAnchor: 'invalid' };
+        dpMod.migrateLaneSettings(badAnchor);
+        assert.strictEqual(badAnchor.hudMapAnchor, 'center');
+        const goodAnchor = { hudMapAnchor: 'road_bottom' };
+        dpMod.migrateLaneSettings(goodAnchor);
+        assert.strictEqual(goodAnchor.hudMapAnchor, 'road_bottom');
+        // 4. night_only HUD filter mode normalization, profile persistence, status parse & ctl command
+        const orMod = require('../apps/id7_cockpit_plus/overlay_renderer');
+        assert.strictEqual(orMod.normalizeHudFilterMode('night_only'), 'night_only');
+        const dpNight = { hudMapPureFilter: 'night_only' };
+        dpMod.migrateLaneSettings(dpNight);
+        assert.strictEqual(dpNight.hudMapPureFilter, 'night_only');
+        const tmpDirNo = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-nightonly-'));
+        const stPathNo = path.join(tmpDirNo, 'waze_status.json');
+        const origConnNo = net.createConnection;
+        const sentNo = [];
+        net.createConnection = () => {
+            const ee = new EventEmitter();
+            ee.setTimeout = () => {};
+            ee.destroy = () => {};
+            ee.end = (d) => {
+                if (d) String(d).trim().split('\n').forEach((l) => { if (l) sentNo.push(JSON.parse(l)); });
+            };
+            process.nextTick(() => ee.emit('connect'));
+            return ee;
+        };
+        try {
+            const rn = new OverlayRenderer({ allowPanel: true, wazeStatusPath: stPathNo, wazeCtlSockPath: path.join(tmpDirNo, 'ctl.sock') });
+            fs.writeFileSync(stPathNo, JSON.stringify({ state: 'showing', target: 'map', hud: 1, hud_state: 'showing', hud_width_pct: 40, hud_x: 0, hud_y: 0, hud_keep_shown: 0, hud_filter: 'off' }));
+            rn.render(mkPopModel(true, ''), Object.assign({}, sPop, { hudMapPureFilter: 'night_only' }), 30000);
+            await new Promise((res) => setTimeout(res, 20));
+            const fCmds1 = sentNo.filter((c) => c.cmd === 'hud_filter');
+            assert(fCmds1.length === 1 && fCmds1[0].mode === 'night_only', 'sends hud_filter night_only');
+            fs.writeFileSync(stPathNo, JSON.stringify({ state: 'showing', target: 'map', hud: 1, hud_state: 'showing', hud_width_pct: 40, hud_x: 0, hud_y: 0, hud_keep_shown: 0, hud_filter: 'night_only' }));
+            rn.render(mkPopModel(true, ''), Object.assign({}, sPop, { hudMapPureFilter: 'night_only' }), 35000);
+            await new Promise((res) => setTimeout(res, 20));
+            assert.strictEqual(rn.wazeStatus.hudFilter, 'night_only', 'parses hud_filter night_only');
+            const fCmds2 = sentNo.filter((c) => c.cmd === 'hud_filter');
+            assert.strictEqual(fCmds2.length, 1, 'no duplicate hud_filter send once confirmed');
+            rn.close();
+        } finally {
+            net.createConnection = origConnNo;
+            try { fs.unlinkSync(stPathNo); fs.rmdirSync(tmpDirNo); } catch (e) {}
+        }
+        r.close();
     });
 
     console.log('\nAll ' + passed + ' tests passed.');

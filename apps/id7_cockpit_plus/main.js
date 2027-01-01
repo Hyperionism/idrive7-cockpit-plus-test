@@ -1051,7 +1051,7 @@ mgu.run({
             const mode = (rawMode === 'oem_nav_vision' || rawMode === 'yield_lanes') ? 'yield_route' : rawMode;
             const isMap = mode === 'map_projection';
             const isYield = mode === 'yield_route';
-            ['hudMapMode', 'hudMapSize', 'hudMapZoom', 'hudMapPureFilter', 'hudMapNavOverlay'].forEach((k) => {
+            ['hudMapMode', 'hudMapSize', 'hudMapZoom', 'hudMapAnchor', 'hudMapPureFilter', 'hudMapNavOverlay'].forEach((k) => {
                 ui.visible('SET_' + k.toUpperCase(), isMap);
             });
             ui.visible('SET_HUDMAPLAYOUT', isMap && settings.get('hudMapNavOverlay') !== false);
@@ -1904,14 +1904,32 @@ mgu.run({
             diagRecorder.stopExportServer();
             syncDiagRecordStatus(Date.now());
         }
+        let _cachedRuntimeVersions = null;
+        function readRuntimeVersions() {
+            if (_cachedRuntimeVersions) return _cachedRuntimeVersions;
+            const out = { app: (ctx.spec && ctx.spec.version) || '' };
+            try {
+                const pkgPath = require('path').join(__dirname, 'package.json');
+                if (fs.existsSync(pkgPath)) {
+                    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+                    if (pkg && pkg.version) out.app = String(pkg.version);
+                    if (pkg && pkg.dependencies && typeof pkg.dependencies === 'object') out.deps = pkg.dependencies;
+                }
+            } catch (e) { /* non-fatal */ }
+            _cachedRuntimeVersions = out;
+            return out;
+        }
+
         function exportLogs() {
             const now = Date.now();
             const cur = diagRecorder.getStatus(now).exportState;
             if (cur.busy) return;
             if (diagRecorder.active) diagRecorder.stop('manual', now);
             const m = computeModel(now);
+            const rtVers = readRuntimeVersions();
             const snap = {
-                version: (ctx.spec && ctx.spec.version) || '',
+                version: rtVers.app || (ctx.spec && ctx.spec.version) || '',
+                runtimeVersions: rtVers,
                 driverProfile: driverProfiles.getStatus(),
                 settings: settings.values,
                 summary: renderer.lastSummary || null,

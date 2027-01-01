@@ -88,6 +88,10 @@ function migrateLaneSettings(values, opts) {
             changed = true;
         }
     }
+    if (values.hudMapAnchor !== undefined && values.hudMapAnchor !== 'center' && values.hudMapAnchor !== 'road_bottom') {
+        values.hudMapAnchor = 'center';
+        changed = true;
+    }
     if (values.hudMapSize === 'large' || values.hudMapSize === 'wide' || values.hudMapSize === 'xlarge') {
         values.hudMapSize = 'standard';
         changed = true;

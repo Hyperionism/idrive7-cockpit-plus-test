@@ -1457,7 +1457,7 @@ CardBox detectGuidanceCard(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixel
             const int cardX0 = (int)(fw * (side == 1 ? 0.64f : 0.04f));
             const int cardX1 = (int)(fw * (side == 1 ? 0.96f : 0.36f));
             const int cardLum = regionMedLuma(cardX0, (int)(fh * 0.12f), cardX1, (int)(fh * 0.44f));
-            if (mapLum >= 170 && cardLum >= 170) {
+            if ((mapLum >= 170 && cardLum >= 170) || (mapLum <= 110 && cardLum <= 110)) {
                 bool horizSeam = false;
                 const int hy0 = std::max(8, (int)(fh * 0.485f));
                 const int hy1 = std::min((int)fh - 8, (int)(fh * 0.525f));
