@@ -92,6 +92,13 @@ function migrateLaneSettings(values, opts) {
         values.hudMapAnchor = 'center';
         changed = true;
     }
+    if (values.mapGpuRender !== undefined &&
+        values.mapGpuRender !== 'off' &&
+        values.mapGpuRender !== 'cluster' &&
+        values.mapGpuRender !== 'fusion') {
+        values.mapGpuRender = 'off';
+        changed = true;
+    }
     if (values.hudMapSize === 'large' || values.hudMapSize === 'wide' || values.hudMapSize === 'xlarge') {
         values.hudMapSize = 'standard';
         changed = true;

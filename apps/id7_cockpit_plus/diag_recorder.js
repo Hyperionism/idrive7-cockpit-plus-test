@@ -351,6 +351,7 @@ class DiagRecorder {
         this.procRoot = o.procRoot || '';
         this.getIpcDiag = typeof o.getIpcDiag === 'function' ? o.getIpcDiag : null;
         this.getMediaDiag = typeof o.getMediaDiag === 'function' ? o.getMediaDiag : null;
+        this.getSpeedDiag = typeof o.getSpeedDiag === 'function' ? o.getSpeedDiag : null;
         this.getRwDiag = typeof o.getRwDiag === 'function' ? o.getRwDiag : null;
         this.getMemComposition = typeof o.getMemComposition === 'function' ? o.getMemComposition : null;
         this._lastSampledRssMB = 0;
@@ -424,6 +425,9 @@ class DiagRecorder {
         this._slowWinLastEmitMs = 0;
         this._slowWinRing = [];
         const prior = this._inspectPriorTrace();
+        this._studioPaint = null;
+        this._hudLast = this._hudBaseline = this._hudSource = null;
+        this._gpuLast = this._gpuBaseline = this._gpuSource = null;
         this.session = require('crypto').randomBytes(8).toString('hex');
         if (prior.recovered) {
             this._recoveredFromCrash = true;
@@ -543,6 +547,8 @@ class DiagRecorder {
             : Math.max(0, Math.round((now - this.startedAt) / 1000));
         this.recordEvent('rec_stop', {
             reason: stopReason,
+            hudLast: this._hudLast || undefined,
+            gpuLast: this._gpuLast || undefined,
             events: this.eventsWritten,
             frames: this.framesWritten,
             recovered: Boolean(this._recoveredFromCrash),
@@ -946,6 +952,7 @@ class DiagRecorder {
         const optNum = (v) => (typeof v === 'number' && isFinite(v) && v >= 0 ? Math.round(v) : null);
         const modelMs = optNum(phases.modelMs);
         const renderMs = optNum(phases.renderMs);
+        const studioMs = optNum(phases.studioMs);
         const menuMs = optNum(phases.menuMs);
         const settingsWriteMs = optNum(phases.settingsWriteMs);
         const rwMs = optNum(phases.rwMs);
@@ -955,7 +962,7 @@ class DiagRecorder {
         const ipcMs = optNum(phases.ipcMs);
         const diagMs = optNum(phases.diagMs);
         const sumParts =
-            (modelMs || 0) + (menuMs || 0) + (settingsWriteMs || 0) +
+            (modelMs || 0) + (studioMs || 0) + (menuMs || 0) + (settingsWriteMs || 0) +
             (rwMs || 0) + (hudMs || 0) + (clusterMs || 0) +
             (coverMs || 0) + (ipcMs || 0) + (diagMs || 0);
         const otherMs = typeof phases.otherMs === 'number' && isFinite(phases.otherMs)
@@ -969,6 +976,7 @@ class DiagRecorder {
             layer: typeof phases.layer === 'string' ? phases.layer : '',
             modelMs,
             renderMs,
+            studioMs,
             menuMs,
             settingsWriteMs,
             rwMs,
@@ -1441,6 +1449,86 @@ class DiagRecorder {
         }
     }
 
+    // Painting is scheduled with setImmediate outside the synchronous UI tick.
+    noteStudioPaint(ms) {
+        if (!this.active || ms < 0) return;
+        const w = this._studioPaint || (this._studioPaint = { calls: 0, totalMs: 0, maxMs: 0 });
+        w.calls++;
+        w.totalMs += ms;
+        w.maxMs = Math.max(w.maxMs, ms);
+    }
+
+    // WOC counters belong to each feed. Never difference across a feed
+    // restart, a missing status read, or a single/dual transition.
+    _trackHud(st, now) {
+        if (this._hudSource === st) return;
+        this._hudSource = st;
+        if (!st || st.hud !== 1) {
+            this._hudBaseline = null;
+            return;
+        }
+        const counts = [st.hudRoiSubmits, st.hudRoiSent, st.hudRoiDrops, st.hudRoiFallback];
+        const prev = this._hudLast;
+        const valid = counts.every(n => Number.isSafeInteger(n) && n >= 0);
+        if (!valid || !prev || !prev.counts || prev.cluster !== st.cluster ||
+            counts.some((n, i) => n < prev.counts[i])) this._hudBaseline = null;
+        this._hudLast = {
+            ts: now, cluster: st.cluster, state: st.hudState, filter: st.hudFilter,
+            w: st.hudW, h: st.hudH, dx: st.hudX, dy: st.hudY, zoom: st.hudZoom,
+            anchor: st.hudAnchor, counts: valid ? counts : null,
+        };
+    }
+
+    _hudPerf() {
+        const st = this._hudSource;
+        if (!st || st.hud !== 1) return undefined;
+        const h = this._hudLast;
+        const prev = this._hudBaseline;
+        this._hudBaseline = h.counts ? h : null;
+        if (!prev || h.ts <= prev.ts) return h;
+        return Object.assign({}, h, {
+            elapsedMs: h.ts - prev.ts,
+            delta: h.counts.map((n, i) => n - prev.counts[i]),
+        });
+    }
+
+    _trackGpu(st, now) {
+        if (this._gpuSource === st) return;
+        this._gpuSource = st;
+        if (!st || st.cockpitGpu === null || st.cockpitGpu === undefined) {
+            this._gpuBaseline = null;
+            return;
+        }
+        const frames = [st.gpuFrames, st.cpuFrames];
+        const prev = this._gpuLast;
+        const valid = frames.every((n) => Number.isSafeInteger(n) && n >= 0);
+        if (!valid || !prev || !prev.frames || prev.mode !== st.cockpitGpu ||
+            prev.cluster !== st.cluster || prev.hud !== st.hud ||
+            frames.some((n, i) => n < prev.frames[i])) {
+            this._gpuBaseline = null;
+        }
+        this._gpuLast = {
+            ts: now, mode: st.cockpitGpu, active: st.gpuActive, failed: st.gpuFailed,
+            reason: st.gpuReason || '', copyMode: st.copyMode || '',
+            decodeW: st.decodeW, decodeH: st.decodeH,
+            cluster: st.cluster, hud: st.hud, frames: valid ? frames : null,
+        };
+    }
+
+    _gpuPerf() {
+        const st = this._gpuSource;
+        if (!st || st.cockpitGpu === null || st.cockpitGpu === undefined) return undefined;
+        const h = this._gpuLast;
+        if (!h) return undefined;
+        const prev = this._gpuBaseline;
+        this._gpuBaseline = h.frames ? h : null;
+        if (!prev || h.ts <= prev.ts) return h;
+        return Object.assign({}, h, {
+            elapsedMs: h.ts - prev.ts,
+            delta: h.frames.map((n, i) => n - prev.frames[i]),
+        });
+    }
+
     tick(model, sum, nowMs) {
         const now = typeof nowMs === 'number' ? nowMs : Date.now();
         if (!this.active) return;
@@ -1455,6 +1543,8 @@ class DiagRecorder {
 
         const t = (model && model.telemetry) || {};
         const hn = t.hudNav || {};
+        this._trackHud(sum && sum.wazeStatus, now);
+        this._trackGpu(sum && sum.wazeStatus, now);
         this._lastModelFlags = {
             navActive: Boolean(hn.routeActive),
             mediaActive: Boolean(t.media && t.media.playing),
@@ -1474,6 +1564,11 @@ class DiagRecorder {
                         bcDiag: rows.slice(prev + 1),
                     });
                 }
+                perf.data.hudRoi = this._hudPerf();
+                perf.data.gpuFusion = this._gpuPerf();
+                if (this._studioPaint) perf.data.studioPaint = this._studioPaint;
+                this._studioPaint = null;
+                if (this.getSpeedDiag) perf.data.speedUpdates = this.getSpeedDiag();
                 perf.data.uploadKB = sum && sum.uploadKB;
                 perf.data.layerKB = sum && sum.layerKB;
                 perf.data.marquee = sum && sum.marqueeStats;
@@ -1506,6 +1601,11 @@ class DiagRecorder {
         const navSig = [
             fes, hud.clusterPauseReason, hud.mLayoutMode, hud.panelAllowed, hud.mPanelYield, hud.rwBackground,
             hud.hudJunctionMode, hud.hudNavMode, hud.coverRejected,
+            hud.showClusterSpeed, hud.speedGpuText, hud.userMapMode,
+            hud.wazeStatus && hud.wazeStatus.hud, hud.wazeStatus && hud.wazeStatus.cluster,
+            hud.wazeStatus && hud.wazeStatus.cockpitGpu, hud.wazeStatus && hud.wazeStatus.gpuActive,
+            hud.wazeStatus && hud.wazeStatus.gpuFailed, hud.wazeStatus && hud.wazeStatus.gpuReason,
+            hud.wazeStatus && hud.wazeStatus.copyMode,
             hudSlots, hud.hudLayoutProfile, hud.hudYieldReason, hud.hudLaneSource, hudJunction,
             hud.showHudMain, hud.showOwnHudNav, hud.turnCardReason, hud.mapHeld, hud.mapSlotLocked,
             hud.hostingState, hud.wazeStatus && hud.wazeStatus.state, hud.independentPanel, cv.capture,
@@ -1536,6 +1636,13 @@ class DiagRecorder {
                 turnM: typeof hn.turnDistMeters === 'number' ? hn.turnDistMeters : null,
                 jTrig: Boolean(hn.junctionTrigger),
                 hasLanes: Boolean(hn.hasLanes),
+                hudFeed: hud.wazeStatus && hud.wazeStatus.hud, clusterFeed: hud.wazeStatus && hud.wazeStatus.cluster,
+                gpuMode: hud.wazeStatus ? hud.wazeStatus.cockpitGpu : null,
+                gpuActive: hud.wazeStatus ? hud.wazeStatus.gpuActive : null,
+                gpuFailed: hud.wazeStatus ? hud.wazeStatus.gpuFailed : null,
+                gpuReason: hud.wazeStatus ? (hud.wazeStatus.gpuReason || '') : '',
+                copyMode: hud.wazeStatus ? (hud.wazeStatus.copyMode || '') : '',
+                speedVisible: !!hud.showClusterSpeed, speedGpu: !!hud.speedGpuText, mapMode: hud.userMapMode,
                 hudSlots, mediaSourceChanged, hudJunction,
                 hudNavMode:hud.hudNavMode, hudLaneRect:hud.hudLaneRect,
                 junctionMode:hud.hudJunctionMode, cidCandidate:!!(cv.junction && cv.junction.active),

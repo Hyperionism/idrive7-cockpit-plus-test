@@ -449,6 +449,7 @@ function createBackgroundRuntime(bg) {
         dataDir,
         appVersion: (bg && bg.spec && bg.spec.version) || '',
         getIpcDiag: () => renderer.getIpcDiag(),
+        getSpeedDiag: () => speed.take(),
         getRwDiag: () => (renderer.lastSummary && renderer.lastSummary.rwDiag) ? renderer.lastSummary.rwDiag : null,
         getMemComposition: () => {
             const rc = typeof renderer.getMemComposition === 'function' ? renderer.getMemComposition() : null;
@@ -642,6 +643,7 @@ function isStationaryForDemo(tel) {
             }
             const cockpitMenuForeground = Object.keys(visiblePages).some((k) => k !== 'HUD_CALIB' && visiblePages[k]);
             if (sleeping) {
+                speed.reset();
                 const ph = visionClient.getPhoneCalibrationStatus(now);
                 if (ph && (ph.active || ph.pending)) visionClient.stopPhoneCalibration();
                 if (diagRecorder.active) diagRecorder.stop('vehicle_sleep', now);
@@ -742,6 +744,7 @@ function isStationaryForDemo(tel) {
             const beforeRenderMs = recSlow ? Date.now() : 0;
             renderer.render(model, settings.values, now);
             const afterRenderMs = recSlow ? Date.now() : 0;
+            if (!model.telemetry.carLocked) checkMemory(now);
             try { diagRecorder.tick(model, renderer.lastSummary, now); } catch (e) { /* non-fatal */ }
             const afterDiagMs = recSlow ? Date.now() : 0;
             const animating = Boolean(
@@ -769,6 +772,7 @@ function isStationaryForDemo(tel) {
                         layer: (rp && rp.rwTargetLayer) || '',
                         modelMs: Math.max(0, afterModelMs - winStartMs),
                         renderMs,
+                        studioMs: Math.max(0, beforeRenderMs - afterModelMs),
                         menuMs: Math.max(0, winEndMs - afterDiagMs),
                         settingsWriteMs: null,
                         rwMs,
@@ -785,11 +789,11 @@ function isStationaryForDemo(tel) {
         cleanup() {
             activeUi = null;
             clearInterval(timer);
+            if (settingsFrame) clearImmediate(settingsFrame);
             clearTimeout(cjkWarmupTimer);
-            if (speedFastTimer) {
-                clearTimeout(speedFastTimer);
-                speedFastTimer = null;
-            }
+            speed.reset();
+            hub.onSpeedChange = hub.onSpeedSample = renderer.onRegularSpeed = null;
+            if (trimGcTimer) clearTimeout(trimGcTimer);
             if (mediaFastTimer) {
                 clearTimeout(mediaFastTimer);
                 mediaFastTimer = null;
@@ -833,6 +837,23 @@ function isStationaryForDemo(tel) {
         }
     }
 
+    // Soft threshold below the 180 MiB budget. Keep visible, queued and
+    // recently hidden content intact, without requesting a stop-the-world GC.
+    let nextMemoryCheck = 0;
+    function checkMemory(now) {
+        if (now < nextMemoryCheck && nextMemoryCheck - now <= 30000) return;
+        nextMemoryCheck = now + 5000;
+        const rss = process.memoryUsage().rss;
+        if (rss < 165 * 1048576) return;
+        nextMemoryCheck = now + 30000;
+        const layers = renderer.trimIdleLayers(now);
+        const covers = hub.mediaTracker ? hub.mediaTracker.shedInactiveCaches() : 0;
+        const glyphs = trimGlyphCache(1024 * 1024);
+        if (diagRecorder.active) diagRecorder.recordEvent('idle_trim', {
+            rssMB: Math.round(rss / 1048576), layers, covers, glyphs,
+        }, now);
+    }
+
     let lastTrimGcMs = 0;
     let trimGcTimer = null;
     function maybeTrimMemory(nowMs) {
@@ -842,7 +863,8 @@ function isStationaryForDemo(tel) {
         trimGcTimer = setTimeout(() => {
             trimGcTimer = null;
             try {
-                if (process.memoryUsage().rss >= 150 * 1048576) {
+                if (!hub.live.carLocked && !hub.live.huPowerOff && hub.live.speedKmh === 0 &&
+                    process.memoryUsage().rss >= 150 * 1048576) {
                     lastTrimGcMs = Date.now();
                     global.gc();
                 }
@@ -870,32 +892,20 @@ function isStationaryForDemo(tel) {
         }
     }
 
-    let lastSpeedFastAt = 0;
-    let speedFastTimer = null;
-    let pendingSpeedKmh = null;
-    const flushSpeedFast = () => {
-        speedFastTimer = null;
-        if (pendingSpeedKmh === null) return;
-        const spd = pendingSpeedKmh;
-        pendingSpeedKmh = null;
-        lastSpeedFastAt = Date.now();
-        try {
-            if (settings.get('enabled') !== false && typeof renderer.renderSpeedFast === 'function') {
-                renderer.renderSpeedFast(spd, hub.resolvedUnits(), settings.values, lastSpeedFastAt);
-            }
-        } catch (e) { log.warn('speed fast: ' + (e.message || e)); }
-    };
-    hub.onSpeedChange = (val, nowMs) => {
+    const speed = require('./speed_updates')((value) => {
+        if (hub.live.carLocked || hub.live.huPowerOff || settings.get('enabled') === false) return false;
+        try { return renderer.renderSpeedFast(value, hub.resolvedUnits(), settings.values); }
+        catch (e) { log.warn('speed fast: ' + (e.message || e)); return false; }
+    }, () => diagRecorder.active ? diagRecorder.session : null);
+    renderer.onRegularSpeed = speed.regular;
+    hub.onSpeedSample = speed.sample;
+    hub.onSpeedChange = (val) => {
         if (val !== 0) renderer.clearStudio();
-        pendingSpeedKmh = val;
-        const now = typeof nowMs === 'number' ? nowMs : Date.now();
-        const elapsed = now - lastSpeedFastAt;
-        if (elapsed >= 33 && !speedFastTimer) {
-            flushSpeedFast();
-        } else if (!speedFastTimer) {
-            speedFastTimer = setTimeout(flushSpeedFast, Math.max(5, 33 - elapsed));
-            if (speedFastTimer && typeof speedFastTimer.unref === 'function') speedFastTimer.unref();
+        if (hub.live.carLocked || hub.live.huPowerOff || !renderer.lastSummary || !renderer.lastSummary.showClusterSpeed) {
+            speed.reset();
+            return;
         }
+        speed.change(val);
     };
 
     let mediaFastTimer = null;
@@ -979,6 +989,14 @@ function isStationaryForDemo(tel) {
     renderer.connect();
     hub.syncDemand(settings.values, { diagVisible: false });
 
+    // One knob action may update several settings. Render their final values
+    // together, yielding to speed input before doing any expensive drawing.
+    let settingsFrame = null;
+    function applySettingsFrame() {
+        settingsFrame = null;
+        // The deferred callback runs outside Settings.set's listener guard.
+        try { state.tick(Date.now(), true); } catch (e) { log.warn('settings tick: ' + (e.message || e)); }
+    }
     settings.onChange((key) => {
         if (key === 'bcLastPage') return;
         setLanguage(settings.get('uiLanguage') || 'auto');
@@ -991,7 +1009,13 @@ function isStationaryForDemo(tel) {
             hub.pollNow().then(() => state.tick(Date.now(), true)).catch(() => {});
         }
         prevEnabled = nowEnabled;
-        state.tick(Date.now(), true);
+        if (key === 'enabled') {
+            if (!nowEnabled) speed.reset();
+            if (settingsFrame) clearImmediate(settingsFrame);
+            applySettingsFrame();
+        } else if (!settingsFrame) {
+            settingsFrame = setImmediate(applySettingsFrame);
+        }
     });
     if (bg && typeof bg.onSystemLanguageChange === 'function') {
         bg.onSystemLanguageChange(() => {
@@ -1072,10 +1096,7 @@ mgu.run({
             }
             driverProfiles.onSettingChanged(key, value);
             if (key==='hudNavMode' || key==='hudMapNavOverlay') syncHudControls();
-            if (key === 'uiLanguage') {
-                syncUiLanguage(true);
-                tick(Date.now(), true);
-            }
+            if (key === 'uiLanguage') syncUiLanguage(true);
         });
         runtime.setOnProfileApplied(() => {
             syncHudControls();
@@ -1527,6 +1548,7 @@ mgu.run({
             targets: POS_TARGETS, nudge: nudgeSelectedPos, reset: resetSelectedPos,
             preset: presetTurnCard,
             recording: () => diagRecorder.getStatus(Date.now()),
+            notePaint(ms) { diagRecorder.noteStudioPaint(ms); },
             record: toggleRecording, read: readSensors, details: openDiagnostics,
             alerts: openAlerts,
             classicMenu() { ui.open('MAIN'); },
@@ -1639,9 +1661,9 @@ mgu.run({
                 try { ui.text('STATUS', asciiOnly(statusLine)); } catch (e) { /* optional bench hook */ }
             }
 
-            if (alertsVisible || forceUi) syncAlertPreviewStatus(model);
-            if (layoutPosVisible || forceUi) syncLayoutPosStatus();
-            if (runtime.clusterMenuShown || forceUi) {
+            if (alertsVisible) syncAlertPreviewStatus(model);
+            if (layoutPosVisible) syncLayoutPosStatus();
+            if (runtime.clusterMenuShown) {
                 const mode = renderer.wazeStatus && renderer.wazeStatus.turnCard;
                 const active = mode === 'top' || mode === 'bottom';
                 const detail = active && settings.get('clusterTurnCard') !== false ?
@@ -1655,11 +1677,11 @@ mgu.run({
                 try { syncHudCalibStatus(model, now); } catch (e) { /* ignore */ }
             }
 
-            if ((mainVisible || forceUi) && (forceUi || now - lastMainUpdate >= 1000)) {
+            if (mainVisible && (forceUi || now - lastMainUpdate >= 1000)) {
                 lastMainUpdate = now;
                 try { updateMainSummary(model); } catch (e) { log.warn('main summary: ' + (e.message || e)); }
             }
-            if ((diagVisible || forceUi) && (forceUi || now - lastDiagUpdate >= 240)) {
+            if (diagVisible && (forceUi || now - lastDiagUpdate >= 240)) {
                 lastDiagUpdate = now;
                 try {
                     updateDiagRows(model);
@@ -1909,11 +1931,16 @@ mgu.run({
             if (_cachedRuntimeVersions) return _cachedRuntimeVersions;
             const out = { app: (ctx.spec && ctx.spec.version) || '' };
             const pathMod = require('path');
-            const readJsonSafe = (p) => {
+            out.probes = {};
+            const readJsonSafe = (p, probe) => {
                 try {
-                    if (fs.existsSync(p)) return JSON.parse(fs.readFileSync(p, 'utf8'));
-                } catch (e) { /* non-fatal */ }
-                return null;
+                    const obj = JSON.parse(fs.readFileSync(p, 'utf8'));
+                    if (probe) out.probes[probe] = 'read';
+                    return obj;
+                } catch (e) {
+                    if (probe) out.probes[probe] = e instanceof SyntaxError ? 'invalid_json' : (e.code || 'unavailable');
+                    return null;
+                }
             };
             const appJson = readJsonSafe(pathMod.join(__dirname, 'app.json'));
             if (appJson && appJson.version) out.app = String(appJson.version);
@@ -1926,7 +1953,7 @@ mgu.run({
                 out.declaredDeps = pkg.dependencies;
             }
             const installed = {};
-            const reg = readJsonSafe('/var/opt/mgu-deploy/installed.json');
+            const reg = readJsonSafe('/var/opt/mgu-deploy/installed.json', 'registry');
             if (reg && typeof reg === 'object') {
                 const list = Array.isArray(reg) ? reg : (Array.isArray(reg.components) ? reg.components : null);
                 if (list) {
@@ -1948,7 +1975,7 @@ mgu.run({
             for (let i = 0; i < compIds.length; i++) {
                 const cid = compIds[i];
                 if (installed[cid]) continue;
-                const cj = readJsonSafe('/opt/mgu-deploy/components/' + cid + '/component.json');
+                const cj = readJsonSafe('/opt/mgu-deploy/components/' + cid + '/component.json', cid);
                 if (cj && cj.version) installed[cid] = String(cj.version);
             }
             const wazeApp = readJsonSafe('/var/data/oap/apps/robertn_waze_cluster/app.json')
@@ -2006,7 +2033,6 @@ mgu.run({
             } else if (name === 'LAYOUT_POS') {
                 layoutPosVisible = shown;
                 tick(Date.now(), true);
-                if (shown) syncLayoutPosStatus();
             } else if (name === 'HUD_CALIB') {
                 hudCalibVisible = shown;
                 if (shown) {
@@ -2024,7 +2050,6 @@ mgu.run({
                 if (shown) {
                     const now = Date.now();
                     tick(now, true);
-                    syncDiagRecordStatus(now);
                     const st = diagRecorder.getStatus(now).exportState;
                     if (st && st.active && st.qrPng && typeof ui.image === 'function') {
                         ui.image('DIAG_LOG_QR', st.qrPng);

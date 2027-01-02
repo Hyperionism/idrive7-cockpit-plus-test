@@ -821,10 +821,11 @@ function computeChargingState(raw, ctx, nowMs) {
     const hvKw = typeof c.hvKw === 'number' && isFinite(c.hvKw) ? c.hvKw : null;
     const soc = typeof c.soc === 'number' && isFinite(c.soc) ? c.soc : null;
     const stage = c.stage || null;
+    const driveReady = c.driveReady === true;
     const localOffsetMin = (typeof c.localOffsetMin === 'number' && isFinite(c.localOffsetMin)) ? c.localOffsetMin : null;
 
     const notStationary = (speedKmh !== null && speedKmh >= 1.5) || stage === 'D' || stage === 'R';
-    if (notStationary) {
+    if (notStationary || driveReady) {
         r._shorePowerSince = 0;
         r._sessionKwh = 0;
         r._lastIntMs = 0;
@@ -839,7 +840,7 @@ function computeChargingState(raw, ctx, nowMs) {
             phases: null,
             preconActive: false,
             addedKwh: null,
-            source: 'driving',
+            source: notStationary ? 'driving' : 'drive_ready',
             chargeKw: null,
             maxAmps: null,
             targetSoc: typeof r.targetSoc === 'number' ? r.targetSoc : 100,
@@ -849,9 +850,17 @@ function computeChargingState(raw, ctx, nowMs) {
         };
     }
 
+    // Only physical cable/lock signals prove plug-in. `chargingTypeImmediate` (`chargeMethod`) is a persisted
+    // user preference (immediate vs time-slot) on many BMWs and remains non-zero while unplugged.
+    // Explicit AC+DC unplugged (`wirePlugged === false && dcPlugged === false`) always overrides a stale cached
+    // `plugLocked === true` from a prior charging session; `plugLocked` only acts as fallback when cable fields
+    // are absent or partial.
     let plugConnected = null;
-    if (r.wirePlugged === true || r.dcPlugged === true || r.plugLocked === true ||
-        (typeof r.chargeMethod === 'number' && r.chargeMethod > 0 && r.chargeMethod < 200)) {
+    if (r.wirePlugged === true || r.dcPlugged === true) {
+        plugConnected = true;
+    } else if (r.wirePlugged === false && r.dcPlugged === false) {
+        plugConnected = false;
+    } else if (r.plugLocked === true) {
         plugConnected = true;
     } else if (r.wirePlugged === false && r.dcPlugged !== true) {
         plugConnected = false;
@@ -880,6 +889,8 @@ function computeChargingState(raw, ctx, nowMs) {
     const lsc = r.lscStatus || null; // 'active' | 'init' | 'paused' | 'done' | 'error' | 'none'
     const isLscActive = lsc === 'active' || lsc === 'init';
     const isLscStopped = lsc === 'done' || lsc === 'none' || lsc === 'error';
+    const lscEndedByUnplug = r.lscEndReason === 3 || r.lscEndReason === 'LADESTECKER_ABGEZOGEN' ||
+        r.lscBasis === 4 || r.lscBasis === 'LADEN_BEENDET';
 
     let remainMin = (typeof r.residualMin === 'number' && isFinite(r.residualMin) && r.residualMin > 0 && r.residualMin <= 2880)
         ? Math.round(r.residualMin)
@@ -889,8 +900,15 @@ function computeChargingState(raw, ctx, nowMs) {
     const hasClock = typeof r.endHour === 'number' && r.endHour >= 0 && r.endHour <= 23 &&
         typeof r.endMin === 'number' && r.endMin >= 0 && r.endMin <= 59;
 
+    // `lastStateCallCharging` is a historical telematics snapshot ("Last State Call").
+    // Never let a stale LSC active/preconditioning cache override an unplugged cable (`plugConnected === false`),
+    // and when cable status is absent (`plugConnected === null`), require real shore-power draw (`hvKw <= -0.3`).
+    const lscAllowed = Boolean(
+        isLscActive && !lscEndedByUnplug &&
+        (plugConnected === true || (plugConnected === null && hvKw !== null && hvKw <= -0.3))
+    );
     const active = Boolean(
-        isLscActive ||
+        lscAllowed ||
         shorePowerActive ||
         (plugConnected === true && !isLscStopped && ((hvKw !== null && hvKw <= -0.3) || remainMin > 0 || hasClock))
     );
@@ -989,7 +1007,7 @@ function computeChargingState(raw, ctx, nowMs) {
         plugConnected: plugConnected === true || shorePowerActive,
         plugLocked: Boolean(r.plugLocked),
         phases: (typeof r.phases === 'number' && r.phases >= 1 && r.phases <= 3) ? r.phases : null,
-        preconActive: Boolean(r.preconActive),
+        preconActive: Boolean(active && r.preconActive),
         addedKwh,
         source,
         chargeKw,
@@ -1120,7 +1138,9 @@ function decodeResetLogicData(v, fallbackUnits, opts) {
     const fbFuelEnum = fb.fuelEffUnit === 'mpg_us' ? 3 : (fb.fuelEffUnit === 'mpg_uk' ? 2 : (fb.fuelEffUnit === 'km_l' ? 4 : 1));
     const fbEvKind = fb.evEffUnit || 'mi_kwh';
 
-    const list = Array.isArray(v.bcData3) ? v.bcData3 : (Array.isArray(v.bcData) ? v.bcData : null);
+    const list = Array.isArray(v.bcData3) ? v.bcData3
+        : (Array.isArray(v.bcData) ? v.bcData
+            : (v.bcData && typeof v.bcData === 'object' ? [v.bcData] : null));
     if (list && list.length > 0) {
         const unitsObj = (v.bcUnits && typeof v.bcUnits === 'object') ? v.bcUnits : {};
         const fuelUnitRaw = unitsObj.averageConsumptionCombustion !== undefined
@@ -2014,6 +2034,56 @@ function decodeHuPowerOff(v) {
     return st ? st.off : null;
 }
 
+function decodeConsumptionHistoryCounter(raw, isMiles, isFactory, wayPassedKm) {
+    let n = null;
+    if (typeof raw === 'number' && isFinite(raw)) {
+        n = raw;
+    } else if (raw && typeof raw === 'object') {
+        const cand = raw.counterDistance !== undefined ? raw.counterDistance
+            : (raw.counterDistanceEDrive !== undefined ? raw.counterDistanceEDrive
+                : (raw.counterDistanceCoasting !== undefined ? raw.counterDistanceCoasting : raw.value));
+        if (typeof cand === 'number' && isFinite(cand)) n = cand;
+    }
+    if (n === null || n < 0 || n >= 0xFFFFF0) return null;
+    if (!isFactory && n >= 65530 && n <= 65535) return null;
+    const unitMul = isMiles ? 1.609344 : 1.0;
+    let scale = 0.1;
+    // Cross-check against whole-km KombiIF wayPassed if firmware ever reports integer km instead of 0.1 km.
+    if (typeof wayPassedKm === 'number' && isFinite(wayPassedKm) && wayPassedKm >= 5 && n >= 2) {
+        const asTenth = n * 0.1 * unitMul;
+        const asWhole = n * unitMul;
+        if (Math.abs(asWhole - wayPassedKm) <= 1.5 && Math.abs(asTenth - wayPassedKm) > 3.0) {
+            scale = 1.0;
+        }
+    }
+    return { km: n * scale * unitMul, raw: n, scale };
+}
+
+function decodeVehicleDriveReady(v) {
+    if (!v || typeof v !== 'object') return null;
+    const rawCond = v.statusConditionVehicle;
+    if (typeof rawCond === 'number' && isFinite(rawCond)) {
+        if (rawCond === 8 || rawCond === 10) return true; // FAHRBEREITSCHAFT_HERSTELLEN / FAHREN
+        if ((rawCond >= 1 && rawCond <= 7) || rawCond === 12) return false;
+        return null;
+    }
+    if (typeof rawCond === 'string' && rawCond.trim()) {
+        const u = rawCond.trim().toUpperCase();
+        if (u === 'FAHREN' || u === 'FAHRBEREITSCHAFT_HERSTELLEN') return true;
+        if (/^PARKEN|^STANDFUNKTION|^WOHNEN$|^PRUEFEN|^FAHRBEREITSCHAFT_BEENDEN$/.test(u)) return false;
+        return null;
+    }
+    const p = v.controlBasePartialNetworks;
+    if (p === 8 || p === 10) return true;
+    if ((typeof p === 'number' && isFinite(p) && ((p >= 0 && p <= 7) || p === 12))) return false;
+    if (typeof p === 'string' && p.trim()) {
+        const pu = p.trim().toUpperCase();
+        if (pu === 'KOM_FAHREN' || pu === 'KOM_FAHRBEREITSCHAFT_HERSTELLEN') return true;
+        if (/^KEINE_KOMMUNIKATION$|^KOM_PARK|^KOM_STANDFUNKTION|^KOM_WOHNEN$|^KOM_PRUEFEN|^KOM_FAHRBEREITSCHAFT_BEENDEN$/.test(pu)) return false;
+    }
+    return null;
+}
+
 function decodeVehicleLocked(v, prevLocked, rpmNow) {
     if (!v || typeof v !== 'object') return null;
     const rawCond = v.statusConditionVehicle;
@@ -2181,6 +2251,7 @@ class SignalHub {
                     const g = this.guess.feed(this.live.rpm, val);
                     if (g !== null) this.live.guessedGear = g;
                     else if (val < 3) this.live.guessedGear = undefined;
+                    if (this.onSpeedSample) this.onSpeedSample(prevSpd !== val);
                     if (typeof this.onSpeedChange === 'function' && prevSpd !== val) {
                         try { this.onSpeedChange(val, Date.now()); } catch (e) { /* ignore speed listener errors */ }
                     }
@@ -2389,10 +2460,13 @@ class SignalHub {
             delete this.live.gear;
         };
         const onVehicleCondition = (v) => {
+            const dr = decodeVehicleDriveReady(v);
+            if (dr !== null) this.live.driveReady = dr;
             const locked = decodeVehicleLocked(v, this.live.carLocked, this.live.rpm || 0);
             if (locked === null) return;
             const wasLocked = Boolean(this.live.carLocked);
             this.live.carLocked = locked;
+            if (locked) this.live.driveReady = false;
             this.navTracker.setVehicleSleeping(locked || this.live.huPowerOff);
             if (!wasLocked && locked) revokePowertrainValidityOnSleep();
             if (wasLocked && !locked && !this.live.huPowerOff) {
@@ -2512,6 +2586,8 @@ class SignalHub {
             const pr = v.statusPreConditioningReleaseAct;
             if (pr === 1 || pr === 'VOKO_AKTIV') c.preconActive = true;
             else if (pr === 0 || pr === 'VOKO_NICHT_AKTIV') c.preconActive = false;
+            if (v.basisLastStateCall !== undefined) c.lscBasis = v.basisLastStateCall;
+            if (v.reasonChargingEnd !== undefined) c.lscEndReason = v.reasonChargingEnd;
             if (typeof v.predictionChargingDuration === 'number' && v.predictionChargingDuration > 0 && v.predictionChargingDuration < 65000) {
                 c.predDurMin = v.predictionChargingDuration;
             }
@@ -3168,36 +3244,94 @@ class SignalHub {
             bcDataAll: (v) => receiveResetLogic('rl1', v),
             averageConsumption: (v) => receiveResetLogic('rl1', v),
         });
-        this._setDynSub('consumptionHistory3', wantConsumption, 'de.bmw.infotainment.ConsumptionHistory3', '1', {
+        const ensureChSlot = (tag) => {
+            if (!this._chStore) this._chStore = { ch3: {}, ch2: {} };
+            return this._chStore[tag] || (this._chStore[tag] = {});
+        };
+        const recomputeChAuthority = (sourceTag, nowTs) => {
+            const st = this._chStore || {};
+            const s3 = st.ch3;
+            const s2 = st.ch2;
+            const authTag = (s3 && s3.resetCode !== undefined) ? 'ch3'
+                : ((s2 && s2.resetCode !== undefined) ? 'ch2' : null);
+            const authSlot = authTag ? st[authTag] : null;
+            this.live.ch3ResetOption = authSlot ? authSlot.resetCode : undefined;
+            if (!sourceTag || sourceTag !== authTag || !authSlot) return;
+            const meta = decodeResetOption(authSlot.resetCode);
+            if (!meta) return;
+            if (this._rlStore) {
+                this._reconcileResetLogic(nowTs);
+            } else {
+                if (meta.id !== this.live.bcResetOption) {
+                    delete this.live.bcEdriveKm;
+                    delete this.live.bcTripDistKm;
+                    delete this.live.bcCoastingKm;
+                    delete this.live.rlAvgSpeedKmh;
+                    delete this.live.rlTripMinutes;
+                    delete this.live.rlAvgFuelL100;
+                    delete this.live.rlAvgEvKmPerKwh;
+                    this._rlEvSrc = null;
+                }
+                this.live.bcResetOption = meta.id;
+                this.live.bcResetLabel = meta.label;
+                this.live.rlSelectionConfirmed = false;
+                this.live.rlPeriod = meta.id;
+                this.live.bcRawDiag = authTag.toUpperCase() + ' opt=' + meta.code;
+                this._syncBcEvFieldsOnly(nowTs);
+            }
+        };
+        const makeChHandlers = (tag) => ({
             resetOption: (v) => {
                 const raw = (v && typeof v === 'object') ? (v.resetOption !== undefined ? v.resetOption : v.value) : v;
                 const meta = decodeResetOption(raw);
                 if (!meta) return;
-                this.live.ch3ResetOption = meta.code;
                 const nowTs = Date.now();
-                if (this._rlStore) {
-                    this._reconcileResetLogic(nowTs);
-                } else {
-                    if (meta.id !== this.live.bcResetOption) {
-                        delete this.live.bcEdriveKm;
-                        delete this.live.bcTripDistKm;
-                        delete this.live.bcCoastingKm;
-                        delete this.live.rlAvgSpeedKmh;
-                        delete this.live.rlTripMinutes;
-                        delete this.live.rlAvgFuelL100;
-                        delete this.live.rlAvgEvKmPerKwh;
-                        this._rlEvSrc = null;
-                    }
-                    this.live.bcResetOption = meta.id;
-                    this.live.bcResetLabel = meta.label;
-                    this.live.rlSelectionConfirmed = false;
-                    this.live.rlPeriod = meta.id;
-                    this.live.bcRawDiag = 'CH3 opt=' + meta.code;
-                    this._syncBcEvFieldsOnly(nowTs);
+                const slot = ensureChSlot(tag);
+                if (slot.resetId && slot.resetId !== meta.id) {
+                    delete slot.rawDist;
+                    delete slot.rawEdrive;
+                    delete slot.rawCoast;
+                    slot.resetChangedMs = nowTs;
                 }
+                slot.resetId = meta.id;
+                slot.resetCode = meta.code;
+                slot.atMs = nowTs;
+                recomputeChAuthority(tag, nowTs);
                 markReal();
             },
-        }, () => { this.live.ch3ResetOption = undefined; });
+            counterDistance: (v) => {
+                const slot = ensureChSlot(tag);
+                slot.rawDist = v;
+                slot.atMs = Date.now();
+                markReal();
+            },
+            counterDistanceEDrive: (v) => {
+                const slot = ensureChSlot(tag);
+                slot.rawEdrive = v;
+                slot.atMs = Date.now();
+                markReal();
+            },
+            counterDistanceCoasting: (v) => {
+                const slot = ensureChSlot(tag);
+                slot.rawCoast = v;
+                slot.atMs = Date.now();
+                markReal();
+            },
+            unitDistance: (v) => {
+                const slot = ensureChSlot(tag);
+                slot.unitRaw = (v && typeof v === 'object') ? (v.unitDistance !== undefined ? v.unitDistance : v.value) : v;
+                slot.atMs = Date.now();
+                markReal();
+            },
+        });
+        this._setDynSub('consumptionHistory3', wantConsumption, 'de.bmw.infotainment.ConsumptionHistory3', '1',
+            makeChHandlers('ch3'),
+            () => { if (this._chStore) this._chStore.ch3 = {}; recomputeChAuthority(null, Date.now()); }
+        );
+        this._setDynSub('consumptionHistory2', wantConsumption, 'de.bmw.infotainment.ConsumptionHistory2', '1',
+            makeChHandlers('ch2'),
+            () => { if (this._chStore) this._chStore.ch2 = {}; recomputeChAuthority(null, Date.now()); }
+        );
 
         this._setDynSub('effReason', wantIceReason, 'de.bmw.infotainment.drivingexcitement.Efficiencytainment', '1', {
             statusReasonPowerUpCombustionEngine: (v) => {
@@ -4427,6 +4561,7 @@ class SignalHub {
             hvKw,
             soc,
             stage: l.stage || null,
+            driveReady: l.driveReady === true,
             localOffsetMin: localClockOffsetMin,
         }, now);
 
@@ -4445,7 +4580,68 @@ class SignalHub {
         }
         this._sessionDriveLastT = now;
 
-        const tripDistVal = l.bcTripDistKm !== undefined ? l.bcTripDistKm : (l.tripDistKm !== undefined ? l.tripDistKm : null);
+        const ch3Slot = this._chStore && this._chStore.ch3;
+        const ch2Slot = this._chStore && this._chStore.ch2;
+        const activeChPeriod = l.bcResetOption || (ch3Slot && ch3Slot.resetId) || (ch2Slot && ch2Slot.resetId) || null;
+        const resolveChSlot = (tag) => {
+            const slot = this._chStore && this._chStore[tag];
+            if (!slot || (slot.rawDist === undefined && slot.rawEdrive === undefined && slot.rawCoast === undefined)) return null;
+            if (activeChPeriod && slot.resetId && slot.resetId !== activeChPeriod) return null;
+            if (tag === 'ch2' && ch3Slot && ch3Slot.resetId && !slot.resetId && ch3Slot.resetChangedMs && (slot.atMs || 0) < ch3Slot.resetChangedMs) {
+                return null;
+            }
+            const uRaw = slot.unitRaw;
+            const isMiles = uRaw === 2 || /MILE|^MI$/i.test(String(uRaw || '')) ||
+                (uRaw === undefined && this.resolvedUnits().distUnit === 'mi');
+            const isFactory = slot.resetId === 'factory' || activeChPeriod === 'factory';
+            const wpComparable = !isFactory && (!slot.resetId || slot.resetId === 'trip') && (!activeChPeriod || activeChPeriod === 'trip');
+            const wp = (wpComparable && typeof l.rawWayPassed === 'number' && isFinite(l.rawWayPassed)) ? l.rawWayPassed : null;
+            const dTrip = slot.rawDist !== undefined ? decodeConsumptionHistoryCounter(slot.rawDist, isMiles, isFactory, wp) : null;
+            const dEdr = slot.rawEdrive !== undefined ? decodeConsumptionHistoryCounter(slot.rawEdrive, isMiles, isFactory, null) : null;
+            const dCoast = slot.rawCoast !== undefined ? decodeConsumptionHistoryCounter(slot.rawCoast, isMiles, isFactory, null) : null;
+            // Apply trip distance scale to eDrive/coasting if trip distance auto-detected 1.0 km scale.
+            let edriveKm = dEdr ? dEdr.km : null;
+            let coastingKm = dCoast ? dCoast.km : null;
+            if (dTrip && dTrip.scale === 1.0) {
+                const unitMul = isMiles ? 1.609344 : 1.0;
+                if (dEdr) edriveKm = dEdr.raw * unitMul;
+                if (dCoast) coastingKm = dCoast.raw * unitMul;
+            }
+            const tripKm = dTrip ? dTrip.km : null;
+            if (tripKm !== null && edriveKm !== null && edriveKm > tripKm + 0.5) edriveKm = null;
+            if (tripKm === null && edriveKm === null && coastingKm === null) return null;
+            return {
+                src: tag,
+                tripKm,
+                edriveKm,
+                coastingKm,
+                diag: {
+                    src: tag,
+                    opt: slot.resetId || null,
+                    unit: uRaw !== undefined ? uRaw : null,
+                    rawDist: dTrip ? dTrip.raw : null,
+                    rawEdrive: dEdr ? dEdr.raw : null,
+                    scale: dTrip ? dTrip.scale : (dEdr ? dEdr.scale : null),
+                },
+            };
+        };
+        const c3 = resolveChSlot('ch3');
+        const c2 = resolveChSlot('ch2');
+        const mergedTripKm = (c3 && c3.tripKm !== null) ? c3.tripKm : (c2 ? c2.tripKm : null);
+        let mergedEdriveKm = (c3 && c3.edriveKm !== null) ? c3.edriveKm : (c2 ? c2.edriveKm : null);
+        const mergedCoastingKm = (c3 && c3.coastingKm !== null) ? c3.coastingKm : (c2 ? c2.coastingKm : null);
+        if (mergedTripKm !== null && mergedEdriveKm !== null && mergedEdriveKm > mergedTripKm + 0.5) mergedEdriveKm = null;
+        const chDist = {
+            src: (c3 && c3.tripKm !== null) ? 'ch3' : ((c2 && c2.tripKm !== null) ? 'ch2' : (c3 ? 'ch3' : (c2 ? 'ch2' : null))),
+            tripKm: mergedTripKm,
+            edriveKm: mergedEdriveKm,
+            coastingKm: mergedCoastingKm,
+            diag: (c3 && c3.diag) || (c2 && c2.diag) || null,
+        };
+        const bcTripDistVal = l.bcTripDistKm !== undefined ? l.bcTripDistKm : chDist.tripKm;
+        const bcEdriveVal = l.bcEdriveKm !== undefined ? l.bcEdriveKm : chDist.edriveKm;
+        const bcCoastingVal = l.bcCoastingKm !== undefined ? l.bcCoastingKm : chDist.coastingKm;
+        const tripDistVal = bcTripDistVal !== null ? bcTripDistVal : (l.tripDistKm !== undefined ? l.tripDistKm : null);
         const avgSpdVal = l.rlAvgSpeedKmh !== undefined ? l.rlAvgSpeedKmh : (l.bcAvgSpeedKmh !== undefined ? l.bcAvgSpeedKmh : null);
         let tripMinutesVal = null;
         if (typeof l.rlTripMinutes === 'number' && isFinite(l.rlTripMinutes) && l.rlTripMinutes > 0) {
@@ -4471,7 +4667,9 @@ class SignalHub {
         const rpmFresh = Boolean(l.rpmValid && (rpmZeroSteady || rpmWithinWindow));
         const engineStateFresh = Boolean((l.engineStateValid && (rpmZeroSteady || rpmWithinWindow)) || rpmFresh);
         const evResolved = this._resolveAvgEv(now);
-        const tripDistSourceVal = l.bcTripDistKm !== undefined ? 'rl' : (l.tripDistKm !== undefined ? 'kombi' : null);
+        const tripDistSourceVal = l.bcTripDistKm !== undefined ? 'rl'
+            : (chDist.tripKm !== null ? chDist.src
+                : (l.tripDistKm !== undefined ? 'kombi' : null));
 
         return {
             speedKmh: l.speedKmh !== undefined ? l.speedKmh : null,
@@ -4506,10 +4704,11 @@ class SignalHub {
             bcResetLabel: l.bcResetLabel || '',
             rlPeriod: l.rlPeriod || null,
             rlSelectionConfirmed: Boolean(l.rlSelectionConfirmed),
-            bcEdriveKm: l.bcEdriveKm !== undefined ? l.bcEdriveKm : null,
-            bcTripDistKm: l.bcTripDistKm !== undefined ? l.bcTripDistKm : null,
+            bcEdriveKm: bcEdriveVal,
+            bcTripDistKm: bcTripDistVal,
             tripDistSource: tripDistSourceVal,
-            bcCoastingKm: l.bcCoastingKm !== undefined ? l.bcCoastingKm : null,
+            bcCoastingKm: bcCoastingVal,
+            chDistDiag: chDist.diag,
             regenRecoveryPct,
             sailing: l.sailing === true,
             bcRawDiag: l.bcRawDiag || '',
@@ -4551,6 +4750,15 @@ class SignalHub {
             navHasLanes,
             media: this.mediaTracker.snapshot(now, false),
             charging,
+            chargingDiag: {
+                wire: this.chargingRaw.wirePlugged !== undefined ? this.chargingRaw.wirePlugged : null,
+                dc: this.chargingRaw.dcPlugged !== undefined ? this.chargingRaw.dcPlugged : null,
+                lock: this.chargingRaw.plugLocked !== undefined ? this.chargingRaw.plugLocked : null,
+                lsc: this.chargingRaw.lscStatus || null,
+                precon: Boolean(this.chargingRaw.preconActive),
+                method: this.chargingRaw.chargeMethod !== undefined ? this.chargingRaw.chargeMethod : null,
+                driveReady: l.driveReady === true,
+            },
             localClockOffsetMin,
             carClockSource: l.carClockSource || null,
             tripDistKm: tripDistVal,
@@ -4628,7 +4836,7 @@ class SignalHub {
 
 module.exports = {
     SignalHub, GearGuess, FastKw, DemoGenerator, LeadVehicleTracker, RegenTracker,
-    decodeStatusBattery2, decodeCabinTemp, decodeCallState, decodeHuPowerOff, decodeVehicleLocked,
+    decodeStatusBattery2, decodeCabinTemp, decodeCallState, decodeHuPowerOff, decodeVehicleLocked, decodeVehicleDriveReady, decodeConsumptionHistoryCounter,
     isValidU12, isValidU16,
     createHvacState, feedHvacClimate2, feedHvacClimateMaster, resolveHvacMode,
     calcCarClockOffsetMin, calcFullLocalDateOffsetMin, calcAutoTimeOffsetMin, calcKombiShowTimeOffsetMin, parseHmiTimeZoneOffsetMin,

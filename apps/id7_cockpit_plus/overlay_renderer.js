@@ -471,28 +471,34 @@ function normalizeHudMapAnchor(v) {
     return (v === 'road_bottom' || v === 1 || v === '1') ? 'road_bottom' : 'center';
 }
 
+function normalizeMapGpuRender(v) {
+    if (v === 'fusion' || v === 'cluster') return v;
+    return 'off';
+}
+
+function mapGpuRenderCode(v) {
+    const mode = normalizeMapGpuRender(v);
+    return mode === 'fusion' ? 2 : (mode === 'cluster' ? 1 : 0);
+}
+
 // HUD v2 OEM-safe WOC HUD map placement presets on BMW ID7 800x480 HUD
 // Reserve space from settings only. A lead appearing must not resize the WOC feed.
 function resolveWocHudPreset(sizeKey, hx, hy, compatMode, zoomVal, tallHeader, anchorVal) {
     const key = sizeKey === 'compact' ? 'compact' : 'standard';
     const compat = Boolean(compatMode);
-    const base = key === 'compact'
-        ? (compat
-            ? { pct: 30, w: 240, h: 200, x: 456, y: 168, minX: 408, minY: 146, crop: 1 }
-            : { pct: 30, w: 240, h: 240, x: 456, y: 124, minX: 406, minY: 96, crop: 1 })
-        : (compat
-            ? { pct: 36, w: 288, h: 240, x: 408, y: 148, minX: 408, minY: 146, crop: 1 }
-            : { pct: 36, w: 288, h: 288, x: 408, y: 100, minX: 406, minY: 96, crop: 1 });
-    if (compat && tallHeader) {
-        base.minY = 168;
-        if (key === 'standard') {
-            base.h = 216;
-            base.y = 172;
-        }
-    }
+    // Keep the 268px navigation card at x=136 and a 4px gutter.
+    // Reserve the same column even without navigation (OEM ACC ends at x=395).
+    const compact = key === 'compact';
+    const w = compact ? 240 : 272;
+    const h = compact ? (compat ? 200 : 240) : (compat ? (tallHeader ? 216 : 240) : 288);
+    const base = {
+        w, h, pct: w / 8, crop: 1, x: 680 - w, minX: 408,
+        y: compact ? (compat ? 168 : 124) : 388 - h,
+        minY: compat ? (tallHeader ? 172 : 148) : 100,
+    };
     const nx = typeof hx === 'number' && isFinite(hx) ? hx : 0;
     const ny = typeof hy === 'number' && isFinite(hy) ? hy : 0;
-    const x = clamp(Math.round(base.x + nx), base.minX, 704 - base.w);
+    const x = clamp(Math.round(base.x + nx), base.minX, 680 - base.w);
     const y = clamp(Math.round(base.y + ny), base.minY, 388 - base.h);
     const dx = Math.round(x - (800 - base.w) / 2);
     const dy = Math.round(y - (480 - base.h) / 2);
@@ -1714,6 +1720,9 @@ class OverlayRenderer {
         this._wocHudTries = 0;
         this._wocFilterSig = '';
         this._wocFilterTries = 0;
+        this._wocGpuSig = '';
+        this._wocGpuTries = 0;
+        this._wocGpuNextAt = 0;
         this.nativeZoomPath = o.nativeZoomPath || process.env.COCKPIT_NATIVE_ZOOM_PATH ||
             (fs.existsSync('/dev/shm') ? '/dev/shm/cockpit-native-zoom' : '/tmp/cockpit-native-zoom');
         this.nativeMapZoomPct = 140;
@@ -1842,6 +1851,9 @@ class OverlayRenderer {
         this._standbyRescueActive = false;
         this.standbyRescue = false;
         this.wazeStatus = null;
+        this._wocGpuSig = '';
+        this._wocGpuTries = 0;
+        this._wocGpuNextAt = 0;
         this.bezelMaskMode = 'off';
         this.lastSummary = {};
     }
@@ -2065,9 +2077,14 @@ class OverlayRenderer {
     }
 
     _syncWocControl(opts) {
-        const { wantHud, preset, filterMode, sleeping, now } = opts;
+        const { wantHud, preset, filterMode, mapGpuRender, sleeping, now } = opts;
         if (sleeping || !this.wazeStatus) return;
         const st = this.wazeStatus;
+        const cmds = [];
+        let hudNextSig = null;
+        let filterNextSig = null;
+        let gpuNextSig = null;
+
         if (wantHud && !this._wocHudOwned) {
             this._wocHudOwned = true;
             // Snapshot any pre-existing external WOC HUD configuration so teardown restores it cleanly.
@@ -2089,137 +2106,157 @@ class OverlayRenderer {
                 this._wocPreTakeover = null;
             }
         }
+        // Sync runtime cockpit_gpu independently of HUD state (no-op on legacy MFX WOC).
+        const gpuSupported = st.cockpitGpu !== null && st.cockpitGpu !== undefined;
+        if (!gpuSupported) {
+            this._wocGpuSig = '';
+            this._wocGpuTries = 0;
+            this._wocGpuNextAt = 0;
+        } else if (mapGpuRender !== undefined) {
+            const wantGpuCode = mapGpuRenderCode(mapGpuRender);
+            if (st.cockpitGpu === wantGpuCode) {
+                this._wocGpuSig = '';
+                this._wocGpuTries = 0;
+                this._wocGpuNextAt = 0;
+            } else {
+                const gsig = String(wantGpuCode);
+                if (this._wocGpuNextAt > now + 60000) this._wocGpuNextAt = 0;
+                if (gsig !== this._wocGpuSig || now >= this._wocGpuNextAt) {
+                    gpuNextSig = gsig;
+                    cmds.push(JSON.stringify({ cmd: 'cockpit_gpu', mode: gsig }));
+                }
+            }
+        }
+
         // Never touch an externally-enabled WOC HUD or filter unless Cockpit+ is actively requesting projection or tearing down its own session.
-        if (!wantHud && !this._wocHudOwned) return;
+        if (wantHud || this._wocHudOwned) {
+            const hudSupported = st.hud !== null && st.hud !== undefined;
+            const filterSupported = st.hudFilter !== null && st.hudFilter !== undefined;
+            let hudDone = !hudSupported;
+            let filterDone = !filterSupported;
+            const saved = (!wantHud && this._wocPreTakeover) ? this._wocPreTakeover : null;
 
-        const cmds = [];
-        let hudNextSig = null;
-        let filterNextSig = null;
-        const hudSupported = st.hud !== null && st.hud !== undefined;
-        const filterSupported = st.hudFilter !== null && st.hudFilter !== undefined;
-        let hudDone = !hudSupported;
-        let filterDone = !filterSupported;
-        const saved = (!wantHud && this._wocPreTakeover) ? this._wocPreTakeover : null;
-
-        if (hudSupported) {
-            if (wantHud) {
-                const hasV2Geom = st.hudW !== null && st.hudW !== undefined;
-                const hasZoomField = st.hudZoom !== null && st.hudZoom !== undefined;
-                const hasAnchorField = st.hudAnchor !== null && st.hudAnchor !== undefined;
-                const wantZoom = normalizeHudMapZoom(preset.zoom);
-                const wantAnchor = preset.anchor ? 1 : 0;
-                const geomMatched = !hasV2Geom || (
-                    st.hudW === preset.w &&
-                    st.hudH === preset.h &&
-                    st.hudCrop === preset.crop &&
-                    (!hasZoomField || st.hudZoom === wantZoom) &&
-                    (!hasAnchorField || st.hudAnchor === wantAnchor)
-                );
-                const matched = st.hud === 1 &&
-                    st.hudWidthPct === preset.pct &&
-                    st.hudX === preset.dx &&
-                    st.hudY === preset.dy &&
-                    st.hudKeepShown === 0 &&
-                    geomMatched;
-                if (matched) {
-                    this._wocHudSig = '';
-                    this._wocHudTries = 0;
-                } else {
-                    const sig = [1, preset.pct, preset.w, preset.h, preset.crop, wantZoom, wantAnchor, preset.dx, preset.dy, 0].join('|');
-                    if (sig !== this._wocHudSig || this._wocHudTries < 2) {
+            if (hudSupported) {
+                if (wantHud) {
+                    const hasV2Geom = st.hudW !== null && st.hudW !== undefined;
+                    const hasZoomField = st.hudZoom !== null && st.hudZoom !== undefined;
+                    const hasAnchorField = st.hudAnchor !== null && st.hudAnchor !== undefined;
+                    const wantZoom = normalizeHudMapZoom(preset.zoom);
+                    const wantAnchor = preset.anchor ? 1 : 0;
+                    const geomMatched = !hasV2Geom || (
+                        st.hudW === preset.w &&
+                        st.hudH === preset.h &&
+                        st.hudCrop === preset.crop &&
+                        (!hasZoomField || st.hudZoom === wantZoom) &&
+                        (!hasAnchorField || st.hudAnchor === wantAnchor)
+                    );
+                    const matched = st.hud === 1 &&
+                        st.hudWidthPct === preset.pct &&
+                        st.hudX === preset.dx &&
+                        st.hudY === preset.dy &&
+                        st.hudKeepShown === 0 &&
+                        geomMatched;
+                    if (matched) {
+                        this._wocHudSig = '';
+                        this._wocHudTries = 0;
+                    } else {
+                        const sig = [1, preset.pct, preset.w, preset.h, preset.crop, wantZoom, wantAnchor, preset.dx, preset.dy, 0].join('|');
+                        if (sig !== this._wocHudSig || this._wocHudTries < 2) {
+                            hudNextSig = sig;
+                            cmds.push(JSON.stringify({
+                                cmd: 'hud',
+                                on: '1',
+                                hud_width_pct: String(preset.pct),
+                                hud_w: String(preset.w),
+                                hud_h: String(preset.h),
+                                hud_crop: String(preset.crop),
+                                hud_zoom: String(wantZoom),
+                                hud_anchor: String(wantAnchor),
+                                hud_x: String(preset.dx),
+                                hud_y: String(preset.dy),
+                                hud_keep_shown: '0',
+                            }));
+                        }
+                    }
+                } else if (saved) {
+                    const hasV2Geom = st.hudW !== null && st.hudW !== undefined;
+                    const hasZoomField = st.hudZoom !== null && st.hudZoom !== undefined;
+                    const hasAnchorField = st.hudAnchor !== null && st.hudAnchor !== undefined;
+                    const savedZoom = (typeof saved.zoom === 'number' && saved.zoom >= 100 && saved.zoom <= 150) ? saved.zoom : 100;
+                    const savedAnchor = saved.anchor ? 1 : 0;
+                    const geomMatched = !hasV2Geom || (
+                        st.hudW === saved.w &&
+                        st.hudH === saved.h &&
+                        st.hudCrop === saved.crop &&
+                        (!hasZoomField || st.hudZoom === savedZoom) &&
+                        (!hasAnchorField || st.hudAnchor === savedAnchor)
+                    );
+                    const restored = st.hud === 1 &&
+                        st.hudWidthPct === saved.pct &&
+                        st.hudX === saved.dx &&
+                        st.hudY === saved.dy &&
+                        st.hudKeepShown === saved.keep &&
+                        geomMatched;
+                    const sig = 'restore|' + [saved.pct, saved.w, saved.h, saved.crop, savedZoom, savedAnchor, saved.dx, saved.dy, saved.keep].join('|');
+                    if (restored) {
+                        this._wocHudSig = '';
+                        this._wocHudTries = 0;
+                        hudDone = true;
+                    } else if (this._wocHudSig === sig && this._wocHudTries >= 2) {
+                        hudDone = true;
+                    } else {
                         hudNextSig = sig;
                         cmds.push(JSON.stringify({
                             cmd: 'hud',
                             on: '1',
-                            hud_width_pct: String(preset.pct),
-                            hud_w: String(preset.w),
-                            hud_h: String(preset.h),
-                            hud_crop: String(preset.crop),
-                            hud_zoom: String(wantZoom),
-                            hud_anchor: String(wantAnchor),
-                            hud_x: String(preset.dx),
-                            hud_y: String(preset.dy),
-                            hud_keep_shown: '0',
+                            hud_width_pct: String(saved.pct),
+                            hud_w: String(saved.w),
+                            hud_h: String(saved.h),
+                            hud_crop: String(saved.crop),
+                            hud_zoom: String(savedZoom),
+                            hud_anchor: String(savedAnchor),
+                            hud_x: String(saved.dx),
+                            hud_y: String(saved.dy),
+                            hud_keep_shown: String(saved.keep),
                         }));
                     }
-                }
-            } else if (saved) {
-                const hasV2Geom = st.hudW !== null && st.hudW !== undefined;
-                const hasZoomField = st.hudZoom !== null && st.hudZoom !== undefined;
-                const hasAnchorField = st.hudAnchor !== null && st.hudAnchor !== undefined;
-                const savedZoom = (typeof saved.zoom === 'number' && saved.zoom >= 100 && saved.zoom <= 150) ? saved.zoom : 100;
-                const savedAnchor = saved.anchor ? 1 : 0;
-                const geomMatched = !hasV2Geom || (
-                    st.hudW === saved.w &&
-                    st.hudH === saved.h &&
-                    st.hudCrop === saved.crop &&
-                    (!hasZoomField || st.hudZoom === savedZoom) &&
-                    (!hasAnchorField || st.hudAnchor === savedAnchor)
-                );
-                const restored = st.hud === 1 &&
-                    st.hudWidthPct === saved.pct &&
-                    st.hudX === saved.dx &&
-                    st.hudY === saved.dy &&
-                    st.hudKeepShown === saved.keep &&
-                    geomMatched;
-                const sig = 'restore|' + [saved.pct, saved.w, saved.h, saved.crop, savedZoom, savedAnchor, saved.dx, saved.dy, saved.keep].join('|');
-                if (restored) {
-                    this._wocHudSig = '';
-                    this._wocHudTries = 0;
-                    hudDone = true;
-                } else if (this._wocHudSig === sig && this._wocHudTries >= 2) {
-                    hudDone = true;
                 } else {
-                    hudNextSig = sig;
-                    cmds.push(JSON.stringify({
-                        cmd: 'hud',
-                        on: '1',
-                        hud_width_pct: String(saved.pct),
-                        hud_w: String(saved.w),
-                        hud_h: String(saved.h),
-                        hud_crop: String(saved.crop),
-                        hud_zoom: String(savedZoom),
-                        hud_anchor: String(savedAnchor),
-                        hud_x: String(saved.dx),
-                        hud_y: String(saved.dy),
-                        hud_keep_shown: String(saved.keep),
-                    }));
-                }
-            } else {
-                if (st.hud === 0) {
-                    this._wocHudSig = '';
-                    this._wocHudTries = 0;
-                    hudDone = true;
-                } else if (this._wocHudSig === '0' && this._wocHudTries >= 2) {
-                    hudDone = true;
-                } else {
-                    hudNextSig = '0';
-                    cmds.push('{"cmd":"hud","on":"0","hud_w":"0","hud_h":"0","hud_crop":"0","hud_zoom":"100"}');
+                    if (st.hud === 0) {
+                        this._wocHudSig = '';
+                        this._wocHudTries = 0;
+                        hudDone = true;
+                    } else if (this._wocHudSig === '0' && this._wocHudTries >= 2) {
+                        hudDone = true;
+                    } else {
+                        hudNextSig = '0';
+                        cmds.push('{"cmd":"hud","on":"0","hud_w":"0","hud_h":"0","hud_crop":"0","hud_zoom":"100"}');
+                    }
                 }
             }
-        }
 
-        if (filterSupported) {
-            const desiredFilter = wantHud ? normalizeHudFilterMode(filterMode) : (saved ? saved.filter : 'off');
-            if (st.hudFilter === desiredFilter) {
-                this._wocFilterSig = '';
-                this._wocFilterTries = 0;
-                filterDone = true;
-            } else if (desiredFilter === this._wocFilterSig && this._wocFilterTries >= 2) {
-                filterDone = true;
-            } else {
-                filterNextSig = desiredFilter;
-                cmds.push('{"cmd":"hud_filter","mode":"' + desiredFilter + '"}');
+            if (filterSupported) {
+                const desiredFilter = wantHud ? normalizeHudFilterMode(filterMode) : (saved ? saved.filter : 'off');
+                if (st.hudFilter === desiredFilter) {
+                    this._wocFilterSig = '';
+                    this._wocFilterTries = 0;
+                    filterDone = true;
+                } else if (desiredFilter === this._wocFilterSig && this._wocFilterTries >= 2) {
+                    filterDone = true;
+                } else {
+                    filterNextSig = desiredFilter;
+                    cmds.push('{"cmd":"hud_filter","mode":"' + desiredFilter + '"}');
+                }
             }
-        }
 
-        if (!wantHud && hudDone && filterDone) {
-            this._wocHudOwned = false;
-            this._wocPreTakeover = null;
+            if (!wantHud && hudDone && filterDone) {
+                this._wocHudOwned = false;
+                this._wocPreTakeover = null;
+            }
         }
 
         if (!cmds.length) return;
-        if (this._wocCtlSendAt > 0 && now >= this._wocCtlSendAt && now - this._wocCtlSendAt < 3000) return;
+        const immediateGpuChange = gpuNextSig !== null && gpuNextSig !== this._wocGpuSig;
+        if (!immediateGpuChange && this._wocCtlSendAt > 0 && now >= this._wocCtlSendAt && now - this._wocCtlSendAt < 3000) return;
         this._wocCtlSendAt = now;
         if (hudNextSig !== null) {
             if (hudNextSig === this._wocHudSig) this._wocHudTries++;
@@ -2228,6 +2265,12 @@ class OverlayRenderer {
         if (filterNextSig !== null) {
             if (filterNextSig === this._wocFilterSig) this._wocFilterTries++;
             else { this._wocFilterSig = filterNextSig; this._wocFilterTries = 1; }
+        }
+        if (gpuNextSig !== null) {
+            if (gpuNextSig === this._wocGpuSig) this._wocGpuTries = Math.min(this._wocGpuTries + 1, 10);
+            else { this._wocGpuSig = gpuNextSig; this._wocGpuTries = 1; }
+            const gpuBackoffMs = Math.min(30000, 3000 * Math.pow(2, Math.min(this._wocGpuTries - 1, 4)));
+            this._wocGpuNextAt = now + gpuBackoffMs;
         }
         const payload = cmds.join('\n') + '\n';
         try {
@@ -2246,6 +2289,7 @@ class OverlayRenderer {
             this.wazeStatus = st && typeof st === 'object' ? {
                 turnCard: ['off', 'bottom', 'top'].indexOf(st.turn_card) >= 0 ? st.turn_card : null,
                 hudFilter: ['off', 'auto', 'soft', 'pure', 'night_only'].indexOf(st.hud_filter) >= 0 ? st.hud_filter : null,
+                cluster: (st.cluster === 0 || st.cluster === 1 || typeof st.cluster === 'boolean') ? Number(st.cluster) : null,
                 hud: (st.hud === 0 || st.hud === 1 || typeof st.hud === 'boolean') ? (st.hud ? 1 : 0) : null,
                 hudState: typeof st.hud_state === 'string' ? st.hud_state : '',
                 hudWidthPct: (typeof st.hud_width_pct === 'number' && isFinite(st.hud_width_pct)) ? st.hud_width_pct : null,
@@ -2261,6 +2305,12 @@ class OverlayRenderer {
                 hudRoiSent: (typeof st.hud_roi_sent === 'number' && isFinite(st.hud_roi_sent)) ? st.hud_roi_sent : null,
                 hudRoiDrops: (typeof st.hud_roi_drops === 'number' && isFinite(st.hud_roi_drops)) ? st.hud_roi_drops : null,
                 hudRoiFallback: (typeof st.hud_roi_fallback === 'number' && isFinite(st.hud_roi_fallback)) ? st.hud_roi_fallback : null,
+                cockpitGpu: (st.cockpit_gpu === 0 || st.cockpit_gpu === 1 || st.cockpit_gpu === 2) ? st.cockpit_gpu : null,
+                gpuActive: (st.gpu_active === 0 || st.gpu_active === 1 || typeof st.gpu_active === 'boolean') ? (st.gpu_active ? 1 : 0) : null,
+                gpuFailed: (st.gpu_failed === 0 || st.gpu_failed === 1 || typeof st.gpu_failed === 'boolean') ? (st.gpu_failed ? 1 : 0) : null,
+                gpuReason: typeof st.gpu_reason === 'string' ? st.gpu_reason : '',
+                gpuFrames: (typeof st.gpu_frames === 'number' && isFinite(st.gpu_frames)) ? st.gpu_frames : null,
+                cpuFrames: (typeof st.cpu_frames === 'number' && isFinite(st.cpu_frames)) ? st.cpu_frames : null,
                 decodeW: (typeof st.decode_w === 'number' && isFinite(st.decode_w)) ? st.decode_w : null,
                 decodeH: (typeof st.decode_h === 'number' && isFinite(st.decode_h)) ? st.decode_h : null,
                 gpuCopy: (st.gpu_copy === 0 || st.gpu_copy === 1 || typeof st.gpu_copy === 'boolean') ? (st.gpu_copy ? 1 : 0) : null,
@@ -2275,6 +2325,9 @@ class OverlayRenderer {
         } catch (e) {
             this.wazeStatus = null;
             this.wazeShowing = false;
+            this._wocGpuSig = '';
+            this._wocGpuTries = 0;
+            this._wocGpuNextAt = 0;
         }
         return this.wazeShowing;
     }
@@ -2498,9 +2551,13 @@ class OverlayRenderer {
         }
     }
 
-    _reclaimHiddenPrevBufs(now) {
+    trimIdleLayers(now) {
+        return this._reclaimHiddenPrevBufs(now, true);
+    }
+
+    _reclaimHiddenPrevBufs(now, pressure) {
         const t = typeof now === 'number' && isFinite(now) ? now : Date.now();
-        if (this._lastPrevBufReclaimAt > 0 && t >= this._lastPrevBufReclaimAt && (t - this._lastPrevBufReclaimAt) < 10000) return 0;
+        if (!pressure && this._lastPrevBufReclaimAt > 0 && t >= this._lastPrevBufReclaimAt && (t - this._lastPrevBufReclaimAt) < 10000) return 0;
         this._lastPrevBufReclaimAt = t;
         const keys = Object.keys(this.layers);
         let reclaimed = 0;
@@ -2511,7 +2568,7 @@ class OverlayRenderer {
             const hiddenSince = l._hiddenSinceMs || 0;
             if (!(hiddenSince > 0 && t >= hiddenSince)) continue;
             const hiddenMs = t - hiddenSince;
-            if (hiddenMs < 30000) continue;
+            if (hiddenMs < (pressure ? 5000 : 30000)) continue;
             if (this._isLayerQueued(l)) continue;
             if ((name === 'rw_aux' || name === 'rw_alert') && hiddenMs >= 60000) {
                 this._dropLayer(name);
@@ -2531,7 +2588,7 @@ class OverlayRenderer {
                 l._lastContentRect = null;
                 did = true;
             }
-            if (hiddenMs >= 60000 && RECLAIMABLE_CANVAS_LAYERS[name] && l.cv && !l.sharedCanvas) {
+            if ((pressure || hiddenMs >= 60000) && RECLAIMABLE_CANVAS_LAYERS[name] && l.cv && !l.sharedCanvas) {
                 l.cv = null;
                 l._renderedKey = '';
                 l._lastContentRect = null;
@@ -4018,11 +4075,13 @@ class OverlayRenderer {
             wocHudCompat,
             s.hudMapZoom, mapLayout.tallHeader, s.hudMapAnchor
         );
+        const mapGpuRender = normalizeMapGpuRender(s.mapGpuRender);
         this._syncWocControl({
             hudMapProjection,
             wantHud: wantWocHud,
             preset: wocHudPreset,
             filterMode: enabled ? hudMapFilterMode : 'off',
+            mapGpuRender: enabled ? mapGpuRender : 'off',
             sleeping,
             now,
         });
@@ -4567,6 +4626,7 @@ class OverlayRenderer {
             hostingReason: this.hostingReason,
             mapHostedInto: this.mapHostedInto,
             wazeStatus: this.wazeStatus,
+            mapGpuRender,
             wocHudOverlay, wocHudCoexist, wocHudCompat, hudMapMode, hudMapSize, hudMapFilterMode,
             wocHudTargetRect: wantWocHud ? wocHudPreset : null,
             hudYieldedToNav, hudYieldReason, hudNativeLaneStyle, showHudNativeLane,
@@ -4721,23 +4781,20 @@ class OverlayRenderer {
                     const unitSzSpd = clamp(Math.round(effFontSz * 0.29), 18, 30);
                     const padXSpd = plateOnSpd ? 16 : 10;
                     const gapSpd = Math.max(8, Math.round(effFontSz * 0.11));
-                    const tmpCv = (this.layers.speed && this.layers.speed.cv) || new Canvas(16, 16);
+                    const tmpCv = (this.layers.speed && this.layers.speed.cv) || this._speedMeasure || (this._speedMeasure = new Canvas(16, 16));
                     const unitWSpd = unitStrSpd ? Math.ceil(tmpCv.textWidth(unitStrSpd, unitSzSpd, { font: 'bold' })) : 0;
                     const digitRightX = unitStrSpd ? Math.max(48, spRect.w - padXSpd - unitWSpd - gapSpd) : spRect.w;
                     const digitAlignSpd = unitStrSpd ? 'right' : 'center';
                     const digitY = Math.round(spRect.h * 0.77);
                     const gpuTextOn = this._syncSpeedGpu(spRect, spdFmt.value, effFontSz, speedFontStyle, digitY, digitAlignSpd, digitRightX);
 
+                    let speedCommitted = gpuTextOn;
                     if (gpuTextOn) {
                         if (speedPlate !== 'none' || showSpdUnit) {
                             const lSpd = this._ensureOrLocal('speed', Object.assign({ target: 'panel', visible: true, z: 11 }, spRect));
                             const spKey = ['GPU', spdFmt.unit, effFontSz, speedFontStyle, showSpdUnit ? 1 : 0, speedPlate, spRect.w, spRect.h].join('|');
-                            if (spKey !== lSpd._renderedKey || (this.cr && !lSpd.prevBuf)) {
-                                this._paintClusterSpeed(lSpd.cv, spdFmt, showSpdUnit, effFontSz, speedPlate, speedFontStyle, true);
-                                lSpd._renderedKey = spKey;
-                            }
-                            this._setVisible('speed', true);
-                            this._upload('speed');
+                            this._syncReadout('speed', lSpd, spKey, () =>
+                                this._paintClusterSpeed(lSpd.cv, spdFmt, showSpdUnit, effFontSz, speedPlate, speedFontStyle, true));
                         } else {
                             this._setVisible('speed', false);
                         }
@@ -4745,13 +4802,12 @@ class OverlayRenderer {
                         this._setSpeedGpuVisible(false);
                         const lSpd = this._ensureOrLocal('speed', Object.assign({ target: 'panel', visible: true, z: 12 }, spRect));
                         const spKey = [spdFmt.value, spdFmt.unit, effFontSz, speedFontStyle, showSpdUnit ? 1 : 0, speedPlate, spRect.w, spRect.h].join('|');
-                        if (spKey !== lSpd._renderedKey || (this.cr && !lSpd.prevBuf)) {
-                            this._paintClusterSpeed(lSpd.cv, spdFmt, showSpdUnit, effFontSz, speedPlate, speedFontStyle, false);
-                            lSpd._renderedKey = spKey;
-                        }
-                        this._setVisible('speed', true);
-                        this._upload('speed');
+                        this._syncReadout('speed', lSpd, spKey, () =>
+                            this._paintClusterSpeed(lSpd.cv, spdFmt, showSpdUnit, effFontSz, speedPlate, speedFontStyle, false));
+                        speedCommitted = lSpd._renderedKey === spKey;
                     }
+                    if (speedCommitted && this.onRegularSpeed && (!this._lastSpeedCtx || !this._lastSpeedCtx.show ||
+                        this._lastSpeedCtx.valStr !== spdFmt.value)) this.onRegularSpeed();
                     this._lastSpeedCtx = {
                         show: true,
                         spRect,
@@ -4760,7 +4816,7 @@ class OverlayRenderer {
                         speedPlate,
                         speedFontStyle,
                         gpuTextOn,
-                        valStr: spdFmt.value,
+                        valStr: speedCommitted ? spdFmt.value : ((this._lastSpeedCtx && this._lastSpeedCtx.show) ? this._lastSpeedCtx.valStr : null),
                     };
                 }
             }
@@ -5601,6 +5657,8 @@ class OverlayRenderer {
                     const tripEdriveEst = (dispEff && typeof dispEff.estEdriveDistKm === 'number' && isFinite(dispEff.estEdriveDistKm) && dispEff.estEdriveDistKm > 0) ? dispEff.estEdriveDistKm : null;
                     const tripEdriveSrc = tripEdriveNative !== null ? 'native' : (tripEdriveEst !== null ? 'est' : 'none');
                     const tripEdriveVal = tripEdriveNative !== null ? tripEdriveNative : tripEdriveEst;
+                    const hasOemAvgEv = (typeof t.avgEvKmPerKwh === 'number' && isFinite(t.avgEvKmPerKwh) && t.avgEvKmPerKwh > 0) ||
+                        (typeof t.bcEvKmPerKwh === 'number' && isFinite(t.bcEvKmPerKwh) && t.bcEvKmPerKwh > 0);
                     const rwKey = 'T|' + (useGpuTrip ? 'G' : 'C') + '|' + (useGpuTripHero ? 'H1' : 'H0') + '|' + getLanguage() + '|' + (profile ? profile.vehicleType : '') + '|' +
                         (profile && profile.vehicleConfirmed === false ? '0' : '1') + '|' + tripArcTheme + '|' + [
                         isEvNow ? 'E' : 'F', isRegenNow ? 1 : 0, t.sailing ? 1 : 0, t.iceStartReason || '',
@@ -5616,9 +5674,9 @@ class OverlayRenderer {
                         (t.bcResetOption || '') + ':' + (t.bcResetLabel || ''),
                         Math.round(tripAvgL100 * 10),
                         typeof t.avgEvKmPerKwh === 'number' ? t.avgEvKmPerKwh.toFixed(2) : '-',
-                        (dispEff && dispEff.tripAvgEvState) || '',
-                        (dispEff && typeof dispEff.tripAvgEvKmPerKwh === 'number') ? dispEff.tripAvgEvKmPerKwh.toFixed(2) : '-',
-                        isRegenNow && typeof t.hvKw === 'number' ? Math.round(t.hvKw) : 0,
+                        hasOemAvgEv ? 'nat' : ((dispEff && dispEff.tripAvgEvState) || ''),
+                        hasOemAvgEv ? 'nat' : ((dispEff && typeof dispEff.tripAvgEvKmPerKwh === 'number') ? dispEff.tripAvgEvKmPerKwh.toFixed(2) : '-'),
+                        useGpuTrip ? 'gpu' : (isRegenNow && typeof t.hvKw === 'number' ? Math.round(t.hvKw) : 0),
                         useGpuTrip ? 'gpu' : (isEvNow
                             ? (typeof dispEff.evBarKmPerKwh === 'number' ? Math.round(dispEff.evBarKmPerKwh * 4) : '-')
                             : (typeof dispEff.fuelBarLPer100km === 'number' ? Math.round(dispEff.fuelBarLPer100km * 4) : '-')),
@@ -5981,12 +6039,11 @@ class OverlayRenderer {
                 target: 'hud', klass: 'overlay', x: roadX, y: roadY, w: HUD_ROAD_W, h: HUD_ROAD_H, visible: true, z: 14,
             });
             const rk = hudRoadKey(hn.show);
-            if (rk !== this.lastHudRoadKey || !lHudRoad.prevBuf) {
+            if (this.lastHudRoadKey !== rk) lHudRoad._renderedKey = '';
+            this._syncReadout('hud_road', lHudRoad, rk, () => {
                 drawHudRoadBanner(lHudRoad.cv, hn.show);
                 this.lastHudRoadKey = rk;
-            }
-            this._setVisible('hud_road', true);
-            this._upload('hud_road');
+            });
         } else {
             this._setVisible('hud_road', false);
         }
@@ -6013,7 +6070,7 @@ class OverlayRenderer {
             this._setVisible('hud_main', true);
             this._upload('hud_main');
         } else {
-            if (this.layers.hud_main && this.layers.hud_main.cv) {
+            if (this.layers.hud_main && this.layers.hud_main.visible && this.layers.hud_main.cv) {
                 this.layers.hud_main.cv.clear(COL.clear);
             }
             this._setVisible('hud_main', false);
@@ -6058,7 +6115,8 @@ class OverlayRenderer {
             const navShowObj = (hn && hn.show) ? hn.show : {};
             const navShowTurnEff = Boolean(hasNavShow && hudShowTurnOpt);
             const nk = hudNavKey(navShowObj) + '|hr=' + (showHudRoad ? 1 : 0) + '|sr=' + (stripWithRoad ? 1 : 0) + '|sm=' + Number(smallTurn) + '|c=' + (navCompact ? 1 : 0) + '|st=' + (hudNavStripMode ? 1 : 0) + '|wm=' + (wocHudCoexist ? 1 : 0) + '|sturn=' + (navShowTurnEff ? 1 : 0) + '|wl=' + wocLanesKey + '|et=' + etaHudKey + '|s=' + navW + 'x' + navH;
-            if (nk !== this.lastHudNavKey || !lHudNav.prevBuf) {
+            if (this.lastHudNavKey !== nk) lHudNav._renderedKey = '';
+            this._syncReadout('hud_nav', lHudNav, nk, () => {
                 drawHudNav(lHudNav.cv, navShowObj, {
                     hideRoad: !hasNavShow || !hudNavStripMode || !stripWithRoad,
                     smallTurn,
@@ -6071,9 +6129,7 @@ class OverlayRenderer {
                     distUnit: units.distUnit,
                 });
                 this.lastHudNavKey = nk;
-            }
-            this._setVisible('hud_nav', true);
-            this._upload('hud_nav');
+            });
         } else {
             this._setVisible('hud_nav', false);
         }
@@ -6117,12 +6173,11 @@ class OverlayRenderer {
                 target: 'hud', klass: 'overlay', contend: false, visible: true, z: 15,
             }, hudLaneRect));
             const lk = 'nat|' + hudNavKey({ lanes: hn.show.lanes }) + '|' + hudLaneRect.w + 'x' + hudLaneRect.h;
-            if (lk !== this.lastHudCidLaneKey || !lHudL.prevBuf) {
+            if (this.lastHudCidLaneKey !== lk) lHudL._renderedKey = '';
+            this._syncReadout('hud_cid_lane', lHudL, lk, () => {
                 drawHudLaneLayer(lHudL.cv, hn.show.lanes);
                 this.lastHudCidLaneKey = lk;
-            }
-            this._setVisible('hud_cid_lane', true);
-            this._upload('hud_cid_lane');
+            });
         } else if (showHudCidLane && cidLaneObj && !wocHudCoexist) {
             const lHudL = this._ensureOrLocal('hud_cid_lane', Object.assign({
                 target: 'hud', klass: 'overlay', contend: false, visible: true, z: 15,
@@ -6132,13 +6187,12 @@ class OverlayRenderer {
             const row = fixed ? { lanes: cidLaneObj.lanes, cid: mixed ? cidLaneObj : null } : null;
             const lk = (fixed ? 'grid|' + hudNavKey({ lanes: row }) + (mixed ? '|' + cidLaneObj.hash : '') : String(cidLaneObj.hash || '')) +
                 '|' + hudLaneRect.w + 'x' + hudLaneRect.h;
-            if (lk !== this.lastHudCidLaneKey || !lHudL.prevBuf) {
+            if (this.lastHudCidLaneKey !== lk) lHudL._renderedKey = '';
+            this._syncReadout('hud_cid_lane', lHudL, lk, () => {
                 if (fixed) drawHudLaneLayer(lHudL.cv, row);
                 else this._paintCidLaneBar(lHudL.cv, cidLaneObj.rgba, cidLaneObj.w, cidLaneObj.h, { mode: 'hud' });
                 this.lastHudCidLaneKey = lk;
-            }
-            this._setVisible('hud_cid_lane', true);
-            this._upload('hud_cid_lane');
+            });
         } else {
             this._setVisible('hud_cid_lane', false);
         }
@@ -7767,7 +7821,7 @@ class OverlayRenderer {
         const nk = hudNavKey(hudNavSnap.show) + '|hr=' + (ctx.showHudRoad ? 1 : 0) + '|sr=' + (ctx.stripWithRoad ? 1 : 0) +
             '|sm=' + Number(ctx.smallTurn) + '|c=' + (ctx.navCompact ? 1 : 0) + '|st=' + (ctx.hudNavStripMode ? 1 : 0) +
             '|wm=' + (ctx.wocHudCoexist ? 1 : 0) + '|sturn=' + (ctx.hudShowTurnOpt !== false ? 1 : 0) + '|wl=' + fastWocLanesKey + '|et=' + fastEtaKey + '|s=' + ctx.navW + 'x' + ctx.navH;
-        if (nk !== this.lastHudNavKey || (this.cr && !lHudNav.prevBuf)) {
+        if (nk !== this.lastHudNavKey || !lHudNav._renderedKey || (this.cr && !lHudNav.prevBuf)) {
             drawHudNav(lHudNav.cv, hudNavSnap.show, {
                 hideRoad: !ctx.hudNavStripMode || !ctx.stripWithRoad,
                 smallTurn: ctx.smallTurn,
@@ -7780,7 +7834,7 @@ class OverlayRenderer {
                 distUnit: ctx.distUnit || 'km',
             });
             this.lastHudNavKey = nk;
-            this._upload('hud_nav');
+            lHudNav._renderedKey = this._upload('hud_nav').ok ? nk : '';
         }
         if (ctx.showHudNativeLane && !ctx.wocHudCoexist && ctx.hudLaneRect && hudNavSnap.show.lanes &&
             Array.isArray(hudNavSnap.show.lanes.lanes) && hudNavSnap.show.lanes.lanes.length > 0) {
@@ -7788,10 +7842,10 @@ class OverlayRenderer {
             if (lHudL && lHudL.visible) {
                 const lr = ctx.hudLaneRect;
                 const lk = 'nat|' + hudNavKey({ lanes: hudNavSnap.show.lanes }) + '|' + lr.w + 'x' + lr.h;
-                if (lk !== this.lastHudCidLaneKey || (this.cr && !lHudL.prevBuf)) {
+                if (lk !== this.lastHudCidLaneKey || !lHudL._renderedKey || (this.cr && !lHudL.prevBuf)) {
                     drawHudLaneLayer(lHudL.cv, hudNavSnap.show.lanes);
                     this.lastHudCidLaneKey = lk;
-                    this._upload('hud_cid_lane');
+                    lHudL._renderedKey = this._upload('hud_cid_lane').ok ? lk : '';
                 }
             }
         }
@@ -8995,11 +9049,16 @@ class OverlayRenderer {
             this.cr.set(g.textRef, { x: tx, y: ty, w: tw, h: th });
         }
         this._setSpeedGpuVisible(true);
-        if (g.text !== txt) {
-            g.text = txt;
-            this.cr.setText(g.shadowRef, txt);
-            this.cr.setText(g.textRef, txt);
+        return g.text === txt || this._writeSpeedText(g, txt);
+    }
+
+    _writeSpeedText(g, txt) {
+        if (this.cr.setText(g.shadowRef, txt) === false || this.cr.setText(g.textRef, txt) === false) {
+            // A partial write invalidates both cached digits and shadow.
+            g.text = null;
+            return false;
         }
+        g.text = txt;
         return true;
     }
 
@@ -9009,18 +9068,14 @@ class OverlayRenderer {
         const s = settingsObj || {};
         if (s.enabled === false) return false;
         const spdFmt = formatSpeed(speedKmh, units, s.speedDisplayOffset);
-        if (spdFmt.value === ctx.valStr) return false;
-        ctx.valStr = spdFmt.value;
-
         if (ctx.gpuTextOn && this._speedGpu && this.cr && typeof this.cr.setText === 'function') {
-            this._speedGpu.text = spdFmt.value;
-            this.cr.setText(this._speedGpu.shadowRef, spdFmt.value);
-            this.cr.setText(this._speedGpu.textRef, spdFmt.value);
+            if (this._speedGpu.text === spdFmt.value || !this._writeSpeedText(this._speedGpu, spdFmt.value)) return false;
+            ctx.valStr = spdFmt.value;
             return true;
         }
 
         const lSpd = this.layers.speed;
-        if (!lSpd) return false;
+        if (!lSpd || (spdFmt.value === ctx.valStr && lSpd._renderedKey)) return false;
         this._paintClusterSpeed(
             lSpd.cv, spdFmt, ctx.showUnit, ctx.effFontSz,
             ctx.speedPlate, ctx.speedFontStyle, false
@@ -9029,7 +9084,11 @@ class OverlayRenderer {
             spdFmt.value, spdFmt.unit, ctx.effFontSz, ctx.speedFontStyle,
             ctx.showUnit ? 1 : 0, ctx.speedPlate, lSpd.rect.w, lSpd.rect.h,
         ].join('|');
-        this._upload('speed');
+        if (!this._upload('speed').ok) {
+            lSpd._renderedKey = '';
+            return false;
+        }
+        ctx.valStr = spdFmt.value;
         return true;
     }
 

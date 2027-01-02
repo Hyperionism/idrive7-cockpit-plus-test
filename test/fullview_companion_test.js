@@ -771,6 +771,19 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
   assert.ok(dltTestOut.includes('backoffDeadline') && !dltTestOut.includes('var until = Date.now() + 10000;'), 'patchd_dlt_test.js must rename shadowing var until');
   assert.ok(dltTestOut.includes("f2.follow === 'off' && f2.follows === 0"), 'late follow status check must verify follow returns off');
 
+  // Verify C119 fusion patchset carries distinct versions, host_mask=1, runtime cockpit_gpu, preview/1632x720 guards and telemetry
+  const fusionPatch = fs.readFileSync(path.join(ROOT, 'native', 'perf', 'fusion', 'port.patch'), 'utf8');
+  const fusionManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'native', 'perf', 'fusion', 'manifest.json'), 'utf8'));
+  assert.strictEqual(Object.keys(fusionManifest).length, 42, 'fusion manifest must track 42 files');
+  assert.strictEqual(pins.robertnWazeAppVersion, '2.9.1', 'R2: Maps control app must bump to 2.9.1 for ddc197c source changes');
+  assert.ok(fusionPatch.includes('+"version": "2.9.16"') || fusionPatch.includes('+  "version": "2.9.16"'));
+  assert.ok(fusionPatch.includes('+"version": "2.9.22"') || fusionPatch.includes('+  "version": "2.9.22"'));
+  assert.ok(fusionPatch.includes('+"version": "2.9.1"') || fusionPatch.includes('+  "version": "2.9.1"'));
+  assert.ok(fusionPatch.includes('{"host_mask", "1"}'), 'fusion cluster-render hello must advertise host_mask=1');
+  assert.ok(fusionPatch.includes('cmd == "cockpit_gpu"'), 'fusion main.cpp must support runtime cockpit_gpu command');
+  assert.ok(fusionPatch.includes('gpu_source_ok()'), 'fusion map_feeds.h must guard preview and 1632x720 source');
+  assert.ok(fusionPatch.includes('gpu_frames_') && fusionPatch.includes('note_roi_busy_drop'), 'fusion must record gpu_frames and busy ROI drops');
+
   // Verify loadExtraCatalogEntries merges upstream-built tool & app artifacts cleanly
   const upDir = path.join(tmp, 'upstream-out');
   const distTmp = path.join(tmp, 'dist-out');

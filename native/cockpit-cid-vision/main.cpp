@@ -302,6 +302,7 @@ std::string serializeBoxJson(const cockpit_vision::RoiPct &b, bool valid) {
 
 struct GrabDiag {
     unsigned screenSeq = 0;
+    int visionMs = 0, laneAgeMs = -1, nextGrabMs = 0, exitEvidence = 0;
     int captureMs = 0, failStreak = 0, backoffMs = 0, lockedSide = 0, oppositeHits = 0, returnMs = -1;
     std::string lastError;
     std::string pixelFormat;
@@ -329,6 +330,7 @@ void writeStateJson(const std::string &shmDir, uint64_t rev, bool grabberAlive,
         "\"pixelFormat\":\"%s\",\"frameBytes\":%llu,\"exitCode\":%d,\"lastError\":\"%s\","
         "\"screenSeq\":%u,\"captureStats\":{\"captureMs\":%d,\"captureFailStreak\":%d,\"captureBackoffMs\":%d,"
         "\"laneBgPct\":%d,\"laneDy\":%d,\"laneReject\":\"%s\",\"juncReject\":\"%s\",\"mediaPanel\":%d,\"junctionAspect\":%.3f,"
+        "\"visionMs\":%d,\"laneAgeMs\":%d,\"nextGrabMs\":%d,\"exitEvidence\":%d,"
         "\"lockedSide\":%d,\"oppSideStreak\":%d,\"screenReturnMs\":%d},"
         "\"laneEpoch\":%u,\"laneHeld\":%s,\"detected\":%s,"
         "\"lane\":{\"active\":%s,\"w\":%u,\"h\":%u,\"hash\":\"%016llx\",\"roi\":\"%s\",\"lanes\":",
@@ -342,7 +344,8 @@ void writeStateJson(const std::string &shmDir, uint64_t rev, bool grabberAlive,
         (unsigned long long)diag.frameBytes,
         diag.exitCode,
         escErr.c_str(),
-        diag.screenSeq, diag.captureMs, diag.failStreak, diag.backoffMs, lane.backgroundPct, lane.searchOffset, lane.detail, jsonEscape(junc.rejectReason).c_str(), int(junc.media), junc.aspect, diag.lockedSide, diag.oppositeHits, diag.returnMs,
+        diag.screenSeq, diag.captureMs, diag.failStreak, diag.backoffMs, lane.backgroundPct, lane.searchOffset, lane.detail, jsonEscape(junc.rejectReason).c_str(), int(junc.media), junc.aspect,
+        diag.visionMs, diag.laneAgeMs, diag.nextGrabMs, diag.exitEvidence, diag.lockedSide, diag.oppositeHits, diag.returnMs,
         laneEpoch, laneHeld ? "true" : "false", detJson.c_str(),
         lane.active ? "true" : "false",
         lane.img.w, lane.img.h,
@@ -778,6 +781,14 @@ int main(int argc, char **argv) {
     uint64_t lastFrameFp = 0;
     int lastRequest = -1;
     unsigned lastLaneEpoch = 0;
+    cockpit_vision::LaneSampling sampling;
+    cockpit_vision::ExitSamples exits;
+    auto resetSampling = [&]() {
+        sampling = {};
+        exits = {};
+        diag.visionMs = diag.nextGrabMs = diag.exitEvidence = 0;
+        diag.laneAgeMs = -1;
+    };
     int staticStreak = 0;
     bool lastCardValid = false;
     bool bridging = false;
@@ -808,6 +819,7 @@ int main(int argc, char **argv) {
         const int request = ctrl.active ? (ctrl.needLane ? 1 : 0) | (ctrl.needJunction ? 2 : 0) : 0;
         if (ctrl.screenSeq != diag.screenSeq) {
             // Screen handoff invalidates geometry, not the navigation maneuver.
+            resetSampling();
             diag.screenSeq = ctrl.screenSeq;
             pipeline.reset();
             cachedLane = cockpit_vision::LaneResult();
@@ -828,10 +840,12 @@ int main(int argc, char **argv) {
             bridging = false;
             laneDeadline = 0;
             lastLaneEpoch = ctrl.laneEpoch;
+            resetSampling();
             lastFrameFp = 0;
             nextGrabAtMs = 0;
         }
         if (prevConfig != cfgMtime || lastRequest != request) {
+            resetSampling();
             lastFrameFp = 0;
             laneDeadline = 0;
             bridging = false;
@@ -853,6 +867,7 @@ int main(int argc, char **argv) {
                 lastJuncActive = false;
                 lastLaneHash = 0;
                 lastJuncHash = 0;
+                resetSampling();
                 lastFrameFp = 0;
                 staticStreak = 0;
                 lastCardValid = false;
@@ -881,6 +896,7 @@ int main(int argc, char **argv) {
         uint32_t frameW = 1920;
         uint32_t frameH = 720;
         if (!captureSingleFrame(shmDir, &frameBuf, &frameW, &frameH, &pixFmt, &diag)) {
+            resetSampling();
             lastFrameFp = 0;
             pipeline.reset();
             laneDeadline = 0;
@@ -910,8 +926,9 @@ int main(int argc, char **argv) {
         bool stateDirty = false;
         // Static images still need a second sample to confirm a transition.
         if (fpUnchanged && lastCardValid && !pipeline.needsConfirmation() && !bridging &&
-            (cachedLane.active || !ctrl.needLane || staticStreak < 1)) {
-            if (cachedLane.active) laneDeadline = afterGrab + 1500;
+            !(exits.last && (!diag.exitEvidence || afterGrab - exits.at >= 1000)) &&
+            (cachedLane.active ? sampling.reusable(afterGrab) : (!ctrl.needLane || staticStreak < 1))) {
+            diag.visionMs = 0;
             staticStreak++;
         } else {
             staticStreak = 0;
@@ -927,7 +944,8 @@ int main(int argc, char **argv) {
             const bool wasBridging = bridging;
             bridging = false;
             if (lane.active && !pipeline.needsConfirmation()) {
-                laneDeadline = afterGrab + 1500;
+                sampling.confirm(afterGrab, cachedLane, lane);
+                laneDeadline = afterGrab + 2200;
             } else if (!lane.active && !junc.media && cachedLane.active && ctrl.needLane &&
                        afterGrab < laneDeadline && lane.appName != "google" &&
                        (wasBridging || !card.valid || card.dashboard != cachedCard.dashboard ||
@@ -937,6 +955,14 @@ int main(int argc, char **argv) {
             } else if (!lane.active) {
                 laneDeadline = 0;
             }
+            const bool checkExit = ctrl.active && lane.appName == "amap" && card.valid &&
+                !bridging && !junc.media && !pipeline.needsConfirmation();
+            const int evidence = exits.observe(afterGrab, card, checkExit ?
+                cockpit_vision::exitBadgeEvidence(frameBuf.data(), frameW, frameH, pixFmt, card) : 0);
+            stateDirty = diag.exitEvidence != evidence;
+            diag.exitEvidence = evidence;
+            diag.visionMs = int(nowMs() - afterGrab);
+            if (!lane.active) sampling.verified = -1;
             cachedLane = lane;
             cachedJunc = junc;
             cachedCard = card;
@@ -969,11 +995,12 @@ int main(int argc, char **argv) {
             }
         }
 
-        const int64_t grabIntervalMs = (bridging || pipeline.needsConfirmation()) ? 150 : (cachedLane.appName == "google")
+        const int64_t grabIntervalMs = (bridging || pipeline.needsConfirmation() ||
+            (cachedLane.active && sampling.burst(afterGrab))) ? 150 : (cachedLane.appName == "google")
             ? kGrabGoogleMs
             : (!lastCardValid
                 ? kGrabNoCardMs
-                : (staticStreak >= 1 ? kGrabStaticMs : kGrabChangingMs));
+                : (fpUnchanged ? kGrabStaticMs : kGrabChangingMs));
         diag.lockedSide = pipeline.lockedSide();
         diag.oppositeHits = pipeline.oppositeHits();
         if (returnStart && (cachedLane.active || afterGrab - returnStart > 15000)) {
@@ -982,6 +1009,8 @@ int main(int argc, char **argv) {
         }
         nextGrabAtMs = afterGrab + (ctrl.active && ctrl.needLane && afterGrab < burstUntil ? 150 :
             (afterGrab < slowUntil && !lastCardValid ? 1000 : grabIntervalMs));
+        diag.nextGrabMs = int(nextGrabAtMs - afterGrab);
+        diag.laneAgeMs = cachedLane.active && sampling.verified >= 0 ? int(afterGrab - sampling.verified) : -1;
         const char *sideName = cachedSide == 2 ? "right" : (cachedSide == 1 ? "left" : "unknown");
 
         const int64_t previewIntervalMs = ctrl.calibrate ? 1000 : 4000;

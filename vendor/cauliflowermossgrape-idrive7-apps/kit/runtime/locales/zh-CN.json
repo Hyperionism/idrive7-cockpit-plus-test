@@ -635,7 +635,7 @@
   "Large (recommended with pure bg)": "大尺寸（推荐配合纯净背景）",
   "Wide AR (pure bg only)": "宽幅沉浸（仅推荐纯净背景）",
   "Top nav bar on HUD map": "HUD 地图顶部指引条",
-  "Standard 288x288 (Recommended)": "标准 288x288（推荐）",
+  "Standard 272x288 (Recommended)": "标准 272x288（推荐）",
   "Compact 240x240": "紧凑 240x240",
   "HUD background filter": "HUD 背景纯净滤波",
   "Smart (Day Soft / Night Pure)": "智能（白天柔和 / 夜晚纯黑）",
@@ -650,5 +650,9 @@
   "1.5x (Close)": "1.5×（特写放大）",
   "HUD map framing": "HUD 地图取景",
   "Default crop": "默认裁切",
-  "Road name pinned bottom (Amap)": "路名贴底（高德适配）"
+  "Road name pinned bottom (Amap)": "路名贴底（高德适配）",
+  "Map GPU acceleration": "地图 GPU 渲染加速",
+  "Off (CPU Default)": "关闭（默认 CPU）",
+  "Dual GPU Fusion (Exp)": "双路 GPU 融合（实验）",
+  "Cluster GPU Only (Exp)": "仅仪表 GPU（实验）"
 }

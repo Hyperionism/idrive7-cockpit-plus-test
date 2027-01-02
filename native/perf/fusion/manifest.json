@@ -1,0 +1,170 @@
+{
+  "apps/robertn_waze_cluster/mgu-app.json": [
+    "ba7a974e044ec20f0f281ac850169b447bc4c4345daaa48f80c32280277d816d",
+    "7e3940791b737107a20bd16db6aabc9ccbf497a29efb4b0094358d61bc4bbfe2"
+  ],
+  "apps/robertn_waze_cluster/package/package.json": [
+    "dc3a54f9dfbc4f72a38db923ad18269fad7c2c7830dc0168ff956df6021fc0a4",
+    "ec41903c0de2bf990fee6c68ec4c316d7b0a36ab40fbd6545ce47b4a6f437590"
+  ],
+  "apps/robertn_waze_cluster/release.json": [
+    "77684691620fdf3974dc41441a3e4ee477aa1a23f74994f8d0d691b29116fdb2",
+    "f5a5e813d49d55cf25dce174ff4eeb8035be074b1936ec04b01cd232d6151d65"
+  ],
+  "apps/robertn_waze_cluster/src/waze_cluster_control.js": [
+    "7d625746a49334875b35449dc7fbc2bc6eecf5b98fb64d405cd3f2a3b1e01e91",
+    "b38be05b592e6cc9304d19284ff6f3449ba395711e1a48b3ee963af1691708d8"
+  ],
+  "native/cluster-render/client/client.cpp": [
+    "6dc2bf092bc7543b39c85599f7ba0e66e7913ba486731dd7877a7b4b1bd1faff",
+    "7a724fe05d1f24f3b2a49695642e87b4576320f000744d08bdecb5dfe4004269"
+  ],
+  "native/cluster-render/component.json": [
+    "92c3241e5deb648eac7633fbff61b38c3a85a9216ec8181af0ab162ca69eb436",
+    "0809ee088e9bfd76fe546bdcf33aa721a317a1a31001f84c19270fae11a22183"
+  ],
+  "native/cluster-render/include/cluster_render/client.h": [
+    "f22610845daf08c572633c8f8001c3083639d6ebd378e8316775f152faa9f6bf",
+    "b228da99078f404632d8b7fc42bb88265337aaf1fc26be45947c8c6a41ccbdae"
+  ],
+  "native/cluster-render/kit/map_geometry.cpp": [
+    "60c5a6d56ee9298513d3c525c511d8ad349adeaaf629c4c3247a757645ebe5ea",
+    "9c3223ddfb66906439d80c0528ae77005fc6623795ff3390018d4fda2fe059ce"
+  ],
+  "native/cluster-render/kit/map_geometry.h": [
+    "e3ded176bf7d0c5722c3c6282350ed7c64c4335015d15b77fddcabb499476b97",
+    "60de27f62e6bd6e2c6d1d44c448e6700eb5459a32a4551be8a6ac1c02396ad7e"
+  ],
+  "native/cluster-render/src/compositor.cpp": [
+    "e4d8eea357c152fcae44a6a997b342f6250da10f9be5f33b4dcce370c72ebcaf",
+    "664ba2c9972bf8ac61791de6aa866bb3e8b1b684eabc5c337c02e9e4f6a138ce"
+  ],
+  "native/cluster-render/src/compositor.h": [
+    "36dab0e64f4f36f49f408f2ffb7798a1c4b28a0536504bdcde20cce82267c75d",
+    "d39ea09d621cb65394737e54a103c995612edcd65388d814828a33c93867e368"
+  ],
+  "native/cluster-render/src/map_upload.cpp": [
+    "f9621c6fc8986010f24dad39de5d17b648fbe25114390d95e2bf93574c91c031",
+    "e10f12e16817e988e95a05b84d87350861ad4b8b399813a6f30b146980023f8c"
+  ],
+  "native/cluster-render/src/map_upload.h": [
+    "774f4123087e53fea60e7b80d6e6ed5476ac88975e846f55fca6f24224992df6",
+    "8fc7acef4848ba1b9ba4ca3349e703e18d4d9bee29c49d6dab001c463a565200"
+  ],
+  "native/cluster-render/src/server.cpp": [
+    "37580da6dac0cb60c1882551c7b6e3c4e731745b9797fc3d9a7ae8260fd328eb",
+    "a4aaa7d76fc5fa7ab743c12ce11656671dd2122c8065e3c23da97973f9fa565a"
+  ],
+  "native/cluster-render/src/service.cpp": [
+    "d4473007919a9ad826aec7b8ec515aff04bc025e86d29585e4216a00934fb5f3",
+    "dbd7b32b819c35dbdb218738db6a7be7b9c26e9a1d7f3eb6b4e5f6d24278789f"
+  ],
+  "native/cluster-render/src/slots.cpp": [
+    "725887c7e1eda3868605c2f256fdf6663c6fb4702a91793f7076bfe272ca24f5",
+    "e7103ddf3e7e436593a9b03529ec73867ec82b1455b2e965f85fa5dba05d52fa"
+  ],
+  "native/cluster-render/src/video_layer.cpp": [
+    "bd914cfbcd6f4121c7f31d254aa93f12c07b6caa348b481114ca6f1baa263474",
+    "b7221badc18ac011a9d47ea05043fc21c2b2edb879b54a52f8ccd6b86f1e3bc4"
+  ],
+  "native/cluster-render/src/video_layer.h": [
+    "f2a677b7191321a004d8ce73b08459cd8bc10f675049eaf20c69dc980991ffb4",
+    "144edff209d96637c51ba343748016905d0f356f20639401860532d8240426b4"
+  ],
+  "native/cluster-render/test/slots_test.cpp": [
+    "823f9691cd99b707ce3d7a3bbec0e1124366383c76dfd4a793447195920f9b51",
+    "7ff00cec00e9fda27694d4a4602d6b12e789420ce744213ebf8a1a45ddefdb76"
+  ],
+  "native/waze-on-cluster/component.json": [
+    "0fa1e83bcb9c3b1d0463d20edb6f6e72e16182569121596492846a5f186d8787",
+    "399f951498aebe7930d5555f3472ffdd7659d0f160e5fa5bcec4533aaaa68ab4"
+  ],
+  "native/waze-on-cluster/patch/carplay_patch.js": [
+    "b8aa0799d9b5ac3254650b6445091f3142b5d0aac31df2058e83c5c5bf3c1f44",
+    "8e3e2c15673c0f5c32bf5969f8b35e238e7cc22e14c8abd63fde5f9f9fd8cde6"
+  ],
+  "native/waze-on-cluster/patch/patchd.js": [
+    "0d825762072548538d057dd2af3630bd89de3280c0416a450d7e4d1ea660e894",
+    "69e45a5026e8cef069b1eade0b83af063fd0cadd154b205732dbdf03b9c40621"
+  ],
+  "native/waze-on-cluster/src/atlas_scale.cpp": [
+    "c2bd739d73102758b3eef9145a6d7d9f74655090387ae7d02bfb35db809dba68",
+    "273480d6f5bc47c02ebbc9801e555e7f8381f5919016da0d0fd5af94daaa419a"
+  ],
+  "native/waze-on-cluster/src/atlas_scale.h": [
+    "0d4660ca3f8840b83370141efd52a80755344faa2f77e6b228addec9992f5f4c",
+    "5af256e10f2d834dad2cd627e0997a2a8b16957774ff604f002842f5d97d0d70"
+  ],
+  "native/waze-on-cluster/src/decoder.cpp": [
+    "d09540d0acdf068bb323ac415d958eeaeee81e533bd8e353bb35339854969991",
+    "86a6447f71a855891db497b9e0936b186bdc8b1180ceb6de9eb04deb661bc6b2"
+  ],
+  "native/waze-on-cluster/src/decoder.h": [
+    "774014ffc8987df89cbf1de320bda6fe38e31b4ac8e692927535a62300364c6a",
+    "86eae043454aca4c19f0b2082dc1ea74edeb3ad0b7969de3b05dce78edc83514"
+  ],
+  "native/waze-on-cluster/src/keys.cpp": [
+    "a92d3ef72385517d8c65e7f8d457109db01491f736979c25cd9dd59a2aa89a62",
+    "d574e54a4db4c3d06707150256de83160b5d1720413acc6ca8175e72932988c0"
+  ],
+  "native/waze-on-cluster/src/main.cpp": [
+    "4c588971eb06d8ffdc9742ad312ba6f6cd4e13f00c5b77aed77d69b9abf14bb0",
+    "cf94312c53ee303a022fe492a51708140a1dd50946bbffc1e92ddbe14c68f68e"
+  ],
+  "native/waze-on-cluster/src/map_feed.cpp": [
+    "12ec42e3d45a20d12a031f958238349a4590e8bae0ff7f38304e1c775b09e7af",
+    "6c413bc9ee55fc3aadfacfecf5f180c880e8543fe0be281071b778907c3d2083"
+  ],
+  "native/waze-on-cluster/src/map_feed.h": [
+    "72c8ccf8c0a6ac1bea9060a5bfae2284b93d6dceea8c96627d6b49bc2e272041",
+    "107573716f53ada139a4aaee945931605ce24cc4331aa86fde134767f0375239"
+  ],
+  "native/waze-on-cluster/src/map_feeds.cpp": [
+    "15a26dd9a8ea7af5f558292ea5c1605414a2596f24883da818d0e5b395625b9f",
+    "45cd9c691ff6d36e092f7319b179ac93413f40f5f08767afa1846f0521d21be5"
+  ],
+  "native/waze-on-cluster/src/map_feeds.h": [
+    "df3964745957da8f006f0672f35bd4b075e718443ee3c4cda2284cd7483269bc",
+    "546b5fb28459288d0038631c06c196ae225b54e6471221040fd4f2edfc1476bf"
+  ],
+  "native/waze-on-cluster/src/va_video.cpp": [
+    "46b0de0ef7a8ba5c1bd297714826367127ebf1889abc9a7598ad6400c9459de8",
+    "f4494d242944e1b9c64d084c27bffcefe2ba7e244bdfebb376af45f46361aaa3"
+  ],
+  "native/waze-on-cluster/src/va_video.h": [
+    "1d16579a2a0def4b0c3ec32234b46a906b2caee49ea02335dd1ea79c45046471",
+    "40247869b93a58dd69a98f60c269079b3a13b746ab8fb810ab86709864f62ec3"
+  ],
+  "native/waze-on-cluster/src/video_producer.cpp": [
+    "e87a624e99bd255fc954e8660a9170fac49f5e7e94e8367febcedc0f9011462e",
+    "8d8ee1368352ea965d10d271c384893e10016d3bdfdf39eed5ee65c57d0cf203"
+  ],
+  "native/waze-on-cluster/src/video_producer.h": [
+    "21a0822aadb2f3152b18556028c3c7572c7cc0281eee78dde0f23d520c64e861",
+    "c2023c06d169bebfb1e2d6f3f15207b4158bd4d791c7b6eee2df6983731a47fe"
+  ],
+  "native/waze-on-cluster/test/atlas_scale_test.cpp": [
+    "a0fd6921948e8f8fd08aab44320008876621713e409c4089f60839bd9ae59387",
+    "cc897c49befcb59ce7172b010392c3a06e55359e7ede807c944bcd57c58da64c"
+  ],
+  "native/waze-on-cluster/test/decoder_test.cpp": [
+    "248847631af7c06d05d80305e263862e7fd08774757d698fa6c2eca647cffc22",
+    "295dd3a963540d914f607150227bfb652eb36caa27f8c0e45ad4407dbd201374"
+  ],
+  "native/waze-on-cluster/test/guidance_hook_test.cpp": [
+    "e00376dab34edec97e5522637b86549d8d4bd84ecf83a459bb481c75d8353d03",
+    "b8e54b1e4865cd22ab70043b899d20941b82bfe25b3a836632a06c08aa6b791a"
+  ],
+  "native/waze-on-cluster/test/keys_test.cpp": [
+    "30ae107659e56e208fbb6bf706a819e37d0da1f7cff148ca750ee54a72bf798a",
+    "2f9b4d8e38e42a6a6ec7a3a49bfeca3d1a89470e05a69a978e348267a16efa91"
+  ],
+  "native/waze-on-cluster/test/map_feed_test.cpp": [
+    "6fc9593fbf7569e2453134cc597abad6f42486c044868f3433aba98f6d7a5ede",
+    "4413e372f994d538f528ef4d276e39312c342457310dd24b10aa8800bcfbdb2d"
+  ],
+  "native/waze-on-cluster/waze-on-cluster.conf": [
+    "b14498728800eb819be4cd689860b8ccecde0dbcb45ef73efd8a964d8f8dc848",
+    "7cf4f5c41ff3584ccd65dd23f493dfaf362604ba34f674915e6aa6834cee97df"
+  ]
+}

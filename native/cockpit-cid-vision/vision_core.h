@@ -94,6 +94,25 @@ enum class PixelFormat {
     BGRA32
 };
 
+// 0 absent/uncertain, 1 exit glyphs, 2 glyphs and additional white ink.
+int exitBadgeEvidence(const uint8_t *, uint32_t, uint32_t, PixelFormat, const CardBox &);
+struct ExitSamples {
+    int last = 0, side = 0, x = 0, y = 0;
+    bool dashboard = false;
+    int64_t at = 0;
+    int observe(int64_t now, const CardBox &card, int value);
+};
+
+// Time is monotonic. A matching sparse fingerprint never renews a row.
+struct LaneSampling {
+    int64_t verified = -1, burstEnd = 0, cooldown = 0;
+    bool burst(int64_t now) const { return now < burstEnd; }
+    bool reusable(int64_t now) const {
+        return verified >= 0 && now >= verified && now - verified < 1000 && !burst(now);
+    }
+    void confirm(int64_t now, const LaneResult &oldRow, const LaneResult &row);
+};
+
 uint64_t fnv1a_64(const uint8_t *data, size_t len);
 
 // Identify foreground CarPlay navigation app ("amap", "google", "baidu", or "unknown").

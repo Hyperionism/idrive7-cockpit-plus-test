@@ -2014,6 +2014,57 @@ int main() {
         assert(g26Fails == 0);
     }
 
+    {
+        LaneResult a;
+        a.active = true;
+        a.appName = "amap";
+        a.roiName = "laneCardBottom";
+        a.lanes.resize(2);
+        LaneResult b = a;
+        LaneSampling sampling;
+        assert(!sampling.reusable(0));
+        b.img.hash = 42;
+        sampling.confirm(100,a,b);
+        assert(!sampling.burst(100) && sampling.reusable(1099) && !sampling.reusable(1100));
+        b.roiName = "laneUpperShifted";
+        sampling.confirm(1200,a,b);
+        assert(sampling.burst(1799) && !sampling.reusable(1350));
+        sampling.confirm(1700,b,a);
+        assert(!sampling.burst(1800));
+        b = a;
+        b.lanes[0].hi = true;
+        sampling.confirm(3800,a,b);
+        assert(sampling.burst(3900));
+        sampling = {};
+        assert(!sampling.burst(3900) && !sampling.reusable(3900));
+
+        ExitSamples exits;
+        CardBox card;
+        card.valid = true;
+        card.side = 2;
+        card.x1 = 474;
+        card.y1 = 230;
+        assert(!exits.observe(100,card,2));
+        assert(exits.observe(450,card,2) == 2);
+        card.side = 1;
+        assert(!exits.observe(500,card,2));
+        assert(!exits.observe(600,card,1));
+        assert(exits.observe(800,card,1) == 1);
+        assert(exits.observe(2400,card,1) == 1); // 1600ms two-static-cycle gap stays confirmed
+        assert(!exits.observe(4700,card,1));     // >2200ms expires cleanly
+        assert(!exits.observe(4900,card,0));
+        assert(!exits.observe(5000,card,1));
+        std::vector<uint8_t> frame(474*230*4,0);
+        auto detect = [&]() {
+            return exitBadgeEvidence(frame.data(),474,230,PixelFormat::BGRA32,card);
+        };
+        fillRectBgra(frame,474,230,28,103,126,135,0,160,98);
+        assert(!detect()); // green road without text
+        fillRectBgra(frame,474,230,38,109,73,127,255,255,255);
+        assert(!detect()); // solid white symbol
+        card.x1++;
+        assert(!detect());
+    }
     std::printf("cockpit-cid-vision BGRA32 & Amap/Baidu LHD/RHD tests: ALL PASSED\n");
     return 0;
 }

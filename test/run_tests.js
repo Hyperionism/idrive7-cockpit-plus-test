@@ -4018,6 +4018,91 @@ function inBox(x, y, box) {
     });
 
     /* 33. High-Speedometer Responsiveness (Event Fast-Path + Native GPU Text Layer) & Speed Display Offset */
+    await test('C116 forced UI tick updates only visible pages and memory checks respect cooldown', () => {
+        const src = fs.readFileSync(path.join(APP_DIR, 'main.js'), 'utf8');
+        const body = src.slice(src.indexOf('runtime.onUiTick ='), src.indexOf("ui.onClick('TAB_GENERAL'"));
+        const seen = [];
+        const mark = key => () => seen.push(key);
+        const box = {
+            runtime: {}, renderer: {}, mainVisible: false, alertsVisible: false,
+            layoutPosVisible: false, hudCalibVisible: false, diagVisible: false,
+            process: { env: {} }, syncAlertPreviewStatus: mark('alert'), syncLayoutPosStatus: mark('pos'),
+            updateMainSummary: mark('main'), updateDiagRows: mark('diag'), syncDiagRecordStatus: mark('rec'),
+        };
+        vm.runInNewContext(body, box);
+        box.runtime.onUiTick({}, 1000, true);
+        assert.deepStrictEqual(seen, []);
+        box.diagVisible = true;
+        box.runtime.onUiTick({}, 1100, true);
+        assert.deepStrictEqual(seen, ['diag', 'rec']);
+        let rss = 160;
+        const mem = { renderer: { trimIdleLayers: mark('layers') }, hub: { mediaTracker: { shedInactiveCaches: mark('covers') } },
+            process: { memoryUsage: () => ({ rss: rss * 1048576 }) }, trimGlyphCache: mark('glyphs'), diagRecorder: {} };
+        vm.runInNewContext(src.slice(src.indexOf('let nextMemoryCheck ='), src.indexOf('let lastTrimGcMs =')), mem);
+        mem.checkMemory(0);
+        rss = 175;
+        mem.checkMemory(4999);
+        assert.strictEqual(seen.length, 2);
+        mem.checkMemory(5000);
+        mem.checkMemory(34999);
+        assert.deepStrictEqual(seen.slice(2), ['layers', 'covers', 'glyphs']);
+        mem.checkMemory(35000);
+        assert.strictEqual(seen.length, 8);
+    });
+
+    await test('C116 speed coalesces late samples, ignores unchanged digits, cancels on normal render or sleep', () => {
+        const make = require(path.join(APP_DIR, 'speed_updates'));
+        let at = 0, digit = 0, session = 'one';
+        const draws = [];
+        const updates = make(value => {
+            if (Math.round(value) === digit) return false;
+            digit = Math.round(value);
+            draws.push(digit);
+            return true;
+        }, () => session, () => at);
+        updates.sample(false);
+        updates.change(0.2);
+        at = 1;
+        updates.sample(true);
+        updates.change(1);
+        at = 4;
+        updates.change(2);
+        at = 8;
+        updates.change(3);
+        assert.deepStrictEqual(draws, [1]);
+        at = 1000;
+        updates.sample(true);
+        updates.change(4);
+        assert.deepStrictEqual(draws, [1, 4], 'overdue timer must not replay an intermediate value');
+        const stats = updates.take();
+        assert.strictEqual(stats.maxLateMs, 966);
+        assert.strictEqual(stats.maxInputGapMs, 999);
+        assert.strictEqual(stats.fast, 2);
+        assert.strictEqual(stats.coalesced, 2);
+        assert.strictEqual(stats.skipped, 1);
+        at++;
+        updates.change(5);
+        updates.regular();
+        at += 50;
+        updates.change(6);
+        assert.strictEqual(updates.take().regular, 1);
+        at++;
+        updates.change(7);
+        updates.reset();
+        updates.sample(true);
+        at += 120;
+        updates.reset();
+        updates.sample(true);
+        assert.strictEqual(updates.take().maxInputGapMs, 120, 'OEM display still receives speed samples');
+        session = 'two';
+        updates.sample(true);
+        updates.change(8);
+        assert.strictEqual(updates.take().maxInputGapMs, 0);
+        assert.deepStrictEqual(draws, [1, 4, 6, 8]);
+        session = null;
+        assert.strictEqual(updates.take(), null);
+    });
+
     await test('formatSpeed offset compensation, event-driven renderSpeedFast & cluster-render GPU text speedometer', () => {
         // 1. Speed display offset math & standstill guard
         assert.strictEqual(unitsMod.formatSpeed(0.3, unitsMod.METRIC_PRESET, 'oem').value, '0', 'Standstill must stay 0 even with oem offset');
@@ -4105,6 +4190,61 @@ function inBox(x, y, box) {
         assert.strictEqual(gpuOps.pixels.length, pxAfterInit, 'GPU text speed update must transmit ZERO bitmap pixels');
         assert.strictEqual(gpuOps.setTexts.length, 2);
         assert.strictEqual(gpuOps.setTexts[1].text, '94');
+
+        const setSpeedText = rGpu.cr.setText;
+        rGpu.cr.setText = () => false;
+        assert.strictEqual(rGpu.renderSpeedFast(95, unitsMod.METRIC_PRESET, cfgGpu), false);
+        rGpu.cr.setText = setSpeedText;
+        assert.strictEqual(rGpu.renderSpeedFast(95, unitsMod.METRIC_PRESET, cfgGpu), true, 'retry failed text');
+
+        rGpu.cr.setText = ref => ref === rGpu._speedGpu.shadowRef;
+        rGpu.render(model, cfgGpu, 2090);
+        assert.strictEqual(rGpu.lastSummary.speedGpuText, false, 'failed main text must fall back to bitmap');
+        rGpu.cr.setText = setSpeedText;
+        rGpu.render(model, cfgGpu, 2160);
+        assert.strictEqual(rGpu.lastSummary.speedGpuText, true);
+        assert.strictEqual(rGpu._speedGpu.text, '84', 'retry failed regular update including shadow');
+
+        // Bitmap fallback: failed upload must not notify onRegularSpeed, and recovery commits once.
+        let regCalls = 0;
+        const origPixels = rGpu.cr.pixels;
+        rGpu.onRegularSpeed = () => { regCalls++; };
+        rGpu.cr.setText = () => false;
+        rGpu.cr.pixels = () => false;
+        const bmpModel = Object.assign({}, model, { telemetry: Object.assign({}, model.telemetry, { speedKmh: 99 }) });
+        rGpu.render(bmpModel, cfgGpu, 2190);
+        assert.strictEqual(regCalls, 0, 'failed bitmap upload must not advance regular speed cadence');
+        rGpu.cr.pixels = origPixels;
+        rGpu.render(bmpModel, cfgGpu, 2220);
+        assert.strictEqual(regCalls, 1, 'recovered bitmap upload must notify onRegularSpeed');
+        const expectedBmpVal = unitsMod.formatSpeed(99, model.units, cfgGpu.speedDisplayOffset).value;
+        assert(rGpu.layers.speed._renderedKey && rGpu.layers.speed._renderedKey.indexOf(expectedBmpVal + '|') === 0,
+            'expected bitmap _renderedKey for ' + expectedBmpVal + ', got ' + rGpu.layers.speed._renderedKey);
+        rGpu.onRegularSpeed = null;
+        rGpu.cr.setText = setSpeedText;
+
+        // renderHudNavFast retries on the same key when a previous upload failed and cleared _renderedKey.
+        const navLayer = rGpu._ensureOrLocal('hud_nav', { target: 'hud', klass: 'overlay', x: 136, y: 100, w: 268, h: 100, visible: true, z: 13 });
+        navLayer.visible = true;
+        navLayer.prevBuf = Buffer.alloc(268 * 100 * 4);
+        navLayer._renderedKey = 'prev';
+        rGpu._lastHudNavCtx = {
+            navX: 136, navY: 100, navW: 268, navH: 100, showHudRoad: false, stripWithRoad: false,
+            smallTurn: false, navCompact: false, hudNavStripMode: false, showHudNativeLane: false,
+            hudLaneRect: null, wocHudCoexist: false, wocHudCompat: false, wocLanes: null,
+            hudShowTurnOpt: true, etaHud: null, distUnit: 'km',
+        };
+        rGpu.lastHudNavKey = '';
+        let navUploads = 0;
+        rGpu.cr.pixels = () => { navUploads++; return navUploads > 1; };
+        const navSnap = { show: { maneuver: 'STRAIGHT_ON', distMeters: 200, road: 'Main St' } };
+        rGpu.renderHudNavFast(navSnap, cfgGpu);
+        assert.strictEqual(navLayer._renderedKey, '', 'failed fast HUD upload clears _renderedKey');
+        rGpu.renderHudNavFast(navSnap, cfgGpu);
+        assert.strictEqual(navUploads, 2, 'fast HUD retries same key after failed upload');
+        assert(navLayer._renderedKey.length > 0, 'recovered fast HUD upload restores _renderedKey');
+        rGpu.cr.pixels = origPixels;
+        rGpu._lastHudNavCtx = null;
 
         // Switching font style drops text layers BEFORE dropping font + shadowFont refs
         rGpu.render(model, Object.assign({}, cfgGpu, { speedFontStyle: 'oem' }), 2250);
@@ -6033,6 +6173,27 @@ function inBox(x, y, box) {
         assert.strictEqual(cnEx2.exitBadge, '出口 12A');
         assert.deepStrictEqual(cnEx2.shields, [{ kind: 'cn_g', num: 'G42' }]);
         assert.strictEqual(cnEx2.road, '沪蓉高速');
+        const badge = elements => {
+            const d = decodeDescription({ description: { elements } }, false);
+            return [d.exitBadge, d.road];
+        };
+        assert.deepStrictEqual(badge([{ icon: { text: '出口' } }, { text: '３Ａ 去往 石澳' }]), ['出口 3A', '去往 石澳']);
+        assert.deepStrictEqual(badge([{ icon: { text: '出口' } }, { icon: { text: '12B' } }, { text: '去往 石澳' }]), ['出口 12B', '去往 石澳']);
+        assert.deepStrictEqual(badge([{ text: '出口３Ａ去往 石澳' }]), ['出口 3A', '去往 石澳']);
+        assert.deepStrictEqual(badge([{ text: '出口去往 石澳' }]), ['出口', '去往 石澳']);
+        assert.deepStrictEqual(badge([{ text: '３號出口 駛往 Ａ區' }]), ['出口 3', '駛往 Ａ區']);
+        assert.deepStrictEqual(badge([{ text: '出口路' }]), [null, '出口路']);
+        assert.deepStrictEqual(badge([{ icon: { text: '出口' } }, { text: '5G通信路' }]), ['出口', '5G通信路']);
+        for (const [type, num, kind] of [['MOTORWAY','3','eu_blue'], ['INTERSTATE','280','interstate'],
+            ['STATE','7','state'], ['AUTOBAHN','8','eu_blue'], ['FREEWAY','4','eu_blue']]) {
+            const elements = [{ icon: { text: '出口' } }, { icon: { type, text: num } }, { text: '前往 石澳' }];
+            const decoded = decodeDescription({ description: { elements } }, false);
+            assert.strictEqual(decoded.exitBadge, '出口');
+            assert.strictEqual(decoded.road, '前往 石澳');
+            assert.deepStrictEqual(decoded.shields, [{ kind, num }]);
+        }
+        assert.deepStrictEqual(badge([{ icon: { text: '駛出３Ａ' } }]), ['出口 3A', '']);
+        assert.deepStrictEqual(badge([{ text: '前往 ３Ａ出口 石澳' }]), ['出口 3A', '前往 石澳']);
         const cnS = decodeDescription({ description: { elements: [{ text: '进入S20外环高速' }] } }, false);
         assert.deepStrictEqual(cnS.shields, [{ kind: 'cn_s', num: 'S20' }]);
         assert.strictEqual(cnS.road, '进入外环高速');
@@ -6199,7 +6360,7 @@ function inBox(x, y, box) {
 
     await test('v0.9.33 upstream 0.9.7/0.16.6 FullView MapUpload + PR #315 sleep guard', async () => {
         const { UPSTREAM_PINS } = require(path.join(ROOT, 'native', 'fullview-patch'));
-        assert.strictEqual(UPSTREAM_PINS.idriveAppsCommit, '2cafdd61153b2b285aa34c2ba6c79347f2b53926');
+        assert.strictEqual(UPSTREAM_PINS.idriveAppsCommit, 'ddc197ce36797b23fd2aad4274e7a265913a4a4f');
         assert(/^\d+\.\d+\.\d+$/.test(UPSTREAM_PINS.clusterRenderVersion), 'clusterRenderVersion must be semver');
         assert(/^\d+\.\d+\.\d+$/.test(UPSTREAM_PINS.wazeOnClusterVersion), 'wazeOnClusterVersion must be semver');
 
@@ -7030,7 +7191,27 @@ function inBox(x, y, box) {
             const lines = fs.readFileSync(path.join(tmpDiag, 'trace.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
             const snap = lines.find((x) => x.k === 'snap');
             assert(snap && typeof snap.d.rssMB === 'number' && snap.d.rssMB > 0, 'DiagRecorder snap must log numeric rssMB');
+            const hud = { cluster: 1, hud: 1, hudW: 272, hudH: 288, hudRoiSubmits: 8, hudRoiSent: 7, hudRoiDrops: 1, hudRoiFallback: 0 };
+            dr._trackHud(hud, 1510);
+            assert.strictEqual(dr._hudPerf().delta, undefined);
+            dr._trackHud(Object.assign({}, hud, { hudRoiSubmits: 12, hudRoiSent: 10, hudRoiDrops: 2 }), 1610);
+            assert.deepStrictEqual(dr._hudPerf().delta, [4, 3, 1, 0]);
+            dr._trackHud(hud, 1710);
+            assert.strictEqual(dr._hudPerf().delta, undefined, 'counter reset');
+            dr._trackHud({ hud: 1, cluster: 0 }, 1720);
+            assert.strictEqual(dr._hudPerf().counts, null, 'older components have no counters');
+            dr._trackHud(hud, 1730);
+            assert.strictEqual(dr._hudPerf().delta, undefined, 'feed change');
+            dr._trackHud({ hud: 0 }, 1800);
+            assert.strictEqual(dr._hudPerf(), undefined);
             dr.stop('test_done', 2000);
+            const stop = fs.readFileSync(path.join(tmpDiag, 'trace.jsonl'), 'utf8').trim().split('\n')
+                .map(l => JSON.parse(l)).find(v => v.k === 'rec_stop');
+            assert.deepStrictEqual(stop.d.hudLast.counts, [8, 7, 1, 0]);
+            assert.strictEqual(stop.d.hudLast.ts, 1730);
+            dr.start(2500);
+            assert.strictEqual(dr._hudLast, null);
+            dr.stop('test_done', 3000);
         } finally {
             fs.rmSync(tmpDiag, { recursive: true, force: true });
         }
@@ -8892,16 +9073,414 @@ function inBox(x, y, box) {
         assert.strictEqual(mg.visible, true, 'offline-changed GPU marquee must reveal once drained');
         rReal.close();
 
-        // 8. app.json must keep default 192 MB budget (no memoryKB override), brakeIndicator default 'off', and synced 0.10.14 / 1.2.27 / 2.9.21 / 2.9.15 versions
+        // 8. app.json must keep default 192 MB budget (no memoryKB override), brakeIndicator default 'off', and synced 0.10.15 / 1.2.28 / 2.9.22 / 2.9.16 versions
         const appSpec2 = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'app.json'), 'utf8'));
         assert.strictEqual(appSpec2.memoryKB, undefined, 'app.json must NOT set memoryKB override');
-        assert.strictEqual(appSpec2.version, '0.10.14', 'app.json version must be 0.10.14');
-        assert.strictEqual(appSpec2.requires['cockpit-fullview'], '1.2.27', 'app.json must require cockpit-fullview 1.2.27');
-        assert.strictEqual(appSpec2.requires['waze-on-cluster'], '2.9.21', 'app.json must require waze-on-cluster 2.9.21');
-        assert.strictEqual(appSpec2.requires['cluster-render'], '2.9.15', 'app.json must require cluster-render 2.9.15');
+        assert.strictEqual(appSpec2.version, '0.10.15', 'app.json version must be 0.10.15');
+        assert.strictEqual(appSpec2.requires['cockpit-fullview'], '1.2.28', 'app.json must require cockpit-fullview 1.2.28');
+        assert.strictEqual(appSpec2.requires['waze-on-cluster'], '2.9.22', 'app.json must require waze-on-cluster 2.9.22');
+        assert.strictEqual(appSpec2.requires['cluster-render'], '2.9.16', 'app.json must require cluster-render 2.9.16');
+        const gpuItem = appSpec2.settings.find((it) => it && it.key === 'mapGpuRender');
+        assert.strictEqual(gpuItem && gpuItem.default, 'off', 'mapGpuRender default in app.json must be off');
         const brakeItem = appSpec2.settings.find((it) => it && it.key === 'brakeIndicator');
         assert.strictEqual(brakeItem && brakeItem.default, 'off', 'brakeIndicator default in app.json must be off');
         r.close();
+    });
+
+    await test('C119 mapGpuRender default off, live ctl.sock sync (HUD on/off/legacy/sleep) and gpuFusion telemetry', async () => {
+        // 1. Driver profile sanitization
+        const dpMod = require(path.join(APP_DIR, 'driver_profile'));
+        const badCfg = { mClusterMode: false, mapGpuRender: 'invalid_mode' };
+        assert.strictEqual(dpMod.migrateLaneSettings(badCfg), true);
+        assert.strictEqual(badCfg.mapGpuRender, 'off', 'invalid mapGpuRender resets to off');
+        const validCfg = { mClusterMode: false, mapGpuRender: 'fusion' };
+        assert.strictEqual(dpMod.migrateLaneSettings(validCfg), false);
+        assert.strictEqual(validCfg.mapGpuRender, 'fusion', 'valid mapGpuRender preserved');
+
+        // 2. Live ctl.sock sync without HUD, immediate mode switch, legacy MFX no-op, sleep guard
+        const netMod = require('net');
+        const osMod = require('os');
+        const tmp = fs.mkdtempSync(path.join(osMod.tmpdir(), 'c119-gpu-'));
+        const ctlPath = process.platform === 'win32'
+            ? ('\\\\.\\pipe\\c119-gpu-' + process.pid + '-' + Date.now())
+            : path.join(tmp, 'woc.ctl');
+        const statusPath = path.join(tmp, 'waze_status.json');
+        const received = [];
+        const srv = netMod.createServer((sock) => {
+            let buf = '';
+            sock.on('data', (d) => { buf += d.toString(); });
+            sock.on('end', () => {
+                buf.trim().split('\n').filter(Boolean).forEach((ln) => received.push(JSON.parse(ln)));
+            });
+        });
+        await new Promise((res) => srv.listen(ctlPath, res));
+        try {
+            const r = new OverlayRenderer({
+                log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
+                wazeStatusPath: statusPath,
+                wazeCtlPath: ctlPath,
+            });
+            r.isBench = true;
+            const dummyPreset = { pct: 34, w: 272, h: 288, crop: 1, zoom: 133, anchor: 0, dx: 0, dy: 0 };
+            const waitLen = async (n) => {
+                const deadline = Date.now() + 1000;
+                while (received.length < n && Date.now() < deadline) {
+                    await new Promise((res) => setTimeout(res, 15));
+                }
+            };
+            // Legacy MFX WOC without cockpit_gpu field -> sends zero commands
+            r.wazeStatus = { hud: 0, cluster: 1, hudFilter: 'off' };
+            r._syncWocControl({ wantHud: false, preset: dummyPreset, filterMode: 'off', mapGpuRender: 'fusion', sleeping: false, now: 1000 });
+            assert.strictEqual(received.length, 0, 'legacy WOC without cockpit_gpu must receive no GPU cmd');
+
+            // Fusion WOC with HUD OFF -> still sends cockpit_gpu=2 immediately
+            r.wazeStatus = { hud: 0, cluster: 1, hudFilter: 'off', cockpitGpu: 0, gpuActive: 0, gpuFailed: 0 };
+            r._syncWocControl({ wantHud: false, preset: dummyPreset, filterMode: 'off', mapGpuRender: 'fusion', sleeping: false, now: 1100 });
+            await waitLen(1);
+            assert.deepStrictEqual(received[0], { cmd: 'cockpit_gpu', mode: '2' });
+
+            // Immediate switch 2 -> 1 bypasses 3s throttle
+            r._syncWocControl({ wantHud: false, preset: dummyPreset, filterMode: 'off', mapGpuRender: 'cluster', sleeping: false, now: 1200 });
+            await waitLen(2);
+            assert.deepStrictEqual(received[1], { cmd: 'cockpit_gpu', mode: '1' });
+
+            // Sleep guard blocks commands
+            r._syncWocControl({ wantHud: false, preset: dummyPreset, filterMode: 'off', mapGpuRender: 'off', sleeping: true, now: 1300 });
+            await new Promise((res) => setTimeout(res, 40));
+            assert.strictEqual(received.length, 2, 'sleeping must send zero cockpit_gpu commands');
+            r.close();
+
+            // 2b. R1 backoff retry after temporary ctl.sock outage (both off->fusion and fusion->off)
+            const ctlPath2 = process.platform === 'win32'
+                ? ('\\\\.\\pipe\\c119-gpu-r1-' + process.pid + '-' + Date.now())
+                : path.join(tmp, 'woc-r1.ctl');
+            const rx2 = [];
+            const waitLen2 = async (n) => {
+                const deadline = Date.now() + 1000;
+                while (rx2.length < n && Date.now() < deadline) {
+                    await new Promise((res) => setTimeout(res, 15));
+                }
+            };
+            const r2 = new OverlayRenderer({
+                log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
+                wazeStatusPath: statusPath,
+                wazeCtlPath: ctlPath2,
+            });
+            r2.isBench = true;
+            // Endpoint DOWN: two failed attempts (t=1000, t=4100) must NOT permanently lock out retries
+            r2.wazeStatus = { hud: 0, cluster: 1, hudFilter: 'off', cockpitGpu: 0, gpuActive: 0, gpuFailed: 0 };
+            r2._syncWocControl({ wantHud: false, preset: dummyPreset, filterMode: 'off', mapGpuRender: 'fusion', sleeping: false, now: 1000 });
+            r2._syncWocControl({ wantHud: false, preset: dummyPreset, filterMode: 'off', mapGpuRender: 'fusion', sleeping: false, now: 4100 });
+            assert.strictEqual(r2._wocGpuTries, 2, 'two outage attempts counted');
+            // Endpoint recovers:
+            let srv2 = netMod.createServer((sock) => {
+                let buf = '';
+                sock.on('data', (d) => { buf += d.toString(); });
+                sock.on('end', () => {
+                    buf.trim().split('\n').filter(Boolean).forEach((ln) => rx2.push(JSON.parse(ln)));
+                });
+            });
+            await new Promise((res) => srv2.listen(ctlPath2, res));
+            try {
+                // Inside 6s backoff window (4100 + 6000 = 10100): rate-limited, no spin
+                r2._syncWocControl({ wantHud: false, preset: dummyPreset, filterMode: 'off', mapGpuRender: 'fusion', sleeping: false, now: 8000 });
+                await new Promise((res) => setTimeout(res, 40));
+                assert.strictEqual(rx2.length, 0, 'inside backoff window must not spin');
+                // Past backoff window (12000 >= 10100): automatically delivers without user re-toggling
+                r2._syncWocControl({ wantHud: false, preset: dummyPreset, filterMode: 'off', mapGpuRender: 'fusion', sleeping: false, now: 12000 });
+                await waitLen2(1);
+                assert.deepStrictEqual(rx2[0], { cmd: 'cockpit_gpu', mode: '2' });
+                // ACK stops further retries
+                r2.wazeStatus = { hud: 0, cluster: 1, hudFilter: 'off', cockpitGpu: 2, gpuActive: 1, gpuFailed: 0 };
+                r2._syncWocControl({ wantHud: false, preset: dummyPreset, filterMode: 'off', mapGpuRender: 'fusion', sleeping: false, now: 20000 });
+                r2._syncWocControl({ wantHud: false, preset: dummyPreset, filterMode: 'off', mapGpuRender: 'fusion', sleeping: false, now: 55000 });
+                await new Promise((res) => setTimeout(res, 40));
+                assert.strictEqual(rx2.length, 1, 'ACK must stop retries');
+                assert.strictEqual(r2._wocGpuTries, 0, 'ACK resets gpu retry counter');
+                // Now close endpoint and test fusion -> off recovery
+                await new Promise((res) => srv2.close(res));
+                r2._syncWocControl({ wantHud: false, preset: dummyPreset, filterMode: 'off', mapGpuRender: 'off', sleeping: false, now: 60000 });
+                r2._syncWocControl({ wantHud: false, preset: dummyPreset, filterMode: 'off', mapGpuRender: 'off', sleeping: false, now: 63100 });
+                assert.strictEqual(r2._wocGpuTries, 2, 'two disable outage attempts counted');
+                srv2 = netMod.createServer((sock) => {
+                    let buf = '';
+                    sock.on('data', (d) => { buf += d.toString(); });
+                    sock.on('end', () => {
+                        buf.trim().split('\n').filter(Boolean).forEach((ln) => rx2.push(JSON.parse(ln)));
+                    });
+                });
+                await new Promise((res) => srv2.listen(ctlPath2, res));
+                // Past 6s backoff (63100 + 6000 = 69100): disable recovers automatically
+                r2._syncWocControl({ wantHud: false, preset: dummyPreset, filterMode: 'off', mapGpuRender: 'off', sleeping: false, now: 70000 });
+                await waitLen2(2);
+                assert.deepStrictEqual(rx2[1], { cmd: 'cockpit_gpu', mode: '0' });
+                r2.wazeStatus = { hud: 0, cluster: 1, hudFilter: 'off', cockpitGpu: 0, gpuActive: 0, gpuFailed: 0 };
+                r2._syncWocControl({ wantHud: false, preset: dummyPreset, filterMode: 'off', mapGpuRender: 'off', sleeping: false, now: 110000 });
+                assert.strictEqual(r2._wocGpuTries, 0, 'disable ACK resets gpu retry counter');
+            } finally {
+                try { srv2.close(); } catch (e) {}
+                r2.close();
+            }
+
+            // 3. DiagRecorder gpuFusion deltas, mode-change baseline reset, rec_stop.gpuLast
+            const { DiagRecorder } = require(path.join(APP_DIR, 'diag_recorder'));
+            const diagDir = path.join(tmp, 'd');
+            fs.mkdirSync(diagDir, { recursive: true });
+            const tracePath = path.join(diagDir, 'trace.jsonl');
+            const dr = new DiagRecorder({
+                tracePath,
+                framesDir: path.join(tmp, 'f'),
+                diagDir,
+                shmDir: path.join(tmp, 's'),
+            });
+            dr.start(1000);
+            const g1 = { cluster: 1, hud: 1, cockpitGpu: 2, gpuActive: 1, gpuFailed: 0, gpuReason: 'active', copyMode: 'gpu_fusion', decodeW: 1632, decodeH: 720, gpuFrames: 100, cpuFrames: 5 };
+            dr._trackGpu(g1, 1500);
+            assert.strictEqual(dr._gpuPerf().delta, undefined);
+            dr._trackGpu(Object.assign({}, g1, { gpuFrames: 130, cpuFrames: 7 }), 2500);
+            const gp2 = dr._gpuPerf();
+            assert.deepStrictEqual(gp2.delta, [30, 2]);
+            assert.strictEqual(gp2.elapsedMs, 1000);
+            assert.strictEqual(gp2.copyMode, 'gpu_fusion');
+            // Mode switch resets baseline
+            dr._trackGpu(Object.assign({}, g1, { cockpitGpu: 0, gpuActive: 0, gpuReason: 'off', copyMode: 'cpu_roi', gpuFrames: 130, cpuFrames: 20 }), 3000);
+            assert.strictEqual(dr._gpuPerf().delta, undefined, 'mode switch resets gpuFusion delta baseline');
+            dr.stop('manual', 4000);
+            const stopEv = fs.readFileSync(path.join(tmp, 'd', 'trace.jsonl'), 'utf8').trim().split('\n')
+                .map((l) => JSON.parse(l)).find((x) => x.k === 'rec_stop');
+            assert(stopEv && stopEv.d.gpuLast && stopEv.d.gpuLast.mode === 0 && stopEv.d.gpuLast.copyMode === 'cpu_roi');
+        } finally {
+            srv.close();
+            fs.rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+
+    await test('C120 PHEV/BEV ConsumptionHistory3/2 eDrive distance, READY/unplugged false-charging guard & rw_trip GPU key dedup', () => {
+        const sigMod = require(path.join(APP_DIR, 'signals'));
+        // 1. ConsumptionHistory3/2 distance counters + ResetLogic v1.4 single-object bcData + kombi +0.99 clamp
+        assert.strictEqual(sigMod.decodeConsumptionHistoryCounter(23, false, false, 2).km.toFixed(1), '2.3');
+        assert.strictEqual(sigMod.decodeConsumptionHistoryCounter({ counterDistanceEDrive: 23 }, false, false, null).km.toFixed(1), '2.3');
+        assert.strictEqual(sigMod.decodeConsumptionHistoryCounter(10, true, false, null).km.toFixed(3), '1.609');
+        assert.strictEqual(sigMod.decodeConsumptionHistoryCounter(65535, false, false, null), null);
+        assert.strictEqual(sigMod.decodeConsumptionHistoryCounter(12, false, false, 12).scale, 1.0, 'whole-km firmware auto-detected against wayPassed');
+
+        const rlSingle = sigMod.decodeResetLogicData({
+            activeResetLogic: 4,
+            bcUnits: { tachoDigital: 1, consumption: 1, electricConsumption: 1 },
+            bcData: { resetOption: 4, consumptionElectricAverage: 256, speedAverage: 181 },
+        }, { fuelEffUnit: 'l_100km', evEffUnit: 'kwh_100km' }, {});
+        assert(rlSingle && rlSingle.selectionConfirmed && rlSingle.resetOption === 'trip', 'ResetLogic v1.4 single-object bcData decoded');
+        assert(Math.abs(rlSingle.avgSpeedKmh - 18.1) < 0.05);
+
+        const effKombi = new EfficiencyTracker();
+        effKombi.update({ speedKmh: 72, rpm: 0, rpmValid: true, engineStateValid: true, engineOn: false, hvKw: 12, tripDistKm: 2, tripDistSource: 'kombi', vehicleType: 'phev' }, 1000);
+        for (let i = 1; i <= 120; i++) {
+            effKombi.update({ speedKmh: 72, rpm: 0, rpmValid: true, engineStateValid: true, engineOn: false, hvKw: 12, tripDistKm: 2, tripDistSource: 'kombi', vehicleType: 'phev' }, 1000 + i * 1000);
+        }
+        assert(effKombi.estEdriveDistKm > 2.2 && effKombi.estEdriveDistKm <= 2.991, 'kombi integer tripDist allows up to +0.99km ceiling, got ' + effKombi.estEdriveDistKm);
+
+        // 2. VehicleCondition READY interlock & unplugged/stale LSC false-charging guard
+        assert.strictEqual(sigMod.decodeVehicleDriveReady({ statusConditionVehicle: 10 }), true);
+        assert.strictEqual(sigMod.decodeVehicleDriveReady({ statusConditionVehicle: 'FAHREN' }), true);
+        assert.strictEqual(sigMod.decodeVehicleDriveReady({ statusConditionVehicle: 8 }), true);
+        assert.strictEqual(sigMod.decodeVehicleDriveReady({ statusConditionVehicle: 5 }), false);
+        assert.strictEqual(sigMod.decodeVehicleDriveReady({ statusConditionVehicle: 'WOHNEN' }), false);
+
+        // BEV in P + READY with stale LSC active + preconditioning + 22:00 departure clock -> MUST NOT show charging
+        const readyFalse = computeChargingState(
+            { wirePlugged: false, chargeMethod: 1, lscStatus: 'active', preconActive: true, endHour: 22, endMin: 0, predDurMin: 200 },
+            { speedKmh: 0, rpm: 0, hvKw: 0.4, soc: 82, stage: 'P', driveReady: true },
+            10000
+        );
+        assert.strictEqual(readyFalse.active, false, 'READY in P must never show charging');
+        assert.strictEqual(readyFalse.preconActive, false, 'READY in P must not show preconActive');
+        assert.strictEqual(readyFalse.source, 'drive_ready');
+
+        // Parked (not READY) but unplugged with chargeMethod=1 + stale LSC active + 22:00 clock -> MUST NOT show charging
+        const unplugFalse = computeChargingState(
+            { wirePlugged: false, dcPlugged: false, plugLocked: false, chargeMethod: 1, lscStatus: 'active', preconActive: true, endHour: 22, endMin: 0, predDurMin: 200 },
+            { speedKmh: 0, rpm: 0, hvKw: 0.2, soc: 82, stage: 'P', driveReady: false },
+            11000
+        );
+        assert.strictEqual(unplugFalse.active, false, 'unplugged chargeMethod=1 + stale LSC must not trigger charging');
+        assert.strictEqual(unplugFalse.plugConnected, false, 'chargeMethod alone must not set plugConnected=true');
+
+        // Unknown cable status (wirePlugged undefined) + stale LSC active + positive hvKw -> MUST NOT show charging
+        const unknownStale = computeChargingState(
+            { lscStatus: 'active', preconActive: true, endHour: 22, endMin: 0 },
+            { speedKmh: 0, rpm: 0, hvKw: 0.3, soc: 82, stage: 'P', driveReady: false },
+            12000
+        );
+        assert.strictEqual(unknownStale.active, false, 'stale LSC without plug signal or shore power must not trigger charging');
+
+        // Genuine plugged-in AC charging (not READY) still activates cleanly
+        const realChg = computeChargingState(
+            { wirePlugged: true, plugLocked: true, lscStatus: 'active', preconActive: true, endHour: 22, endMin: 0, residualMin: 200 },
+            { speedKmh: 0, rpm: 0, hvKw: -7.2, soc: 45, stage: 'P', driveReady: false },
+            13000
+        );
+        assert.strictEqual(realChg.active, true, 'real plugged-in charging must stay active');
+        assert.strictEqual(realChg.preconActive, true);
+
+        // Legacy fallback: cable fields absent (undefined) + plugLocked=true + active LSC still activates
+        const legacyLockChg = computeChargingState(
+            { plugLocked: true, lscStatus: 'active', endHour: 22, endMin: 0 },
+            { speedKmh: 0, rpm: 0, hvKw: 0, soc: 60, stage: 'P', driveReady: false },
+            13500
+        );
+        assert.strictEqual(legacyLockChg.active, true, 'legacy car without cable sensors falls back to plugLocked=true');
+
+        // 2b. C120-R1 real SignalHub subscription callback regressions (Codex R1 & R2)
+        const mkHub = () => {
+            const watched = {};
+            const vals = { enabled: true, widgetTrip: true, unitSystem: 'metric' };
+            const hub = new sigMod.SignalHub({
+                settings: { values: vals, get: (k) => vals[k] },
+                signals: {
+                    watch: (iface, inst, h) => {
+                        watched[iface] = h;
+                        return { available: true, shutdown() {} };
+                    },
+                },
+                log: { info() {}, warn() {}, error() {}, debug() {} },
+            }, { noDiag: true });
+            hub.start();
+            return { hub, watched };
+        };
+
+        // R1a: CH2-only period switching updates bcResetOption every time (trip -> charge -> trip)
+        {
+            const { hub, watched } = mkHub();
+            const ch2 = watched['de.bmw.infotainment.ConsumptionHistory2'];
+            assert(ch2, 'ConsumptionHistory2 watcher registered');
+            ch2.resetOption(4);
+            ch2.counterDistance(23);
+            ch2.counterDistanceEDrive(20);
+            let snap = hub.snapshot();
+            assert.strictEqual(snap.bcResetOption, 'trip');
+            assert.strictEqual(snap.tripDistKm.toFixed(1), '2.3');
+            assert.strictEqual(snap.bcEdriveKm.toFixed(1), '2.0');
+
+            ch2.resetOption(3);
+            ch2.counterDistance(420);
+            ch2.counterDistanceEDrive(300);
+            snap = hub.snapshot();
+            assert.strictEqual(snap.bcResetOption, 'charge', 'CH2-only period switch must update bcResetOption to charge');
+            assert.strictEqual(snap.tripDistKm.toFixed(1), '42.0');
+            assert.strictEqual(snap.bcEdriveKm.toFixed(1), '30.0');
+
+            ch2.resetOption(4);
+            ch2.counterDistance(15);
+            snap = hub.snapshot();
+            assert.strictEqual(snap.bcResetOption, 'trip', 'CH2-only switch back to trip must update bcResetOption');
+            assert.strictEqual(snap.tripDistKm.toFixed(1), '1.5');
+            hub.stop();
+        }
+
+        // R1b: CH3+CH2 cross-period isolation, non-trip wayPassed guard & same-period merge
+        {
+            const { hub, watched } = mkHub();
+            const ch3 = watched['de.bmw.infotainment.ConsumptionHistory3'];
+            const ch2 = watched['de.bmw.infotainment.ConsumptionHistory2'];
+            ch2.resetOption(4);
+            ch2.counterDistance(23);
+            ch2.counterDistanceEDrive(20);
+            ch3.resetOption(4);
+            ch3.counterDistance(23);
+            ch3.counterDistanceEDrive(20);
+            let snap = hub.snapshot();
+            assert.strictEqual(snap.bcResetOption, 'trip');
+            assert.strictEqual(snap.tripDistKm.toFixed(1), '2.3');
+
+            // CH3 switches to charge before new CH3 counters arrive -> must NOT bleed CH2's old trip counters
+            ch3.resetOption(3);
+            snap = hub.snapshot();
+            assert.strictEqual(snap.bcResetOption, 'charge');
+            assert.strictEqual(snap.tripDistKm, null, 'CH3 charge transition must not reuse CH2 trip distance');
+            assert.strictEqual(snap.bcEdriveKm, null, 'CH3 charge transition must not reuse CH2 trip eDrive distance');
+
+            // CH3 charge counters arrive while KombiIF wayPassed=42 (from trip) -> must stay 42.0 km, not rescale to 420 km
+            hub.live.rawWayPassed = 42;
+            ch3.counterDistance(420);
+            ch3.counterDistanceEDrive(300);
+            snap = hub.snapshot();
+            assert.strictEqual(snap.tripDistKm.toFixed(1), '42.0');
+            assert.strictEqual(snap.bcEdriveKm.toFixed(1), '30.0');
+
+            // Same-period CH3 (trip, dist only) + CH2 (trip, eDrive) -> safe same-period merge
+            ch3.resetOption(4);
+            ch3.counterDistance(23);
+            snap = hub.snapshot();
+            assert.strictEqual(snap.bcResetOption, 'trip');
+            assert.strictEqual(snap.tripDistKm.toFixed(1), '2.3');
+            assert.strictEqual(snap.bcEdriveKm.toFixed(1), '2.0', 'same-period CH2 eDrive safely fills missing CH3 eDrive');
+            hub.stop();
+        }
+
+        // R2: Explicit AC=false & DC=false overrides stale plugLocked=true from prior session
+        {
+            const { hub, watched } = mkHub();
+            const chg = watched['de.bmw.infotainment.vehicle.Charging'];
+            const vc = watched['de.bmw.infrastructure.VehicleCondition'];
+            assert(chg && vc, 'Charging and VehicleCondition watchers registered');
+            chg.statusChargingCable({ statusChargingWirePlugged: 1, statusDirectCurrentChargingWirePlugged: 0 });
+            chg.displayChargingStatus({ statusChargeControlPlug: 2 });
+            chg.lastStateCallCharging({ chargingStatusLsc: 2, statusPreConditioningReleaseAct: 1, predictionChargingDuration: 180 });
+            let snap = hub.snapshot();
+            assert.strictEqual(snap.charging.active, true, 'plugged + locked + active LSC is active');
+
+            vc.VehicleCondition({ statusConditionVehicle: 10 });
+            snap = hub.snapshot();
+            assert.strictEqual(snap.charging.active, false, 'READY blocks charging');
+            assert.strictEqual(snap.charging.source, 'drive_ready');
+
+            // Exit READY and physically unplug (AC=0, DC=0) while stale lock=2 has not unlocked yet
+            vc.VehicleCondition({ statusConditionVehicle: 5 });
+            chg.statusChargingCable({ statusChargingWirePlugged: 0, statusDirectCurrentChargingWirePlugged: 0 });
+            snap = hub.snapshot();
+            assert.strictEqual(snap.charging.active, false, 'explicit AC=0 & DC=0 must override stale plugLocked=true');
+            assert.strictEqual(snap.charging.plugConnected, false);
+
+            // Unlock arrives -> stays false
+            chg.displayChargingStatus({ statusChargeControlPlug: 1 });
+            snap = hub.snapshot();
+            assert.strictEqual(snap.charging.active, false);
+
+            // Re-plug -> activates again cleanly
+            chg.statusChargingCable({ statusChargingWirePlugged: 1, statusDirectCurrentChargingWirePlugged: 0 });
+            chg.displayChargingStatus({ statusChargeControlPlug: 2 });
+            snap = hub.snapshot();
+            assert.strictEqual(snap.charging.active, true, 're-plugging activates charging again');
+            hub.stop();
+        }
+
+        // 3. rw_trip rwKey stability: GPU boomerang + OEM avgEv ignores hvKw & fallback tripAvgEvKmPerKwh wobbles
+        const rGpu = new OverlayRenderer({ log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } });
+        rGpu.isBench = true;
+        rGpu._syncTripBoomerangGpu = () => true;
+        rGpu._canUseTripHeroGpu = () => true;
+        rGpu._trySyncTripHeroGpu = () => true;
+        let tripPaints = 0;
+        const origPaintTrip = rGpu._paintRightTrip.bind(rGpu);
+        rGpu._paintRightTrip = (...args) => { tripPaints++; return origPaintTrip(...args); };
+        const mkTripModel = (hvKw, estEv) => ({
+            units: { system: 'metric', tempUnit: 'C', speedUnit: 'kmh', distUnit: 'km', fuelEffUnit: 'l_100km', evEffUnit: 'kwh_100km', pressUnit: 'bar' },
+            profile: { vehicleType: 'phev', isEv: true, vehicleConfirmed: true, mode: 'ev', isCold: false },
+            efficiency: { evKmPerKwh: null, evIsRegen: true, estEdriveDistKm: 2.3, tripAvgEvState: 'ok', tripAvgEvKmPerKwh: estEv },
+            telemetry: {
+                speedKmh: 28, rpm: 0, stage: 'D', gear: 3, hvKw, avgEvKmPerKwh: 3.9,
+                tripDistKm: 2.3, bcEdriveKm: 2.3, bcAvgSpeedKmh: 18, regenRecoveryPct: 91,
+                erangeKm: 70, frangeKm: 350,
+            },
+        });
+        const tripCfg = { enabled: true, widgetTrip: true, widgetMedia: false, widgetTpms: false, bcDefaultPage: 'trip' };
+        rGpu.render(mkTripModel(-5.2, 3.81), tripCfg, 1000);
+        const paintsAfterFirst = tripPaints;
+        assert.strictEqual(paintsAfterFirst, 1, 'initial GPU rw_trip render paints once');
+        rGpu.render(mkTripModel(-18.4, 3.95), tripCfg, 1300);
+        rGpu.render(mkTripModel(-9.1, 4.12), tripCfg, 1600);
+        assert.strictEqual(tripPaints, 1, 'GPU boomerang + OEM avgEv must NOT repaint rw_trip on hvKw/estEv wobbles');
+        rGpu.close();
     });
 
     await test('C097 AA and native online cover discovery, bounded readiness and private diagnostics', () => {
@@ -9927,6 +10506,9 @@ function inBox(x, y, box) {
             await new Promise((r) => setTimeout(r, 80));
             fs.writeFileSync(path.join(procDir, 'self', 'status'), 'Name:\tnode\nVmHWM:\t245760 kB\nVmRSS:\t153600 kB\nVmSwap:\t2048 kB\nRssAnon:\t122880 kB\nRssFile:\t30720 kB\nRssShmem:\t0 kB\n');
             dr._sampleMemRingAndCheckSpike(13000); // within 60s cooldown, higher HWM 240 MiB
+            dr.noteStudioPaint(23);
+            dr.noteStudioPaint(42);
+            dr.getSpeedDiag = () => ({ samples: 10 });
             dr.tick({ telemetry: { hudNav: { routeActive: true }, media: { playing: true } }, cidVision: {} }, { uploadKB: 10 }, 16000);
             dr.flush(16000);
             const lines = fs.readFileSync(tracePath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
@@ -9942,6 +10524,9 @@ function inBox(x, y, box) {
             const perfEv = lines.filter((x) => x.k === 'perf').pop();
             assert.ok(perfEv && perfEv.d.ipcBacklog && perfEv.d.ipcBacklog.sampledPeakBufB === 62670 && perfEv.d.ipcBacklog.sampledBlocked === true);
             assert.ok(perfEv.d.ipcBacklog.pendingImageBytes === 8192);
+            assert.deepStrictEqual(perfEv.d.studioPaint, { calls: 2, totalMs: 65, maxMs: 42 });
+            assert.strictEqual(perfEv.d.speedUpdates.samples, 10);
+            assert.strictEqual(dr._studioPaint, null);
             assert.ok(perfEv.d.coverDecodeStats && perfEv.d.coverDecodeStats.coalesced === 3);
             assert.ok(perfEv.d.memSpikeStats && perfEv.d.memSpikeStats.maxHwmMB === 240 && perfEv.d.memSpikeStats.suppressed >= 1);
 
@@ -11308,25 +11893,36 @@ function inBox(x, y, box) {
             const pStdCompat = resolveWocHudPreset('standard', 0, 0, true);
             const pCmp = resolveWocHudPreset('compact', 0, 0, false);
             const pLegacy = resolveWocHudPreset('xlarge', 0, 0, false);
-            assert.strictEqual(pStd.pct, 36);
-            assert.strictEqual(pStd.w, 288);
+            assert.strictEqual(pStd.pct, 34);
+            assert.strictEqual(pStd.w, 272);
             assert.strictEqual(pStd.h, 288);
             assert.strictEqual(pStd.crop, 1);
             assert.strictEqual(pStd.x, 408);
             assert.strictEqual(pStd.y, 100);
-            assert.strictEqual(pStd.dx, 152);
+            assert.strictEqual(pStd.dx, 144);
             assert.strictEqual(pStd.dy, 4);
-            assert(pStd.x > 404 && pStd.x + pStd.w <= 704 && pStd.y >= 96 && pStd.y + pStd.h <= 388, 'standard preset strictly clears OEM keep-out (x>404)');
-            assert.strictEqual(pStdCompat.w, 288);
+            assert(pStd.x > 404 && pStd.x + pStd.w <= 680 && pStd.y >= 100 && pStd.y + pStd.h <= 388, 'standard preset strictly clears OEM keep-out (x>404)');
+            assert.strictEqual(pStdCompat.w, 272);
             assert.strictEqual(pStdCompat.h, 240);
             assert.strictEqual(pStdCompat.x, 408);
             assert.strictEqual(pStdCompat.y, 148);
-            assert.strictEqual(pStdCompat.dx, 152);
+            assert.strictEqual(pStdCompat.dx, 144);
             assert.strictEqual(pStdCompat.dy, 28);
             assert.strictEqual(pCmp.pct, 30);
             assert.strictEqual(pCmp.w, 240);
             assert.strictEqual(pCmp.h, 240);
-            assert.strictEqual(pLegacy.w, 288, 'legacy xlarge falls back to standard');
+            assert.strictEqual(pCmp.x, 440);
+            for (const sz of ['standard', 'compact']) for (const header of [0, 1, 2])
+                for (const anchor of ['road_bottom', 'center']) for (const zoom of [100, 120, 133, 140, 150])
+                    for (const dx of [-40, 0, 40]) for (const dy of [-40, 0, 80]) {
+                        const p = resolveWocHudPreset(sz, dx, dy, header > 0, zoom, header === 2, anchor);
+                        assert(p.x >= 408 && p.x + p.w <= 680 && p.y + p.h <= 388);
+                        assert(p.y >= [100, 148, 172][header]);
+                        assert.strictEqual(400 + p.dx + p.w / 2, p.x + p.w);
+                        assert.strictEqual(p.zoom, zoom);
+                        assert.strictEqual(p.anchor, Number(anchor === 'road_bottom'));
+                    }
+            assert.strictEqual(pLegacy.w, 272, 'legacy xlarge falls back to standard');
 
             const r = new OverlayRenderer({
                 log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
@@ -11389,11 +11985,11 @@ function inBox(x, y, box) {
             const c1 = JSON.parse(received[0]);
             assert.strictEqual(c1.cmd, 'hud');
             assert.strictEqual(c1.on, '1');
-            assert.strictEqual(c1.hud_width_pct, '36');
-            assert.strictEqual(c1.hud_w, '288');
+            assert.strictEqual(c1.hud_width_pct, '34');
+            assert.strictEqual(c1.hud_w, '272');
             assert.strictEqual(c1.hud_h, '288');
             assert.strictEqual(c1.hud_crop, '1');
-            assert.strictEqual(c1.hud_x, '152');
+            assert.strictEqual(c1.hud_x, '144');
             assert.strictEqual(c1.hud_y, '4');
             assert.strictEqual(c1.hud_keep_shown, '0', 'hud_keep_shown must stay 0 so OEM popups take priority');
 
@@ -11419,7 +12015,7 @@ function inBox(x, y, box) {
             assert.strictEqual(received.length, 3, 'sleeping must send zero ctl commands');
 
             // 5. Explicit vehicle-data priority preserves the previous compact layout.
-            fs.writeFileSync(statusPath, JSON.stringify({ state: 'showing', target: 'map', hud: 1, hud_state: 'showing', hud_width_pct: 36, hud_w: 288, hud_h: 240, hud_crop: 1, hud_x: 152, hud_y: 28, hud_keep_shown: 0 }));
+            fs.writeFileSync(statusPath, JSON.stringify({ state: 'showing', target: 'map', hud: 1, hud_state: 'showing', hud_width_pct: 34, hud_w: 272, hud_h: 240, hud_crop: 1, hud_x: 144, hud_y: 28, hud_keep_shown: 0 }));
             r.render(mkModel({ routeActive: true, wocHudShowing: true }), {
                 enabled: true, displayTarget: 'both', hudNavMode: 'map_projection',
                 hudMapMode: 'always', hudMapSize: 'standard', hudMapNavOverlay: true,
@@ -11428,7 +12024,7 @@ function inBox(x, y, box) {
             assert.strictEqual(r.lastSummary.wocHudCoexist, true);
             assert.strictEqual(r.lastSummary.wocHudCompat, true);
             assert.strictEqual(r.layers.hud_nav.visible, true, 'hud_nav must show in compat top bar mode');
-            assert.strictEqual(r.layers.hud_nav.rect.w, 288);
+            assert.strictEqual(r.layers.hud_nav.rect.w, 272);
             assert.strictEqual(r.layers.hud_nav.rect.h, 44);
             assert(r.layers.hud_nav.rect.x >= 406, 'must clear left hud_main (x<=404)');
             assert(r.layers.hud_nav.rect.y + r.layers.hud_nav.rect.h <= r.lastSummary.wocHudTargetRect.y, 'must not overlap WOC HUD map below');
@@ -11436,7 +12032,7 @@ function inBox(x, y, box) {
             assert.strictEqual(Boolean(r.layers.hud_junction && r.layers.hud_junction.visible), false, 'CID junction suppressed over WOC HUD map');
             assert.strictEqual(Boolean(r.layers.hud_cid_lane && r.layers.hud_cid_lane.visible), false, 'standalone hud_cid_lane folded into hud_nav');
 
-            // 6. Standard side-by-side layout with left telemetry OFF -> hud_nav at x=136, y=100, 268x100 beside 288x288 map (x=408)
+            // 6. Standard side-by-side layout with left telemetry OFF -> hud_nav at x=136, y=100, 268x100 beside 272x288 map (x=408)
             r.render(mkModel({ routeActive: true, wocHudShowing: true }), {
                 enabled: true, displayTarget: 'both', hudNavMode: 'map_projection',
                 hudMapMode: 'always', hudMapSize: 'standard', hudMapNavOverlay: true,
@@ -12258,7 +12854,7 @@ function inBox(x, y, box) {
         const pSC = resolveWocHudPreset('compact', 0, 0, true);
         assert.strictEqual(pSC.w, 240);
         assert.strictEqual(pSC.h, 200);
-        assert.strictEqual(pSC.x, 456);
+        assert.strictEqual(pSC.x, 440);
         assert.strictEqual(pSC.y, 168);
 
         // 3. Compact 2/6/7/8-lane row + combo arrows in 248x36 and 168x36
@@ -12315,8 +12911,8 @@ function inBox(x, y, box) {
                 wazeCtlPath: ctlPath,
             });
             r.isBench = true;
-            // Older WOC reporting hud=1, pct=36, dx=152, dy=4, keep_shown=0, NO hud_w -> already matched, sends 0 commands
-            fs.writeFileSync(statusPath, JSON.stringify({ state: 'showing', target: 'map', hud: 1, hud_state: 'showing', hud_width_pct: 36, hud_x: 152, hud_y: 4, hud_keep_shown: 0, hud_filter: 'auto' }));
+            // Older WOC reporting hud=1, pct=34, dx=144, dy=4, keep_shown=0, NO hud_w -> already matched, sends 0 commands
+            fs.writeFileSync(statusPath, JSON.stringify({ state: 'showing', target: 'map', hud: 1, hud_state: 'showing', hud_width_pct: 34, hud_x: 144, hud_y: 4, hud_keep_shown: 0, hud_filter: 'auto' }));
             const mkM = (lanes, opts) => {
                 const o = opts || {};
                 return {
@@ -12427,7 +13023,7 @@ function inBox(x, y, box) {
             assert(!r.layers.hud_headway.visible && reference.equals(r.layers.hud_nav.cv.d));
             assert(stripe(r.layers.hud_main.cv.d, 44, 68).some(v => v), 'warning stays below two rows');
             const largeMap = r.lastSummary.wocHudTargetRect;
-            assert.deepStrictEqual([largeMap.w, largeMap.h], [288, 216]);
+            assert.deepStrictEqual([largeMap.w, largeMap.h], [272, 216]);
             vitalsOnly.hudLine1 = 'off';
             r.render(model, vitalsOnly, tick++);
             assert(reference.equals(r.layers.hud_nav.cv.d));
@@ -12575,6 +13171,29 @@ function inBox(x, y, box) {
         assert.strictEqual(r._reclaimHiddenPrevBufs(35000), 1, 'must reclaim hidden prevBuf after >=30s');
         assert.strictEqual(lHid.prevBuf, null, 'hidden layer prevBuf released');
         assert(lVis.prevBuf !== null, 'visible stationary layer MUST keep prevBuf');
+        const nav = r._ensureOrLocal('hud_nav', { target: 'hud', x: 136, y: 100, w: 268, h: 100, visible: true, z: 13 });
+        let paints = 0, uploads = 0;
+        const origUpload = r._upload.bind(r);
+        r._upload = (name, force) => { uploads++; return origUpload(name, force); };
+        const draw = () => r._syncReadout('hud_nav', nav, 'route', () => { paints++; });
+        draw(); draw();
+        assert.deepStrictEqual([paints, uploads], [1, 1]);
+        r._crConnEpoch++;
+        draw();
+        assert.deepStrictEqual([paints, uploads], [2, 2]);
+        nav.prevBuf = Buffer.alloc(268 * 100 * 4);
+        r._setVisible('hud_nav', false);
+        nav._hiddenSinceMs = 35000;
+        assert.strictEqual(r.trimIdleLayers(39999), 0);
+        const queued = r._isLayerQueued;
+        r._isLayerQueued = l => l === nav;
+        assert.strictEqual(r.trimIdleLayers(40000), 0);
+        r._isLayerQueued = queued;
+        assert.strictEqual(r.trimIdleLayers(40001), 1);
+        assert(!nav.cv && !nav.prevBuf && lVis.prevBuf);
+        draw();
+        assert(nav.cv && nav.visible && paints === 3);
+        r._upload = origUpload;
         r.close();
 
         // 2. UW-001: parseProcVmRssKB + sampleOapPoolStats on mock /proc + shed-first ordering
@@ -12651,7 +13270,7 @@ function inBox(x, y, box) {
             const overlaps = hwR.x < navR.x + navR.w && hwR.x + hwR.w > navR.x && hwR.y < navR.y + navR.h && hwR.y + hwR.h > navR.y;
             assert.strictEqual(overlaps, false, 'hud_headway and hud_nav must NEVER overlap');
             r.render(m, { enabled: true, displayTarget: 'both', hudNavMode: 'map_projection', hudMapMode: 'always', hudMapNavOverlay: true, hudShowVitals: false, hudLine1: 'off', hudLine2: 'off', hudLine3: 'off', hudHeadway: 'off' }, 2000);
-            assert.strictEqual(r.lastSummary.wocHudCompat, false, 'both vitals & headway off restores standard 288x288');
+            assert.strictEqual(r.lastSummary.wocHudCompat, false, 'both vitals & headway off restores standard 272x288');
             r.close();
         }
 
@@ -13965,6 +14584,21 @@ function inBox(x, y, box) {
             assert.strictEqual(r.layers.rw_backdrop.rect.x, 1152);
             assert.strictEqual(r.layers.rw_backdrop.rect.w, 592);
             assert.strictEqual(r.layers.rw_media.rect.x, 1252);
+
+            // C121-R3: M_NORMAL_WING_GEOM smooth 23-pt arc locked onto OEM red halftone boundary (524..581)
+            const imgDec = require(path.join(APP_DIR, 'image_decode'));
+            assert.strictEqual(imgDec.M_NORMAL_WING_GEOM.bottomY, 581);
+            const mMask = imgDec.buildWingMaskR8(592, 520, { geom: imgDec.M_NORMAL_WING_GEOM, ox: 1152, oy: 88 });
+            const maskAt = (wx, wy) => mMask[(wy - 88) * 592 + (wx - 1152)];
+            assert(maskAt(1708, 344) > 128, 'm_normal hugs 3 at (1708,344)');
+            assert(maskAt(1726, 344) < 16, 'm_normal stays inside outer edge of 3 at (1726,344)');
+            assert(maskAt(1670, 456) > 128, 'm_normal hugs 2 at (1670,456)');
+            assert(maskAt(1688, 456) < 16, 'm_normal eliminates bulge past 2 at (1688,456)');
+            assert(maskAt(1595, 560) > 128, 'm_normal locks onto OEM red halftone at 1 (1595,560)');
+            assert(maskAt(1612, 560) < 16, 'm_normal does not overshoot OEM red edge at 1 (1612,560)');
+            assert(maskAt(1562, 576) > 128, 'm_normal covers OEM red corner at (1562,576)');
+            assert(maskAt(1582, 576) < 16, 'm_normal does not spill past red needle junction at (1582,576)');
+            assert(maskAt(1180, 104) > 128, 'm_normal top-left eyebrow at (1180,104) must be covered');
 
             // Sport (1) with default bracket_sport -> m_bracket, shifted by +M_BRACKET_DEFAULT_OFFSET.dx, clamped <= 1900 & <= 644
             r.render(mkM('sport', 1, 0), sBase, 2000);
@@ -15631,13 +16265,13 @@ function inBox(x, y, box) {
                         r.render(m, s, 10000);
                         const w = visible.HUD_WINDOW;
                         const p = r.lastSummary.wocHudTargetRect;
-                        assert(p && p.w === (size === 'compact' ? 240 : 288) && p.anchor === 1, 'map dims untouched and anchor=1');
+                        assert(p && p.w === (size === 'compact' ? 240 : 272) && p.anchor === 1, 'safe map dims and anchor=1');
                         ['hud_main', 'hud_headway', 'hud_nav', 'hud_road', 'hud_cid_lane', 'hud_junction'].forEach((k) => {
                             const l = r.layers[k];
                             if (!l || !l.visible) return;
                             if (layout === 'vitals_first' && k === 'hud_nav') {
                                 assert(l.rect.x === p.x && l.rect.w === p.w && l.rect.y >= w.y && l.rect.y + l.rect.h <= w.y + w.h,
-                                    'vitals_first hud_nav aligns with untouched map rect and stays inside y=100..394: ' + JSON.stringify(l.rect));
+                                    'vitals_first hud_nav aligns with safe map rect and stays inside y=100..394: ' + JSON.stringify(l.rect));
                                 return;
                             }
                             assert(l.rect.x >= w.x && l.rect.x + l.rect.w <= w.x + w.w &&

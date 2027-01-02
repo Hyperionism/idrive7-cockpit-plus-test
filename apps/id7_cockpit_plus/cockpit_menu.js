@@ -188,9 +188,9 @@ const names = {
         '選擇未設目的地巡航時是否也投屏 3D 車道，或僅在發起導航路線時顯示。',
     ],
     hudHintSzStd: [
-        'Standard map, up to 288 × 288. Height adjusts to the selected data rows.',
-        '标准地图最大 288×288，高度按已选车况信息自动调整。',
-        '標準地圖最大 288×288，高度按已選車況資訊自動調整。',
+        'Standard map, up to 272 × 288. Height adjusts to the selected data rows.',
+        '标准地图最大 272×288，高度按已选车况信息自动调整。',
+        '標準地圖最大 272×288，高度按已選車況資訊自動調整。',
     ],
     hudHintSzCompact: [
         'Compact (240x240): smaller right-side 3D map crop with wider margins around OEM speed/ACC (240x200 with vitals).',
@@ -217,6 +217,21 @@ const names = {
         '开启车况或前车信息时，左侧保留车况。地图上方显示精简导航，有车道时隐藏路名。',
         '開啟車況或前車資訊時，左側保留車況。地圖上方顯示精簡導航，有車道時隱藏路名。',
     ],
+    hintMapGpuOff: [
+        'Off (default): CPU atlas path for maximum stability.',
+        '关闭（默认）：使用 CPU 图集路径，兼容性最稳。',
+        '關閉（預設）：使用 CPU 圖集路徑，相容性最穩。',
+    ],
+    hintMapGpuFusion: [
+        'Dual GPU Fusion (exp): zero-copy cluster GPU + independent HUD ROI. Switches live.',
+        '双路 GPU 融合（实验）：仪表零拷贝 + HUD 独立原画裁切，即时切换无需重启。',
+        '雙路 GPU 融合（實驗）：儀表零拷貝 + HUD 獨立原畫裁切，即時切換無需重啟。',
+    ],
+    hintMapGpuCluster: [
+        'Cluster GPU Only (exp): zero-copy GPU for solo cluster map. Switches live.',
+        '仅仪表 GPU（实验）：仅单仪表地图启用零拷贝加速，即时切换无需重启。',
+        '僅儀表 GPU（實驗）：僅單儀表地圖啟用零拷貝加速，即時切換無需重啟。',
+    ],
     hudOemTag: ['BMW Native HUD', '宝马原厂 HUD', '寶馬原廠 HUD'],
     hudOemTurnTag: ['BMW Native Turn', '宝马原厂转向区', '寶馬原廠轉向區'],
 };
@@ -232,7 +247,7 @@ const pages = {
         'gearDisplay brakeIndicator cabinTempDisplay hvSocGauge iceChargeBar cornerLeftDisplay cornerRightDisplay ' +
         'belowSpeedLine1 belowSpeedLine2 belowSpeedPlate',
     clusterPause: 'clusterPauseInSport clusterPauseSportPlus clusterPauseComfortPlus clusterPauseEcoPro',
-    nav: 'mapHostMode mClusterMode clusterPause mClusterSportPolicy nativeMapZoom mapBezelFeather mapBezelFeatherCustomPx ' +
+    nav: 'mapHostMode mapGpuRender mClusterMode clusterPause mClusterSportPolicy nativeMapZoom mapBezelFeather mapBezelFeatherCustomPx ' +
         'clusterTurnCard turnCardTriggerM turnCardAlign turnCardScale turnCardPlate ' +
         'clusterEtaPill etaPillScale etaPillPlate cidJunctionCluster amapLaneOutput clusterCidLaneScale callsHudOnly',
     hud: 'scene hudNavMode hudMapMode hudMapSize hudMapZoom hudMapAnchor hudMapPureFilter hudMapNavOverlay hudMapLayout hudLayoutProfile hudCalib hudShowRoad hudShowTurn hudJunctionMode hudJunctionTriggerM ' +
@@ -546,7 +561,9 @@ function createMenu(ctx, actions) {
             pending = false;
             if (!active() || !dirty) return;
             dirty = false;
+            const begin = Date.now();
             try { paint(); } catch (err) { fail(err); }
+            if (actions.notePaint) actions.notePaint(Date.now() - begin);
         });
     }
 
@@ -1434,8 +1451,8 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
             // Same layout decision as the HUD, using only settings and sample values.
             const szKey = s.hudMapSize === 'compact' ? 'compact' : 'standard';
             const plan = hudMapLayout(s);
-            const mapW = szKey === 'compact' ? 168 : 204;
-            const mapH = !plan.compat ? mapW : (szKey === 'compact' ? 140 : (plan.tallHeader ? 153 : 170));
+            const mapW = szKey === 'compact' ? 168 : 192;
+            const mapH = !plan.compat ? (szKey === 'compact' ? 168 : 204) : (szKey === 'compact' ? 140 : (plan.tallHeader ? 153 : 170));
             const mapX = vx + vw - 20 - mapW;
             const mapY = vy + vh - 16 - mapH;
             const dataX = plan.aboveMap ? mapX + mapW - 190 : vx + 68;
@@ -1561,6 +1578,7 @@ function draw(cv, s, data, page, view, rows, index, count, scene, stopped, cfg, 
             else if (focusedKey === 'hudMapPureFilter') hintKey = 'hudHintPure';
             else if (focusedKey === 'hudMapNavOverlay') hintKey = 'hudHintBar';
             else if (focusedKey === 'hudMapLayout') hintKey = s.hudMapLayout === 'vitals_first' ? 'hudHintVitalsFirst' : 'hudHintNavFirst';
+            else if (focusedKey === 'mapGpuRender') hintKey = s.mapGpuRender === 'fusion' ? 'hintMapGpuFusion' : (s.mapGpuRender === 'cluster' ? 'hintMapGpuCluster' : 'hintMapGpuOff');
             const hintText = word(hintKey);
             const cardY = 352, cardH = 58;
             cv.roundRect(vx, cardY, vw, cardH, 10, '#0c1828');

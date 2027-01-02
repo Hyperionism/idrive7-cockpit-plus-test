@@ -1397,6 +1397,89 @@ uint64_t fnv1a_64(const uint8_t *data, size_t len) {
     return h;
 }
 
+// Diagnostic only. Match the two white glyphs, never infer an exit number.
+int exitBadgeEvidence(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt, const CardBox &c) {
+    if (!frame || !c.valid || c.x0 < 0 || c.y0 < 0 || c.x1 > int(fw) || c.y1 > int(fh)) return 0;
+    const int w = c.x1 - c.x0;
+    if (w < 240 || w > 2048 || c.y1 <= c.y0) return 0;
+    const int end = std::min(c.y1, c.y0 + w * 34 / 100);
+    int left = c.x1, right = 0, top = -1, bottom = 0;
+    for (int y = c.y0 + w * 14 / 100; y < end; ++y) {
+        int a = c.x1, b = 0, count = 0;
+        for (int x = c.x0 + w / 40; x < c.x0 + w * 37 / 100; ++x) {
+            uint8_t r,g,blue;
+            readRgb(frame,fw,fmt,x,y,r,g,blue);
+            if (g > 95 && g > r + 45 && g > blue + 20) {
+                a = std::min(a,x);
+                b = x + 1;
+                ++count;
+            }
+        }
+        if (count < w / 20) {
+            if (top >= 0) break;
+            continue;
+        }
+        if (top < 0) top = y;
+        bottom = y + 1;
+        left = std::min(left,a);
+        right = std::max(right,b);
+    }
+    const int h = bottom - top, width = right - left;
+    if (top < 0 || left - c.x0 > w / 10 || 100*h < 4*w || 100*h > 10*w ||
+        width * 10 < 17*h || width > 5*h) return 0;
+    auto white = [&](int x, int y) {
+        uint8_t r,g,b;
+        readRgb(frame,fw,fmt,x,y,r,g,b);
+        return r > 150 && g > 150 && b > 150;
+    };
+    static const char glyphs[][23] = {
+        ".....#................", ".##..#..##...#########",
+        ".##..#..##...#......##", ".###.#####...#......##",
+        "..#######....#......##", ".....#.......#......##",
+        ".#...#...#...#.......#", ".#...#...#...#......##",
+        ".#...#...#...#########", ".#########...#.......#"
+    };
+    int errors = 0;
+    for (int j = 0; j < 10; ++j) for (int i = 0; i < 22; ++i) {
+        const int x = left + (8 + 2*i)*h/32, y = top + (6 + 2*j)*h/32;
+        const int n = white(x,y) + white(x+1,y) + white(x,y+1) + white(x+1,y+1);
+        errors += (n >= 2) != (glyphs[j][i] == '#');
+    }
+    if (errors > 46) return 0;
+    int suffix = 0;
+    for (int y = top; y < bottom; ++y)
+        for (int x = left + 17*h/10; x < right; ++x) suffix += white(x,y);
+    return suffix > h*h/24 ? 2 : 1;
+}
+
+int ExitSamples::observe(int64_t now, const CardBox &card, int value) {
+    const bool match = value && value == last && now > at && now - at <= 2200 &&
+        side == card.side && dashboard == card.dashboard &&
+        std::abs(x - card.x0) < 8 && std::abs(y - card.y0) < 8;
+    last = value;
+    side = card.side;
+    dashboard = card.dashboard;
+    x = card.x0;
+    y = card.y0;
+    at = now;
+    return match ? value : 0;
+}
+
+void LaneSampling::confirm(int64_t now, const LaneResult &oldRow, const LaneResult &row) {
+    verified = now;
+    if (now < cooldown || !oldRow.active || oldRow.appName != "amap" || row.appName != "amap") return;
+    bool changed = oldRow.roiName != row.roiName || oldRow.lanes.size() != row.lanes.size();
+    for (size_t i = 0; !changed && i < row.lanes.size(); ++i) {
+        const auto &a = oldRow.lanes[i];
+        const auto &b = row.lanes[i];
+        changed = a.hi != b.hi || a.follows != b.follows || a.others != b.others;
+    }
+    if (changed) {
+        burstEnd = now + 600;
+        cooldown = now + 2500;
+    }
+}
+
 CardBox detectGuidanceCard(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt) {
     CardBox out;
     if (!frame || fw < 320 || fh < 180) return out;

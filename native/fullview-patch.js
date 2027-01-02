@@ -15,12 +15,12 @@ const path = require('path');
 
 const UPSTREAM_PINS = {
   idriveAppsRepo: 'robertnisipeanu/idrive-apps',
-  idriveAppsCommit: '2cafdd61153b2b285aa34c2ba6c79347f2b53926',
-  clusterRenderVersion: '2.9.15',
-  wazeOnClusterVersion: '2.9.21',
+  idriveAppsCommit: 'ddc197ce36797b23fd2aad4274e7a265913a4a4f',
+  clusterRenderVersion: '2.9.16',
+  wazeOnClusterVersion: '2.9.22',
   // The FullView controller shares its ID with upstream. Use the suite's
   // version series for this fork, independent of the WOC and CR patch levels.
-  robertnWazeAppVersion: '2.9.0'
+  robertnWazeAppVersion: '2.9.1'
 };
 
 function replaceExactOrThrow(text, target, replacement, label) {
@@ -5845,6 +5845,26 @@ function patchIdriveApps(rootDir) {
   const crDir = path.join(rootDir, 'native', 'cluster-render');
   const wocDir = path.join(rootDir, 'native', 'waze-on-cluster');
   const wocAppDir = path.join(rootDir, 'apps', 'robertn_waze_cluster');
+
+  // Upstream #481/#484 (ddc197c) uses the libva fusion patchset in native/perf/fusion/.
+  if (fs.existsSync(path.join(wocDir, 'src', 'va_video.cpp'))) {
+    const installer = path.join(__dirname, 'perf', 'fusion', 'install.py');
+    const cp = require('child_process');
+    try {
+      cp.execFileSync('python3', [installer, rootDir], { stdio: 'inherit' });
+    } catch (e) {
+      if (e && e.code === 'ENOENT') {
+        cp.execFileSync('python', [installer, rootDir], { stdio: 'inherit' });
+      } else {
+        throw e;
+      }
+    }
+    return {
+      clusterRenderVersion: UPSTREAM_PINS.clusterRenderVersion,
+      wazeOnClusterVersion: UPSTREAM_PINS.wazeOnClusterVersion,
+      robertnWazeAppVersion: UPSTREAM_PINS.robertnWazeAppVersion
+    };
+  }
 
   // 1. Unlock native 1632x720 map texture ceiling while keeping 1088x480 map_quad default
   patchMapGeometry(crDir);

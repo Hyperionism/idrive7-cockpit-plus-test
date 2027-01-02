@@ -243,8 +243,11 @@ class EfficiencyTracker {
             }
             if (evDistEligible && this._prevEvDistEligible && speedKmh > 0.5) {
                 this.estEdriveDistKm += dKm;
-                if (tripDistIn !== null && this.estEdriveDistKm > tripDistIn) {
-                    this.estEdriveDistKm = tripDistIn;
+                if (tripDistIn !== null) {
+                    const tripCeiling = s.tripDistSource === 'kombi' ? (tripDistIn + 0.99) : tripDistIn;
+                    if (this.estEdriveDistKm > tripCeiling) {
+                        this.estEdriveDistKm = tripCeiling;
+                    }
                 }
             }
         }

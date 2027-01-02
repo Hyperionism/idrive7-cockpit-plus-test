@@ -176,6 +176,10 @@ function extractInlineShields(roadStr, shields) {
         .trim();
 }
 
+function exitAscii(text) {
+    return text.replace(/[０-９Ａ-Ｚａ-ｚ]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xfee0));
+}
+
 function decodeDescription(b, isHighwayExit) {
     const els = b && b.description && Array.isArray(b.description.elements) ? b.description.elements : [];
     let exitBadge = null;
@@ -186,14 +190,18 @@ function decodeDescription(b, isHighwayExit) {
         const el = els[i];
         if (!isObj(el)) continue;
         if (isObj(el.icon) && typeof el.icon.text === 'string') {
-            const ic = safeStr(el.icon.text);
+            const raw = safeStr(el.icon.text);
+            const ic = /出口|驶出|駛出/.test(raw) ? exitAscii(raw) : raw;
             if (!ic) continue;
             const meta = iconMetaStr(el.icon);
             const exMatch = /^(?:EXIT|AUSFAHRT|SORTIE)\s+([0-9]{1,4}[A-Z]?)$/i.exec(ic);
             const cnExMatch1 = /^(?:出口|驶出|駛出)\s*([0-9]{1,4}[A-Z]?|[A-Z][0-9]{0,2})?(?:号|號)?$/i.exec(ic);
             const cnExMatch2 = /^([0-9]{1,4}[A-Z]?|[A-Z])(?:号|號)?出口$/i.exec(ic);
             const isExplicitExit = Boolean(exMatch || cnExMatch1 || cnExMatch2 || /EXIT|AUSFAHRT/.test(meta));
-            if (!exitBadge && isExplicitExit) {
+            if (exitBadge === '出口' && (!meta.trim() || /^(EXIT|AUSFAHRT|SORTIE)$/.test(meta.trim())) &&
+                /^[0-9]{1,4}[A-Z]?$/i.test(exitAscii(ic))) {
+                exitBadge += ' ' + exitAscii(ic).toUpperCase();
+            } else if (!exitBadge && isExplicitExit) {
                 if (cnExMatch1) {
                     exitBadge = cnExMatch1[1] ? ('出口 ' + cnExMatch1[1].toUpperCase()) : '出口';
                 } else if (cnExMatch2) {
@@ -221,21 +229,30 @@ function decodeDescription(b, isHighwayExit) {
     }
 
     let road = parts.join(' ').replace(/\s+/g, ' ').trim();
+    // Split badges may send the suffix separately. Require a complete ID,
+    // never strip house numbers, highway shields or the start of a place name.
+    if (exitBadge === '出口') {
+        const id = /^([0-9]{1,4}[A-Z]?)(?:号|號)?(?=$|\s*(?:去往|駛往|驶往|前往|方向))/i.exec(exitAscii(road));
+        if (id) {
+            exitBadge += ' ' + id[1].toUpperCase();
+            road = road.slice(id[0].length).trim();
+        }
+    }
     if (!exitBadge && road) {
         const leadExit = /^(?:EXIT|AUSFAHRT|SORTIE)\s+([0-9]{1,4}[A-Z]?)\b[\s:,\-\/]*(.*)$/i.exec(road);
         if (leadExit) {
             exitBadge = leadExit[1].toUpperCase();
             road = leadExit[2].trim();
         } else {
-            const cnLead1 = /^出口\s*([0-9]{1,4}[A-Z]?|[A-Z](?![a-z]))?(?:号|號)?[\s:：,\-\/]*(.*)$/.exec(road);
-            const cnLead2 = /^(?:从|從|走)?\s*([0-9]{1,4}[A-Z]?|[A-Z])(?:号|號)?出口(?:驶出|駛出|方向)?[\s:：,\-\/]*(.*)$/.exec(road);
-            const cnEmb = /(^|[\s,，\/\-])([0-9]{1,4}[A-Z]?|[A-Z])(?:号|號)?出口(?=$|[\s,，\/\-])/.exec(road);
+            const cnLead1 = /^出口(?:\s*([0-9]{1,4}[A-Z]?|[A-Z])(?:号|號)?)?(?=$|[\s:：,，\-\/]|去往|駛往|驶往|前往|方向)[\s:：,，\-\/]*/i.exec(exitAscii(road));
+            const cnLead2 = /^(?:从|從|走)?\s*([0-9]{1,4}[A-Z]?|[A-Z])(?:号|號)?出口(?:驶出|駛出|方向)?[\s:：,\-\/]*(.*)$/.exec(exitAscii(road));
+            const cnEmb = /(^|[\s,，\/\-])([0-9]{1,4}[A-Z]?|[A-Z])(?:号|號)?出口(?=$|[\s,，\/\-])/.exec(exitAscii(road));
             if (cnLead1) {
                 exitBadge = cnLead1[1] ? ('出口 ' + cnLead1[1].toUpperCase()) : '出口';
-                road = cnLead1[2].trim();
+                road = road.slice(cnLead1[0].length).trim();
             } else if (cnLead2) {
                 exitBadge = '出口 ' + cnLead2[1].toUpperCase();
-                road = cnLead2[2].trim();
+                road = road.slice(cnLead2[0].length - cnLead2[2].length).trim();
             } else if (cnEmb) {
                 exitBadge = '出口 ' + cnEmb[2].toUpperCase();
                 road = (road.slice(0, cnEmb.index) + ' ' + road.slice(cnEmb.index + cnEmb[0].length))

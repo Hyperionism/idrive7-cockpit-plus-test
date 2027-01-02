@@ -83,8 +83,9 @@ jobs:
 
           git -C /tmp/up/idrive-apps -c user.name="ci" -c user.email="ci@local" commit -q -am "Apply Cockpit+ FullView 1632x720 patch"
 
-          # Verify C++, Node & Rust daemon tests after applying FullView patches
-          make -C /tmp/up/idrive-apps/native/cluster-render test
+          # Verify C++, Node & Rust daemon tests after applying FullView patches (with Mesa software EGL)
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libegl1 libgles2 libegl-mesa0 libgl1-mesa-dri
+          CR_REQUIRE_GL=1 make -C /tmp/up/idrive-apps/native/cluster-render test
           make -C /tmp/up/idrive-apps/native/waze-on-cluster test
 
           # Build head-unit Ubuntu 18.04 Docker targets & MGU Store tarballs (retry on transient Ubuntu 18.04 apt mirror errors)
